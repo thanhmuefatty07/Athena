@@ -1,0 +1,110 @@
+{
+  "critical_artifact_pins": {
+    "cc_2026_43_crawldiagnostics_0": {
+      "byte_size": 31534726,
+      "local_relpath": "crawldiagnostics/CC-MAIN-20261014002009-20261014032009-00255.warc.gz",
+      "sha256": "1634bf114aa28fa94abf87801964c4068e7ecbeba8f7910fff103c5c4eeaf7f3"
+    },
+    "cc_2026_43_crawldiagnostics_1": {
+      "byte_size": 28303072,
+      "local_relpath": "crawldiagnostics/CC-MAIN-20261005105623-20261005135623-00159.warc.gz",
+      "sha256": "d85a545a2f666fd98381f8ca58488cba40b4d3280a33f35bfeabb403cb3afbd6"
+    },
+    "cc_2026_43_non200responses_index": {
+      "byte_size": 201302,
+      "local_relpath": "crawldiagnostics/non200responses.paths.gz",
+      "sha256": "e0ef2b2b8b41901681325f44c79a8a5e68a0298a1e5489c87cc01e128251a183"
+    },
+    "mozilla_public_suffix_list": {
+      "byte_size": 339206,
+      "local_relpath": "psl/public_suffix_list.dat",
+      "sha256": "b726c0248a4b6bbb2ece1a9cf98644afaf90469f9508435e3901ebe85655ebee"
+    },
+    "tiktoken_o200k_base_offline_cache": {
+      "byte_size": 3613922,
+      "local_relpath": "tiktoken_cache/fb374d419588a4632f3f557e76b4b70aebbca790",
+      "sha256": "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
+    },
+    "unicode_16_0_0_composition_exclusions": {
+      "byte_size": 9007,
+      "local_relpath": "unicode_16_0_0/CompositionExclusions.txt",
+      "sha256": "89e83cf9cc8bef6c1f8bf77e42cf6f0341dfa42e66261f4dbe9b492e7a23c8ee"
+    },
+    "unicode_16_0_0_derived_core_properties": {
+      "byte_size": 1115959,
+      "local_relpath": "unicode_16_0_0/DerivedCoreProperties.txt",
+      "sha256": "39d35161f2954497f69e08bdb9e701493f476a3d30222de20028feda36c1dabd"
+    },
+    "unicode_16_0_0_emoji_data": {
+      "byte_size": 113024,
+      "local_relpath": "unicode_16_0_0/emoji-data.txt",
+      "sha256": "f1365a5173eee18e1f98b240cdc492e84a25f1ce7e0c9d1094eb29c41a22696a"
+    },
+    "unicode_16_0_0_grapheme_break_property": {
+      "byte_size": 98751,
+      "local_relpath": "unicode_16_0_0/GraphemeBreakProperty.txt",
+      "sha256": "c29360bd6f7132811d701d29069541e827eb44bfc4c8fbde8c370d6982689dc1"
+    },
+    "unicode_16_0_0_grapheme_break_test": {
+      "byte_size": 171927,
+      "local_relpath": "unicode_16_0_0/GraphemeBreakTest.txt",
+      "sha256": "ee2b9354d270ac061b29f09662cafea06341d77e704b8cc6bd72aaeeda363cb5"
+    },
+    "unicode_16_0_0_normalization_test": {
+      "byte_size": 2798671,
+      "local_relpath": "unicode_16_0_0/NormalizationTest.txt",
+      "sha256": "d811971453e7075e1ad56fb1b301eece5aa80757b81f6156e74a1bfb3ae5ceb1"
+    },
+    "unicode_16_0_0_unicode_data": {
+      "byte_size": 2175362,
+      "local_relpath": "unicode_16_0_0/UnicodeData.txt",
+      "sha256": "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f"
+    },
+    "unicode_16_0_0_word_break_property": {
+      "byte_size": 112730,
+      "local_relpath": "unicode_16_0_0/WordBreakProperty.txt",
+      "sha256": "476464e71a4b7b779b8ba7c5671f4338fea77da8e6b6b05fb82b3fdd14603779"
+    },
+    "unicode_16_0_0_word_break_test": {
+      "byte_size": 298862,
+      "local_relpath": "unicode_16_0_0/WordBreakTest.txt",
+      "sha256": "ad985d5721f3fa6b45495663dfe44180f2f68976100dee0ea7451ef1a8f838e8"
+    },
+    "uniscript12_wikipedia_html_qa_v5": {
+      "byte_size": 10418384,
+      "local_relpath": "uniscript12/uniscript12_wikipedia_html_qa_v5.jsonl.gz",
+      "sha256": "cc6d2caf8042dbb29f864d2a6a539db7f4e26571eedc3282cd3449cfb6d9c145"
+    }
+  },
+  "dataset_manifest": {
+    "artifact_count": 71,
+    "byte_size": 28816,
+    "path": "/Users/ngohuy/athena_data/v5_pinned/DATASET_MANIFEST_V5.json",
+    "sha256": "cba0bb6d41124c1c1471e1d1164bea89c4dc707cc8c152ec4f135d097311e0a3",
+    "zero_en_vi_favoritism": true
+  },
+  "schema": "athena-v5-pinned-manifest/1",
+  "telemetry_schema": {
+    "bigquery_dataset": "athena-core-research-261017.athena_telemetry_v5",
+    "byte_size": 10892,
+    "relpath": "cloud_experiments/telemetry_schema_v5.sql",
+    "sha256": "1f95324cd7ca48d7f314a4e5dbdcdd420f7d874b09e964760e103fd08a947705",
+    "strict_tables": [
+      "runs_v5",
+      "page_observations_v5",
+      "macroblock_timings_v5",
+      "confirmation_family_v5",
+      "causal_shapley_v5",
+      "rsm_surfaces_v5",
+      "cart_failure_rules_v5",
+      "pareto_6d_v5"
+    ]
+  },
+  "venv_lock": {
+    "byte_size": 12107,
+    "package_count": 53,
+    "path": "/Users/ngohuy/athena_data/v5_pinned/venv_lock_v5.json",
+    "python_version": "3.12.16",
+    "sha256": "8473f420f6f2b8f4a1628543d89ca8a82cb5ca226dbdf2e820fef9a98954ab28"
+  }
+}
