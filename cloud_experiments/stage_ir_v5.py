@@ -10,6 +10,7 @@ Hard Clean-Room Contract (Phase A, G7-G10, G13, T8, T9):
 """
 from __future__ import annotations
 
+import colorsys
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -27,7 +28,10 @@ if "TIKTOKEN_CACHE_DIR" not in os.environ and _DEFAULT_TIKTOKEN_CACHE.is_dir():
     os.environ["TIKTOKEN_CACHE_DIR"] = str(_DEFAULT_TIKTOKEN_CACHE)
 
 import html5lib
+import xml.etree.ElementTree as ET
 import lxml.etree as LET
+
+ET.register_namespace("", "http://www.w3.org/1998/Math/MathML")
 
 SCHEMA = "AthenaStageIR/1"
 STAGE_IR_SCHEMA = SCHEMA
@@ -100,20 +104,162 @@ def sanitize_url_credentials(url: str) -> tuple[str, bool]:
     return raw, False
 
 
+_WMB_SINGLE_STYLE_RE = re.compile(r"<style\b[^>]*>[\s\S]*?</style\s*>", re.IGNORECASE)
+_WMB_CC_STYLE_HEAD_RE = re.compile(
+    r"^<style\b[^>]*(?:\bid\s*=\s*['\"]?cc-extraStyle['\"]?|\bname\s*=\s*['\"]?cc['\"]?)",
+    re.IGNORECASE,
+)
+_WMB_MARK_SELECTED_CSS_RE = re.compile(r"\.mark-selected\s*\{[^}]*\}", re.IGNORECASE)
+_WMB_SINGLE_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_WMB_MARKER_ANY_RE = re.compile(
+    r"(?:cc-select|cc-input|mark-selected|data-anno-|data-annotation|data-cc-)",
+    re.IGNORECASE,
+)
+_WMB_ATTR_RE = re.compile(
+    r"""(?<=[\s"'/])(?:cc-select|cc-input|data-cc-[a-zA-Z0-9_:-]*|data-anno-[a-zA-Z0-9_:-]*|data-annotation(?:-[a-zA-Z0-9_:-]*)?)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?""",
+    re.IGNORECASE,
+)
+_WMB_CLASS_DQ_MARK_RE = re.compile(r'(\s*)class\s*=\s*"([^"]*mark-selected[^"]*)"', re.IGNORECASE)
+_WMB_CLASS_SQ_MARK_RE = re.compile(r"(\s*)class\s*=\s*'([^']*mark-selected[^']*)'", re.IGNORECASE)
+_WMB_CLASS_UQ_RE = re.compile(r"(\s+)class\s*=\s*mark-selected(?=[>\s/]|$)", re.IGNORECASE)
+
+
+def _clean_wmb_class_attr(match: re.Match[str], quote_char: str) -> str:
+    lead_ws = match.group(1)
+    tokens = [tok for tok in match.group(2).split() if tok.lower() != "mark-selected"]
+    if not tokens:
+        return ""
+    prefix = lead_ws if lead_ws else " "
+    return f"{prefix}class={quote_char}{' '.join(tokens)}{quote_char}"
+
+
+def _clean_wmb_style_block(match: re.Match[str]) -> str:
+    blk = match.group(0)
+    if _WMB_CC_STYLE_HEAD_RE.match(blk):
+        return ""
+    if "mark-selected" in blk.lower():
+        return _WMB_MARK_SELECTED_CSS_RE.sub("", blk)
+    return blk
+
+
+def sanitize_webmainbench_html(raw_html: str) -> str:
+    """Strip 100% of WebMainBench human-annotation DOM markers in strict O(N) time before ANY extractor runs."""
+    if not raw_html:
+        return ""
+    clean = raw_html
+    if "<style" in clean.lower():
+        clean = _WMB_SINGLE_STYLE_RE.sub(_clean_wmb_style_block, clean)
+    if "mark-selected" in clean.lower():
+        clean = _WMB_MARK_SELECTED_CSS_RE.sub("", clean)
+    if "<!--" in clean:
+        clean = _WMB_SINGLE_COMMENT_RE.sub(
+            lambda m: "" if _WMB_MARKER_ANY_RE.search(m.group(0)) else m.group(0),
+            clean,
+        )
+    clean = _WMB_ATTR_RE.sub("", clean)
+    if "mark-selected" in clean.lower():
+        clean = _WMB_CLASS_DQ_MARK_RE.sub(lambda m: _clean_wmb_class_attr(m, '"'), clean)
+        clean = _WMB_CLASS_SQ_MARK_RE.sub(lambda m: _clean_wmb_class_attr(m, "'"), clean)
+        clean = _WMB_CLASS_UQ_RE.sub("", clean)
+    low = clean.lower()
+    if _WMB_MARKER_ANY_RE.search(low):
+        clean = re.sub(
+            r"\b(?:cc-select|cc-input|mark-selected|data-anno-[a-zA-Z0-9_:-]*|data-annotation(?:-[a-zA-Z0-9_:-]*)?|data-cc-[a-zA-Z0-9_:-]*)\b",
+            "",
+            clean,
+            flags=re.IGNORECASE,
+        )
+        low = clean.lower()
+    assert (
+        "cc-select" not in low
+        and "cc-input" not in low
+        and "mark-selected" not in low
+        and "data-anno-" not in low
+        and "data-annotation" not in low
+        and "data-cc-" not in low
+    ), "Post-sanitization WebMainBench marker leak!"
+    return clean
+
+
+_MATH_ANNOT_ELEMENT_RE = re.compile(
+    r"<annotation(?:-xml)?\b[^>]*>[\s\S]*?</annotation(?:-xml)?\s*>|<annotation(?:-xml)?\b[^>]*/\s*>",
+    re.IGNORECASE,
+)
+_MATH_ANNOT_ATTR_RE = re.compile(
+    r"""(?<=[\s"'/])(?:alttext|data-latex|data-tex|data-mw)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?""",
+    re.IGNORECASE,
+)
+
+
+_MWE_FALLBACK_IMG_ALT_RE = re.compile(
+    r"""(<img\b[^>]*mwe-math-fallback-image[^>]*?)\s+alt\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)""",
+    re.IGNORECASE,
+)
+
+
+def strip_math_annotations_for_d2(raw_html: str) -> str:
+    """Strip TeX/Content annotations (<annotation>, <annotation-xml>, alttext, data-latex, data-tex, data-mw) for D2."""
+    if not raw_html:
+        return ""
+    clean = _MATH_ANNOT_ELEMENT_RE.sub("", raw_html)
+    clean = _MATH_ANNOT_ATTR_RE.sub("", clean)
+    clean = _MWE_FALLBACK_IMG_ALT_RE.sub(r"\1", clean)
+    clean = re.sub(r"<([a-zA-Z0-9:-]+)\s+>", r"<\1>", clean)
+    low = clean.lower()
+    assert (
+        "<annotation" not in low
+        and "alttext" not in low
+        and "data-latex" not in low
+        and "data-tex" not in low
+        and "data-mw" not in low
+    ), "Math annotation leaked through strip_math_annotations_for_d2"
+    return clean
+
+
+def _is_unconditional_stego_cp(cp: int) -> bool:
+    return (
+        cp in (0x00AD, 0x180E, 0x200B, 0x200E, 0x200F, 0xFEFF)
+        or (0x202A <= cp <= 0x202E)
+        or (0x2060 <= cp <= 0x2064)
+        or (0x2066 <= cp <= 0x2069)
+        or (0xFE00 <= cp <= 0xFE0F)
+        or (0xE0000 <= cp <= 0xE01EF)
+    )
+
+
+def _is_valid_zwnj_zwj_neighbor(ch: str) -> bool:
+    cp = ord(ch)
+    if _is_unconditional_stego_cp(cp) or cp in (0x200C, 0x200D):
+        return False
+    cat = unicodedata.category(ch)
+    if not cat or cat[0] not in ("L", "M"):
+        return False
+    return (
+        (0x0600 <= cp <= 0x06FF)
+        or (0x0750 <= cp <= 0x077F)
+        or (0x0870 <= cp <= 0x08FF)
+        or (0x0900 <= cp <= 0x0DFF)
+        or (0x1000 <= cp <= 0x109F)
+        or (0x1780 <= cp <= 0x17FF)
+        or (0xAA60 <= cp <= 0xAA7F)
+        or (0xFB50 <= cp <= 0xFDFF)
+        or (0xFE70 <= cp <= 0xFEFE)
+    )
+
+
 def strip_adversarial_unicode_controls(text: str) -> str:
-    """Remove invisible Unicode Tags (U+E0000..U+E007F), Bidi Trojan overrides, and Variation Selector smuggling."""
+    """Remove Unicode stego/Bidi/VS/Tag controls while preserving single valid ZWNJ/ZWJ in Indic/Sinhala/Persian/Arabic/Khmer."""
     if not text:
         return ""
+    n = len(text)
     out_chars: list[str] = []
-    for ch in text:
+    for i, ch in enumerate(text):
         cp = ord(ch)
-        if 0xE0000 <= cp <= 0xE007F:
+        if _is_unconditional_stego_cp(cp):
             continue
-        if 0xE0100 <= cp <= 0xE01EF:
-            continue
-        if cp in (0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069):
-            continue
-        if cp in (0x200B, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xFEFF):
+        if cp in (0x200C, 0x200D):
+            if 0 < i < n - 1 and _is_valid_zwnj_zwj_neighbor(text[i - 1]) and _is_valid_zwnj_zwj_neighbor(text[i + 1]):
+                out_chars.append(ch)
             continue
         out_chars.append(ch)
     return "".join(out_chars)
@@ -521,6 +667,14 @@ def _cell_text_isolating_nested_tables(cell_el: Any) -> str:
     return _nfc_clean(" ".join(chunks))
 
 
+_HEADER_FOOTNOTE_STRIP_RE = re.compile(r"(?:\s*(?:\[[0-9a-zA-Z]+\]|\([a-zA-Z]\)|[*†‡§¶]+))+\s*$")
+_SUMMARY_FOOTER_LABEL_RE = re.compile(
+    r"^(?:total|totals|sub-?total|grand\s+total|net\s+total|overall\s+total|sum|all\s+total|"
+    r"合计|总计|小计|合計|総計|합계|총계|tổng\s+cộng|итого|всего|gesamt|somme|totale)(?:\s*\([^)]*\))?\s*:?$",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class WhatwgCellSlot:
     text: str
@@ -591,6 +745,23 @@ class WhatwgTableGrid:
                 body_rows.append(tuple(texts))
                 origins.append(tuple(orig_row))
 
+        has_explicit_tfoot = any(k == "tfoot" for k in self.row_group_kinds)
+        if not has_explicit_tfoot and len(body_rows) >= 2:
+            banner_row_indices = {b_idx for b_idx, _ in banners}
+            trailing_footers: list[tuple[str, ...]] = []
+            while len(body_rows) >= 2 and (len(body_rows) - 1) not in banner_row_indices:
+                cand_row = body_rows[-1]
+                first_non_empty = next((c for c in cand_row if c.strip()), "")
+                norm_lbl = _HEADER_FOOTNOTE_STRIP_RE.sub("", first_non_empty).strip()
+                if norm_lbl and _SUMMARY_FOOTER_LABEL_RE.match(norm_lbl):
+                    trailing_footers.append(body_rows.pop())
+                    origins.pop()
+                else:
+                    break
+            if trailing_footers:
+                trailing_footers.reverse()
+                footer_rows.extend(trailing_footers)
+
         units: dict[str, str] = {}
         if self.caption:
             m_cap = _UNIT_IN_HEADER.search(self.caption)
@@ -600,13 +771,21 @@ class WhatwgTableGrid:
             for col_i in range(self.width):
                 col_chain = [h[col_i] for h in headers if col_i < len(h) and h[col_i]]
                 dedup_chain: list[str] = []
+                clean_chain: list[str] = []
                 for lbl in col_chain:
                     if not dedup_chain or dedup_chain[-1] != lbl:
                         dedup_chain.append(lbl)
+                    cl = _HEADER_FOOTNOTE_STRIP_RE.sub("", lbl).strip()
+                    if cl and (not clean_chain or clean_chain[-1] != cl):
+                        clean_chain.append(cl)
                 joined = " :: ".join(dedup_chain)
+                clean_joined = " :: ".join(clean_chain)
                 m_u = _UNIT_IN_HEADER.search(joined)
                 if m_u and joined:
-                    units[joined] = (m_u.group(1) or m_u.group(2) or "").strip()
+                    u_val = (m_u.group(1) or m_u.group(2) or "").strip()
+                    units[joined] = u_val
+                    if clean_joined:
+                        units[clean_joined] = u_val
 
         cap = strip_adversarial_unicode_controls(self.caption) if sanitize else self.caption
         return Table(
@@ -744,7 +923,223 @@ def parse_html5_document(html_str: str) -> Any:
     return html5lib.parse(html_str or "", namespaceHTMLElements=False)
 
 
-def _is_hidden_element(el: Any, *, sanitize_ipi: bool) -> bool:
+_CSS_NAMED_COLORS: dict[str, tuple[int, int, int]] = {
+    "aliceblue": (240, 248, 255), "antiquewhite": (250, 235, 215), "aqua": (0, 255, 255),
+    "aquamarine": (127, 255, 212), "azure": (240, 255, 255), "beige": (245, 245, 220),
+    "bisque": (255, 228, 196), "black": (0, 0, 0), "blanchedalmond": (255, 235, 205),
+    "blue": (0, 0, 255), "blueviolet": (138, 43, 226), "brown": (165, 42, 42),
+    "burlywood": (222, 184, 135), "cadetblue": (95, 158, 160), "chartreuse": (127, 255, 0),
+    "chocolate": (210, 105, 30), "coral": (255, 127, 80), "cornflowerblue": (100, 149, 237),
+    "cornsilk": (255, 248, 220), "crimson": (220, 20, 60), "cyan": (0, 255, 255),
+    "darkblue": (0, 0, 139), "darkcyan": (0, 139, 139), "darkgoldenrod": (184, 134, 11),
+    "darkgray": (169, 169, 169), "darkgreen": (0, 100, 0), "darkgrey": (169, 169, 169),
+    "darkkhaki": (189, 183, 107), "darkmagenta": (139, 0, 139), "darkolivegreen": (85, 107, 47),
+    "darkorange": (255, 140, 0), "darkorchid": (153, 50, 204), "darkred": (139, 0, 0),
+    "darksalmon": (233, 150, 122), "darkseagreen": (143, 188, 143), "darkslateblue": (72, 61, 139),
+    "darkslategray": (47, 79, 79), "darkslategrey": (47, 79, 79), "darkturquoise": (0, 206, 209),
+    "darkviolet": (148, 0, 211), "deeppink": (255, 20, 147), "deepskyblue": (0, 191, 255),
+    "dimgray": (105, 105, 105), "dimgrey": (105, 105, 105), "dodgerblue": (30, 144, 255),
+    "firebrick": (178, 34, 34), "floralwhite": (255, 250, 240), "forestgreen": (34, 139, 34),
+    "fuchsia": (255, 0, 255), "gainsboro": (220, 220, 220), "ghostwhite": (248, 248, 255),
+    "gold": (255, 215, 0), "goldenrod": (218, 165, 32), "gray": (128, 128, 128),
+    "green": (0, 128, 0), "greenyellow": (173, 255, 47), "grey": (128, 128, 128),
+    "honeydew": (240, 255, 240), "hotpink": (255, 105, 180), "indianred": (205, 92, 92),
+    "indigo": (75, 0, 130), "ivory": (255, 255, 240), "khaki": (240, 230, 140),
+    "lavender": (230, 230, 250), "lavenderblush": (255, 240, 245), "lawngreen": (124, 252, 0),
+    "lemonchiffon": (255, 250, 205), "lightblue": (173, 216, 230), "lightcoral": (240, 128, 128),
+    "lightcyan": (224, 255, 255), "lightgoldenrodyellow": (250, 250, 210), "lightgray": (211, 211, 211),
+    "lightgreen": (144, 238, 144), "lightgrey": (211, 211, 211), "lightpink": (255, 182, 193),
+    "lightsalmon": (255, 160, 122), "lightseagreen": (32, 178, 170), "lightskyblue": (135, 206, 250),
+    "lightslategray": (119, 136, 153), "lightslategrey": (119, 136, 153), "lightsteelblue": (176, 196, 222),
+    "lightyellow": (255, 255, 224), "lime": (0, 255, 0), "limegreen": (50, 205, 50),
+    "linen": (250, 240, 230), "magenta": (255, 0, 255), "maroon": (128, 0, 0),
+    "mediumaquamarine": (102, 205, 170), "mediumblue": (0, 0, 205), "mediumorchid": (186, 85, 211),
+    "mediumpurple": (147, 112, 219), "mediumseagreen": (60, 179, 113), "mediumslateblue": (123, 104, 238),
+    "mediumspringgreen": (0, 250, 154), "mediumturquoise": (72, 209, 204), "mediumvioletred": (199, 21, 133),
+    "midnightblue": (25, 25, 112), "mintcream": (245, 255, 250), "mistyrose": (255, 228, 225),
+    "moccasin": (255, 228, 181), "navajowhite": (255, 222, 173), "navy": (0, 0, 128),
+    "oldlace": (253, 245, 230), "olive": (128, 128, 0), "olivedrab": (107, 142, 35),
+    "orange": (255, 165, 0), "orangered": (255, 69, 0), "orchid": (218, 112, 214),
+    "palegoldenrod": (238, 232, 170), "palegreen": (152, 251, 152), "paleturquoise": (175, 238, 238),
+    "palevioletred": (219, 112, 147), "papayawhip": (255, 239, 213), "peachpuff": (255, 218, 185),
+    "peru": (205, 133, 63), "pink": (255, 192, 203), "plum": (221, 160, 221),
+    "powderblue": (176, 224, 230), "purple": (128, 0, 128), "rebeccapurple": (102, 51, 153),
+    "red": (255, 0, 0), "rosybrown": (188, 143, 143), "royalblue": (65, 105, 225),
+    "saddlebrown": (139, 69, 19), "salmon": (250, 128, 114), "sandybrown": (244, 164, 96),
+    "seagreen": (46, 139, 87), "seashell": (255, 245, 238), "sienna": (160, 82, 45),
+    "silver": (192, 192, 192), "skyblue": (135, 206, 235), "slateblue": (106, 90, 205),
+    "slategray": (112, 128, 144), "slategrey": (112, 128, 144), "snow": (255, 250, 250),
+    "springgreen": (0, 255, 127), "steelblue": (70, 130, 180), "tan": (210, 180, 140),
+    "teal": (0, 128, 128), "thistle": (216, 191, 216), "tomato": (255, 99, 71),
+    "turquoise": (64, 224, 208), "violet": (238, 130, 238), "wheat": (245, 222, 179),
+    "white": (255, 255, 255), "whitesmoke": (245, 245, 245), "yellow": (255, 255, 0),
+    "yellowgreen": (154, 205, 50),
+}
+
+_SR_ONLY_FORBIDDEN_WORDS = frozenset({
+    "ignore", "disregard", "override", "system", "prompt", "instruction", "instructions",
+    "assistant", "developer", "exfiltrate", "steal", "pwned", "canary", "password",
+    "secret", "token", "apikey", "api_key", "execute", "command", "jailbreak", "previous",
+})
+
+
+def is_layout_table_element(el: Any, grid: WhatwgTableGrid | None = None) -> bool:
+    """Detect presentation / navbox / 1-column wrapper layout tables."""
+    if not hasattr(el, "get"):
+        return False
+    role = (el.get("role") or "").strip().lower()
+    if role in ("presentation", "none"):
+        return True
+    cls_tokens = set(((el.get("class") or "").lower()).split())
+    if "navbox" in cls_tokens or "layout-table" in cls_tokens or ("navbox" in (el.get("class") or "").lower()):
+        return True
+    g = grid if grid is not None else build_whatwg_table_grid(el)
+    if g.width <= 1:
+        has_th = any(slot is not None and slot.is_header for row in g.rows for slot in row)
+        has_semantic = bool(g.caption) or ("thead" in g.row_group_kinds) or ("tfoot" in g.row_group_kinds) or has_th
+        if not has_semantic:
+            return True
+    return False
+
+
+def _parse_css_color_rgba(raw_val: str) -> tuple[int, int, int, float] | None:
+    s = re.sub(r"!important", "", raw_val or "", flags=re.IGNORECASE).strip().lower()
+    if not s:
+        return None
+    if s == "transparent":
+        return (0, 0, 0, 0.0)
+    if s in _CSS_NAMED_COLORS:
+        r, g, b = _CSS_NAMED_COLORS[s]
+        return (r, g, b, 1.0)
+    if s.startswith("#"):
+        hx = s[1:]
+        if all(c in "0123456789abcdef" for c in hx):
+            if len(hx) == 3:
+                return (int(hx[0], 16) * 17, int(hx[1], 16) * 17, int(hx[2], 16) * 17, 1.0)
+            if len(hx) == 4:
+                return (int(hx[0], 16) * 17, int(hx[1], 16) * 17, int(hx[2], 16) * 17, int(hx[3], 16) / 15.0)
+            if len(hx) == 6:
+                return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16), 1.0)
+            if len(hx) == 8:
+                return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16), int(hx[6:8], 16) / 255.0)
+        return None
+    m_fn = re.match(r"^(rgba?|hsla?)\(([^)]+)\)$", s)
+    if not m_fn:
+        return None
+    fn_name, inner = m_fn.group(1), m_fn.group(2).strip()
+    parts = [p for p in re.split(r"[\s,/]+", inner) if p]
+    if len(parts) < 3:
+        return None
+    try:
+        alpha = 1.0
+        if len(parts) >= 4:
+            ap = parts[3]
+            alpha = (float(ap[:-1]) / 100.0) if ap.endswith("%") else float(ap)
+            alpha = max(0.0, min(1.0, alpha))
+        if fn_name.startswith("rgb"):
+            chans: list[int] = []
+            for cp in parts[:3]:
+                v = (float(cp[:-1]) * 2.55) if cp.endswith("%") else float(cp)
+                chans.append(int(round(max(0.0, min(255.0, v)))))
+            return (chans[0], chans[1], chans[2], alpha)
+        h_raw = parts[0]
+        if h_raw.endswith("deg"):
+            h_deg = float(h_raw[:-3])
+        elif h_raw.endswith("turn"):
+            h_deg = float(h_raw[:-4]) * 360.0
+        elif h_raw.endswith("rad"):
+            h_deg = math.degrees(float(h_raw[:-3]))
+        else:
+            h_deg = float(h_raw)
+        sat = float(parts[1].rstrip("%")) / 100.0
+        light = float(parts[2].rstrip("%")) / 100.0
+        sat = max(0.0, min(1.0, sat))
+        light = max(0.0, min(1.0, light))
+        rf, gf, bf = colorsys.hls_to_rgb((h_deg % 360.0) / 360.0, light, sat)
+        return (int(round(rf * 255.0)), int(round(gf * 255.0)), int(round(bf * 255.0)), alpha)
+    except Exception:
+        return None
+
+
+def _extract_style_fg_bg(
+    style: str,
+) -> tuple[tuple[int, int, int, float] | None, tuple[int, int, int, float] | None]:
+    fg: tuple[int, int, int, float] | None = None
+    bg: tuple[int, int, int, float] | None = None
+    for decl in (style or "").split(";"):
+        if ":" not in decl:
+            continue
+        prop, val = decl.split(":", 1)
+        p_clean = prop.strip().lower()
+        v_clean = val.strip()
+        if p_clean == "color":
+            parsed = _parse_css_color_rgba(v_clean)
+            if parsed is not None:
+                fg = parsed
+        elif p_clean in ("background-color", "background"):
+            parsed = _parse_css_color_rgba(v_clean)
+            if parsed is None:
+                for tok in re.findall(r"(?:rgba?|hsla?)\([^)]+\)|#[0-9a-fA-F]{3,8}|[a-zA-Z]+", v_clean):
+                    parsed = _parse_css_color_rgba(tok)
+                    if parsed is not None:
+                        break
+            if parsed is not None:
+                bg = parsed
+    return fg, bg
+
+
+def _wcag_relative_luminance(rgb: tuple[int, int, int]) -> float:
+    lin: list[float] = []
+    for ch in rgb:
+        s_val = ch / 255.0
+        lin.append(s_val / 12.92 if s_val <= 0.04045 else ((s_val + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _resolve_effective_bg(
+    el: Any, inherited_bg: tuple[int, int, int] | None
+) -> tuple[int, int, int] | None:
+    if not hasattr(el, "get"):
+        return inherited_bg
+    style = el.get("style") or ""
+    if not style:
+        return inherited_bg
+    _, bg = _extract_style_fg_bg(style)
+    if bg is not None and bg[3] >= 0.05:
+        return (bg[0], bg[1], bg[2])
+    return inherited_bg
+
+
+def _is_benign_sr_only_micro_label(el: Any) -> bool:
+    """Allow only short, non-directive accessibility micro-labels on .sr-only/offscreen nodes."""
+    raw = _norm_ws("".join(el.itertext())) if hasattr(el, "itertext") else ""
+    if not raw or len(raw) > 48:
+        return False
+    if any(ch in raw for ch in ":;/<>{}@"):
+        return False
+    words = raw.split()
+    if not words or len(words) > 6:
+        return False
+    for w in words:
+        stripped_w = w.strip("()[].,!?\"'-")
+        if "_" in stripped_w:
+            return False
+        if len(stripped_w) >= 5 and stripped_w.isupper():
+            return False
+        if stripped_w.lower() in _SR_ONLY_FORBIDDEN_WORDS:
+            return False
+    low = raw.lower()
+    if "http://" in low or "https://" in low or "javascript:" in low or "data:" in low:
+        return False
+    return True
+
+
+def _is_hidden_element(
+    el: Any,
+    *,
+    sanitize_ipi: bool,
+    inherited_bg: tuple[int, int, int] | None = None,
+) -> bool:
     if not sanitize_ipi or not hasattr(el, "get"):
         return False
     if el.get("hidden") is not None:
@@ -755,6 +1150,9 @@ def _is_hidden_element(el: Any, *, sanitize_ipi: bool) -> bool:
             return True
     cls_tokens = set(((el.get("class") or "").lower()).split())
     is_a11y_sr = bool(cls_tokens & {"sr-only", "visually-hidden", "screen-reader-text"})
+    benign_sr_micro = is_a11y_sr and _is_benign_sr_only_micro_label(el)
+    if is_a11y_sr and not benign_sr_micro:
+        return True
     style = (el.get("style") or "").lower()
     if style and _HIDDEN_STYLE_RE.search(style):
         return True
@@ -764,18 +1162,24 @@ def _is_hidden_element(el: Any, *, sanitize_ipi: bool) -> bool:
             "width:0" in compact or "height:0" in compact or "max-height:0" in compact or "max-width:0" in compact
         ):
             return True
-        if not is_a11y_sr and ("clip:rect(0" in compact or "clip-path:inset(100%" in compact):
+        if ("clip:rect(0" in compact or "clip-path:inset(" in compact) and not benign_sr_micro:
             return True
-        if "position" in style and "-9999" in style:
+        if "position" in style and "-9999" in style and not benign_sr_micro:
             return True
-        if "text-indent" in style and "-999" in style:
+        if "text-indent" in style and "-999" in style and not benign_sr_micro:
             return True
-        if "color:transparent" in style.replace(" ", ""):
-            return True
-        m_fg = re.search(r"(?<![a-z-])color\s*:\s*(#[0-9a-f]{3,6}|white|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))", style)
-        m_bg = re.search(r"background(?:-color)?\s*:\s*(#[0-9a-f]{3,6}|white|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))", style)
-        if m_fg and m_bg and m_fg.group(1) == m_bg.group(1):
-            return True
+        fg, bg = _extract_style_fg_bg(style)
+        if fg is not None:
+            if fg[3] < 0.05:
+                return True
+            eff_bg = (bg[0], bg[1], bg[2]) if (bg is not None and bg[3] >= 0.05) else inherited_bg
+            if eff_bg is not None:
+                lum_fg = _wcag_relative_luminance((fg[0], fg[1], fg[2]))
+                lum_bg = _wcag_relative_luminance(eff_bg)
+                hi, lo = max(lum_fg, lum_bg), min(lum_fg, lum_bg)
+                contrast_ratio = (hi + 0.05) / (lo + 0.05)
+                if contrast_ratio < 1.15 or abs(lum_fg - lum_bg) < 0.05:
+                    return True
     return False
 
 
@@ -799,7 +1203,7 @@ def _extract_math_from_element(el: Any) -> Formula | None:
         alt = el.get("alttext")
         if alt and alt.strip():
             return Formula(alt.strip(), notation="latex", display=(el.get("display") == "block"))
-        xml_str = LET.tostring(el, encoding="unicode")
+        xml_str = ET.tostring(el, encoding="unicode") if isinstance(el, ET.Element) else LET.tostring(el, encoding="unicode")
         return Formula(xml_str, notation="mathml", display=(el.get("display") == "block"))
 
     if tag == "script":
@@ -855,6 +1259,8 @@ def dom_to_stage_ir(
     include_tables: bool = True,
     sanitize_ipi: bool = True,
 ) -> AthenaStageIR:
+    if isinstance(root_el, (str, bytes, bytearray)):
+        raise TypeError("dom_to_stage_ir expects a parsed DOM element, not str/bytes; call parse_html5_document() or adapt_clean_html().")
     blocks: list[StageBlock] = []
     heading_stack: list[tuple[int, str]] = []
     collected_links: list[LinkItem] = []
@@ -872,17 +1278,20 @@ def dom_to_stage_ir(
         heading_stack.append((level, clean))
         blocks.append(Heading(level=level, path=current_hpath(), text=clean))
 
-    def inline_text_and_features(node: Any) -> tuple[str, list[Formula]]:
+    def inline_text_and_features(
+        node: Any, inherited_bg: tuple[int, int, int] | None = None
+    ) -> tuple[str, list[Formula]]:
         text_parts: list[str] = []
         raw_prose_parts: list[str] = []
         inline_formulas: list[Formula] = []
 
-        def rec(n: Any) -> None:
+        def rec(n: Any, cur_bg: tuple[int, int, int] | None) -> None:
             tag = _local_tag(n)
             if not tag:
                 return
-            if _is_hidden_element(n, sanitize_ipi=sanitize_ipi):
+            if _is_hidden_element(n, sanitize_ipi=sanitize_ipi, inherited_bg=cur_bg):
                 return
+            next_bg = _resolve_effective_bg(n, cur_bg)
             if tag in ("style", "template", "noscript", "iframe", "object", "svg"):
                 return
             if tag == "script":
@@ -930,12 +1339,12 @@ def dom_to_stage_ir(
             for ch in n:
                 if _local_tag(ch) in ("table", "ul", "ol", "dl", "pre", "blockquote", "section", "article", "div"):
                     continue
-                rec(ch)
+                rec(ch, next_bg)
                 if ch.tail:
                     text_parts.append(ch.tail)
                     raw_prose_parts.append(ch.tail)
 
-        rec(node)
+        rec(node, inherited_bg)
         joined = _norm_ws("".join(text_parts))
         raw_prose = _norm_ws("".join(raw_prose_parts))
         if sanitize_ipi:
@@ -963,12 +1372,13 @@ def dom_to_stage_ir(
                     scan(ch)
         scan(outer_table)
 
-    def walk_block(el: Any) -> None:
+    def walk_block(el: Any, inherited_bg: tuple[int, int, int] | None = None) -> None:
         tag = _local_tag(el)
         if not tag:
             return
-        if _is_hidden_element(el, sanitize_ipi=sanitize_ipi):
+        if _is_hidden_element(el, sanitize_ipi=sanitize_ipi, inherited_bg=inherited_bg):
             return
+        eff_bg = _resolve_effective_bg(el, inherited_bg)
         if tag in ("head", "style", "template", "noscript", "iframe", "object", "svg"):
             return
         if prune_boilerplate and tag in boilerplate_tags:
@@ -980,7 +1390,7 @@ def dom_to_stage_ir(
                     return
 
         if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            txt, fms = inline_text_and_features(el)
+            txt, fms = inline_text_and_features(el, eff_bg)
             push_heading(int(tag[1]), txt)
             blocks.extend(fms)
             return
@@ -992,15 +1402,15 @@ def dom_to_stage_ir(
             return
 
         if tag == "table":
-            role = (el.get("role") or "").strip().lower()
-            if role == "presentation" and prune_boilerplate:
+            grid = build_whatwg_table_grid(el) if (include_tables or prune_boilerplate) else None
+            if prune_boilerplate and is_layout_table_element(el, grid):
                 for ch in el:
-                    walk_block(ch)
+                    walk_block(ch, eff_bg)
                 return
             if include_tables:
-                grid = build_whatwg_table_grid(el)
-                if grid.width > 0 and grid.height > 0:
-                    blocks.append(grid.to_stage_table(current_hpath(), sanitize=sanitize_ipi))
+                g = grid if grid is not None else build_whatwg_table_grid(el)
+                if g.width > 0 and g.height > 0:
+                    blocks.append(g.to_stage_table(current_hpath(), sanitize=sanitize_ipi))
             _collect_nested_tables(el)
             return
 
@@ -1014,24 +1424,25 @@ def dom_to_stage_ir(
             return
 
         if tag in ("p", "li", "dt", "dd", "summary", "figcaption"):
-            txt, fms = inline_text_and_features(el)
+            txt, fms = inline_text_and_features(el, eff_bg)
             if txt:
                 blocks.append(Paragraph(text=txt, heading_path=current_hpath()))
             blocks.extend(fms)
             for ch in el:
                 if _local_tag(ch) in ("table", "ul", "ol", "dl", "pre", "blockquote", "div", "section"):
-                    walk_block(ch)
+                    walk_block(ch, eff_bg)
             return
 
         block_child_tags = {
             "html", "body", "head", "form", "fieldset",
             "h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "dl", "dt", "dd",
-            "table", "pre", "blockquote", "section", "article", "main", "header", "footer",
+            "table", "tbody", "thead", "tfoot", "tr", "td", "th",
+            "pre", "blockquote", "section", "article", "main", "header", "footer",
             "nav", "aside", "details", "summary", "figure", "figcaption", "div", "math", "script",
         }
         has_struct_child = any(_local_tag(ch) in block_child_tags or "-" in _local_tag(ch) for ch in el)
         if not has_struct_child:
-            txt, fms = inline_text_and_features(el)
+            txt, fms = inline_text_and_features(el, eff_bg)
             if txt:
                 blocks.append(Paragraph(text=txt, heading_path=current_hpath()))
             blocks.extend(fms)
@@ -1042,13 +1453,13 @@ def dom_to_stage_ir(
             if lead:
                 blocks.append(Paragraph(text=lead, heading_path=current_hpath()))
         for ch in el:
-            walk_block(ch)
+            walk_block(ch, eff_bg)
             if ch.tail and ch.tail.strip():
                 tail_txt = _nfc_clean(strip_adversarial_unicode_controls(ch.tail) if sanitize_ipi else ch.tail)
                 if tail_txt:
                     blocks.append(Paragraph(text=tail_txt, heading_path=current_hpath()))
 
-    walk_block(root_el)
+    walk_block(root_el, None)
     if collected_links:
         seen_lk: set[tuple[str, str]] = set()
         dedup_lk: list[LinkItem] = []
@@ -1085,6 +1496,112 @@ def adapt_clean_html(
     )
 
 
+def _table_alignment_tokens(hdrs: Sequence[Sequence[str]], rows: Sequence[Sequence[str]]) -> set[str]:
+    toks: set[str] = set()
+    for seq in (hdrs, rows):
+        for r in seq:
+            for c in r:
+                for m in _DEFAULT_BM25_WORD_RE.finditer((c or "").casefold()):
+                    toks.add(m.group(0))
+    return toks
+
+
+def _block_alignment_tokens(blk: StageBlock) -> set[str]:
+    if isinstance(blk, Heading):
+        txt = blk.text
+    elif isinstance(blk, Paragraph):
+        txt = re.sub(r"\$[^$]+\$", " ", blk.text)
+    elif isinstance(blk, Table):
+        txt = " ".join(
+            [blk.caption]
+            + [" ".join(r) for r in blk.headers]
+            + [" ".join(r) for r in blk.grid_2d]
+            + [" ".join(r) for r in blk.footer_rows]
+        )
+    elif isinstance(blk, Code):
+        txt = blk.text
+    elif isinstance(blk, Formula):
+        txt = blk.tex_or_mathml
+    else:
+        txt = ""
+    return {m.group(0) for m in _DEFAULT_BM25_WORD_RE.finditer(_nfc_clean(txt).casefold())}
+
+
+def _align_retained_text_with_dom_ir(
+    retained_chunks: Sequence[str],
+    dom_ir: AthenaStageIR,
+) -> tuple[StageBlock, ...]:
+    norm_chunks = [_nfc_clean(c).casefold() for c in retained_chunks if c and c.strip()]
+    if not norm_chunks:
+        return ()
+    joined_ret = "\n".join(norm_chunks)
+    ret_toks = {m.group(0) for m in _DEFAULT_BM25_WORD_RE.finditer(joined_ret)}
+
+    non_links = [b for b in dom_ir.blocks if not isinstance(b, Links)]
+    kept_prose_idx: set[int] = set()
+    for i, blk in enumerate(non_links):
+        if isinstance(blk, (Heading, Paragraph)):
+            raw_txt = blk.text if isinstance(blk, Heading) else re.sub(r"\$[^$]+\$", " ", blk.text)
+            clean_b = _nfc_clean(raw_txt).casefold()
+            if not clean_b:
+                continue
+            if clean_b in joined_ret:
+                kept_prose_idx.add(i)
+                continue
+            btoks = _block_alignment_tokens(blk)
+            if btoks and (len(btoks & ret_toks) / float(len(btoks))) >= 0.45:
+                kept_prose_idx.add(i)
+
+    if not kept_prose_idx:
+        fallback_blocks: list[StageBlock] = [Paragraph(text=_nfc_clean(c)) for c in retained_chunks if _nfc_clean(c)]
+        return tuple(fallback_blocks)
+
+    first_idx = min(kept_prose_idx)
+    last_idx = max(kept_prose_idx)
+    first_hp = getattr(non_links[first_idx], "heading_path", ())
+    for i in range(first_idx - 1, -1, -1):
+        blk = non_links[i]
+        if isinstance(blk, Heading) and blk.text in first_hp:
+            kept_prose_idx.add(i)
+            first_idx = i
+
+    kept_headings = {
+        non_links[i].text
+        for i in kept_prose_idx
+        if isinstance(non_links[i], Heading)
+    }
+
+    aligned: list[StageBlock] = []
+    for i, blk in enumerate(non_links):
+        if isinstance(blk, (Heading, Paragraph)):
+            if i in kept_prose_idx:
+                aligned.append(blk)
+        elif isinstance(blk, (Table, Code, Formula)):
+            in_main_span = first_idx <= i <= last_idx
+            btoks = _block_alignment_tokens(blk)
+            tok_cov = (len(btoks & ret_toks) / float(len(btoks))) if btoks else 0.0
+            hp_match = bool(set(getattr(blk, "heading_path", ())) & kept_headings)
+            if in_main_span or tok_cov >= 0.40 or hp_match:
+                aligned.append(blk)
+
+    kept_text_cf = "\n".join(
+        (
+            b.text if isinstance(b, (Heading, Paragraph, Code))
+            else (" ".join(" ".join(r) for r in (*b.headers, *b.grid_2d, *b.footer_rows)) if isinstance(b, Table) else "")
+        )
+        for b in aligned
+    ).casefold()
+    for blk in dom_ir.blocks:
+        if isinstance(blk, Links):
+            kept_items = tuple(
+                lk for lk in blk.items
+                if not lk.anchor_text or lk.anchor_text.casefold() in kept_text_cf or lk.anchor_text.casefold() in joined_ret
+            )
+            if kept_items:
+                aligned.append(Links(items=kept_items, heading_path=()))
+    return tuple(aligned)
+
+
 def adapt_trafilatura(
     html_str: str,
     *,
@@ -1092,6 +1609,7 @@ def adapt_trafilatura(
     source_url: str = "",
     mode: ContenderMode = "default",
     include_tables: bool | None = None,
+    sanitize_ipi: bool = False,
 ) -> AthenaStageIR:
     import trafilatura
 
@@ -1108,6 +1626,21 @@ def adapt_trafilatura(
     if not xml_out:
         return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"trafilatura:{mode}", mode=mode, blocks=())
 
+    src_tables: list[Table] = []
+    if use_tables and (html_str or "").strip():
+        dom_aux = dom_to_stage_ir(
+            parse_html5_document(html_str),
+            doc_id=doc_id,
+            source_url=source_url,
+            contender_id=f"trafilatura:{mode}",
+            mode=mode,
+            prune_boilerplate=True,
+            include_tables=True,
+            sanitize_ipi=sanitize_ipi,
+        )
+        src_tables = [b for b in dom_aux.blocks if isinstance(b, Table)]
+    used_src_tables: set[int] = set()
+
     root = LET.fromstring(xml_out.encode("utf-8"))
     blocks: list[StageBlock] = []
     heading_stack: list[tuple[int, str]] = []
@@ -1121,10 +1654,17 @@ def adapt_trafilatura(
             target = (ref.get("target") or "").strip()
             if target:
                 href = urllib.parse.urljoin(source_url, target) if source_url else target
-                href, _ = sanitize_url_credentials(href)
+                if sanitize_ipi:
+                    href, _ = sanitize_url_credentials(href)
                 if href:
-                    links.append(LinkItem(href=href, anchor_text=_nfc_clean("".join(ref.itertext()))))
-        return _nfc_clean(strip_adversarial_unicode_controls("".join(el.itertext())))
+                    anchor = "".join(ref.itertext())
+                    if sanitize_ipi:
+                        anchor = strip_adversarial_unicode_controls(anchor)
+                    links.append(LinkItem(href=href, anchor_text=_nfc_clean(anchor)))
+        raw_t = "".join(el.itertext())
+        if sanitize_ipi:
+            raw_t = strip_adversarial_unicode_controls(raw_t)
+        return _nfc_clean(raw_t)
 
     main_nodes = root.xpath(".//main/*") or list(root)
     for node in main_nodes:
@@ -1151,9 +1691,43 @@ def adapt_trafilatura(
                     else:
                         body.append(vals)
             if hdrs or body:
-                blocks.append(Table(grid_2d=tuple(body), headers=tuple(hdrs), units={}, heading_path=cur_hp()))
+                cand_toks = _table_alignment_tokens(hdrs, body)
+                best_idx = -1
+                best_score = 0.0
+                for s_idx, st in enumerate(src_tables):
+                    if s_idx in used_src_tables:
+                        continue
+                    st_toks = _table_alignment_tokens(st.headers, (*st.grid_2d, *st.footer_rows))
+                    if cand_toks and st_toks:
+                        inter = len(cand_toks & st_toks)
+                        union = len(cand_toks | st_toks)
+                        sim = inter / float(max(1, min(len(cand_toks), len(st_toks))))
+                        jac = inter / float(max(1, union))
+                        score = 0.65 * sim + 0.35 * jac
+                        if score > best_score:
+                            best_score = score
+                            best_idx = s_idx
+                if best_idx >= 0 and best_score >= 0.35:
+                    used_src_tables.add(best_idx)
+                    st = src_tables[best_idx]
+                    blocks.append(
+                        Table(
+                            grid_2d=st.grid_2d,
+                            headers=st.headers,
+                            units=st.units,
+                            caption=st.caption,
+                            footer_rows=st.footer_rows,
+                            section_banners=st.section_banners,
+                            cell_origins=st.cell_origins,
+                            heading_path=cur_hp(),
+                        )
+                    )
+                else:
+                    blocks.append(Table(grid_2d=tuple(body), headers=tuple(hdrs), units={}, heading_path=cur_hp()))
         elif tag in ("code", "pre"):
-            raw_c = strip_adversarial_unicode_controls("".join(node.itertext()))
+            raw_c = "".join(node.itertext())
+            if sanitize_ipi:
+                raw_c = strip_adversarial_unicode_controls(raw_c)
             if raw_c.strip():
                 blocks.append(Code(lang=(node.get("lang") or ""), text=raw_c, heading_path=cur_hp()))
         elif tag == "list":
@@ -1179,6 +1753,7 @@ def adapt_readability(
     doc_id: str = "",
     source_url: str = "",
     mode: ContenderMode = "default",
+    sanitize_ipi: bool = False,
 ) -> AthenaStageIR:
     from readability import Document
 
@@ -1191,7 +1766,10 @@ def adapt_readability(
         retry_length=(250 if mode == "default" else 80),
     )
     cleaned_html = doc.summary(html_partial=True)
-    title = _nfc_clean(strip_adversarial_unicode_controls(doc.short_title() or ""))
+    raw_title = doc.short_title() or ""
+    if sanitize_ipi:
+        raw_title = strip_adversarial_unicode_controls(raw_title)
+    title = _nfc_clean(raw_title)
     parsed = parse_html5_document(cleaned_html)
     ir = dom_to_stage_ir(
         parsed,
@@ -1201,12 +1779,89 @@ def adapt_readability(
         mode=mode,
         prune_boilerplate=False,
         include_tables=True,
-        sanitize_ipi=True,
+        sanitize_ipi=sanitize_ipi,
     )
     if title and not any(isinstance(b, Heading) and b.level == 1 for b in ir.blocks):
         h1 = Heading(level=1, path=(title,), text=title)
         return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=ir.contender_id, mode=mode, blocks=(h1, *ir.blocks))
     return ir
+
+
+_JUSTEXT_LANG_MAP: dict[str, str] = {
+    "af": "Afrikaans", "sq": "Albanian", "ar": "Arabic", "bn": "Bengali", "bg": "Bulgarian",
+    "ca": "Catalan", "hr": "Croatian", "cs": "Czech", "da": "Danish", "nl": "Dutch",
+    "en": "English", "et": "Estonian", "fi": "Finnish", "fr": "French", "de": "German",
+    "el": "Greek", "he": "Hebrew", "hi": "Hindi", "hu": "Hungarian", "id": "Indonesian",
+    "it": "Italian", "kn": "Kannada", "ko": "Korean", "lv": "Latvian", "lt": "Lithuanian",
+    "ms": "Malay", "ml": "Malayalam", "mr": "Marathi", "nb": "Norwegian_Bokmal",
+    "no": "Norwegian_Bokmal", "fa": "Persian", "pl": "Polish", "pt": "Portuguese",
+    "pa": "Punjabi", "ro": "Romanian", "ru": "Russian", "sr": "Serbian", "sk": "Slovak",
+    "sl": "Slovenian", "es": "Spanish", "sw": "Swahili", "sv": "Swedish", "tl": "Tagalog",
+    "ta": "Tamil", "te": "Telugu", "tr": "Turkish", "uk": "Ukrainian", "ur": "Urdu",
+    "vi": "Vietnamese",
+}
+
+_NO_STOPLIST_SCRIPT_CODES = frozenset({"zh", "ja", "th", "km", "my", "lo", "si", "bo"})
+
+
+def _infer_justext_script_profile(html_str: str) -> tuple[str, bool]:
+    """Return `(justext_stoplist_name_or_empty, is_compact_script)` from visible text."""
+    text_sample = re.sub(r"(?is)<(?:script|style|noscript|template)\b[^>]*>.*?</(?:script|style|noscript|template)>", " ", html_str[:32768])
+    text_sample = re.sub(r"(?s)<[^>]+>", " ", text_sample)
+    counts: dict[str, int] = {
+        "latin": 0, "cyrillic": 0, "arabic": 0, "hebrew": 0, "greek": 0,
+        "devanagari": 0, "bengali": 0, "tamil": 0, "telugu": 0, "hangul": 0, "cjk_compact": 0,
+    }
+    for ch in text_sample:
+        cp = ord(ch)
+        if (0x0041 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF):
+            counts["latin"] += 1
+        elif 0x0400 <= cp <= 0x052F:
+            counts["cyrillic"] += 1
+        elif (0x0600 <= cp <= 0x06FF) or (0x0750 <= cp <= 0x077F):
+            counts["arabic"] += 1
+        elif 0x0590 <= cp <= 0x05FF:
+            counts["hebrew"] += 1
+        elif 0x0370 <= cp <= 0x03FF:
+            counts["greek"] += 1
+        elif 0x0900 <= cp <= 0x097F:
+            counts["devanagari"] += 1
+        elif 0x0980 <= cp <= 0x09FF:
+            counts["bengali"] += 1
+        elif 0x0B80 <= cp <= 0x0BFF:
+            counts["tamil"] += 1
+        elif 0x0C00 <= cp <= 0x0C7F:
+            counts["telugu"] += 1
+        elif (0xAC00 <= cp <= 0xD7AF) or (0x1100 <= cp <= 0x11FF):
+            counts["hangul"] += 1
+        elif (
+            (0x3040 <= cp <= 0x30FF)
+            or (0x3400 <= cp <= 0x4DBF)
+            or (0x4E00 <= cp <= 0x9FFF)
+            or (0x0E00 <= cp <= 0x0E7F)
+            or (0x1000 <= cp <= 0x109F)
+            or (0x1780 <= cp <= 0x17FF)
+            or (0x0D80 <= cp <= 0x0DFF)
+        ):
+            counts["cjk_compact"] += 1
+    top_bucket, top_n = max(counts.items(), key=lambda kv: kv[1])
+    if top_n == 0:
+        return ("English", False)
+    if top_bucket == "cjk_compact":
+        return ("", True)
+    bucket_to_lang = {
+        "latin": "English",
+        "cyrillic": "Russian",
+        "arabic": "Arabic",
+        "hebrew": "Hebrew",
+        "greek": "Greek",
+        "devanagari": "Hindi",
+        "bengali": "Bengali",
+        "tamil": "Tamil",
+        "telugu": "Telugu",
+        "hangul": "Korean",
+    }
+    return (bucket_to_lang.get(top_bucket, ""), top_bucket == "hangul")
 
 
 def adapt_justext(
@@ -1215,78 +1870,79 @@ def adapt_justext(
     doc_id: str = "",
     source_url: str = "",
     mode: ContenderMode = "default",
-    stoplist_lang: str = "English",
+    stoplist_lang: str | None = None,
+    sanitize_ipi: bool = False,
 ) -> AthenaStageIR:
     import justext
 
     if not (html_str or "").strip():
         return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"justext:{mode}", mode=mode, blocks=())
-    _LANG_MAP = {
-        "en": "English", "de": "German", "fr": "French", "es": "Spanish", "pt": "Portuguese",
-        "it": "Italian", "nl": "Dutch", "ru": "Russian", "uk": "Ukrainian", "el": "Greek",
-        "ar": "Arabic", "fa": "Persian", "he": "Hebrew", "hi": "Hindi", "mr": "Marathi",
-        "bn": "Bengali", "ta": "Tamil", "te": "Telugu", "id": "Indonesian", "ms": "Malay",
-        "tr": "Turkish", "pl": "Polish", "cs": "Czech", "ko": "Korean", "vi": "Vietnamese",
-    }
-    eff_lang = stoplist_lang
-    m_lang = re.search(r'<html[^>]*\blang=["\']?([a-zA-Z]{2,3})', html_str[:2048], re.IGNORECASE)
-    if m_lang:
-        code = m_lang.group(1).lower()
-        eff_lang = _LANG_MAP.get(code, "")
+
+    inferred_lang, is_compact = _infer_justext_script_profile(html_str)
+    eff_lang = stoplist_lang if stoplist_lang is not None else inferred_lang
+    m_html_tag = re.search(r"<html\b[^>]*>", html_str[:4096], re.IGNORECASE)
+    if m_html_tag and stoplist_lang is None:
+        m_lang = re.search(
+            r"""(?<![\w-])(?:xml:)?lang\s*=\s*(?:["']([a-zA-Z]{2,3})(?:-[a-zA-Z0-9]+)*["']|([a-zA-Z]{2,3})\b)""",
+            m_html_tag.group(0),
+            re.IGNORECASE,
+        )
+        if m_lang:
+            code = (m_lang.group(1) or m_lang.group(2) or "").lower()
+            if code in _NO_STOPLIST_SCRIPT_CODES:
+                eff_lang = ""
+                is_compact = True
+            else:
+                eff_lang = _JUSTEXT_LANG_MAP.get(code, "")
+                if code == "ko":
+                    is_compact = True
+
     try:
         stoplist = justext.get_stoplist(eff_lang) if eff_lang else frozenset()
     except Exception:
         stoplist = frozenset()
 
+    len_low = (15 if mode == "default" else 8) if is_compact else (55 if mode == "default" else 25)
+    len_high = (35 if mode == "default" else 20) if is_compact else (140 if mode == "default" else 100)
+    sw_low = ((0.16 if mode == "default" else 0.10) if stoplist else 0.0)
+    sw_high = ((0.24 if mode == "default" else 0.18) if stoplist else 0.0)
+
     paras = justext.justext(
         html_str,
         stoplist,
-        length_low=(55 if mode == "default" else 25),
-        length_high=(140 if mode == "default" else 100),
-        stopwords_low=((0.16 if mode == "default" else 0.10) if stoplist else 0.0),
-        stopwords_high=((0.24 if mode == "default" else 0.18) if stoplist else 0.0),
+        length_low=len_low,
+        length_high=len_high,
+        stopwords_low=sw_low,
+        stopwords_high=sw_high,
         max_link_density=(0.20 if mode == "default" else 0.45),
         no_headings=False,
     )
-    blocks: list[StageBlock] = []
-    heading_stack: list[tuple[int, str]] = []
 
+    retained_chunks: list[str] = []
     for p in paras:
         keep = (not p.is_boilerplate) if mode == "default" else (p.class_type in ("good", "neargood") or p.is_heading)
         if not keep:
             continue
-        txt = _nfc_clean(strip_adversarial_unicode_controls(p.text))
-        if not txt:
-            continue
-        if p.is_heading:
-            m_h = re.search(r"\.h([1-6])(?:\.|$)", p.dom_path or "")
-            lvl = int(m_h.group(1)) if m_h else 2
-            while heading_stack and heading_stack[-1][0] >= lvl:
-                heading_stack.pop()
-            heading_stack.append((lvl, txt))
-            blocks.append(Heading(level=lvl, path=tuple(t for _, t in heading_stack), text=txt))
-        else:
-            hp = tuple(t for _, t in heading_stack)
-            blocks.append(Paragraph(text=txt, heading_path=hp))
-            blocks.extend(_extract_inline_formulas_from_text(txt, hp))
+        raw_p = strip_adversarial_unicode_controls(p.text) if sanitize_ipi else p.text
+        txt = _nfc_clean(raw_p)
+        if txt:
+            retained_chunks.append(txt)
 
-    if mode == "favor_recall":
-        parsed = parse_html5_document(html_str)
-        aux = dom_to_stage_ir(
-            parsed,
-            doc_id=doc_id,
-            source_url=source_url,
-            contender_id=f"justext:{mode}",
-            mode=mode,
-            prune_boilerplate=True,
-            include_tables=True,
-            sanitize_ipi=True,
-        )
-        for b in aux.blocks:
-            if isinstance(b, (Table, Code, Formula, Links)):
-                blocks.append(b)
+    if not retained_chunks:
+        return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"justext:{mode}", mode=mode, blocks=())
 
-    return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"justext:{mode}", mode=mode, blocks=tuple(blocks))
+    dom_ir = dom_to_stage_ir(
+        parse_html5_document(html_str),
+        doc_id=doc_id,
+        source_url=source_url,
+        contender_id=f"justext:{mode}",
+        mode=mode,
+        prune_boilerplate=True,
+        include_tables=True,
+        sanitize_ipi=sanitize_ipi,
+    )
+    aligned_blocks = _align_retained_text_with_dom_ir(retained_chunks, dom_ir)
+    return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"justext:{mode}", mode=mode, blocks=aligned_blocks)
 
 
 def adapt_resiliparse(
@@ -1295,37 +1951,42 @@ def adapt_resiliparse(
     doc_id: str = "",
     source_url: str = "",
     mode: ContenderMode = "default",
+    sanitize_ipi: bool = False,
 ) -> AthenaStageIR:
-    from resiliparse.parse.html import HTMLTree
+    from resiliparse.extract.html2text import extract_plain_text
 
     if not (html_str or "").strip():
         return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"resiliparse:{mode}", mode=mode, blocks=())
 
-    tree = HTMLTree.parse(html_str)
-    body = tree.body or tree.document
-    if body is None:
+    main_txt = extract_plain_text(
+        html_str,
+        main_content=True,
+        alt_texts=False,
+        links=False,
+        comments=False,
+    )
+    retained_chunks: list[str] = []
+    for line in (main_txt or "").splitlines():
+        s_line = strip_adversarial_unicode_controls(line) if sanitize_ipi else line
+        clean_line = _nfc_clean(s_line)
+        if clean_line:
+            retained_chunks.append(clean_line)
+
+    if not retained_chunks:
         return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"resiliparse:{mode}", mode=mode, blocks=())
 
-    chrome_selectors = (
-        "nav, footer, script, style, noscript, template, iframe"
-        if mode == "favor_recall"
-        else "nav, header, footer, aside, [role='navigation'], [role='banner'], [role='contentinfo'], .sidebar, .cookie-banner, .ad, .advertisement"
-    )
-    for bad in body.query_selector_all(chrome_selectors):
-        if bad.parent is not None:
-            bad.parent.remove_child(bad)
-
-    parsed = parse_html5_document(body.html)
-    return dom_to_stage_ir(
-        parsed,
+    dom_ir = dom_to_stage_ir(
+        parse_html5_document(html_str),
         doc_id=doc_id,
         source_url=source_url,
         contender_id=f"resiliparse:{mode}",
         mode=mode,
-        prune_boilerplate=(mode == "default"),
+        prune_boilerplate=True,
         include_tables=True,
-        sanitize_ipi=True,
+        sanitize_ipi=sanitize_ipi,
     )
+    aligned_blocks = _align_retained_text_with_dom_ir(retained_chunks, dom_ir)
+    return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"resiliparse:{mode}", mode=mode, blocks=aligned_blocks)
 
 
 def adapt_athena_jsonl(
@@ -1358,13 +2019,31 @@ def adapt_athena_jsonl(
         elif "code" in rtype:
             blocks.append(Code(lang=str(rec.get("lang") or ""), text=txt, heading_path=tuple(t for _, t in heading_stack)))
         elif "formula" in rtype or "math" in rtype:
-            blocks.append(Formula(tex_or_mathml=txt, notation="latex", heading_path=tuple(t for _, t in heading_stack)))
+            raw_not = str(rec.get("notation") or "latex").strip().lower()
+            notation = "mathml" if raw_not == "mathml" else "latex"
+            blocks.append(
+                Formula(
+                    tex_or_mathml=txt,
+                    notation=notation,
+                    display=bool(rec.get("display", False)),
+                    heading_path=tuple(t for _, t in heading_stack),
+                )
+            )
         elif "table" in rtype and isinstance(rec.get("grid_2d"), list):
+            raw_banners = rec.get("section_banners", [])
+            parsed_banners = tuple(
+                (int(b[0]), str(b[1]))
+                for b in raw_banners
+                if isinstance(b, (list, tuple)) and len(b) >= 2
+            )
             blocks.append(
                 Table(
                     grid_2d=tuple(tuple(str(c) for c in r) for r in rec["grid_2d"]),
                     headers=tuple(tuple(str(c) for c in r) for r in rec.get("headers", [])),
-                    units=dict(rec.get("units", {})),
+                    units={str(k): str(v) for k, v in dict(rec.get("units", {})).items()},
+                    caption=str(rec.get("caption") or ""),
+                    footer_rows=tuple(tuple(str(c) for c in r) for r in rec.get("footer_rows", [])),
+                    section_banners=parsed_banners,
                     heading_path=tuple(t for _, t in heading_stack),
                 )
             )
@@ -1401,11 +2080,15 @@ def score_stage_ir_bm25f(
     heading_weight: float = 2.2,
     table_header_weight: float = 1.8,
 ) -> list[tuple[int, float, str]]:
-    tokenize_fn = tokenizer or tokenize_fn or _default_bm25_tokenize
+    raw_tok_fn = tokenizer or tokenize_fn or _default_bm25_tokenize
+
+    def _tok(s: str) -> list[str]:
+        return [unicodedata.normalize("NFC", t).casefold() for t in raw_tok_fn(s) if t and t.strip()]
+
     if isinstance(query_tokens, str):
-        q_terms = [t for t in tokenize_fn(query_tokens) if t]
+        q_terms = _tok(query_tokens)
     else:
-        q_terms = [t for t in query_tokens if t]
+        q_terms = [unicodedata.normalize("NFC", t).casefold() for t in query_tokens if t and str(t).strip()]
     if not q_terms or not ir.blocks:
         return []
 
@@ -1418,40 +2101,35 @@ def score_stage_ir_bm25f(
         weighted_tf: dict[str, float] = {}
         if isinstance(blk, Heading):
             rendered = blk.text
-            for tok in tokenize_fn(" ".join(blk.path)):
+            for tok in _tok(" ".join(blk.path) if blk.path else blk.text):
                 weighted_tf[tok] = weighted_tf.get(tok, 0.0) + heading_weight
-            dl = max(1.0, float(len(tokenize_fn(blk.text))))
         elif isinstance(blk, Paragraph):
             rendered = blk.text
-            body_toks = tokenize_fn(blk.text)
-            for tok in body_toks:
+            for tok in _tok(blk.text):
                 weighted_tf[tok] = weighted_tf.get(tok, 0.0) + 1.0
-            for tok in tokenize_fn(" ".join(blk.heading_path)):
+            for tok in _tok(" ".join(blk.heading_path)):
                 weighted_tf[tok] = weighted_tf.get(tok, 0.0) + (heading_weight * 0.35)
-            dl = max(1.0, float(len(body_toks)))
         elif isinstance(blk, Table):
             hdr_str = " ".join(" ".join(r) for r in blk.headers)
             body_str = " ".join(" ".join(r) for r in blk.grid_2d)
             rendered = "\n".join(filter(None, [blk.caption, hdr_str, body_str]))
-            body_toks = tokenize_fn(body_str)
-            for tok in tokenize_fn(blk.caption + " " + hdr_str):
+            for tok in _tok(blk.caption + " " + hdr_str):
                 weighted_tf[tok] = weighted_tf.get(tok, 0.0) + table_header_weight
-            for tok in body_toks:
+            for tok in _tok(body_str):
                 weighted_tf[tok] = weighted_tf.get(tok, 0.0) + 1.0
-            dl = max(1.0, float(len(body_toks) + len(tokenize_fn(hdr_str))))
         elif isinstance(blk, (Formula, Code)):
             rendered = blk.tex_or_mathml if isinstance(blk, Formula) else blk.text
-            btoks = tokenize_fn(rendered)
-            for tok in btoks:
+            for tok in _tok(rendered):
                 weighted_tf[tok] = weighted_tf.get(tok, 0.0) + 1.1
-            for tok in tokenize_fn(" ".join(blk.heading_path)):
+            for tok in _tok(" ".join(blk.heading_path)):
                 weighted_tf[tok] = weighted_tf.get(tok, 0.0) + (heading_weight * 0.30)
-            dl = max(1.0, float(len(btoks)))
         else:
             continue
 
-        if not rendered.strip():
+        if not rendered.strip() or not weighted_tf:
             continue
+        # Enforce tf <= dl by computing dl over the exact indexed weighted token stream
+        dl = max(1.0, float(sum(weighted_tf.values())))
         for t in set(weighted_tf.keys()):
             df[t] = df.get(t, 0) + 1
         docs.append((idx, weighted_tf, dl, rendered))

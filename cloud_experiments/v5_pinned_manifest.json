@@ -71,16 +71,16 @@
       "sha256": "ad985d5721f3fa6b45495663dfe44180f2f68976100dee0ea7451ef1a8f838e8"
     },
     "uniscript12_wikipedia_html_qa_v5": {
-      "byte_size": 10418384,
+      "byte_size": 9120497,
       "local_relpath": "uniscript12/uniscript12_wikipedia_html_qa_v5.jsonl.gz",
-      "sha256": "cc6d2caf8042dbb29f864d2a6a539db7f4e26571eedc3282cd3449cfb6d9c145"
+      "sha256": "cf51fa69775c817b6bb8ba177849dc6be20fea329775b71be15bb9b7c8a622de"
     }
   },
   "dataset_manifest": {
     "artifact_count": 71,
-    "byte_size": 28816,
+    "byte_size": 28815,
     "path": "/Users/ngohuy/athena_data/v5_pinned/DATASET_MANIFEST_V5.json",
-    "sha256": "cba0bb6d41124c1c1471e1d1164bea89c4dc707cc8c152ec4f135d097311e0a3",
+    "sha256": "83a4152ecb876e298a04cd4cf8c3c5651f906f4255089752ad8718a061d8680a",
     "zero_en_vi_favoritism": true
   },
   "schema": "athena-v5-pinned-manifest/1",

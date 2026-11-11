@@ -47,12 +47,16 @@ from cloud_experiments.stage_ir_v5 import (
     Table,
     adapt_clean_html,
     build_whatwg_table_grid,
+    is_layout_table_element,
     is_plausible_inline_math,
     parse_html5_document,
     sanitize_url_credentials,
+    sanitize_webmainbench_html,
     score_stage_ir_bm25f,
     strip_adversarial_unicode_controls,
+    strip_math_annotations_for_d2,
 )
+from cloud_experiments.stats_v5 import CorpusPsuResolver
 
 DEFAULT_PINNED_DIR = Path(os.environ.get("ATHENA_V5_PINNED_DIR", "~/athena_data/v5_pinned")).expanduser()
 DEFAULT_DATA_DIR = Path(os.environ.get("ATHENA_DATA_DIR", "~/athena_data")).expanduser()
@@ -286,6 +290,9 @@ def _table_anchor_tokens(tbl: Table) -> Counter[str]:
     return bag
 
 
+_ORACLES_HEADER_FOOTNOTE_RE = re.compile(r"(?:\s*(?:\[\s*\d+\s*\]|\(\s*\d+\s*\)|[*†‡§¶]+))+\s*$")
+
+
 class RelTableSqlOracle:
     """Independent WHATWG §4.9.12 Table Oracle + Bipartite Anchor Matching + SQLite STRICT Q1..Q6."""
 
@@ -295,15 +302,50 @@ class RelTableSqlOracle:
         for el in doc.iter():
             tag = getattr(el, "tag", "")
             if isinstance(tag, str) and tag.rsplit("}", 1)[-1].lower() == "table":
-                if filter_presentation:
-                    role = (el.get("role") or "").strip().lower()
-                    cls = (el.get("class") or "").lower()
-                    if role == "presentation" or "navbox" in cls:
-                        continue
                 grid = build_whatwg_table_grid(el)
+                if filter_presentation and is_layout_table_element(el, grid):
+                    continue
                 if grid.width > 0 and grid.height > 0:
                     tables.append(grid.to_stage_table())
         return tables
+
+    def evaluate_layout_table_rejection(
+        self,
+        raw_html: str,
+        candidate_tables: Sequence[Table],
+    ) -> dict[str, Any]:
+        doc = parse_html5_document(raw_html)
+        layout_tables: list[Table] = []
+        for el in doc.iter():
+            tag = getattr(el, "tag", "")
+            if isinstance(tag, str) and tag.rsplit("}", 1)[-1].lower() == "table":
+                grid = build_whatwg_table_grid(el)
+                if is_layout_table_element(el, grid) and grid.width > 0 and grid.height > 0:
+                    layout_tables.append(grid.to_stage_table())
+        n_layout = len(layout_tables)
+        if n_layout == 0:
+            return {"layout_table_count": 0, "leaked_layout_tables": 0, "layout_table_rejection_rate": 1.0}
+        cand_bags = [_table_anchor_tokens(ct) for ct in candidate_tables]
+        leaked = 0
+        for lt in layout_tables:
+            lt_bag = _table_anchor_tokens(lt)
+            lt_tot = max(1, sum(lt_bag.values()))
+            is_leaked = False
+            for ct, c_bag in zip(candidate_tables, cand_bags):
+                if ct.grid_2d == lt.grid_2d and ct.headers == lt.headers:
+                    is_leaked = True
+                    break
+                ov = sum(min(lt_bag[k], c_bag[k]) for k in (lt_bag.keys() & c_bag.keys()))
+                if (ov / float(lt_tot)) >= 0.60:
+                    is_leaked = True
+                    break
+            if is_leaked:
+                leaked += 1
+        return {
+            "layout_table_count": n_layout,
+            "leaked_layout_tables": leaked,
+            "layout_table_rejection_rate": (n_layout - leaked) / float(n_layout),
+        }
 
     def match_tables_bipartite(
         self,
@@ -421,17 +463,23 @@ class RelTableSqlOracle:
         table_unit_mult = unit_multiplier_from_hint(tbl.units.get("__table__", "")) if apply_header_units else 1.0
         for c_idx in range(width):
             chain: list[str] = []
+            raw_chain: list[str] = []
             for hrow in tbl.headers:
                 if c_idx < len(hrow) and hrow[c_idx]:
-                    if not chain or chain[-1] != hrow[c_idx]:
-                        chain.append(hrow[c_idx])
+                    raw_lbl = hrow[c_idx]
+                    if not raw_chain or raw_chain[-1] != raw_lbl:
+                        raw_chain.append(raw_lbl)
+                    clean_lbl = _ORACLES_HEADER_FOOTNOTE_RE.sub("", raw_lbl).strip() or raw_lbl.strip()
+                    if clean_lbl and (not chain or chain[-1] != clean_lbl):
+                        chain.append(clean_lbl)
             hier = " :: ".join(chain) if chain else f"col_{c_idx}"
+            raw_hier = " :: ".join(raw_chain) if raw_chain else hier
             hier_headers.append(hier)
             cname = _sanitize_sql_col(hier, c_idx, used_names)
             ncname = _sanitize_sql_col(f"{cname}_num", c_idx, used_names)
             sql_cols.append(cname)
             num_cols.append(ncname)
-            u_hint = tbl.units.get(hier, "")
+            u_hint = tbl.units.get(hier, "") or tbl.units.get(raw_hier, "")
             mult = unit_multiplier_from_hint(u_hint) if (apply_header_units and u_hint) else table_unit_mult
             col_multipliers.append(mult)
 
@@ -775,10 +823,16 @@ def eval_pair(tex_a: str, tex_b: str) -> dict:
         is_relation = False
 
     syms = sorted(ea.free_symbols | eb.free_symbols, key=lambda s: s.name)
-    valid_pts = 0
-    matched_pts = 0
-    for pt_idx in range(1, 25):
-        if valid_pts >= 16:
+    if is_relation and not syms:
+        za = bool(sp.simplify(ea) == 0)
+        zb = bool(sp.simplify(eb) == 0)
+        equiv_const = (za and zb)
+        return {"ok": True, "equivalent": equiv_const, "valid_points": 16, "matched_points": 16 if equiv_const else 0}
+
+    pts_va = []
+    pts_vb = []
+    for pt_idx in range(1, 33):
+        if len(pts_va) >= 16:
             break
         subs = {}
         for d, sym in enumerate(syms):
@@ -795,20 +849,36 @@ def eval_pair(tex_a: str, tex_b: str) -> dict:
             continue
         if abs(va) > 1e12 or abs(vb) > 1e12:
             continue
-        valid_pts += 1
-        if is_relation:
-            # Up to nonzero constant factor for equations A=B vs B=A or -1*(A-B)
-            diff_pos = abs(va - vb)
-            diff_neg = abs(va + vb)
-            scale = max(1.0, abs(va), abs(vb))
-            if min(diff_pos, diff_neg) <= 1e-6 * scale:
-                matched_pts += 1
-        else:
-            scale = max(1.0, abs(va), abs(vb))
-            if abs(va - vb) <= 1e-6 * scale:
-                matched_pts += 1
+        pts_va.append(va)
+        pts_vb.append(vb)
 
+    valid_pts = len(pts_va)
+    matched_pts = 0
     if valid_pts >= 8:
+        if is_relation:
+            max_a = max(abs(v) for v in pts_va)
+            max_b = max(abs(v) for v in pts_vb)
+            if max_a <= 1e-9 and max_b <= 1e-9:
+                matched_pts = valid_pts
+            elif max_a > 1e-9 and max_b > 1e-9:
+                spread_a = max(abs(v - pts_va[0]) for v in pts_va)
+                spread_b = max(abs(v - pts_vb[0]) for v in pts_vb)
+                ref_ratio = None
+                for va, vb in zip(pts_va, pts_vb):
+                    if abs(vb) > 1e-8 and abs(va) > 1e-8:
+                        ref_ratio = va / vb
+                        break
+                if ref_ratio is not None and spread_a > 1e-7 and spread_b > 1e-7:
+                    for va, vb in zip(pts_va, pts_vb):
+                        pred_a = ref_ratio * vb
+                        scale = max(1.0, abs(va), abs(pred_a))
+                        if abs(va - pred_a) <= 1e-6 * scale:
+                            matched_pts += 1
+        else:
+            for va, vb in zip(pts_va, pts_vb):
+                scale = max(1.0, abs(va), abs(vb))
+                if abs(va - vb) <= 1e-6 * scale:
+                    matched_pts += 1
         equiv = (matched_pts == valid_pts)
         return {"ok": True, "equivalent": equiv, "valid_points": valid_pts, "matched_points": matched_pts}
 
@@ -858,6 +928,8 @@ def validate_latex_tier1_syntax(formula_text: str) -> tuple[bool, str]:
             ]
             if not math_els:
                 return False, "missing_math_root"
+            if not any("".join(m.itertext()).strip() for m in math_els):
+                return False, "empty_mathml_content"
             return True, "ok_mathml"
         except Exception as exc:
             return False, f"invalid_mathml:{exc}"
@@ -998,6 +1070,42 @@ def validate_latex_tier1_syntax(formula_text: str) -> tuple[bool, str]:
         return False, f"unclosed_env:{env_stack[-1]}"
     return True, "ok"
 
+def _make_neg_ast(node: OrderedTreeNode) -> OrderedTreeNode:
+    if node.label == "NEG" and len(node.children) == 1:
+        return node.children[0]
+    if node.label == "ADD":
+        return _make_add_ast([_make_neg_ast(c) for c in node.children])
+    return OrderedTreeNode("NEG", (node,))
+
+
+def _make_add_ast(nodes: Sequence[OrderedTreeNode]) -> OrderedTreeNode:
+    flat: list[OrderedTreeNode] = []
+    for n in nodes:
+        if n.label == "ADD":
+            flat.extend(n.children)
+        else:
+            flat.append(n)
+    if not flat:
+        return OrderedTreeNode("EMPTY")
+    if len(flat) == 1:
+        return flat[0]
+    return OrderedTreeNode("ADD", tuple(sorted(flat, key=_ast_sort_key)))
+
+
+def _make_mul_ast(nodes: Sequence[OrderedTreeNode]) -> OrderedTreeNode:
+    flat: list[OrderedTreeNode] = []
+    for n in nodes:
+        if n.label == "MUL":
+            flat.extend(n.children)
+        else:
+            flat.append(n)
+    if not flat:
+        return OrderedTreeNode("EMPTY")
+    if len(flat) == 1:
+        return flat[0]
+    return OrderedTreeNode("MUL", tuple(sorted(flat, key=_ast_sort_key)))
+
+
 class _LatexAstParser:
     """Deterministic recursive-descent LaTeX -> Canonical Operator-AST (`OrderedTreeNode`) parser."""
 
@@ -1018,11 +1126,39 @@ class _LatexAstParser:
                 i += 1
                 continue
             if ch == "\\":
+                if i + 1 < n and s[i + 1] == "\\":
+                    tokens.append("ROW_SEP")
+                    j = i + 2
+                    while j < n and s[j].isspace():
+                        j += 1
+                    if j < n and s[j] == "*":
+                        j += 1
+                        while j < n and s[j].isspace():
+                            j += 1
+                    if j < n and s[j] == "[":
+                        close_br = s.find("]", j + 1)
+                        if close_br != -1:
+                            j = close_br + 1
+                    i = j
+                    continue
                 if i + 1 < n and s[i + 1].isalpha():
                     j = i + 1
                     while j < n and s[j].isalpha():
                         j += 1
                     cmd = s[i:j]
+                    if cmd in (r"\begin", r"\end"):
+                        tokens.append(cmd)
+                        k_ws = j
+                        while k_ws < n and s[k_ws].isspace():
+                            k_ws += 1
+                        if k_ws < n and s[k_ws] == "{":
+                            end_brace = s.find("}", k_ws + 1)
+                            if end_brace != -1:
+                                tokens.append(f"ENVNAME:{s[k_ws + 1 : end_brace].strip()}")
+                                i = end_brace + 1
+                                continue
+                        i = j
+                        continue
                     if cmd not in (r"\left", r"\right", r"\displaystyle", r"\textstyle", r"\,", r"\;", r"\!", r"\quad"):
                         tokens.append(cmd)
                     i = j
@@ -1073,34 +1209,28 @@ class _LatexAstParser:
         elif self._peek() == "-":
             self._pop()
             sign = -1
-
         first = self._parse_term()
         if sign < 0:
-            first = OrderedTreeNode("NEG", (first,))
+            first = _make_neg_ast(first)
         terms.append(first)
-
         while self._peek() in ("+", "-", r"\pm"):
             op = self._pop()
             rhs = self._parse_term()
             if op == "-":
-                # Non-commutative subtraction represented explicitly so x - y != y - x
-                lhs_cur = terms.pop()
-                terms.append(OrderedTreeNode("SUB", (lhs_cur, rhs)))
+                terms.append(_make_neg_ast(rhs))
             elif op == r"\pm":
                 lhs_cur = terms.pop()
                 terms.append(OrderedTreeNode("PM", (lhs_cur, rhs)))
             else:
                 terms.append(rhs)
-
-        if len(terms) == 1:
-            return terms[0]
-        # Canonicalize commutative ADD by sorting child S-expressions
-        canon_children = tuple(sorted(terms, key=_ast_sort_key))
-        return OrderedTreeNode("ADD", canon_children)
+        return _make_add_ast(terms)
 
     def _parse_term(self) -> OrderedTreeNode:
         factors: list[OrderedTreeNode] = [self._parse_power()]
-        stop_tokens = {"+", "-", r"\pm", "=", "<", ">", r"\le", r"\leq", r"\ge", r"\geq", r"\neq", r"\approx", ")", "}", "]", "&", r"\end"}
+        stop_tokens = {
+            "+", "-", r"\pm", "=", "<", ">", r"\le", r"\leq", r"\ge", r"\geq", r"\neq", r"\approx",
+            ")", "}", "]", "&", "ROW_SEP", r"\end",
+        }
         while True:
             pk = self._peek()
             if pk is None or pk in stop_tokens:
@@ -1111,20 +1241,14 @@ class _LatexAstParser:
             elif pk in ("/", r"\div"):
                 self._pop()
                 den = self._parse_power()
-                num = OrderedTreeNode("MUL", tuple(sorted(factors, key=_ast_sort_key))) if len(factors) > 1 else factors[0]
-                factors = [OrderedTreeNode("DIV", (num, den))]
+                factors = [OrderedTreeNode("DIV", (_make_mul_ast(factors), den))]
             elif pk == r"\over":
                 self._pop()
                 den = self._parse_expr()
-                num = OrderedTreeNode("MUL", tuple(sorted(factors, key=_ast_sort_key))) if len(factors) > 1 else factors[0]
-                return OrderedTreeNode("DIV", (num, den))
+                return OrderedTreeNode("DIV", (_make_mul_ast(factors), den))
             else:
-                # Implicit multiplication
                 factors.append(self._parse_power())
-
-        if len(factors) == 1:
-            return factors[0]
-        return OrderedTreeNode("MUL", tuple(sorted(factors, key=_ast_sort_key)))
+        return _make_mul_ast(factors)
 
     def _parse_power(self) -> OrderedTreeNode:
         base = self._parse_atom()
@@ -1145,64 +1269,64 @@ class _LatexAstParser:
 
     def _parse_atom(self) -> OrderedTreeNode:
         tok = self._pop()
-        if tok is None:
+        if tok is None or tok == "ROW_SEP":
             return OrderedTreeNode("EMPTY")
-        if tok == "{":
+        if tok in ("{", "(", "["):
+            close = {"{": "}", "(": ")", "[": "]"}[tok]
             inner = self._parse_expr()
-            if self._peek() == "}":
-                self._pop()
-            return inner
-        if tok == "(":
-            inner = self._parse_expr()
-            if self._peek() == ")":
-                self._pop()
-            return inner
-        if tok == "[":
-            inner = self._parse_expr()
-            if self._peek() == "]":
+            if self._peek() == close:
                 self._pop()
             return inner
         if tok in (r"\frac", r"\dfrac", r"\tfrac"):
-            num = self._parse_atom()
-            den = self._parse_atom()
-            return OrderedTreeNode("DIV", (num, den))
+            return OrderedTreeNode("DIV", (self._parse_atom(), self._parse_atom()))
         if tok == r"\binom":
-            n_arg = self._parse_atom()
-            k_arg = self._parse_atom()
-            return OrderedTreeNode("BINOM", (n_arg, k_arg))
+            return OrderedTreeNode("BINOM", (self._parse_atom(), self._parse_atom()))
         if tok == r"\sqrt":
             if self._peek() == "[":
                 self._pop()
                 deg = self._parse_expr()
                 if self._peek() == "]":
                     self._pop()
-                rad = self._parse_atom()
-                return OrderedTreeNode("ROOT", (rad, deg))
-            rad = self._parse_atom()
-            return OrderedTreeNode("SQRT", (rad,))
+                return OrderedTreeNode("ROOT", (self._parse_atom(), deg))
+            return OrderedTreeNode("SQRT", (self._parse_atom(),))
         if tok == r"\begin":
-            env_node = self._parse_atom()
+            pk0 = self._peek()
+            if pk0 is not None and pk0.startswith("ENVNAME:"):
+                env_name = (self._pop() or "ENVNAME:matrix").split(":", 1)[1]
+            else:
+                env_name = self._parse_atom().label
+            if env_name in ("array", "tabular") and self._peek() == "{":
+                self._parse_atom()
             rows: list[OrderedTreeNode] = []
             cur_cells: list[OrderedTreeNode] = []
             while self._peek() is not None and self._peek() != r"\end":
-                if self._peek() == "&":
+                pk = self._peek()
+                if pk == "&":
                     self._pop()
                     continue
+                if pk == "ROW_SEP":
+                    self._pop()
+                    if cur_cells:
+                        rows.append(OrderedTreeNode("ROW", tuple(cur_cells)))
+                        cur_cells = []
+                    continue
                 cur_cells.append(self._parse_expr())
-            if self._peek() == r"\end":
-                self._pop()
-                self._parse_atom()
             if cur_cells:
                 rows.append(OrderedTreeNode("ROW", tuple(cur_cells)))
-            return OrderedTreeNode(f"ENV:{env_node.label}", tuple(rows))
+            if self._peek() == r"\end":
+                self._pop()
+                if self._peek() is not None and self._peek().startswith("ENVNAME:"):
+                    self._pop()
+                elif self._peek() == "{":
+                    self._parse_atom()
+            return OrderedTreeNode(f"ENV:{env_name}", tuple(rows))
         if tok.startswith(("NUM:", "VAR:")):
             return OrderedTreeNode(tok)
+        if tok.startswith("ENVNAME:"):
+            return OrderedTreeNode(tok.split(":", 1)[1])
         if tok.startswith("\\"):
-            fn_cmds = {r"\sin", r"\cos", r"\tan", r"\log", r"\ln", r"\exp", r"\lim", r"\sum", r"\prod", r"\int", r"\max", r"\min"}
-            if tok in fn_cmds:
-                # Attach optional limits first if present
-                lim_sub = None
-                lim_sup = None
+            if tok in {r"\sin", r"\cos", r"\tan", r"\log", r"\ln", r"\exp", r"\lim", r"\sum", r"\prod", r"\int", r"\max", r"\min"}:
+                lim_sub = lim_sup = None
                 while self._peek() in ("_", "^"):
                     op = self._pop()
                     a = self._parse_atom()
@@ -1211,8 +1335,7 @@ class _LatexAstParser:
                     else:
                         lim_sup = a
                 arg = self._parse_power()
-                kids = [ c for c in (lim_sub, lim_sup, arg) if c is not None ]
-                return OrderedTreeNode(f"FN:{tok[1:]}", tuple(kids))
+                return OrderedTreeNode(f"FN:{tok[1:]}", tuple(c for c in (lim_sub, lim_sup, arg) if c is not None))
             return OrderedTreeNode(f"SYM:{tok[1:]}")
         return OrderedTreeNode(f"TOK:{tok}")
 
@@ -1255,11 +1378,17 @@ def mathml_element_to_canonical_ast(el: Any) -> OrderedTreeNode:
     if tag == "apply" and children:
         op_tag = children[0].tag.rsplit("}", 1)[-1].lower()
         args = tuple(mathml_element_to_canonical_ast(c) for c in children[1:])
-        op_map = {"divide": "DIV", "minus": "SUB", "power": "POW", "plus": "ADD", "times": "MUL", "eq": "REL:EQ"}
-        mapped = op_map.get(op_tag, f"APPLY:{op_tag}")
-        if mapped in ("ADD", "MUL"):
-            args = tuple(sorted(args, key=_ast_sort_key))
-        return OrderedTreeNode(mapped, args)
+        if op_tag == "minus":
+            if len(args) == 1:
+                return _make_neg_ast(args[0])
+            if len(args) >= 2:
+                return _make_add_ast([args[0], *(_make_neg_ast(a) for a in args[1:])])
+        if op_tag == "plus":
+            return _make_add_ast(args)
+        if op_tag == "times":
+            return _make_mul_ast(args)
+        op_map = {"divide": "DIV", "power": "POW", "eq": "REL:EQ"}
+        return OrderedTreeNode(op_map.get(op_tag, f"APPLY:{op_tag}"), args)
     if tag in ("mi", "ci"):
         txt = "".join(el.itertext()).strip()
         if txt in _GREEK_CANON_MAP:
@@ -1318,6 +1447,10 @@ def _ast_to_latex(node: OrderedTreeNode) -> str:
         return "(" + " + ".join(_ast_to_latex(c) for c in ch) + ")"
     if lb == "MUL":
         return "(" + r" \cdot ".join(_ast_to_latex(c) for c in ch) + ")"
+    if lb.startswith("ENV:"):
+        env_name = lb.split(":", 1)[1]
+        row_strs = [" & ".join(_ast_to_latex(c) for c in r.children) for r in ch]
+        return rf"\begin{{{env_name}}} " + r" \\ ".join(row_strs) + rf" \end{{{env_name}}}"
     if lb.startswith("REL:") and len(ch) == 2:
         op = {"EQ": "=", "LT": "<", "GT": ">", "LE": r"\le", "GE": r"\ge", "NE": r"\neq"}.get(lb[4:], "=")
         return f"{_ast_to_latex(ch[0])} {op} {_ast_to_latex(ch[1])}"
@@ -1342,16 +1475,26 @@ class MathThreeTierOracle:
         self._worker_proc: subprocess.Popen[str] | None = None
 
     def close(self) -> None:
-        if self._worker_proc is not None:
+        proc = getattr(self, "_worker_proc", None)
+        self._worker_proc = None
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             try:
-                self._worker_proc.kill()
-                self._worker_proc.wait(timeout=1.0)
+                proc.kill()
+                proc.wait(timeout=1.0)
             except Exception:
                 pass
-            self._worker_proc = None
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _ensure_worker(self) -> subprocess.Popen[str]:
         if self._worker_proc is None or self._worker_proc.poll() is not None:
@@ -1403,11 +1546,43 @@ class MathThreeTierOracle:
     def evaluate_tier2_canonical_ast(self, candidate_formula: str, reference_formula: str) -> dict[str, Any]:
         ast_cand = parse_formula_to_canonical_ast(candidate_formula)
         ast_ref = parse_formula_to_canonical_ast(reference_formula)
+        cand_key = _ast_sort_key(ast_cand)
+        ref_key = _ast_sort_key(ast_ref)
         sim = zhang_shasha_similarity(ast_cand, ast_ref)
         return {
             "tier2_ast_similarity": sim,
-            "candidate_ast": _ast_sort_key(ast_cand),
-            "reference_ast": _ast_sort_key(ast_ref),
+            "exact_ast_match": (cand_key == ref_key),
+            "candidate_ast": cand_key,
+            "reference_ast": ref_key,
+        }
+
+    def evaluate_d2_html_strata(self, raw_html: str, reference_formula: str) -> dict[str, Any]:
+        """Evaluate `tier1_annotation_copy` vs `d2_mathml_recursive` anti-circularity strata separately."""
+        fms_copy = self.extract_formulas_from_html(raw_html)
+        res_copy = (
+            self.evaluate_pair(fms_copy[0].tex_or_mathml, reference_formula)
+            if fms_copy
+            else {"tier1_valid": False, "tier2_ast_similarity": 0.0, "exact_ast_match": False, "tier3_equivalent": False}
+        )
+        stripped_html = strip_math_annotations_for_d2(raw_html)
+        low = stripped_html.lower()
+        stripped_ok = (
+            "<annotation" not in low
+            and "alttext" not in low
+            and "data-latex" not in low
+            and "data-tex" not in low
+            and "data-mw" not in low
+        )
+        fms_d2 = self.extract_formulas_from_html(stripped_html)
+        res_d2 = (
+            self.evaluate_pair(fms_d2[0].tex_or_mathml, reference_formula)
+            if fms_d2
+            else {"tier1_valid": False, "tier2_ast_similarity": 0.0, "exact_ast_match": False, "tier3_equivalent": False}
+        )
+        return {
+            "tier1_annotation_copy": res_copy,
+            "d2_mathml_recursive": res_d2,
+            "annotation_stripped_verified": stripped_ok,
         }
 
     def evaluate_tier3_sympy_halton(
@@ -1460,61 +1635,48 @@ class MathThreeTierOracle:
         xelatex_bin: str | None = None,
         pdftoppm_bin: str | None = None,
     ) -> dict[str, Any]:
-        """Honest visual glyph-bbox `CDM` (`arXiv:2409.03643`) evaluator.
-
-        Obeys `ĐIỀU 1.1` & `ĐIỀU 3.2`: executes real XeLaTeX + pdftoppm glyph-bbox Hungarian matching
-        when both rasterizer tools exist on host (e.g. Plane-3 Linux), and returns explicit
-        `status="NOT_RUN"` when absent (e.g. macOS without TeXLive).
-        """
-        xel = xelatex_bin if xelatex_bin is not None else shutil.which("xelatex")
+        """Honest visual glyph-bbox + 24x24 bitmap + affine-RANSAC `CDM` (`OmniDocBench` / `arXiv:2409.03643`)."""
+        xel = xelatex_bin if xelatex_bin is not None else (shutil.which("xelatex") or shutil.which("pdflatex"))
         ppm = pdftoppm_bin if pdftoppm_bin is not None else shutil.which("pdftoppm")
         if not xel or not ppm or not Path(xel).exists() or not Path(ppm).exists():
             return {
                 "status": "NOT_RUN",
-                "reason": "requires XeLaTeX/pdftoppm rasterizer",
+                "reason": "[NOT_RUN — requires pdflatex/xelatex + rasterizer]",
                 "cdm_f1": None,
             }
 
         with tempfile.TemporaryDirectory(prefix="athena_cdm_") as tmpdir:
             tmp_path = Path(tmpdir)
-            boxes_a = self._render_glyph_boxes(candidate_latex, tmp_path / "cand", xel, ppm)
-            boxes_b = self._render_glyph_boxes(reference_latex, tmp_path / "ref", xel, ppm)
-            if boxes_a is None or boxes_b is None:
+            img_a = self._render_formula_raster(candidate_latex, tmp_path / "cand", xel, ppm)
+            img_b = self._render_formula_raster(reference_latex, tmp_path / "ref", xel, ppm)
+            if img_a is None or img_b is None:
                 return {"status": "COMPILE_ERROR", "reason": "xelatex_or_pdftoppm_failed", "cdm_f1": 0.0}
-            if not boxes_a and not boxes_b:
-                return {"status": "MEASURED", "cdm_f1": 1.0, "precision": 1.0, "recall": 1.0}
-            if not boxes_a or not boxes_b:
-                return {"status": "MEASURED", "cdm_f1": 0.0, "precision": 0.0, "recall": 0.0}
-
-            sim = np.zeros((len(boxes_a), len(boxes_b)), dtype=np.float64)
-            for i, ba in enumerate(boxes_a):
-                for j, bb in enumerate(boxes_b):
-                    sim[i, j] = _glyph_box_similarity(ba, bb)
-            ri, ci = linear_sum_assignment(-sim)
-            tp = sum(1 for r, c in zip(ri.tolist(), ci.tolist()) if sim[r, c] >= 0.5)
-            prec = tp / float(len(boxes_a))
-            rec = tp / float(len(boxes_b))
-            f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
-            return {"status": "MEASURED", "cdm_f1": f1, "precision": prec, "recall": rec}
+            res = evaluate_visual_cdm_images(img_a, img_b)
+            return {
+                "status": "MEASURED",
+                "cdm_f1": res["cdm_f1"],
+                "precision": res["precision"],
+                "recall": res["recall"],
+                "matched_tokens": res["matched_tokens"],
+            }
 
     @staticmethod
-    def _render_glyph_boxes(
+    def _render_formula_raster(
         latex_str: str,
         work_dir: Path,
         xelatex_bin: str,
         pdftoppm_bin: str,
-    ) -> list[tuple[float, float, float, float, float]] | None:
+    ) -> np.ndarray | None:
         work_dir.mkdir(parents=True, exist_ok=True)
         body = _strip_outer_math_delims(latex_str)
         tex_doc = (
             "\\documentclass[preview,border=2pt]{standalone}\n"
-            "\\usepackage{amsmath,amssymb}\n"
+            "\\usepackage{amsmath,amssymb,xcolor}\n"
             "\\begin{document}\n"
             f"$\\displaystyle {body}$\n"
             "\\end{document}\n"
         )
-        tex_file = work_dir / "formula.tex"
-        tex_file.write_text(tex_doc, encoding="utf-8")
+        (work_dir / "formula.tex").write_text(tex_doc, encoding="utf-8")
         try:
             r1 = subprocess.run(
                 [xelatex_bin, "-no-shell-escape", "-interaction=nonstopmode", "formula.tex"],
@@ -1528,17 +1690,22 @@ class MathThreeTierOracle:
             if r1.returncode != 0 or not pdf_file.exists():
                 return None
             r2 = subprocess.run(
-                [pdftoppm_bin, "-pgm", "-r", "150", "-singlefile", "formula.pdf", "out"],
+                [pdftoppm_bin, "-ppm", "-r", "200", "-singlefile", "formula.pdf", "out"],
                 cwd=str(work_dir),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5.0,
                 check=False,
             )
-            pgm_file = work_dir / "out.pgm"
-            if r2.returncode != 0 or not pgm_file.exists():
+            if r2.returncode != 0:
                 return None
-            return _extract_pgm_connected_boxes(pgm_file.read_bytes())
+            ppm_file = work_dir / "out.ppm"
+            pgm_file = work_dir / "out.pgm"
+            if ppm_file.exists():
+                return _decode_pnm_to_rgb(ppm_file.read_bytes())
+            if pgm_file.exists():
+                return _decode_pnm_to_rgb(pgm_file.read_bytes())
+            return None
         except Exception:
             return None
 
@@ -1550,77 +1717,377 @@ class MathThreeTierOracle:
         return {**t1, **t2, **t3, "visual_cdm": cdm}
 
 
-def _extract_pgm_connected_boxes(pgm_bytes: bytes) -> list[tuple[float, float, float, float, float]]:
-    """Parse binary P5 PGM raster and extract normalized connected foreground glyph bounding boxes."""
-    if not pgm_bytes.startswith(b"P5"):
-        return []
+@dataclass(frozen=True)
+class GlyphBox:
+    bbox: tuple[int, int, int, int]
+    bitmap: np.ndarray
+    rgb: tuple[int, int, int]
+    norm_pos: tuple[float, float]
+    canvas_pos: tuple[float, float]
+    crop_center: tuple[float, float]
+    order_idx: int
+
+
+def _decode_pnm_to_rgb(pnm_bytes: bytes) -> np.ndarray | None:
+    if len(pnm_bytes) < 7 or pnm_bytes[:2] not in (b"P5", b"P6"):
+        return None
+    magic = pnm_bytes[:2]
     idx = 2
     tokens: list[int] = []
-    n = len(pgm_bytes)
+    n = len(pnm_bytes)
     while len(tokens) < 3 and idx < n:
-        while idx < n and pgm_bytes[idx : idx + 1].isspace():
+        while idx < n and pnm_bytes[idx : idx + 1].isspace():
             idx += 1
-        if idx < n and pgm_bytes[idx : idx + 1] == b"#":
-            while idx < n and pgm_bytes[idx : idx + 1] != b"\n":
+        if idx < n and pnm_bytes[idx : idx + 1] == b"#":
+            while idx < n and pnm_bytes[idx : idx + 1] != b"\n":
                 idx += 1
             continue
         start = idx
-        while idx < n and not pgm_bytes[idx : idx + 1].isspace():
+        while idx < n and not pnm_bytes[idx : idx + 1].isspace():
             idx += 1
         if idx > start:
-            tokens.append(int(pgm_bytes[start:idx]))
+            tokens.append(int(pnm_bytes[start:idx]))
     if len(tokens) < 3:
+        return None
+    w, h, _maxval = tokens
+    idx += 1
+    if w <= 0 or h <= 0:
+        return None
+    if magic == b"P5":
+        pix = np.frombuffer(pnm_bytes, dtype=np.uint8, count=min(w * h, max(0, n - idx)), offset=idx)
+        if pix.size < w * h:
+            return None
+        g = pix.reshape((h, w))
+        return np.stack([g, g, g], axis=-1)
+    pix = np.frombuffer(pnm_bytes, dtype=np.uint8, count=min(w * h * 3, max(0, n - idx)), offset=idx)
+    if pix.size < w * h * 3:
+        return None
+    return pix.reshape((h, w, 3)).copy()
+
+
+def crop_image(img_rgb: np.ndarray, *, pad: int = 8) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    if img_rgb.ndim == 2:
+        img_rgb = np.stack([img_rgb, img_rgb, img_rgb], axis=-1)
+    h, w, _ = img_rgb.shape
+    fg = np.min(img_rgb, axis=2) < 235
+    ys, xs = np.where(fg)
+    if ys.size == 0:
+        return np.zeros((0, 0, 3), dtype=np.uint8), (0, 0, w, h)
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(h, int(ys.max()) + 1 + pad)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(w, int(xs.max()) + 1 + pad)
+    return img_rgb[y0:y1, x0:x1].copy(), (x0, y0, w, h)
+
+
+def _resample_mask_24x24(mask: np.ndarray, size: int = 24) -> np.ndarray:
+    mh, mw = mask.shape
+    if mh <= 0 or mw <= 0:
+        return np.zeros((size, size), dtype=np.uint8)
+    side = max(mh, mw)
+    sq = np.zeros((side, side), dtype=bool)
+    y_off = (side - mh) // 2
+    x_off = (side - mw) // 2
+    sq[y_off : y_off + mh, x_off : x_off + mw] = mask
+    ry = np.clip((np.linspace(0, side - 1e-6, size)).astype(np.int32), 0, side - 1)
+    rx = np.clip((np.linspace(0, side - 1e-6, size)).astype(np.int32), 0, side - 1)
+    return (sq[np.ix_(ry, rx)].astype(np.uint8)) * 255
+
+
+def bitmap_iou(bm_a: np.ndarray, bm_b: np.ndarray) -> float:
+    a = bm_a > 0
+    b = bm_b > 0
+    union = int(np.sum(a | b))
+    if union == 0:
+        return 0.0
+    inter = int(np.sum(a & b))
+    return inter / float(union)
+
+
+def extract_cdm_glyph_boxes(img_rgb: np.ndarray, *, pad: int = 8) -> list[GlyphBox]:
+    cropped, (ox, oy, full_w, full_h) = crop_image(img_rgb, pad=pad)
+    if cropped.size == 0:
         return []
-    w, h, maxval = tokens
-    idx += 1  # single whitespace byte after maxval
-    pixels = np.frombuffer(pgm_bytes, dtype=np.uint8, count=min(w * h, max(0, n - idx)), offset=idx)
-    if pixels.size < w * h or w == 0 or h == 0:
-        return []
-    fg = (pixels.reshape((h, w)) < (maxval * 0.75))
-    visited = np.zeros((h, w), dtype=bool)
-    boxes: list[tuple[float, float, float, float, float]] = []
-    for r in range(h):
-        for c in range(w):
+    ch, cw, _ = cropped.shape
+    fg = np.min(cropped, axis=2) < 235
+    visited = np.zeros((ch, cw), dtype=bool)
+    raw_items: list[tuple[int, int, int, int, np.ndarray, tuple[int, int, int]]] = []
+    for r in range(ch):
+        for c in range(cw):
             if fg[r, c] and not visited[r, c]:
+                color_rc = (int(cropped[r, c, 0]), int(cropped[r, c, 1]), int(cropped[r, c, 2]))
                 stack = [(r, c)]
                 visited[r, c] = True
+                pts: list[tuple[int, int]] = []
                 rmin = rmax = r
                 cmin = cmax = c
-                mass = 0
                 while stack:
                     cr, cc = stack.pop()
-                    mass += 1
+                    pts.append((cr, cc))
                     rmin = min(rmin, cr)
                     rmax = max(rmax, cr)
                     cmin = min(cmin, cc)
                     cmax = max(cmax, cc)
                     for nr in (cr - 1, cr, cr + 1):
                         for nc in (cc - 1, cc, cc + 1):
-                            if 0 <= nr < h and 0 <= nc < w and fg[nr, nc] and not visited[nr, nc]:
-                                visited[nr, nc] = True
-                                stack.append((nr, nc))
-                boxes.append(
-                    (
-                        cmin / float(w),
-                        rmin / float(h),
-                        (cmax - cmin + 1) / float(w),
-                        (rmax - rmin + 1) / float(h),
-                        mass / float(max(1, (cmax - cmin + 1) * (rmax - rmin + 1))),
-                    )
-                )
-    boxes.sort(key=lambda b: (round(b[0], 3), round(b[1], 3)))
+                            if 0 <= nr < ch and 0 <= nc < cw and fg[nr, nc] and not visited[nr, nc]:
+                                n_col = (int(cropped[nr, nc, 0]), int(cropped[nr, nc, 1]), int(cropped[nr, nc, 2]))
+                                if max(abs(n_col[k] - color_rc[k]) for k in range(3)) <= 32:
+                                    visited[nr, nc] = True
+                                    stack.append((nr, nc))
+                sub_h = rmax - rmin + 1
+                sub_w = cmax - cmin + 1
+                sub_mask = np.zeros((sub_h, sub_w), dtype=bool)
+                for pr, pc in pts:
+                    sub_mask[pr - rmin, pc - cmin] = True
+                bm24 = _resample_mask_24x24(sub_mask, 24)
+                raw_items.append((cmin, rmin, cmax, rmax, bm24, color_rc))
+
+    raw_items.sort(key=lambda it: (it[0], it[1]))
+    boxes: list[GlyphBox] = []
+    for idx, (x0, y0, x1, y1, bm24, rgb) in enumerate(raw_items):
+        cx_crop = 0.5 * (x0 + x1)
+        cy_crop = 0.5 * (y0 + y1)
+        cx_full = (ox + cx_crop) / float(max(1, full_w))
+        cy_full = (oy + cy_crop) / float(max(1, full_h))
+        boxes.append(
+            GlyphBox(
+                bbox=(x0, y0, x1, y1),
+                bitmap=bm24,
+                rgb=rgb,
+                norm_pos=(cx_crop / float(max(1, cw)), cy_crop / float(max(1, ch))),
+                canvas_pos=(cx_full, cy_full),
+                crop_center=(cx_crop, cy_crop),
+                order_idx=idx,
+            )
+        )
     return boxes
 
 
-def _glyph_box_similarity(
-    ba: tuple[float, float, float, float, float],
-    bb: tuple[float, float, float, float, float],
-) -> float:
-    pos_dist = math.hypot(ba[0] - bb[0], ba[1] - bb[1])
-    pos_sim = max(0.0, 1.0 - min(1.0, pos_dist * 2.5))
-    size_ratio = (min(ba[2], bb[2]) / max(ba[2], bb[2], 1e-6)) * (min(ba[3], bb[3]) / max(ba[3], bb[3], 1e-6))
-    density_sim = max(0.0, 1.0 - abs(ba[4] - bb[4]))
-    return pos_sim * (0.65 * size_ratio + 0.35 * density_sim)
+class HungarianMatcher:
+    """OmniDocBench CDM Hungarian token matcher (`cost_token=1.0, cost_position=0.05, cost_order=0.15`)."""
+
+    def __init__(
+        self,
+        *,
+        cost_token: float = 1.0,
+        cost_position: float = 0.05,
+        cost_order: float = 0.15,
+    ) -> None:
+        self.cost_token = float(cost_token)
+        self.cost_position = float(cost_position)
+        self.cost_order = float(cost_order)
+
+    def match(
+        self,
+        boxes_a: Sequence[GlyphBox],
+        boxes_b: Sequence[GlyphBox],
+        *,
+        min_bitmap_iou: float = 0.62,
+    ) -> list[tuple[int, int, float]]:
+        na, nb = len(boxes_a), len(boxes_b)
+        if na == 0 or nb == 0:
+            return []
+        cost = np.zeros((na, nb), dtype=np.float64)
+        ious = np.zeros((na, nb), dtype=np.float64)
+        for i, ba in enumerate(boxes_a):
+            ord_a = i / float(max(1, na - 1))
+            for j, bb in enumerate(boxes_b):
+                iou = bitmap_iou(ba.bitmap, bb.bitmap)
+                ious[i, j] = iou
+                tok_c = 1.0 - iou
+                pos_c = math.hypot(ba.norm_pos[0] - bb.norm_pos[0], ba.norm_pos[1] - bb.norm_pos[1])
+                ord_b = j / float(max(1, nb - 1))
+                ord_c = abs(ord_a - ord_b)
+                cost[i, j] = self.cost_token * tok_c + self.cost_position * pos_c + self.cost_order * ord_c
+        ri, ci = linear_sum_assignment(cost)
+        matches: list[tuple[int, int, float]] = []
+        for r, c in zip(ri.tolist(), ci.tolist()):
+            if ious[r, c] < min_bitmap_iou:
+                continue
+            if na == 1 and nb == 1:
+                cdist = math.hypot(
+                    boxes_a[r].canvas_pos[0] - boxes_b[c].canvas_pos[0],
+                    boxes_a[r].canvas_pos[1] - boxes_b[c].canvas_pos[1],
+                )
+                if cdist > 0.35:
+                    continue
+            matches.append((r, c, float(ious[r, c])))
+        return matches
+
+
+def _ransac_affine_inliers(
+    boxes_a: Sequence[GlyphBox],
+    boxes_b: Sequence[GlyphBox],
+    putative: Sequence[tuple[int, int, float]],
+    *,
+    residual_threshold: float = 30.0,
+) -> list[tuple[int, int, float]]:
+    m = len(putative)
+    if m == 0:
+        return []
+    pts_a = np.array([boxes_a[i].crop_center for i, _, _ in putative], dtype=np.float64)
+    pts_b = np.array([boxes_b[j].crop_center for _, j, _ in putative], dtype=np.float64)
+    if m < 3:
+        shifts = pts_b - pts_a
+        med = np.median(shifts, axis=0)
+        res = np.linalg.norm(shifts - med, axis=1)
+        return [putative[k] for k in range(m) if float(res[k]) <= residual_threshold]
+
+    rng = np.random.default_rng(20261112)
+    best_inliers: list[int] = []
+    n_iter = min(64, max(16, m * (m - 1) * (m - 2) // 6))
+    ones = np.ones((m, 1), dtype=np.float64)
+    aug_a = np.hstack([pts_a, ones])
+    for _ in range(n_iter):
+        idx = rng.choice(m, size=3, replace=False)
+        src3 = aug_a[idx]
+        if abs(np.linalg.det(src3)) < 1e-6:
+            continue
+        aff, _, _, _ = np.linalg.lstsq(src3, pts_b[idx], rcond=None)
+        pred = aug_a @ aff
+        err = np.linalg.norm(pts_b - pred, axis=1)
+        inl = [k for k in range(m) if float(err[k]) <= residual_threshold]
+        if len(inl) > len(best_inliers):
+            best_inliers = inl
+            if len(best_inliers) == m:
+                break
+    if not best_inliers:
+        aff, _, _, _ = np.linalg.lstsq(aug_a, pts_b, rcond=None)
+        err = np.linalg.norm(pts_b - (aug_a @ aff), axis=1)
+        best_inliers = [k for k in range(m) if float(err[k]) <= residual_threshold]
+    return [putative[k] for k in best_inliers]
+
+
+def evaluate_visual_cdm_images(
+    cand_img: np.ndarray,
+    ref_img: np.ndarray,
+    *,
+    residual_threshold: float = 30.0,
+) -> dict[str, Any]:
+    boxes_a = extract_cdm_glyph_boxes(cand_img, pad=8)
+    boxes_b = extract_cdm_glyph_boxes(ref_img, pad=8)
+    if not boxes_a or not boxes_b:
+        return {
+            "cdm_f1": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "matched_tokens": 0,
+            "boxes_a": boxes_a,
+            "boxes_b": boxes_b,
+        }
+    matcher = HungarianMatcher(cost_token=1.0, cost_position=0.05, cost_order=0.15)
+    putative = matcher.match(boxes_a, boxes_b, min_bitmap_iou=0.62)
+    inliers = _ransac_affine_inliers(boxes_a, boxes_b, putative, residual_threshold=residual_threshold)
+    tp = len(inliers)
+    prec = tp / float(len(boxes_a))
+    rec = tp / float(len(boxes_b))
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+    return {
+        "cdm_f1": f1,
+        "precision": prec,
+        "recall": rec,
+        "matched_tokens": tp,
+        "boxes_a": boxes_a,
+        "boxes_b": boxes_b,
+    }
+
+
+def _draw_thick_segment(
+    canvas: np.ndarray,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    rgb: tuple[int, int, int],
+    radius: int = 2,
+) -> None:
+    h, w, _ = canvas.shape
+    steps = max(2, int(math.hypot(x1 - x0, y1 - y0) * 2.0) + 1)
+    for s in range(steps + 1):
+        t = s / float(steps)
+        cx = int(round(x0 + t * (x1 - x0)))
+        cy = int(round(y0 + t * (y1 - y0)))
+        r0, r1 = max(0, cy - radius), min(h, cy + radius + 1)
+        c0, c1 = max(0, cx - radius), min(w, cx + radius + 1)
+        canvas[r0:r1, c0:c1] = rgb
+
+
+_SYNTH_GLYPH_STROKES: dict[str, tuple[tuple[float, float, float, float], ...]] = {
+    "x": ((0.12, 0.15, 0.88, 0.88), (0.88, 0.15, 0.12, 0.88)),
+    "y": ((0.15, 0.05, 0.50, 0.48), (0.85, 0.05, 0.50, 0.48), (0.50, 0.48, 0.50, 0.92), (0.50, 0.92, 0.18, 0.98)),
+    "z": ((0.12, 0.16, 0.88, 0.16), (0.88, 0.16, 0.12, 0.86), (0.12, 0.86, 0.88, 0.86)),
+    "a": ((0.20, 0.20, 0.80, 0.20), (0.80, 0.20, 0.80, 0.88), (0.20, 0.52, 0.80, 0.52), (0.20, 0.52, 0.20, 0.88), (0.20, 0.88, 0.80, 0.88)),
+    "b": ((0.18, 0.08, 0.18, 0.88), (0.18, 0.48, 0.82, 0.48), (0.82, 0.48, 0.82, 0.88), (0.18, 0.88, 0.82, 0.88)),
+    "c": ((0.84, 0.22, 0.20, 0.22), (0.20, 0.22, 0.20, 0.86), (0.20, 0.86, 0.84, 0.86)),
+    "1": ((0.30, 0.26, 0.52, 0.10), (0.52, 0.10, 0.52, 0.88), (0.24, 0.88, 0.80, 0.88)),
+    "2": ((0.16, 0.26, 0.45, 0.10), (0.45, 0.10, 0.84, 0.24), (0.84, 0.24, 0.16, 0.88), (0.16, 0.88, 0.86, 0.88)),
+    "3": ((0.16, 0.14, 0.82, 0.14), (0.82, 0.14, 0.48, 0.48), (0.48, 0.48, 0.86, 0.68), (0.86, 0.68, 0.52, 0.90), (0.52, 0.90, 0.16, 0.84)),
+    "4": ((0.70, 0.10, 0.14, 0.64), (0.14, 0.64, 0.88, 0.64), (0.70, 0.10, 0.70, 0.90)),
+    "+": ((0.50, 0.18, 0.50, 0.82), (0.18, 0.50, 0.82, 0.50)),
+    "-": ((0.16, 0.50, 0.84, 0.50),),
+    "=": ((0.16, 0.36, 0.84, 0.36), (0.16, 0.64, 0.84, 0.64)),
+}
+
+
+def render_synthetic_formula_image(latex_str: str, *, height: int = 112) -> np.ndarray:
+    """Render deterministic 200-DPI per-token RGB vector-stroke formula image for unit testing CDM."""
+    s = _strip_outer_math_delims(latex_str).strip()
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    mode = "base"
+    while i < len(s):
+        ch = s[i]
+        if ch.isspace() or ch in "{}":
+            i += 1
+            continue
+        if ch == "^":
+            mode = "sup"
+            i += 1
+            continue
+        if ch == "_":
+            mode = "sub"
+            i += 1
+            continue
+        tokens.append((ch, mode))
+        mode = "base"
+        i += 1
+
+    width = max(128, 36 + 44 * len(tokens))
+    canvas = np.full((height, width, 3), 255, dtype=np.uint8)
+    palette = (
+        (20, 60, 180),
+        (180, 35, 45),
+        (25, 135, 65),
+        (135, 40, 155),
+        (195, 105, 15),
+        (15, 130, 145),
+    )
+    cursor_x = 20
+    for idx, (sym, pos_mode) in enumerate(tokens):
+        rgb = palette[idx % len(palette)]
+        if pos_mode == "sup":
+            gw, gh, y_top, rad = 22, 26, 18, 1
+        elif pos_mode == "sub":
+            gw, gh, y_top, rad = 22, 26, 62, 1
+        else:
+            gw, gh, y_top, rad = 32, 42, 36, 2
+        strokes = _SYNTH_GLYPH_STROKES.get(
+            sym,
+            ((0.18, 0.18, 0.82, 0.18), (0.82, 0.18, 0.82, 0.82), (0.18, 0.82, 0.82, 0.82), (0.18, 0.18, 0.18, 0.82)),
+        )
+        for sx0, sy0, sx1, sy1 in strokes:
+            _draw_thick_segment(
+                canvas,
+                cursor_x + sx0 * gw,
+                y_top + sy0 * gh,
+                cursor_x + sx1 * gw,
+                y_top + sy1 * gh,
+                rgb,
+                radius=rad,
+            )
+        cursor_x += gw + 10
+    return canvas
 
 
 # ===========================================================================
@@ -1956,14 +2423,44 @@ def tokenize_uniscript_uax29(text: str) -> list[str]:
     return tokens
 
 
+uax29_word_tokens = tokenize_uniscript_uax29
+
+
+def _exact_untruncated_token_lcs_len(seq_a: Sequence[str], seq_b: Sequence[str]) -> int:
+    """Exact untruncated Allison-Dix / Hyyro bit-parallel token LCS (`0` truncation cap)."""
+    if not seq_a or not seq_b:
+        return 0
+    if len(seq_a) < len(seq_b):
+        seq_a, seq_b = seq_b, seq_a
+    m = len(seq_b)
+    pos_mask: dict[str, int] = {}
+    for j, tok in enumerate(seq_b):
+        pos_mask[tok] = pos_mask.get(tok, 0) | (1 << j)
+    mask_all = (1 << m) - 1
+    s_bits = mask_all
+    for tok in seq_a:
+        pm = pos_mask.get(tok, 0)
+        if pm:
+            u = s_bits & pm
+            s_bits = ((s_bits + u) | (s_bits - u)) & mask_all
+    return m - s_bits.bit_count()
+
+
 def compute_untruncated_uax29_f1(candidate_text: str, reference_text: str) -> dict[str, float]:
-    """Exact untruncated token-bag & order-sensitive F1 (`0` 1,200-word cap)."""
+    """Exact untruncated UAX #29 token-bag & LCS F1 (`0` truncation cap; `0.0` on empty-empty)."""
     cand_toks = tokenize_uniscript_uax29(candidate_text)
     ref_toks = tokenize_uniscript_uax29(reference_text)
-    if not ref_toks and not cand_toks:
-        return {"f1": 1.0, "precision": 1.0, "recall": 1.0, "cand_tokens": 0.0, "ref_tokens": 0.0}
     if not ref_toks or not cand_toks:
-        return {"f1": 0.0, "precision": 0.0, "recall": 0.0, "cand_tokens": float(len(cand_toks)), "ref_tokens": float(len(ref_toks))}
+        return {
+            "f1": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "lcs_f1": 0.0,
+            "lcs_precision": 0.0,
+            "lcs_recall": 0.0,
+            "cand_tokens": float(len(cand_toks)),
+            "ref_tokens": float(len(ref_toks)),
+        }
 
     c_bag = Counter(cand_toks)
     r_bag = Counter(ref_toks)
@@ -1971,13 +2468,64 @@ def compute_untruncated_uax29_f1(candidate_text: str, reference_text: str) -> di
     prec = overlap / float(len(cand_toks))
     rec = overlap / float(len(ref_toks))
     f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+
+    lcs_n = _exact_untruncated_token_lcs_len(cand_toks, ref_toks)
+    lcs_p = lcs_n / float(len(cand_toks))
+    lcs_r = lcs_n / float(len(ref_toks))
+    lcs_f1 = (2.0 * lcs_p * lcs_r / (lcs_p + lcs_r)) if (lcs_p + lcs_r) > 0.0 else 0.0
     return {
         "f1": f1,
         "precision": prec,
         "recall": rec,
+        "lcs_f1": lcs_f1,
+        "lcs_precision": lcs_p,
+        "lcs_recall": lcs_r,
         "cand_tokens": float(len(cand_toks)),
         "ref_tokens": float(len(ref_toks)),
     }
+
+
+class TextRougeNgramMetric:
+    """Official WebMainBench Tier-0 `n`-gram ROUGE metric (`n=5`, `0` empty-empty inflation)."""
+
+    def __init__(self, n: int = 5) -> None:
+        self.n = max(1, int(n))
+
+    def evaluate(self, candidate_text: str, reference_text: str) -> dict[str, float]:
+        cand_toks = tokenize_uniscript_uax29(candidate_text)
+        ref_toks = tokenize_uniscript_uax29(reference_text)
+        if len(cand_toks) < self.n or len(ref_toks) < self.n:
+            return {"f1": 0.0, "precision": 0.0, "recall": 0.0}
+        c_ng = Counter(tuple(cand_toks[i : i + self.n]) for i in range(len(cand_toks) - self.n + 1))
+        r_ng = Counter(tuple(ref_toks[i : i + self.n]) for i in range(len(ref_toks) - self.n + 1))
+        c_tot = sum(c_ng.values())
+        r_tot = sum(r_ng.values())
+        ov = sum(min(c_ng[k], r_ng[k]) for k in (c_ng.keys() & r_ng.keys()))
+        prec = ov / float(c_tot)
+        rec = ov / float(r_tot)
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+        return {"f1": f1, "precision": prec, "recall": rec}
+
+
+class MainHTMLEvaluator:
+    """WebMainBench Tier-0 evaluator pairing `TextRougeNgramMetric(n=5)` + exact untruncated `ROUGE-L`."""
+
+    def __init__(self, ngram: int = 5) -> None:
+        self.rouge_n = TextRougeNgramMetric(n=ngram)
+
+    def evaluate(self, candidate_text: str, reference_text: str) -> dict[str, float]:
+        r5 = self.rouge_n.evaluate(candidate_text, reference_text)
+        uax = compute_untruncated_uax29_f1(candidate_text, reference_text)
+        return {
+            "rouge5_f1": r5["f1"],
+            "rouge5_precision": r5["precision"],
+            "rouge5_recall": r5["recall"],
+            "rouge_l_f1": uax["lcs_f1"],
+            "rouge_l_precision": uax["lcs_precision"],
+            "rouge_l_recall": uax["lcs_recall"],
+            "uax29_f1": uax["f1"],
+            "uax29_lcs_f1": uax["lcs_f1"],
+        }
 
 
 def _parse_hex_codepoints(field_str: str) -> str:
@@ -2563,19 +3111,75 @@ class UniScript12Oracle:
                     records.append(json.loads(line))
         return records
 
+    def verify_corpus_script_purity(
+        self,
+        *,
+        min_ratio: float = 0.85,
+        records: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Verify every UniScript-12 record & family has >= `min_ratio` native target-script letters/marks."""
+        script_patterns = {
+            "Latin": uni_regex.compile(r"\p{Script=Latin}"),
+            "Cyrillic": uni_regex.compile(r"\p{Script=Cyrillic}"),
+            "Greek": uni_regex.compile(r"\p{Script=Greek}"),
+            "Arabic": uni_regex.compile(r"\p{Script=Arabic}"),
+            "Hebrew": uni_regex.compile(r"\p{Script=Hebrew}"),
+            "Devanagari": uni_regex.compile(r"\p{Script=Devanagari}"),
+            "Bengali_Dravidian": uni_regex.compile(r"[\p{Script=Bengali}\p{Script=Tamil}\p{Script=Telugu}\p{Script=Kannada}\p{Script=Malayalam}]"),
+            "Thai_Lao": uni_regex.compile(r"[\p{Script=Thai}\p{Script=Lao}]"),
+            "Khmer_Myanmar": uni_regex.compile(r"[\p{Script=Khmer}\p{Script=Myanmar}]"),
+            "CJK_Han": uni_regex.compile(r"\p{Script=Han}"),
+            "Japanese_Kanji_Kana": uni_regex.compile(r"[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]"),
+            "Korean_Hangul": uni_regex.compile(r"[\p{Script=Hangul}\p{Script=Han}]"),
+        }
+        letter_re = uni_regex.compile(r"[\p{L}\p{M}]")
+        rows = list(records) if records is not None else self.load_staged_12script_records()
+        per_family: dict[str, list[float]] = {s: [] for s in UNISCRIPT_12_FAMILIES}
+        failing_ids: list[str] = []
+        for rec in rows:
+            sf = rec["script_family"]
+            pat = script_patterns.get(sf)
+            if pat is None:
+                continue
+            combined = f"{rec.get('query', '')} {rec.get('gold_passage', '')}"
+            letters = letter_re.findall(combined)
+            native = pat.findall(combined)
+            ratio = (len(native) / float(len(letters))) if letters else 0.0
+            per_family[sf].append(ratio)
+            if ratio < min_ratio:
+                failing_ids.append(str(rec.get("id", sf)))
+        family_summary = {
+            sf: {
+                "min_native_ratio": float(min(vals)) if vals else 0.0,
+                "mean_native_ratio": float(np.mean(vals)) if vals else 0.0,
+                "passed": bool(vals) and min(vals) >= min_ratio,
+            }
+            for sf, vals in per_family.items()
+        }
+        all_passed = (len(failing_ids) == 0) and all(v["passed"] for v in family_summary.values())
+        return {
+            "total_records": len(rows),
+            "min_threshold": min_ratio,
+            "all_passed": all_passed,
+            "failing_record_ids": failing_ids,
+            "per_script": family_summary,
+        }
+
     def evaluate_12script_corpus(
         self,
         extractor_fn: Callable[[str], AthenaStageIR] | None = None,
         *,
         records: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Evaluate equal `1/12` macro-mean nDCG@10 and minimax worst-script Recall@5 across 12 scripts (`G7`)."""
+        """Evaluate equal `1/12` macro-mean nDCG@10, minimax worst-script Recall@5, and UAX #29 F1 (`G7`)."""
         ext = extractor_fn or (lambda html_s: adapt_clean_html(html_s, mode="favor_recall"))
         rows = list(records) if records is not None else self.load_staged_12script_records()
 
         by_script_f1: dict[str, list[float]] = {s: [] for s in UNISCRIPT_12_FAMILIES}
+        by_script_uax29_f1: dict[str, list[float]] = {s: [] for s in UNISCRIPT_12_FAMILIES}
         by_script_ndcg10: dict[str, list[float]] = {s: [] for s in UNISCRIPT_12_FAMILIES}
         by_script_rec5: dict[str, list[float]] = {s: [] for s in UNISCRIPT_12_FAMILIES}
+        all_uax29_f1: list[float] = []
 
         for rec in rows:
             sf = rec["script_family"]
@@ -2585,8 +3189,9 @@ class UniScript12Oracle:
             full_text = ir.render_plain_text()
             gold_passage = rec["gold_passage"]
             f1_info = compute_untruncated_uax29_f1(full_text, gold_passage)
-            # Recall of gold_passage inside full article extraction + ranking
             by_script_f1[sf].append(f1_info["recall"])
+            by_script_uax29_f1[sf].append(f1_info["f1"])
+            all_uax29_f1.append(f1_info["f1"])
 
             ranked = score_stage_ir_bm25f(ir, rec["query"], tokenizer=tokenize_uniscript_uax29)
             gold_toks = Counter(tokenize_uniscript_uax29(gold_passage))
@@ -2612,13 +3217,15 @@ class UniScript12Oracle:
             per_script[sf] = {
                 "count": float(n_s),
                 "mean_gold_recall": float(np.mean(by_script_f1[sf])) if n_s else 0.0,
+                "mean_uax29_f1": float(np.mean(by_script_uax29_f1[sf])) if n_s else 0.0,
                 "mean_ndcg_at_10": float(np.mean(by_script_ndcg10[sf])) if n_s else 0.0,
                 "mean_recall_at_5": float(np.mean(by_script_rec5[sf])) if n_s else 0.0,
             }
 
-        # Strict equal 1/12 macro-weight across all 12 script families
         macro_ndcg10 = sum(per_script[s]["mean_ndcg_at_10"] for s in UNISCRIPT_12_FAMILIES) / 12.0
         macro_rec5 = sum(per_script[s]["mean_recall_at_5"] for s in UNISCRIPT_12_FAMILIES) / 12.0
+        macro_uax29_f1 = sum(per_script[s]["mean_uax29_f1"] for s in UNISCRIPT_12_FAMILIES) / 12.0
+        mean_uax29_f1 = float(np.mean(all_uax29_f1)) if all_uax29_f1 else 0.0
         worst_script = min(active_scripts, key=lambda s: per_script[s]["mean_recall_at_5"]) if active_scripts else "NONE"
         minimax_rec5 = per_script[worst_script]["mean_recall_at_5"] if worst_script != "NONE" else 0.0
 
@@ -2626,6 +3233,8 @@ class UniScript12Oracle:
             "total_records": len(rows),
             "macro_mean_ndcg_at_10": macro_ndcg10,
             "macro_mean_recall_at_5": macro_rec5,
+            "macro_mean_uax29_f1": macro_uax29_f1,
+            "mean_uax29_f1": mean_uax29_f1,
             "minimax_worst_script_recall_at_5": minimax_rec5,
             "worst_script_family": worst_script,
             "per_script": per_script,
@@ -2707,8 +3316,9 @@ class DomChurnMerkleOracle:
                 m for m in p_matches
                 if "<a" not in m.group(1).lower()
                 and "<math" not in m.group(1).lower()
-                and "$$" not in m.group(1)
+                and "$" not in m.group(1)
                 and "\\(" not in m.group(1)
+                and "\\[" not in m.group(1)
             ]
             last_m = pure_prose_matches[-1] if pure_prose_matches else p_matches[-1]
             c3 = (
@@ -3039,7 +3649,7 @@ def compute_token_bounded_short_f1(
         q_toks = [t for t in tokenize_uniscript_uax29(question) if any(ch.isdigit() for ch in t) or len(t) >= 5]
         req_quals = q_toks
     if req_quals:
-        qual_hits = sum(1 for q in req_quals if contains_token_bounded_span(top5_text, q) or q.lower() in cand_set)
+        qual_hits = sum(1 for q in req_quals if contains_token_bounded_span(top5_text, q) or q.casefold() in cand_set)
         constraint_cov = qual_hits / float(len(req_quals))
     else:
         constraint_cov = 1.0
@@ -3149,7 +3759,7 @@ class NqThreeTierCalibratedOracle:
     ) -> dict[str, Any]:
         question = record.get("question", "")
         psu_id = canonicalize_wikipedia_psu_url(record.get("url", ""))
-        ranked = score_stage_ir_bm25f(ir, question)
+        ranked = score_stage_ir_bm25f(ir, question, tokenize_fn=uax29_word_tokens)
         top5_blocks = [txt for _, _, txt in ranked[:5]]
         scores = [sc for _, sc, _ in ranked]
 
@@ -3157,11 +3767,10 @@ class NqThreeTierCalibratedOracle:
         top2_score = float(scores[1]) if len(scores) > 1 else 0.0
         margin_1_2 = top1_score - top2_score
 
-        q_toks = set(tokenize_uniscript_uax29(question))
-        top1_toks = set(tokenize_uniscript_uax29(top5_blocks[0])) if top5_blocks else set()
+        q_toks = set(uax29_word_tokens(question.casefold()))
+        top1_toks = set(uax29_word_tokens(top5_blocks[0].casefold())) if top5_blocks else set()
         q_cov = (len(q_toks & top1_toks) / float(len(q_toks))) if q_toks else 0.0
-        doc_tok_count = sum(len(tokenize_uniscript_uax29(b)) for _, _, b in ranked)
-        features = (top1_score, margin_1_2, q_cov, math.log1p(doc_tok_count))
+        features = (top1_score, margin_1_2, q_cov)
 
         long_spans = record.get("long_answer_spans") or []
         is_answerable = len(long_spans) > 0
@@ -3251,7 +3860,7 @@ class NqThreeTierCalibratedOracle:
         if n == 0:
             return {"auroc": 0.5, "auprc": 0.0, "fpr_at_95_tpr": 1.0, "oof_ece": 0.0, "psu_leak_count": 0}
 
-        X = np.asarray([r["calibration_features"] for r in row_evaluations], dtype=np.float64)
+        X = np.asarray([tuple(r["calibration_features"])[:3] for r in row_evaluations], dtype=np.float64)
         y = np.asarray([1 if r["is_answerable"] else 0 for r in row_evaluations], dtype=np.int32)
         psus = [str(r["psu_id"]) for r in row_evaluations]
         folds = np.asarray([self.assign_psu_oof_fold(p, n_folds=n_folds) for p in psus], dtype=np.int32)
@@ -3306,3 +3915,77 @@ class NqThreeTierCalibratedOracle:
             "psu_leak_count": psu_leak_count,
             "oof_probabilities": oof_probs.tolist(),
         }
+
+
+def load_wcxb_split(wcxb_dir: Path | str | None, split: str) -> dict[str, Any]:
+    """Load `WCXB` `dev` (`1,358`) or `test` (`511`) strictly from `metadata.json`, blocking `dev/html/` test duplicates."""
+    if split not in ("dev", "test"):
+        raise ValueError(f"Invalid WCXB split {split!r}; expected 'dev' or 'test'.")
+    root = Path(wcxb_dir).expanduser() if wcxb_dir is not None else (DEFAULT_DATA_DIR / "wcxb" / "v1.0")
+    if not (root / "metadata.json").is_file():
+        fallback = DEFAULT_DATA_DIR / "wcxb" / "v1.0"
+        if (fallback / "metadata.json").is_file():
+            root = fallback
+    meta_path = root / "metadata.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"WCXB metadata.json not found at {meta_path}")
+
+    meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+    files_map: dict[str, dict[str, Any]] = meta_obj.get("files", {})
+    dev_ids = {fid for fid, info in files_map.items() if info.get("split") == "dev"}
+    test_ids = {fid for fid, info in files_map.items() if info.get("split") == "test"}
+    if dev_ids & test_ids:
+        raise AssertionError(f"WCXB dev/test split overlap detected: {len(dev_ids & test_ids)}")
+
+    dev_html_dir = root / "dev" / "html"
+    blocked_dups = 0
+    if dev_html_dir.is_dir():
+        on_disk_dev_ids = {
+            fn.name[: -len(".html.gz")] if fn.name.endswith(".html.gz") else fn.stem
+            for fn in dev_html_dir.iterdir()
+            if fn.is_file() and (fn.name.endswith(".html.gz") or fn.name.endswith(".html"))
+        }
+        blocked_dups = len(on_disk_dev_ids & test_ids)
+
+    resolver = CorpusPsuResolver()
+    dev_psus = {resolver.etld_plus_one(str(files_map[fid].get("domain", fid))) for fid in dev_ids}
+    test_psus = {resolver.etld_plus_one(str(files_map[fid].get("domain", fid))) for fid in test_ids}
+    unseen_test_psus = resolver.identify_unseen_domain_psus(dev_psus, test_psus)
+
+    target_ids = sorted(dev_ids if split == "dev" else test_ids)
+    html_subdir = root / split / "html"
+    gt_subdir = root / split / "ground-truth"
+    records: list[dict[str, Any]] = []
+    for fid in target_ids:
+        info = files_map[fid]
+        dom = str(info.get("domain", ""))
+        psu = resolver.etld_plus_one(dom or fid)
+        html_file = html_subdir / f"{fid}.html.gz"
+        if not html_file.is_file():
+            alt_html = html_subdir / f"{fid}.html"
+            if alt_html.is_file():
+                html_file = alt_html
+        gt_file = gt_subdir / f"{fid}.json"
+        records.append(
+            {
+                "id": fid,
+                "split": split,
+                "domain": dom,
+                "psu_id": psu,
+                "is_unseen_domain_psu": (psu in unseen_test_psus) if split == "test" else False,
+                "page_type": info.get("page_type", ""),
+                "spa": bool(info.get("spa", False)),
+                "html_path": str(html_file),
+                "ground_truth_path": str(gt_file),
+            }
+        )
+
+    return {
+        "split": split,
+        "records": records,
+        "dev_count": len(dev_ids),
+        "test_count": len(test_ids),
+        "blocked_dev_html_test_duplicates": blocked_dups,
+        "unseen_test_etld1_psu_count": len(unseen_test_psus),
+    }
+

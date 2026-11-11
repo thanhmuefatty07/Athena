@@ -792,8 +792,8 @@ def paired_cluster_bootstrap_draws(
         sbd = c_bd[idx].sum(axis=0)
         scn = c_cn[idx].sum(axis=0)
         scd = c_cd[idx].sum(axis=0)
-        est_b = np.where(sbd > 0.0, sbn / sbd, 0.0)
-        est_c = np.where(scd > 0.0, scn / scd, 0.0)
+        est_b = np.divide(sbn, sbd, out=np.zeros_like(sbn), where=(sbd > 0.0))
+        est_c = np.divide(scn, scd, out=np.zeros_like(scn), where=(scd > 0.0))
         out[b0:b1] = sign_f * (est_c - est_b)
     return out
 
@@ -809,7 +809,7 @@ def _compute_icc_and_kish_deff(
 
     counts = np.bincount(cluster_inv, minlength=n_clusters).astype(np.float64)
     sums = np.bincount(cluster_inv, weights=obs_deltas, minlength=n_clusters)
-    means = np.where(counts > 0.0, sums / counts, 0.0)
+    means = np.divide(sums, counts, out=np.zeros_like(sums), where=(counts > 0.0))
     grand_mean = float(obs_deltas.mean())
 
     ssb = float(np.sum(counts * (means - grand_mean) ** 2))
@@ -859,27 +859,71 @@ def _compute_delete1_jackknife_var(
     return float(((g - 1.0) / float(g)) * np.dot(diff, diff))
 
 
+def _paired_discordant_beta_bounds_at_tail(
+    p01_hat: float,
+    p10_hat: float,
+    n_star: float,
+    tail: float,
+) -> tuple[float, float]:
+    t = float(np.clip(tail, 1e-300, 0.5))
+    x01 = float(np.clip(p01_hat, 0.0, 1.0)) * n_star
+    x10 = float(np.clip(p10_hat, 0.0, 1.0)) * n_star
+    l01 = 0.0 if x01 <= 1e-12 else float(sp_stats.beta.ppf(t, x01, max(1e-12, n_star - x01 + 1.0)))
+    u01 = 1.0 if (n_star - x01) <= 1e-12 else float(sp_stats.beta.ppf(1.0 - t, x01 + 1.0, max(1e-12, n_star - x01)))
+    l10 = 0.0 if x10 <= 1e-12 else float(sp_stats.beta.ppf(t, x10, max(1e-12, n_star - x10 + 1.0)))
+    u10 = 1.0 if (n_star - x10) <= 1e-12 else float(sp_stats.beta.ppf(1.0 - t, x10 + 1.0, max(1e-12, n_star - x10)))
+    return max(-1.0, l01 - u10), min(1.0, u01 - l10)
+
+
+def _paired_discordant_exact_two_sided_p(
+    p01_hat: float,
+    p10_hat: float,
+    n_star: float,
+) -> float:
+    """Exact two-sided paired discordant Beta p-value dual to `_korn_graubard_paired_ci`."""
+    if n_star <= 1.0 + 1e-9 or abs(p01_hat - p10_hat) <= 1e-12:
+        return 1.0
+    lo_mid, hi_mid = _paired_discordant_beta_bounds_at_tail(p01_hat, p10_hat, n_star, 0.5)
+    if lo_mid <= 0.0 <= hi_mid:
+        return 1.0
+    # Strictly monotone root-find on tail in (0, 0.5] where 0 touches the paired discordant Beta boundary
+    lo_t = 0.0
+    hi_t = 0.5
+    want_positive = (p01_hat > p10_hat)
+    for _ in range(60):
+        mid_t = 0.5 * (lo_t + hi_t)
+        if mid_t <= 1e-300:
+            break
+        d_lo, d_hi = _paired_discordant_beta_bounds_at_tail(p01_hat, p10_hat, n_star, mid_t)
+        excludes_zero = (d_lo > 0.0) if want_positive else (d_hi < 0.0)
+        if excludes_zero:
+            hi_t = mid_t
+        else:
+            lo_t = mid_t
+    return float(np.clip(2.0 * hi_t, 1e-300, 1.0))
+
+
 def _korn_graubard_paired_ci(
     base_est: float,
     cand_est: float,
     orientation_sign: int,
     n_eff_design: float,
     alpha_tail: float,
+    *,
+    p01_hat: float | None = None,
+    p10_hat: float | None = None,
 ) -> tuple[float, float]:
-    """Korn-Graubard (1998) exact Clopper-Pearson Beta CI at design-adjusted effective sample size."""
+    """Paired discordant Korn-Graubard (1998) exact Beta CI at design-adjusted effective sample size."""
     n_star = max(1.0, float(n_eff_design))
     in_unit = (0.0 <= base_est <= 1.0) and (0.0 <= cand_est <= 1.0)
     if in_unit:
-        def _cp_bounds(p_hat: float) -> tuple[float, float]:
-            x = float(np.clip(p_hat, 0.0, 1.0)) * n_star
-            lo = 0.0 if x <= 1e-12 else float(sp_stats.beta.ppf(alpha_tail, x, n_star - x + 1.0))
-            hi = 1.0 if (n_star - x) <= 1e-12 else float(sp_stats.beta.ppf(1.0 - alpha_tail, x + 1.0, n_star - x))
-            return lo, hi
-
-        lb, ub = _cp_bounds(base_est)
-        lc, uc = _cp_bounds(cand_est)
-        diff_lo = lc - ub
-        diff_hi = uc - lb
+        eff_p01 = float(np.clip(p01_hat if p01_hat is not None else max(0.0, cand_est - base_est), 0.0, 1.0))
+        eff_p10 = float(np.clip(p10_hat if p10_hat is not None else max(0.0, base_est - cand_est), 0.0, 1.0))
+        raw_lo, raw_hi = _paired_discordant_beta_bounds_at_tail(eff_p01, eff_p10, n_star, alpha_tail)
+        # Preserve exact ratio center shift if unequal weights slightly offset (cand_est - base_est) from (p01 - p10)
+        shift = (cand_est - base_est) - (eff_p01 - eff_p10)
+        diff_lo = max(-1.0, raw_lo + shift)
+        diff_hi = min(1.0, raw_hi + shift)
         if orientation_sign == +1:
             return diff_lo, diff_hi
         return -diff_hi, -diff_lo
@@ -944,18 +988,21 @@ def evaluate_confirmation_family(
     seed: int = 20261111,
     alpha: float = 0.05,
     r_lag1_by_metric: Mapping[str, float | None] | None = None,
+    metric_kinds: Mapping[str, str] | None = None,
 ) -> ConfirmationReport:
     """Evaluate a family of paired metrics under the Athena v5 Constitutional Statistical Contract."""
+    _ = metric_kinds
     metric_ids = list(lhs.keys())
     if not metric_ids:
         raise ValueError("lhs must contain at least one metric")
     if set(rhs.keys()) != set(metric_ids):
         raise ValueError("lhs and rhs metric key sets must match exactly")
 
-    cluster_inv, n_clusters = _encode_psu_ids(psu_ids)
-    n_obs = int(cluster_inv.shape[0])
-    counts = np.bincount(cluster_inv, minlength=n_clusters).astype(np.float64)
-    n_eff_design_cap = (float(n_obs) ** 2) / max(1.0, float(np.dot(counts, counts)))
+    psu_arr = np.asarray(psu_ids)
+    cluster_inv_full, n_clusters_full = _encode_psu_ids(psu_arr)
+    n_obs_full = int(cluster_inv_full.shape[0])
+    counts_full = np.bincount(cluster_inv_full, minlength=n_clusters_full).astype(np.float64)
+    n_eff_design_cap_full = (float(n_obs_full) ** 2) / max(1.0, float(np.dot(counts_full, counts_full)))
 
     m_eff_family = max(int(m_family), len(metric_ids))
     alpha_tail = float(alpha) / (2.0 * float(m_eff_family))
@@ -974,8 +1021,52 @@ def evaluate_confirmation_family(
             raise ValueError(f"Invalid orientation_sign={sign} for {mid!r}")
 
         metric_index = spec.metric_index if spec is not None else (idx_pos + 1)
-        b_num, b_den = _extract_num_den(lhs[mid], n_obs)
-        c_num, c_den = _extract_num_den(rhs[mid], n_obs)
+        b_num_raw, b_den_raw = _extract_num_den(lhs[mid], n_obs_full)
+        c_num_raw, c_den_raw = _extract_num_den(rhs[mid], n_obs_full)
+
+        # Filter ratio metrics to active rows (b_den > 0) | (c_den > 0) BEFORE ICC, Kish DEFF, n_eff, and jackknife!
+        active_mask = (b_den_raw > 0.0) | (c_den_raw > 0.0)
+        if bool(np.all(active_mask)):
+            b_num, b_den = b_num_raw, b_den_raw
+            c_num, c_den = c_num_raw, c_den_raw
+            m_cluster_inv = cluster_inv_full
+            m_n_clusters = n_clusters_full
+            m_n_obs = n_obs_full
+            m_design_cap = n_eff_design_cap_full
+        elif bool(np.any(active_mask)):
+            b_num = b_num_raw[active_mask]
+            b_den = b_den_raw[active_mask]
+            c_num = c_num_raw[active_mask]
+            c_den = c_den_raw[active_mask]
+            m_cluster_inv, m_n_clusters = _encode_psu_ids(psu_arr[active_mask])
+            m_n_obs = int(b_num.shape[0])
+            m_counts = np.bincount(m_cluster_inv, minlength=m_n_clusters).astype(np.float64)
+            m_design_cap = (float(m_n_obs) ** 2) / max(1.0, float(np.dot(m_counts, m_counts)))
+        else:
+            raw_entries.append(
+                {
+                    "metric_index": metric_index,
+                    "metric_id": mid,
+                    "orientation_sign": sign,
+                    "n_obs": 0,
+                    "n_clusters": 0,
+                    "icc_rho": 0.0,
+                    "kish_deff": 1.0,
+                    "n_eff": 0.0,
+                    "baseline_est": 0.0,
+                    "candidate_est": 0.0,
+                    "regret_delta": 0.0,
+                    "ci_bonf_low": 0.0,
+                    "ci_bonf_high": 0.0,
+                    "p_raw": 1.0,
+                    "t_obs": 0.0,
+                    "t_boot_abs": np.zeros(b_draws, dtype=np.float64),
+                    "boundary_method": "korn_graubard_beta",
+                    "r_lag1": float(r_lag1_by_metric[mid]) if (r_lag1_by_metric and r_lag1_by_metric.get(mid) is not None) else None,
+                    "decision": "HOLD",
+                }
+            )
+            continue
 
         tot_bd = float(b_den.sum())
         tot_cd = float(c_den.sum())
@@ -983,37 +1074,80 @@ def evaluate_confirmation_family(
         cand_est = float(c_num.sum() / tot_cd) if tot_cd > 0.0 else 0.0
         regret_delta = float(sign) * (cand_est - base_est)
 
-        obs_b = np.where(b_den > 0.0, b_num / b_den, 0.0)
-        obs_c = np.where(c_den > 0.0, c_num / c_den, 0.0)
+        obs_b = np.divide(b_num, b_den, out=np.zeros_like(b_num), where=(b_den > 0.0))
+        obs_c = np.divide(c_num, c_den, out=np.zeros_like(c_num), where=(c_den > 0.0))
         obs_regret = float(sign) * (obs_c - obs_b)
-        icc_rho, kish_deff, n_eff = _compute_icc_and_kish_deff(obs_regret, cluster_inv, n_clusters)
+        icc_rho, kish_deff, n_eff = _compute_icc_and_kish_deff(obs_regret, m_cluster_inv, m_n_clusters)
 
-        c_bn = np.bincount(cluster_inv, weights=b_num, minlength=n_clusters)
-        c_bd = np.bincount(cluster_inv, weights=b_den, minlength=n_clusters)
-        c_cn = np.bincount(cluster_inv, weights=c_num, minlength=n_clusters)
-        c_cd = np.bincount(cluster_inv, weights=c_den, minlength=n_clusters)
+        c_bn = np.bincount(m_cluster_inv, weights=b_num, minlength=m_n_clusters)
+        c_bd = np.bincount(m_cluster_inv, weights=b_den, minlength=m_n_clusters)
+        c_cn = np.bincount(m_cluster_inv, weights=c_num, minlength=m_n_clusters)
+        c_cd = np.bincount(m_cluster_inv, weights=c_den, minlength=m_n_clusters)
         jk_var = _compute_delete1_jackknife_var(c_bn, c_bd, c_cn, c_cd, sign)
 
         if jk_var < 1e-18:
+            n_star = max(1.0, min(n_eff, m_design_cap))
+            in_unit = (
+                (0.0 <= base_est <= 1.0)
+                and (0.0 <= cand_est <= 1.0)
+                and bool(np.all((obs_b >= -1e-9) & (obs_b <= 1.0 + 1e-9)))
+                and bool(np.all((obs_c >= -1e-9) & (obs_c <= 1.0 + 1e-9)))
+            )
+            if in_unit:
+                pair_w = 0.5 * (b_den + c_den)
+                w_sum = max(1e-12, float(pair_w.sum()))
+                p01_hat = float(np.sum(pair_w * np.maximum(0.0, obs_c - obs_b)) / w_sum)
+                p10_hat = float(np.sum(pair_w * np.maximum(0.0, obs_b - obs_c)) / w_sum)
+                p_exact = _paired_discordant_exact_two_sided_p(p01_hat, p10_hat, n_star)
+            else:
+                p01_hat = None
+                p10_hat = None
+                if n_star <= 1.0 + 1e-9 or abs(cand_est - base_est) <= 1e-12:
+                    p_exact = 1.0
+                else:
+                    scale_v = max(1.0, abs(base_est), abs(cand_est))
+                    u_obs = min(0.999999999999, abs(cand_est - base_est) / scale_v)
+                    p_exact = float(np.clip(2.0 * ((1.0 - u_obs) ** n_star), 1e-300, 1.0))
+
             ci_low, ci_high = _korn_graubard_paired_ci(
                 base_est=base_est,
                 cand_est=cand_est,
                 orientation_sign=sign,
-                n_eff_design=min(n_eff, n_eff_design_cap),
+                n_eff_design=n_star,
                 alpha_tail=alpha_tail,
+                p01_hat=p01_hat,
+                p10_hat=p10_hat,
             )
             boundary_method = "korn_graubard_beta"
-            p_raw = 1.0 if (ci_low <= 0.0 <= ci_high) else (float(alpha) / float(m_eff_family))
-            t_obs = 0.0 if (ci_low <= 0.0 <= ci_high) else 1e9
-            t_boot_abs = np.zeros(b_draws, dtype=np.float64)
+
+            # Generate exact Philox half-normal |Z| null draws and dual pivotal t_obs so p_raw <= p_westfall_young always!
+            n_q_kg = (b_draws + 3) // 4
+            rk0, rk1, rk2, rk3 = philox_4x32_10_u32_vec(
+                seed, np.arange(n_q_kg, dtype=np.uint64), 0x4B47_0000 + idx_pos, 0
+            )
+            uw = np.empty(n_q_kg * 4, dtype=np.uint32)
+            uw[0::4] = rk0
+            uw[1::4] = rk1
+            uw[2::4] = rk2
+            uw[3::4] = rk3
+            u_kg = (uw[:b_draws].astype(np.float64) + 0.5) / float(1 << 32)
+            t_boot_abs = math.sqrt(2.0) * sp_special.erfinv(u_kg)
+            if p_exact >= 1.0 - 1e-12:
+                t_obs = 0.0
+                p_raw = 1.0
+            else:
+                t_obs = float(sp_stats.norm.isf(max(1e-300, 0.5 * p_exact)))
+                exceed_kg = int(np.count_nonzero(t_boot_abs >= t_obs))
+                p_mc = min(1.0, float(exceed_kg + 1) / float(b_draws + 1))
+                p_raw = p_exact if exceed_kg == 0 else min(p_exact, p_mc)
         else:
             draws = paired_cluster_bootstrap_draws(
                 base_num=b_num,
                 base_den=b_den,
                 cand_num=c_num,
                 cand_den=c_den,
-                cluster_inv=cluster_inv,
-                n_clusters=n_clusters,
+                cluster_inv=m_cluster_inv,
+                n_clusters=m_n_clusters,
                 orientation_sign=sign,
                 b_draws=b_draws,
                 seed=seed,
@@ -1025,14 +1159,11 @@ def evaluate_confirmation_family(
             ci_high = float(q_pair[1])
             boundary_method = "paired_cluster_bootstrap"
 
-            n_le_zero = int(np.count_nonzero(draws <= 0.0))
-            n_ge_zero = int(np.count_nonzero(draws >= 0.0))
-            tail_count = min(n_le_zero, n_ge_zero)
-            p_raw = min(1.0, 2.0 * float(tail_count + 1) / float(b_draws + 1))
-
             se = math.sqrt(max(jk_var, float(np.var(draws, ddof=1)), 1e-30))
             t_obs = abs(regret_delta) / se
             t_boot_abs = np.abs(draws - regret_delta) / se
+            exceed_raw = int(np.count_nonzero(t_boot_abs >= t_obs))
+            p_raw = min(1.0, float(exceed_raw + 1) / float(b_draws + 1))
 
         r_lag1_val = r_lag1_by_metric.get(mid) if r_lag1_by_metric is not None else None
         decision = _classify_regret_ci(ci_low, ci_high)
@@ -1044,8 +1175,8 @@ def evaluate_confirmation_family(
                 "metric_index": metric_index,
                 "metric_id": mid,
                 "orientation_sign": sign,
-                "n_obs": n_obs,
-                "n_clusters": n_clusters,
+                "n_obs": m_n_obs,
+                "n_clusters": m_n_clusters,
                 "icc_rho": icc_rho,
                 "kish_deff": kish_deff,
                 "n_eff": n_eff,
@@ -1268,7 +1399,7 @@ def evaluate_abba_macroblocks(
 
     if any(d == "REJECT" for d in decs):
         overall = "REJECT"
-    elif stationary_ok and decs[0] == "PASS_PERFORMANCE" and decs[2] == "PASS_PERFORMANCE":
+    elif stationary_ok and all(d == "PASS_PERFORMANCE" for d in decs):
         overall = "PASS_PERFORMANCE"
     else:
         overall = "HOLD"

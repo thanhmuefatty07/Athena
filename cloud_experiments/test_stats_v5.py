@@ -1015,5 +1015,99 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
         self.assertEqual(c_cnt, 15)
 
 
+    def test_11_wave1_redteam_audit_abba_active_rows_and_paired_beta(self) -> None:
+        """Wave-1 Red-Team Audit fixes for stats_v5: ABBA all(p50,p95,p99), active ratio rows, paired discordant Beta CI & p_raw <= p_wy."""
+        # 1. evaluate_abba_macroblocks MUST require ALL of (p50, p95, p99) == PASS_PERFORMANCE (never skipping p95!)
+        rng = np.random.default_rng(12345)
+        n_blocks = 100
+        # Baseline is 10.0 everywhere except top 2 blocks at 50.0; candidate is 8.0 up to 92nd block, 10.5 at 93..98 (so p95 HOLD/regresses), and 20.0 at top 2 (so p99 PASSES)!
+        base_lat = np.full(n_blocks, 10.0)
+        base_lat[-3:] = 60.0
+        cand_lat = np.full(n_blocks, 8.0)
+        cand_lat[93:97] = 10.2
+        cand_lat[-3:] = 15.0
+        perm = rng.permutation(n_blocks)
+        base_lat = base_lat[perm]
+        cand_lat = cand_lat[perm]
+        abba_p95_gap = stats_v5.evaluate_abba_macroblocks(
+            baseline_vals=base_lat,
+            candidate_vals=cand_lat,
+            b_draws=4000,
+            seed=20261112,
+        )
+        self.assertEqual(abba_p95_gap.p50_decision, "PASS_PERFORMANCE")
+        self.assertNotEqual(abba_p95_gap.p95_decision, "PASS_PERFORMANCE")
+        self.assertNotEqual(abba_p95_gap.overall_decision, "PASS_PERFORMANCE")
+
+        # When all quantiles p50, p95, p99 strictly improve and series is stationary -> PASS_PERFORMANCE
+        cand_all_fast = np.full(n_blocks, 7.5) + rng.normal(0.0, 0.05, size=n_blocks)
+        base_all_slow = np.full(n_blocks, 10.0) + rng.normal(0.0, 0.05, size=n_blocks)
+        abba_all_ok = stats_v5.evaluate_abba_macroblocks(
+            baseline_vals=base_all_slow,
+            candidate_vals=cand_all_fast,
+            b_draws=4000,
+            seed=20261112,
+        )
+        self.assertEqual(abba_all_ok.overall_decision, "PASS_PERFORMANCE")
+
+        # 2. Ratio metric active-row filtering: inactive (0, 0) denominator rows must NOT alter ICC, Kish DEFF, or n_eff
+        active_b = (np.array([4.0, 3.0, 5.0, 2.0, 6.0, 4.0] * 5), np.array([10.0] * 30))
+        active_c = (np.array([8.0, 7.0, 9.0, 6.0, 9.0, 8.0] * 5), np.array([10.0] * 30))
+        active_psus = [f"psu_{i // 3}" for i in range(30)]
+
+        padded_b = (
+            np.concatenate([active_b[0], np.zeros(300)]),
+            np.concatenate([active_b[1], np.zeros(300)]),
+        )
+        padded_c = (
+            np.concatenate([active_c[0], np.zeros(300)]),
+            np.concatenate([active_c[1], np.zeros(300)]),
+        )
+        padded_psus = active_psus + [f"empty_psu_{i // 10}" for i in range(300)]
+
+        rep_active = stats_v5.evaluate_confirmation_family(
+            lhs={"reltable_sql_q1_q6_exec_accuracy": active_b},
+            rhs={"reltable_sql_q1_q6_exec_accuracy": active_c},
+            psu_ids=active_psus,
+            m_family=1,
+            b_draws=4000,
+            seed=77,
+        )
+        rep_padded = stats_v5.evaluate_confirmation_family(
+            lhs={"reltable_sql_q1_q6_exec_accuracy": padded_b},
+            rhs={"reltable_sql_q1_q6_exec_accuracy": padded_c},
+            psu_ids=padded_psus,
+            m_family=1,
+            b_draws=4000,
+            seed=77,
+        )
+        m_act = rep_active.metrics["reltable_sql_q1_q6_exec_accuracy"]
+        m_pad = rep_padded.metrics["reltable_sql_q1_q6_exec_accuracy"]
+        self.assertEqual(m_act.n_obs, m_pad.n_obs)
+        self.assertEqual(m_act.n_clusters, m_pad.n_clusters)
+        self.assertAlmostEqual(m_act.n_eff, m_pad.n_eff, places=10)
+        self.assertAlmostEqual(m_act.kish_deff, m_pad.kish_deff, places=10)
+
+        # 3. Paired discordant Beta CI & consistent exact two-sided p_raw <= p_westfall_young
+        vec_same = np.array([1.0 if i % 2 == 0 else 0.0 for i in range(40)])
+        psus_40 = [f"p_{i}" for i in range(40)]
+        rep_paired = stats_v5.evaluate_confirmation_family(
+            lhs={"em_same": vec_same, "em_perfect_win": np.zeros(40)},
+            rhs={"em_same": vec_same, "em_perfect_win": np.ones(40)},
+            psu_ids=psus_40,
+            orientation_signs={"em_same": -1, "em_perfect_win": -1},
+            m_family=2,
+            b_draws=4000,
+            seed=99,
+        )
+        ms = rep_paired.metrics["em_same"]
+        mw = rep_paired.metrics["em_perfect_win"]
+        self.assertEqual(ms.boundary_method, "korn_graubard_beta")
+        self.assertLess(ms.ci_bonf_high - ms.ci_bonf_low, 0.25)
+        self.assertLessEqual(ms.p_raw, ms.p_westfall_young + 1e-12)
+        self.assertLessEqual(mw.p_raw, mw.p_westfall_young + 1e-12)
+        self.assertLess(mw.p_raw, 1e-6)
+
+
 if __name__ == "__main__":
     unittest.main()

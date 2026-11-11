@@ -161,6 +161,26 @@ CREATE TABLE IF NOT EXISTS pareto_6d_v5 (
     PRIMARY KEY (run_id, contender_id),
     FOREIGN KEY (run_id) REFERENCES runs_v5(run_id)
 ) STRICT;
+
+CREATE VIEW IF NOT EXISTS v_math_d2_strata_comparison_v5 AS
+SELECT
+    t1.run_id,
+    t1.contender_id,
+    t1.corpus,
+    t1.split,
+    t1.doc_id,
+    t1.psu_id,
+    t1.value AS tier1_annotation_copy_score,
+    d2.value AS d2_mathml_recursive_score,
+    (t1.value - d2.value) AS annotation_circularity_gap
+FROM page_observations_v5 AS t1
+LEFT JOIN page_observations_v5 AS d2
+    ON t1.run_id = d2.run_id
+   AND t1.contender_id = d2.contender_id
+   AND t1.corpus = d2.corpus
+   AND t1.doc_id = d2.doc_id
+   AND d2.metric_id = 'math_d2_mathml_recursive'
+WHERE t1.metric_id = 'math_tier1_annotation_copy';
 -- END SQLITE_STRICT_SCHEMA
 
 -- BEGIN BIGQUERY_DDL_SCHEMA
@@ -329,4 +349,24 @@ CREATE TABLE IF NOT EXISTS `athena-core-research-261017.athena_telemetry_v5.pare
 PARTITION BY DATE(recorded_at)
 CLUSTER BY contender_id, is_pareto_optimal
 OPTIONS (labels = [("datacloud", "antigravity")]);
+
+CREATE OR REPLACE VIEW `athena-core-research-261017.athena_telemetry_v5.v_math_d2_strata_comparison_v5` AS
+SELECT
+    t1.run_id,
+    t1.contender_id,
+    t1.corpus,
+    t1.split,
+    t1.doc_id,
+    t1.psu_id,
+    t1.value AS tier1_annotation_copy_score,
+    d2.value AS d2_mathml_recursive_score,
+    (t1.value - d2.value) AS annotation_circularity_gap
+FROM `athena-core-research-261017.athena_telemetry_v5.page_observations_v5` AS t1
+LEFT JOIN `athena-core-research-261017.athena_telemetry_v5.page_observations_v5` AS d2
+    ON t1.run_id = d2.run_id
+   AND t1.contender_id = d2.contender_id
+   AND t1.corpus = d2.corpus
+   AND t1.doc_id = d2.doc_id
+   AND d2.metric_id = 'math_d2_mathml_recursive'
+WHERE t1.metric_id = 'math_tier1_annotation_copy';
 -- END BIGQUERY_DDL_SCHEMA
