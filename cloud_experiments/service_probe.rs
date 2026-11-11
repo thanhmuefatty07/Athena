@@ -1376,8 +1376,14 @@ fn execute() -> Result<Value, String> {
     if args.len() != 2 {
         return Err("usage: service_probe <input.json>".into());
     }
-    let input: Input = serde_json::from_slice(&read_small(&args[1], MAX_INPUT_BYTES)?)
-        .map_err(|e| format!("input JSON rejected: {e}"))?;
+    let raw_bytes = read_small(&args[1], MAX_INPUT_BYTES)?;
+    if let Ok(peek) = serde_json::from_slice::<Value>(&raw_bytes)
+        && peek.get("protocol").and_then(Value::as_str) == Some(v5_suites::V5_PROTOCOL)
+    {
+        return v5_suites::execute_v5(&raw_bytes);
+    }
+    let input: Input =
+        serde_json::from_slice(&raw_bytes).map_err(|e| format!("input JSON rejected: {e}"))?;
     validate(&input)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1422,5 +1428,2072 @@ fn main() {
             );
             std::process::exit(2);
         }
+    }
+}
+
+mod v5_suites {
+    use athena_core_v2::{
+        aae::{self, LinkMode},
+        bandit::{
+            CusumDetector, EmpiricalBayesProxyPool, FetchOutcomeKind, ProxyEndpointConfig,
+            ProxyPoolRouter, RoutingAlgorithm, SoftBlockDetector, Tier,
+        },
+        ip_policy::{is_public_candidate, public_ipv4, public_ipv6},
+        network::{
+            BoundedOutputBuf, ContentEncodingMode, FetchError, FetchPolicy,
+            decode_content_encoding, detect_soft_block_with_headers, fetch_https,
+        },
+        orchestrator::{CacheConfig, CacheStats, projection_retained_bytes},
+        projection::{self, BoilerplatePolicy, ParseLimits, Projection},
+        rank::{self, PreparedRank},
+        singleflight::{FlightError, SingleFlight},
+    };
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use reqwest::{Certificate, Client};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, HashSet};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::net::{IpAddr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant as StdInstant};
+    use tokio::sync::Semaphore;
+    use url::Url;
+
+    pub const V5_PROTOCOL: &str = "athena-cloud-suites-v5/1";
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct V5Input {
+        protocol: String,
+        suite: String,
+        #[serde(default)]
+        origin_addr: Option<String>,
+        #[serde(default)]
+        ca_pem_path: Option<String>,
+        #[serde(default)]
+        params: Value,
+    }
+
+    fn mulhilo32(a: u32, b: u32) -> (u32, u32) {
+        let prod = u64::from(a) * u64::from(b);
+        (prod as u32, (prod >> 32) as u32)
+    }
+
+    pub fn philox_4x32_10(mut ctr: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
+        const M0: u32 = 0xD251_1F53;
+        const M1: u32 = 0xCD9E_8D57;
+        const W0: u32 = 0x9E37_79B9;
+        const W1: u32 = 0xBB67_AE85;
+        for _ in 0..10 {
+            let (lo0, hi0) = mulhilo32(M0, ctr[0]);
+            let (lo1, hi1) = mulhilo32(M1, ctr[2]);
+            ctr = [hi1 ^ ctr[1] ^ key[0], lo1, hi0 ^ ctr[3] ^ key[1], lo0];
+            key[0] = key[0].wrapping_add(W0);
+            key[1] = key[1].wrapping_add(W1);
+        }
+        ctr
+    }
+
+    fn philox_uniform_open01(seed: u64, stream: u32, index: u64) -> f64 {
+        let out = philox_4x32_10(
+            [index as u32, (index >> 32) as u32, stream, 0xA74E_5A05],
+            [seed as u32, (seed >> 32) as u32],
+        );
+        let u53 = ((u64::from(out[0]) << 21) | (u64::from(out[1]) >> 11)).max(1);
+        (u53 as f64) * (1.0 / ((1u64 << 53) as f64 + 1.0))
+    }
+
+    fn quantile_sorted_ns(sorted: &[u64], q: f64) -> u64 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+
+    fn generate_poisson_arrivals_ns(seed: u64, count: usize, rate_hz: f64) -> Vec<u64> {
+        let mut out = Vec::with_capacity(count);
+        let mut t_s = 0.0f64;
+        for i in 0..count {
+            let u = philox_uniform_open01(seed, 1, i as u64);
+            t_s += -u.ln() / rate_hz;
+            out.push((t_s * 1e9) as u64);
+        }
+        out
+    }
+
+    fn generate_hawkes_arrivals_ns(
+        seed: u64,
+        count: usize,
+        mu_hz: f64,
+        alpha_hz: f64,
+        beta_hz: f64,
+    ) -> Vec<u64> {
+        let mut out = Vec::with_capacity(count);
+        let mut t_s = 0.0f64;
+        let mut r_intensity = 0.0f64;
+        let mut draw_idx = 0u64;
+        while out.len() < count {
+            let lambda_bar = mu_hz + alpha_hz * r_intensity;
+            let u1 = philox_uniform_open01(seed, 2, draw_idx);
+            draw_idx += 1;
+            let dt = -u1.ln() / lambda_bar;
+            t_s += dt;
+            r_intensity *= (-beta_hz * dt).exp();
+            let lambda_next = mu_hz + alpha_hz * r_intensity;
+            let u2 = philox_uniform_open01(seed, 3, draw_idx);
+            draw_idx += 1;
+            if u2 * lambda_bar <= lambda_next {
+                out.push((t_s * 1e9) as u64);
+                r_intensity += 1.0;
+            }
+        }
+        out
+    }
+
+    fn fano_dispersion(arrivals_ns: &[u64], window_ns: u64) -> f64 {
+        if arrivals_ns.len() < 4 || window_ns == 0 {
+            return 1.0;
+        }
+        let max_t = *arrivals_ns.last().unwrap_or(&0);
+        let bins = ((max_t / window_ns) as usize + 1).clamp(16, 16_384);
+        let mut counts = vec![0u32; bins];
+        for &t in arrivals_ns {
+            let b = ((t / window_ns) as usize).min(bins - 1);
+            counts[b] += 1;
+        }
+        let n = counts.len() as f64;
+        let mean = counts.iter().map(|&c| f64::from(c)).sum::<f64>() / n;
+        if mean <= 1e-9 {
+            return 1.0;
+        }
+        let var = counts
+            .iter()
+            .map(|&c| {
+                let d = f64::from(c) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (n - 1.0);
+        var / mean
+    }
+
+    fn simulate_open_loop_quantiles(
+        seed: u64,
+        arrivals_ns: &[u64],
+        workers: usize,
+        base_service_ns: u64,
+        stall_every: usize,
+        stall_ns: u64,
+    ) -> Value {
+        let mut lane_free_ns = vec![0u64; workers.max(1)];
+        let mut co_corrected = Vec::with_capacity(arrivals_ns.len());
+        let mut uncorrected = Vec::with_capacity(arrivals_ns.len());
+        for (idx, &sched_ns) in arrivals_ns.iter().enumerate() {
+            let (lane_idx, &earliest_free) = lane_free_ns
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &free)| free)
+                .unwrap();
+            let u = philox_uniform_open01(seed, 4, idx as u64);
+            let jitter_ns = ((-u.ln()).min(8.0) * (base_service_ns as f64 * 0.35)) as u64;
+            let pause_ns = if stall_every > 0 && idx > 0 && idx % stall_every == 0 {
+                stall_ns
+            } else {
+                0
+            };
+            let service_ns = base_service_ns + jitter_ns + pause_ns;
+            let dispatch_ns = sched_ns.max(earliest_free);
+            let finish_ns = dispatch_ns + service_ns;
+            lane_free_ns[lane_idx] = finish_ns;
+            uncorrected.push(service_ns);
+            co_corrected.push(finish_ns - sched_ns);
+        }
+        uncorrected.sort_unstable();
+        co_corrected.sort_unstable();
+        json!({
+            "sample_count": arrivals_ns.len(),
+            "uncorrected_ns": {
+                "p50": quantile_sorted_ns(&uncorrected, 0.50),
+                "p95": quantile_sorted_ns(&uncorrected, 0.95),
+                "p99": quantile_sorted_ns(&uncorrected, 0.99),
+                "p99_9": quantile_sorted_ns(&uncorrected, 0.999),
+                "p99_99": quantile_sorted_ns(&uncorrected, 0.9999),
+            },
+            "co_corrected_ns": {
+                "p50": quantile_sorted_ns(&co_corrected, 0.50),
+                "p95": quantile_sorted_ns(&co_corrected, 0.95),
+                "p99": quantile_sorted_ns(&co_corrected, 0.99),
+                "p99_9": quantile_sorted_ns(&co_corrected, 0.999),
+                "p99_99": quantile_sorted_ns(&co_corrected, 0.9999),
+            },
+        })
+    }
+
+    fn run_c2_open_loop_arrival_study(params: &Value) -> Result<Value, String> {
+        let seed = params
+            .get("seed")
+            .and_then(Value::as_u64)
+            .unwrap_or(20_261_105);
+        let n_each = params
+            .get("arrivals_per_process")
+            .and_then(Value::as_u64)
+            .unwrap_or(100_000) as usize;
+        let sample_url = Url::parse("https://origin.athena.test/cal").map_err(|e| e.to_string())?;
+        let cal_html = "<!doctype html><html><body><main><article><h1>Calibration</h1><p>Empirical service calibration paragraph alpha beta gamma delta.</p></article></main></body></html>";
+        let cal_t0 = StdInstant::now();
+        for _ in 0..64 {
+            let p =
+                projection::parse_html_with_limits(cal_html, &sample_url, ParseLimits::default())
+                    .map_err(|e| e.to_string())?;
+            let _ = aae::export_jsonl_with_limit(&p, &sample_url, 0, Some("alpha beta"), 4, 65_536)
+                .map_err(|e| e.to_string())?;
+        }
+        let measured_unit_ns = (cal_t0.elapsed().as_nanos() as u64 / 64).max(25_000);
+        let base_service_ns = measured_unit_ns.max(400_000);
+
+        let poisson = generate_poisson_arrivals_ns(seed, n_each, 9_500.0);
+        let hawkes =
+            generate_hawkes_arrivals_ns(seed ^ 0x55AA_55AA, n_each, 3_800.0, 6_200.0, 10_000.0);
+        let poisson_fano = fano_dispersion(&poisson, 10_000_000);
+        let hawkes_fano = fano_dispersion(&hawkes, 10_000_000);
+        let poisson_q =
+            simulate_open_loop_quantiles(seed, &poisson, 8, base_service_ns, 2_000, 18_000_000);
+        let hawkes_q =
+            simulate_open_loop_quantiles(seed ^ 1, &hawkes, 8, base_service_ns, 2_000, 18_000_000);
+        Ok(json!({
+            "generator": "philox_4x32_10",
+            "total_arrivals_generated": poisson.len() + hawkes.len(),
+            "calibrated_parse_export_ns": measured_unit_ns,
+            "poisson": { "fano_10ms": poisson_fano, "latency": poisson_q },
+            "hawkes": { "fano_10ms": hawkes_fano, "latency": hawkes_q },
+        }))
+    }
+
+    #[derive(Debug, Clone, Hash, PartialEq, Eq)]
+    struct MirrorPolicyKey {
+        id: String,
+        allowed_hosts: Vec<String>,
+        max_body_bytes: usize,
+        max_dns_answers: usize,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    }
+
+    impl From<&FetchPolicy> for MirrorPolicyKey {
+        fn from(policy: &FetchPolicy) -> Self {
+            let mut allowed_hosts: Vec<_> = policy.allowed_hosts.iter().cloned().collect();
+            allowed_hosts.sort_unstable();
+            Self {
+                id: policy.policy_id.clone(),
+                allowed_hosts,
+                max_body_bytes: policy.max_body_bytes,
+                max_dns_answers: policy.max_dns_answers,
+                connect_timeout: policy.connect_timeout,
+                request_timeout: policy.request_timeout,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Hash, PartialEq, Eq)]
+    struct MirrorSourceKey {
+        url: String,
+        tenant_partition: String,
+        policy: Arc<MirrorPolicyKey>,
+    }
+
+    struct MirrorSourceContent {
+        page: Arc<Projection>,
+        prepared_rank: Arc<OnceLock<PreparedRank>>,
+        query_evaluations: Arc<AtomicUsize>,
+        etag: Option<String>,
+        links_extracted: bool,
+        status: u16,
+        bytes_downloaded: usize,
+        observed_at_ms: u64,
+        approx_bytes: usize,
+    }
+
+    impl MirrorSourceContent {
+        fn cached_hit(&self) -> Self {
+            Self {
+                page: Arc::clone(&self.page),
+                prepared_rank: Arc::clone(&self.prepared_rank),
+                query_evaluations: Arc::clone(&self.query_evaluations),
+                etag: self.etag.clone(),
+                links_extracted: self.links_extracted,
+                status: self.status,
+                bytes_downloaded: 0,
+                observed_at_ms: self.observed_at_ms,
+                approx_bytes: self.approx_bytes,
+            }
+        }
+    }
+
+    const MIRROR_SHARDS: usize = 16;
+
+    struct MirrorCachedEntry {
+        key: MirrorSourceKey,
+        content: Arc<MirrorSourceContent>,
+        cached_at: StdInstant,
+        last_accessed: StdInstant,
+    }
+
+    struct MirrorSourceCache {
+        config: CacheConfig,
+        shards: [Mutex<Vec<MirrorCachedEntry>>; MIRROR_SHARDS],
+        eviction_lock: Mutex<()>,
+        hits: AtomicUsize,
+        revalidated_304: AtomicUsize,
+        misses: AtomicUsize,
+        entries: AtomicUsize,
+        retained_bytes: AtomicUsize,
+    }
+
+    impl MirrorSourceCache {
+        fn new(config: CacheConfig) -> Self {
+            Self {
+                config,
+                shards: std::array::from_fn(|_| Mutex::new(Vec::new())),
+                eviction_lock: Mutex::new(()),
+                hits: AtomicUsize::new(0),
+                revalidated_304: AtomicUsize::new(0),
+                misses: AtomicUsize::new(0),
+                entries: AtomicUsize::new(0),
+                retained_bytes: AtomicUsize::new(0),
+            }
+        }
+
+        fn shard_index(key: &MirrorSourceKey) -> usize {
+            let mut hasher = DefaultHasher::new();
+            key.hash(&mut hasher);
+            (hasher.finish() as usize) & (MIRROR_SHARDS - 1)
+        }
+
+        fn is_enabled(&self) -> bool {
+            self.config.max_entries > 0 && self.config.max_bytes > 0
+        }
+
+        fn shard_lengths(&self) -> [usize; MIRROR_SHARDS] {
+            std::array::from_fn(|idx| self.shards[idx].lock().map(|g| g.len()).unwrap_or(0))
+        }
+
+        fn lookup(
+            &self,
+            key: &MirrorSourceKey,
+            need_links: bool,
+        ) -> (
+            Option<Arc<MirrorSourceContent>>,
+            Option<Arc<MirrorSourceContent>>,
+        ) {
+            if !self.is_enabled() {
+                return (None, None);
+            }
+            let now = StdInstant::now();
+            let shard_idx = Self::shard_index(key);
+            let Ok(mut guard) = self.shards[shard_idx].lock() else {
+                return (None, None);
+            };
+            if let Some(pos) = guard.iter().position(|e| &e.key == key) {
+                if need_links && !guard[pos].content.links_extracted {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return (None, None);
+                }
+                let is_fresh = !self.config.ttl.is_zero()
+                    && now.duration_since(guard[pos].cached_at) < self.config.ttl;
+                if is_fresh {
+                    let mut entry = guard.remove(pos);
+                    entry.last_accessed = now;
+                    let content = Arc::clone(&entry.content);
+                    guard.push(entry);
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return (Some(Arc::new(content.cached_hit())), None);
+                }
+                return (None, Some(Arc::clone(&guard[pos].content)));
+            }
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            (None, None)
+        }
+
+        fn record_revalidated(
+            &self,
+            key: &MirrorSourceKey,
+            updated_etag: Option<String>,
+        ) -> Option<Arc<MirrorSourceContent>> {
+            if !self.is_enabled() {
+                return None;
+            }
+            let now = StdInstant::now();
+            let shard_idx = Self::shard_index(key);
+            let Ok(mut guard) = self.shards[shard_idx].lock() else {
+                return None;
+            };
+            if let Some(pos) = guard.iter().position(|e| &e.key == key) {
+                let mut entry = guard.remove(pos);
+                let mut hit = entry.content.cached_hit();
+                if updated_etag.is_some() {
+                    hit.etag = updated_etag;
+                }
+                let refreshed = Arc::new(hit);
+                entry.content = Arc::clone(&refreshed);
+                entry.cached_at = now;
+                entry.last_accessed = now;
+                guard.push(entry);
+                self.revalidated_304.fetch_add(1, Ordering::Relaxed);
+                return Some(refreshed);
+            }
+            None
+        }
+
+        fn evict_oldest_across_shards(&self) -> bool {
+            let mut oldest: Option<(
+                StdInstant,
+                std::sync::MutexGuard<'_, Vec<MirrorCachedEntry>>,
+            )> = None;
+            for shard in &self.shards {
+                if let Ok(guard) = shard.lock()
+                    && let Some(first) = guard.first()
+                    && oldest
+                        .as_ref()
+                        .is_none_or(|(best_time, _)| first.last_accessed < *best_time)
+                {
+                    oldest = Some((first.last_accessed, guard));
+                }
+            }
+            if let Some((_, mut guard)) = oldest {
+                let evicted = guard.remove(0);
+                self.entries.fetch_sub(1, Ordering::Relaxed);
+                self.retained_bytes
+                    .fetch_sub(evicted.content.approx_bytes, Ordering::Relaxed);
+                return true;
+            }
+            false
+        }
+
+        fn insert(&self, key: MirrorSourceKey, content: Arc<MirrorSourceContent>) {
+            if !self.is_enabled() || content.approx_bytes > self.config.max_bytes {
+                return;
+            }
+            let now = StdInstant::now();
+            let Ok(_evict_guard) = self.eviction_lock.lock() else {
+                return;
+            };
+            let shard_idx = Self::shard_index(&key);
+            if let Ok(mut guard) = self.shards[shard_idx].lock()
+                && let Some(pos) = guard.iter().position(|e| e.key == key)
+            {
+                let existing_fresh = !self.config.ttl.is_zero()
+                    && now.duration_since(guard[pos].cached_at) < self.config.ttl;
+                if guard[pos].content.links_extracted
+                    && !content.links_extracted
+                    && (existing_fresh
+                        || guard[pos].content.observed_at_ms >= content.observed_at_ms
+                        || (content.etag.is_some() && content.etag == guard[pos].content.etag))
+                {
+                    return;
+                }
+                let removed = guard.remove(pos);
+                self.entries.fetch_sub(1, Ordering::Relaxed);
+                self.retained_bytes
+                    .fetch_sub(removed.content.approx_bytes, Ordering::Relaxed);
+            }
+            while self.entries.load(Ordering::Relaxed) > 0
+                && (self.entries.load(Ordering::Relaxed) >= self.config.max_entries
+                    || self
+                        .retained_bytes
+                        .load(Ordering::Relaxed)
+                        .saturating_add(content.approx_bytes)
+                        > self.config.max_bytes)
+            {
+                if !self.evict_oldest_across_shards() {
+                    break;
+                }
+            }
+            if let Ok(mut guard) = self.shards[shard_idx].lock() {
+                self.entries.fetch_add(1, Ordering::Relaxed);
+                self.retained_bytes
+                    .fetch_add(content.approx_bytes, Ordering::Relaxed);
+                guard.push(MirrorCachedEntry {
+                    key,
+                    content,
+                    cached_at: now,
+                    last_accessed: now,
+                });
+            }
+        }
+
+        fn stats(&self) -> CacheStats {
+            CacheStats {
+                hits: self.hits.load(Ordering::Relaxed),
+                revalidated_304: self.revalidated_304.load(Ordering::Relaxed),
+                misses: self.misses.load(Ordering::Relaxed),
+                entries: self.entries.load(Ordering::Relaxed),
+                retained_bytes: self.retained_bytes.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    fn build_h2_origin_client(
+        origin_addr: SocketAddr,
+        ca_pem_path: &str,
+        timeout: Duration,
+        host: &str,
+    ) -> Result<Client, String> {
+        athena_core_v2::network::initialize_tls_provider()
+            .map_err(|e| format!("tls_provider: {e}"))?;
+        let pem = std::fs::read(ca_pem_path).map_err(|e| format!("ca read: {e}"))?;
+        let ca = Certificate::from_pem(&pem).map_err(|e| format!("ca parse: {e}"))?;
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .tls_certs_only([ca])
+            .resolve_to_addrs(host, &[origin_addr])
+            .connect_timeout(timeout)
+            .timeout(timeout)
+            .pool_max_idle_per_host(4)
+            .build()
+            .map_err(|e| format!("client build: {e}"))
+    }
+
+    struct MirrorEngine {
+        client: Client,
+        source_flights: SingleFlight<MirrorSourceKey, MirrorSourceContent, String>,
+        upgraded_source_flights: SingleFlight<MirrorSourceKey, MirrorSourceContent, String>,
+        cache: Arc<MirrorSourceCache>,
+        origin_fetches: AtomicUsize,
+        upgraded_fetches: AtomicUsize,
+    }
+
+    impl MirrorEngine {
+        fn new(client: Client, cache_cfg: CacheConfig) -> Self {
+            Self {
+                client,
+                source_flights: SingleFlight::new(),
+                upgraded_source_flights: SingleFlight::new(),
+                cache: Arc::new(MirrorSourceCache::new(cache_cfg)),
+                origin_fetches: AtomicUsize::new(0),
+                upgraded_fetches: AtomicUsize::new(0),
+            }
+        }
+
+        async fn resolve_flight(
+            &self,
+            is_upgrade: bool,
+            source_key: MirrorSourceKey,
+            fetch_url: Url,
+            need_links: bool,
+        ) -> Result<Arc<MirrorSourceContent>, String> {
+            let flights = if is_upgrade {
+                &self.upgraded_source_flights
+            } else {
+                &self.source_flights
+            };
+            let client = self.client.clone();
+            let cache = Arc::clone(&self.cache);
+            flights
+                .call(source_key.clone(), || async move {
+                    let (fresh_hit, stale_cand) = cache.lookup(&source_key, need_links);
+                    if let Some(hit) = fresh_hit {
+                        return Ok((*hit).cached_hit());
+                    }
+                    let mut req = client.get(fetch_url.clone());
+                    if let Some(cand) = &stale_cand
+                        && let Some(etag) = &cand.etag
+                    {
+                        req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+                    }
+                    let resp = req.send().await.map_err(|e| format!("http: {e}"))?;
+                    let status = resp.status().as_u16();
+                    let etag = resp
+                        .headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    self.origin_fetches.fetch_add(1, Ordering::SeqCst);
+                    if is_upgrade {
+                        self.upgraded_fetches.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if status == 304
+                        && let Some(refreshed) = cache.record_revalidated(&source_key, etag.clone())
+                    {
+                        return Ok((*refreshed).cached_hit());
+                    }
+                    let bytes = resp.bytes().await.map_err(|e| format!("body: {e}"))?;
+                    let bytes_downloaded = bytes.len();
+                    let html = std::str::from_utf8(&bytes).map_err(|_| "utf8".to_string())?;
+                    let page = projection::parse_html_with_limits(
+                        html,
+                        &fetch_url,
+                        ParseLimits {
+                            include_links: need_links,
+                            ..ParseLimits::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let approx_bytes =
+                        bytes_downloaded.saturating_add(projection_retained_bytes(&page));
+                    let content = Arc::new(MirrorSourceContent {
+                        page: Arc::new(page),
+                        prepared_rank: Arc::new(OnceLock::new()),
+                        query_evaluations: Arc::new(AtomicUsize::new(0)),
+                        etag,
+                        links_extracted: need_links,
+                        status,
+                        bytes_downloaded,
+                        observed_at_ms: 1_700_000_000_000,
+                        approx_bytes,
+                    });
+                    cache.insert(source_key, Arc::clone(&content));
+                    Ok((*content).cached_hit())
+                })
+                .await
+                .map_err(|e| match e {
+                    FlightError::Fetch(err) => (*err).clone(),
+                    FlightError::Cancelled => "cancelled".to_string(),
+                })
+        }
+
+        async fn retrieve_aae(
+            &self,
+            source_key: MirrorSourceKey,
+            fetch_url: Url,
+            query: &str,
+            link_mode: LinkMode,
+        ) -> Result<(String, Arc<MirrorSourceContent>), String> {
+            let need_links = link_mode != LinkMode::None;
+            let mut source = self
+                .resolve_flight(false, source_key.clone(), fetch_url.clone(), need_links)
+                .await?;
+            if need_links && !source.links_extracted {
+                source = self
+                    .resolve_flight(true, source_key, fetch_url.clone(), true)
+                    .await?;
+            }
+            let eval_idx = source.query_evaluations.fetch_add(1, Ordering::Relaxed);
+            let prepared_ref = if eval_idx > 0 {
+                Some(
+                    source
+                        .prepared_rank
+                        .get_or_init(|| PreparedRank::new(&source.page.chunks)),
+                )
+            } else {
+                source.prepared_rank.get()
+            };
+            let jsonl = aae::export_jsonl_with_link_mode_and_prepared(
+                &source.page,
+                &fetch_url,
+                source.observed_at_ms,
+                Some(query),
+                6,
+                16 * 1024 * 1024,
+                link_mode,
+                prepared_ref,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((jsonl, source))
+        }
+    }
+
+    fn run_c1_siphash_and_mutex_stall() -> Result<Value, String> {
+        let base_url = Url::parse("https://origin.athena.test/c1").map_err(|e| e.to_string())?;
+        let small_page = Arc::new(
+            projection::parse_html_with_limits(
+                "<!doctype html><html><body><main><article><p>Shard probe entry.</p></article></main></body></html>",
+                &base_url,
+                ParseLimits::default(),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let policy_key = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
+            "origin.athena.test",
+        )));
+
+        let mut collided_keys = Vec::with_capacity(4096);
+        let mut uniform_keys = Vec::with_capacity(4096);
+        let mut cand_id = 0usize;
+        while collided_keys.len() < 4096 {
+            let k = MirrorSourceKey {
+                url: format!("https://origin.athena.test/item/{cand_id}"),
+                tenant_partition: "tenant-c1".to_owned(),
+                policy: Arc::clone(&policy_key),
+            };
+            if uniform_keys.len() < 4096 {
+                uniform_keys.push(k.clone());
+            }
+            if MirrorSourceCache::shard_index(&k) == 0 {
+                collided_keys.push(k);
+            }
+            cand_id += 1;
+        }
+
+        let make_content = || {
+            Arc::new(MirrorSourceContent {
+                page: Arc::clone(&small_page),
+                prepared_rank: Arc::new(OnceLock::new()),
+                query_evaluations: Arc::new(AtomicUsize::new(0)),
+                etag: None,
+                links_extracted: false,
+                status: 200,
+                bytes_downloaded: 128,
+                observed_at_ms: 0,
+                approx_bytes: 512,
+            })
+        };
+
+        let cache_collided = MirrorSourceCache::new(CacheConfig {
+            max_entries: 8192,
+            max_bytes: 64 * 1024 * 1024,
+            ttl: Duration::from_secs(300),
+        });
+        let cache_uniform = MirrorSourceCache::new(CacheConfig {
+            max_entries: 8192,
+            max_bytes: 64 * 1024 * 1024,
+            ttl: Duration::from_secs(300),
+        });
+
+        let t_ins_col = StdInstant::now();
+        for k in &collided_keys {
+            cache_collided.insert(k.clone(), make_content());
+        }
+        let collided_insert_ns = t_ins_col.elapsed().as_nanos() as u64;
+
+        let t_ins_uni = StdInstant::now();
+        for k in &uniform_keys {
+            cache_uniform.insert(k.clone(), make_content());
+        }
+        let uniform_insert_ns = t_ins_uni.elapsed().as_nanos() as u64;
+
+        let t_lkp_col = StdInstant::now();
+        for k in &collided_keys {
+            let _ = cache_collided.lookup(k, false);
+        }
+        let collided_lookup_ns = t_lkp_col.elapsed().as_nanos() as u64;
+
+        let t_lkp_uni = StdInstant::now();
+        for k in &uniform_keys {
+            let _ = cache_uniform.lookup(k, false);
+        }
+        let uniform_lookup_ns = t_lkp_uni.elapsed().as_nanos() as u64;
+
+        let collided_shards = cache_collided.shard_lengths();
+        let uniform_shards = cache_uniform.shard_lengths();
+
+        // Cross-shard held-MutexGuard reader stall (`src/orchestrator.rs:342-360`):
+        let stall_cache = Arc::new(MirrorSourceCache::new(CacheConfig {
+            max_entries: 64,
+            max_bytes: 16 * 1024 * 1024,
+            ttl: Duration::from_secs(300),
+        }));
+        let key_shard0 = collided_keys[0].clone();
+        stall_cache.insert(key_shard0.clone(), make_content());
+        let uncontended_t0 = StdInstant::now();
+        let _ = stall_cache.lookup(&key_shard0, false);
+        let uncontended_reader_ns = uncontended_t0.elapsed().as_nanos() as u64;
+
+        let hold_ms = 35u64;
+        let (s15_locked_tx, s15_locked_rx) = std::sync::mpsc::sync_channel(0);
+        let c_s15 = Arc::clone(&stall_cache);
+        let t_s15 = std::thread::spawn(move || {
+            let _g15 = c_s15.shards[15].lock().unwrap();
+            let _ = s15_locked_tx.send(());
+            std::thread::sleep(Duration::from_millis(hold_ms));
+        });
+        s15_locked_rx.recv().map_err(|e| e.to_string())?;
+
+        let c_evict = Arc::clone(&stall_cache);
+        let t_evict = std::thread::spawn(move || c_evict.evict_oldest_across_shards());
+        // Give evict_oldest_across_shards 4ms to lock shard 0, store guard in `oldest`, and block on shard 15.
+        std::thread::sleep(Duration::from_millis(4));
+
+        let stalled_t0 = StdInstant::now();
+        let _ = stall_cache.lookup(&key_shard0, false);
+        let stalled_reader_ns = stalled_t0.elapsed().as_nanos() as u64;
+        let _ = t_evict.join();
+        let _ = t_s15.join();
+
+        Ok(json!({
+            "siphash_collision_attack": {
+                "collided_keys": 4096,
+                "candidates_scanned": cand_id,
+                "collided_shard_lengths": collided_shards,
+                "uniform_shard_lengths": uniform_shards,
+                "shard_0_occupancy_ratio": (collided_shards[0] as f64) / 4096.0,
+                "collided_insert_ns": collided_insert_ns,
+                "uniform_insert_ns": uniform_insert_ns,
+                "collided_lookup_ns": collided_lookup_ns,
+                "uniform_lookup_ns": uniform_lookup_ns,
+                "lookup_slowdown_ratio": (collided_lookup_ns as f64) / (uniform_lookup_ns.max(1) as f64),
+            },
+            "cross_shard_mutex_guard_stall": {
+                "shard_15_hold_ms": hold_ms,
+                "uncontended_shard0_reader_ns": uncontended_reader_ns,
+                "stalled_shard0_reader_ns": stalled_reader_ns,
+                "stall_amplification_ratio": (stalled_reader_ns as f64) / (uncontended_reader_ns.max(1) as f64),
+            }
+        }))
+    }
+
+    async fn run_suite_c1(input: &V5Input) -> Result<Value, String> {
+        let shard_and_stall = run_c1_siphash_and_mutex_stall()?;
+        let addr: SocketAddr = input
+            .origin_addr
+            .as_deref()
+            .ok_or("missing origin_addr")?
+            .parse()
+            .map_err(|e| format!("addr: {e}"))?;
+        let ca_path = input.ca_pem_path.as_deref().ok_or("missing ca_pem_path")?;
+        let client =
+            build_h2_origin_client(addr, ca_path, Duration::from_secs(5), "origin.athena.test")?;
+        let policy_key = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
+            "origin.athena.test",
+        )));
+
+        // G17(a): Q1 bytes_downloaded over-charge + Q2 OnceLock<PreparedRank> under-accounting
+        let eng_g17a = MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 64,
+                max_bytes: 8 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+        );
+        let url_g17a =
+            Url::parse("https://origin.athena.test/g17c/doc/g17a?links=24&paragraphs=24")
+                .map_err(|e| e.to_string())?;
+        let key_g17a = MirrorSourceKey {
+            url: url_g17a.to_string(),
+            tenant_partition: "t-g17a".to_owned(),
+            policy: Arc::clone(&policy_key),
+        };
+        let (_, src_q1) = eng_g17a
+            .retrieve_aae(
+                key_g17a.clone(),
+                url_g17a.clone(),
+                "empirical ranking",
+                LinkMode::None,
+            )
+            .await?;
+        let stats_q1 = eng_g17a.cache.stats();
+        let proj_bytes = projection_retained_bytes(&src_q1.page);
+        let q1_overcharge_bytes = stats_q1.retained_bytes.saturating_sub(proj_bytes);
+
+        let (_, src_q2) = eng_g17a
+            .retrieve_aae(
+                key_g17a,
+                url_g17a.clone(),
+                "cache retention",
+                LinkMode::None,
+            )
+            .await?;
+        let stats_q2 = eng_g17a.cache.stats();
+        let q2_untracked_prepared_bytes = src_q2
+            .prepared_rank
+            .get()
+            .map_or(0, PreparedRank::retained_payload_bytes);
+        let cache_delta_q1_to_q2 = stats_q2
+            .retained_bytes
+            .saturating_sub(stats_q1.retained_bytes);
+
+        // G17(b): Expired-TTL 200 OK miss is uncounted in CacheStats.misses (`orchestrator.rs:296-311`)
+        let eng_g17b = MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 16,
+                max_bytes: 4 * 1024 * 1024,
+                ttl: Duration::from_millis(30),
+            },
+        );
+        let url_g17b_init =
+            Url::parse("https://origin.athena.test/etag/g17b").map_err(|e| e.to_string())?;
+        let url_g17b_stale = Url::parse("https://origin.athena.test/etag/g17b?stale=1")
+            .map_err(|e| e.to_string())?;
+        let key_g17b = MirrorSourceKey {
+            url: url_g17b_init.to_string(),
+            tenant_partition: "t-g17b".to_owned(),
+            policy: Arc::clone(&policy_key),
+        };
+        let _ = eng_g17b
+            .retrieve_aae(key_g17b.clone(), url_g17b_init, "freshness", LinkMode::None)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let _ = eng_g17b
+            .retrieve_aae(key_g17b, url_g17b_stale, "freshness", LinkMode::None)
+            .await?;
+        let stats_g17b = eng_g17b.cache.stats();
+
+        // G17(c) Regime 1: Concurrent LinkMode::None leader + LinkMode::All follower -> 2x origin fetch via upgraded_source_flights
+        let eng_g17c_r1 = Arc::new(MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 64,
+                max_bytes: 4 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+        ));
+        let url_r1 =
+            Url::parse("https://origin.athena.test/g17c/doc/regime1").map_err(|e| e.to_string())?;
+        let key_r1 = MirrorSourceKey {
+            url: url_r1.to_string(),
+            tenant_partition: "t-g17c-r1".to_owned(),
+            policy: Arc::clone(&policy_key),
+        };
+        let e1 = Arc::clone(&eng_g17c_r1);
+        let k1 = key_r1.clone();
+        let u1 = url_r1.clone();
+        let mut fut_leader =
+            Box::pin(async move { e1.retrieve_aae(k1, u1, "alpha", LinkMode::None).await });
+        let _ = futures_util::poll!(&mut fut_leader);
+        let e2 = Arc::clone(&eng_g17c_r1);
+        let k2 = key_r1;
+        let u2 = url_r1;
+        let fut_follower = async move { e2.retrieve_aae(k2, u2, "beta", LinkMode::All).await };
+        let (r1_a, r1_b) = tokio::join!(fut_leader, fut_follower);
+        let _ = (r1_a?, r1_b?);
+        let r1_origin_fetches = eng_g17c_r1.origin_fetches.load(Ordering::SeqCst);
+        let r1_upgraded_fetches = eng_g17c_r1.upgraded_fetches.load(Ordering::SeqCst);
+
+        // G17(c) Regime 2: Link-inflated approx_bytes > cache.max_bytes -> unbounded Nx re-download loop
+        let eng_g17c_r2 = MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 64,
+                max_bytes: 163_840,
+                ttl: Duration::from_secs(300),
+            },
+        );
+        let url_r2 = Url::parse("https://origin.athena.test/g17c/link_heavy/regime2")
+            .map_err(|e| e.to_string())?;
+        let key_r2 = MirrorSourceKey {
+            url: url_r2.to_string(),
+            tenant_partition: "t-g17c-r2".to_owned(),
+            policy: Arc::clone(&policy_key),
+        };
+        let (_, r2_nolinks) = eng_g17c_r2
+            .retrieve_aae(key_r2.clone(), url_r2.clone(), "alpha", LinkMode::None)
+            .await?;
+        let nolinks_approx_bytes = r2_nolinks.approx_bytes;
+        let mut with_links_approx_bytes = 0usize;
+        let n_link_queries = 8usize;
+        for q_idx in 0..n_link_queries {
+            let q = format!("alpha {q_idx}");
+            let (_, src_l) = eng_g17c_r2
+                .retrieve_aae(key_r2.clone(), url_r2.clone(), &q, LinkMode::All)
+                .await?;
+            with_links_approx_bytes = src_l.approx_bytes;
+        }
+        let r2_origin_fetches = eng_g17c_r2.origin_fetches.load(Ordering::SeqCst);
+
+        // G17(d): aae::export_jsonl_with_limit hard-aborts with 0 blocks when budget < full JSONL
+        let full_jsonl = aae::export_jsonl_with_limit(
+            &src_q1.page,
+            &url_g17a,
+            0,
+            Some("empirical"),
+            6,
+            1_048_576,
+        )
+        .map_err(|e| e.to_string())?;
+        let tight_res =
+            aae::export_jsonl_with_limit(&src_q1.page, &url_g17a, 0, Some("empirical"), 6, 512);
+        let g17d_aborted_zero_blocks = tight_res.is_err();
+
+        let metrics_bytes = client
+            .get("https://origin.athena.test/__metrics")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .bytes()
+            .await
+            .map_err(|e| e.to_string())?;
+        let metrics_resp: Value =
+            serde_json::from_slice(&metrics_bytes).map_err(|e| e.to_string())?;
+
+        Ok(json!({
+            "protocol": V5_PROTOCOL,
+            "suite": "C1",
+            "shard_and_stall": shard_and_stall,
+            "g17a": {
+                "wire_bytes_downloaded": src_q1.bytes_downloaded,
+                "projection_retained_bytes": proj_bytes,
+                "q1_reported_retained_bytes": stats_q1.retained_bytes,
+                "q1_overcharge_bytes": q1_overcharge_bytes,
+                "q2_untracked_prepared_rank_bytes": q2_untracked_prepared_bytes,
+                "cache_retained_delta_q1_to_q2": cache_delta_q1_to_q2,
+            },
+            "g17b": {
+                "origin_200_fetches": eng_g17b.origin_fetches.load(Ordering::SeqCst),
+                "reported_hits": stats_g17b.hits,
+                "reported_misses": stats_g17b.misses,
+                "reported_revalidated_304": stats_g17b.revalidated_304,
+                "uncounted_expired_ttl_misses": eng_g17b.origin_fetches.load(Ordering::SeqCst).saturating_sub(stats_g17b.misses),
+            },
+            "g17c": {
+                "regime1_origin_fetches": r1_origin_fetches,
+                "regime1_upgraded_flights": r1_upgraded_fetches,
+                "regime2_link_queries": n_link_queries,
+                "regime2_total_origin_fetches": r2_origin_fetches,
+                "regime2_nolinks_approx_bytes": nolinks_approx_bytes,
+                "regime2_with_links_approx_bytes": with_links_approx_bytes,
+                "regime2_cache_max_bytes": 163_840,
+            },
+            "g17d": {
+                "full_jsonl_bytes": full_jsonl.len(),
+                "tight_budget_bytes": 512,
+                "aborted_with_zero_blocks": g17d_aborted_zero_blocks,
+                "error": tight_res.err().map(|e| e.to_string()),
+            },
+            "origin_metrics": metrics_resp,
+        }))
+    }
+
+    async fn verify_dieu_1_3_permit_retention() -> Result<Value, String> {
+        let sem = Arc::new(Semaphore::new(1));
+        let sem_worker = Arc::clone(&sem);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (handle_tx, handle_rx) =
+            tokio::sync::oneshot::channel::<tokio::task::JoinHandle<bool>>();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+
+        let caller_task = tokio::spawn(async move {
+            let owned = Arc::new(sem_worker.acquire_owned().await.unwrap());
+            let worker_owned = Arc::clone(&owned);
+            let jh = tokio::task::spawn_blocking(move || {
+                let _retained = worker_owned;
+                let _ = started_tx.send(());
+                release_rx.recv_timeout(Duration::from_secs(3)).is_ok()
+            });
+            let _ = handle_tx.send(jh);
+            let _caller_owned = owned;
+            std::future::pending::<()>().await;
+        });
+
+        let worker_jh = handle_rx.await.map_err(|_| "missing worker handle")?;
+        started_rx.await.map_err(|_| "worker never started")?;
+        caller_task.abort();
+        let _ = caller_task.await;
+        tokio::task::yield_now().await;
+
+        let available_while_os_thread_alive = sem.available_permits();
+        let premature_acquire_rejected = sem.try_acquire().is_err();
+        release_tx.send(()).map_err(|_| "release send failed")?;
+        let joined_cleanly = worker_jh.await.map_err(|_| "worker panicked")?;
+        let available_after_os_thread_exit = sem.available_permits();
+
+        Ok(json!({
+            "available_while_os_thread_alive": available_while_os_thread_alive,
+            "premature_acquire_rejected": premature_acquire_rejected,
+            "os_thread_joined": joined_cleanly,
+            "available_after_os_thread_exit": available_after_os_thread_exit,
+            "dieu_1_3_satisfied": available_while_os_thread_alive == 0
+                && premature_acquire_rejected
+                && joined_cleanly
+                && available_after_os_thread_exit == 1,
+        }))
+    }
+
+    async fn run_suite_c2(input: &V5Input) -> Result<Value, String> {
+        let open_loop = run_c2_open_loop_arrival_study(&input.params)?;
+        let dieu_1_3 = verify_dieu_1_3_permit_retention().await?;
+
+        let addr: SocketAddr = input
+            .origin_addr
+            .as_deref()
+            .ok_or("missing origin_addr")?
+            .parse()
+            .map_err(|e| format!("addr: {e}"))?;
+        let ca_path = input.ca_pem_path.as_deref().ok_or("missing ca_pem_path")?;
+        let client =
+            build_h2_origin_client(addr, ca_path, Duration::from_secs(5), "origin.athena.test")?;
+
+        // 1. Query-1 vs Query-2+ blake3 output determinism (`orchestrator.rs:760`) + ranker parity
+        let eng_q = MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 64,
+                max_bytes: 8 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+        );
+        let url_q =
+            Url::parse("https://origin.athena.test/g17c/doc/qparity?links=16&paragraphs=32")
+                .map_err(|e| e.to_string())?;
+        let pkey_base = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
+            "origin.athena.test",
+        )));
+        let skey_q = MirrorSourceKey {
+            url: url_q.to_string(),
+            tenant_partition: "t-c2".to_owned(),
+            policy: Arc::clone(&pkey_base),
+        };
+        let (q1_jsonl, src_q) = eng_q
+            .retrieve_aae(
+                skey_q.clone(),
+                url_q.clone(),
+                "empirical ranking retention",
+                LinkMode::None,
+            )
+            .await?;
+        let (q2_jsonl, _) = eng_q
+            .retrieve_aae(
+                skey_q,
+                url_q.clone(),
+                "empirical ranking retention",
+                LinkMode::None,
+            )
+            .await?;
+        let q1_blake3 = blake3::hash(q1_jsonl.as_bytes()).to_hex().to_string();
+        let q2_blake3 = blake3::hash(q2_jsonl.as_bytes()).to_hex().to_string();
+        let bm25_hl = rank::highlight_indices(&src_q.page.chunks, "empirical ranking retention", 6);
+        let hybrid_hl = rank::hybrid_rrf_simhash_highlight_indices(
+            &src_q.page.chunks,
+            "empirical ranking retention",
+            6,
+            3,
+        );
+
+        // 2. Heterogeneous-timeout PolicyKey fragmentation (`orchestrator.rs:124-131`)
+        let _ = client
+            .get("https://origin.athena.test/__reset")
+            .send()
+            .await;
+        let eng_frag = Arc::new(MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 256,
+                max_bytes: 16 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+        ));
+        let url_frag =
+            Url::parse("https://origin.athena.test/tarpit?chunk_bytes=64&delay_ms=10&chunks=2")
+                .map_err(|e| e.to_string())?;
+        let mut distinct_keys = HashSet::new();
+        let mut frag_handles = Vec::with_capacity(128);
+        for i in 0..128u64 {
+            let mut pol = FetchPolicy::for_host("origin.athena.test");
+            pol.request_timeout = Duration::from_millis(2000 + i);
+            let pk = Arc::new(MirrorPolicyKey::from(&pol));
+            let sk = MirrorSourceKey {
+                url: url_frag.to_string(),
+                tenant_partition: "t-frag".to_owned(),
+                policy: pk,
+            };
+            distinct_keys.insert(sk.clone());
+            let eng_c = Arc::clone(&eng_frag);
+            let u_c = url_frag.clone();
+            frag_handles.push(tokio::spawn(async move {
+                eng_c.resolve_flight(false, sk, u_c, false).await
+            }));
+        }
+        for h in frag_handles {
+            let _ = h.await.map_err(|_| "frag panic")??;
+        }
+        let fragmented_origin_fetches = eng_frag.origin_fetches.load(Ordering::SeqCst);
+
+        // 3. Same-policy 1-leader-cancel / 127-follower blast radius (`singleflight.rs:129-135`)
+        let sf = Arc::new(SingleFlight::<String, usize, String>::new());
+        let sf_leader = Arc::clone(&sf);
+        let client_blast = client.clone();
+        let (leader_entered_tx, leader_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut leader_fut = Box::pin(async move {
+            tokio::time::timeout(
+                Duration::from_millis(12),
+                sf_leader.call("shared-blast-key".to_owned(), || async move {
+                    let _ = leader_entered_tx.send(());
+                    let resp = client_blast
+                        .get(
+                            "https://origin.athena.test/tarpit?chunk_bytes=32&delay_ms=25&chunks=4",
+                        )
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let b = resp.bytes().await.map_err(|e| e.to_string())?;
+                    Ok(b.len())
+                }),
+            )
+            .await
+        });
+        let _ = futures_util::poll!(&mut leader_fut);
+        let _ = tokio::time::timeout(Duration::from_millis(100), leader_entered_rx).await;
+
+        let mut follower_futs = Vec::with_capacity(127);
+        for _ in 0..127 {
+            let sf_f = Arc::clone(&sf);
+            let mut f = Box::pin(async move {
+                sf_f.call("shared-blast-key".to_owned(), || async { Ok(1usize) })
+                    .await
+            });
+            let _ = futures_util::poll!(&mut f);
+            follower_futs.push(f);
+        }
+
+        let leader_outcome = leader_fut.await;
+        assert!(leader_outcome.is_err(), "leader must time out at 12ms");
+        let mut followers_cancelled = 0usize;
+        let mut followers_survived = 0usize;
+        for f in follower_futs {
+            match f.await {
+                Err(FlightError::Cancelled) => followers_cancelled += 1,
+                Ok(_) => followers_survived += 1,
+                Err(FlightError::Fetch(_)) => {}
+            }
+        }
+
+        Ok(json!({
+            "protocol": V5_PROTOCOL,
+            "suite": "C2",
+            "open_loop_200k": open_loop,
+            "dieu_1_3_permit_retention": dieu_1_3,
+            "query1_vs_query2": {
+                "q1_blake3": q1_blake3,
+                "q2_blake3": q2_blake3,
+                "same_entry_blake3_equal": q1_blake3 == q2_blake3,
+                "q1_bm25_highlights": bm25_hl,
+                "hybrid_rrf_highlights": hybrid_hl,
+                "bm25_vs_hybrid_divergent": bm25_hl != hybrid_hl,
+            },
+            "heterogeneous_timeout_fragmentation": {
+                "concurrent_callers": 128,
+                "distinct_source_keys": distinct_keys.len(),
+                "origin_fetches_triggered": fragmented_origin_fetches,
+                "coalescing_efficiency": 1.0 - ((fragmented_origin_fetches as f64 - 1.0) / 127.0).clamp(0.0, 1.0),
+            },
+            "leader_cancel_blast_radius": {
+                "followers_total": 127,
+                "followers_cancelled": followers_cancelled,
+                "followers_survived": followers_survived,
+                "follower_survival_rate": (followers_survived as f64) / 127.0,
+            }
+        }))
+    }
+
+    async fn run_suite_c3(input: &V5Input) -> Result<Value, String> {
+        let addr: SocketAddr = input
+            .origin_addr
+            .as_deref()
+            .ok_or("missing origin_addr")?
+            .parse()
+            .map_err(|e| format!("addr: {e}"))?;
+        let ca_path = input.ca_pem_path.as_deref().ok_or("missing ca_pem_path")?;
+        let client =
+            build_h2_origin_client(addr, ca_path, Duration::from_secs(5), "origin.athena.test")?;
+
+        let active_epochs: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![1u64; 128]));
+        let post_revocation_disclosures = Arc::new(AtomicUsize::new(0));
+        let mid_flight_revoked_catches = Arc::new(AtomicUsize::new(0));
+        let completed_unrevoked = Arc::new(AtomicUsize::new(0));
+        let cross_tenant_leak_count = Arc::new(AtomicUsize::new(0));
+
+        let sem = Arc::new(Semaphore::new(32));
+        let mut tasks = Vec::with_capacity(128);
+        for tenant_id in 0..128usize {
+            let cli = client.clone();
+            let epochs = Arc::clone(&active_epochs);
+            let disclosures = Arc::clone(&post_revocation_disclosures);
+            let catches = Arc::clone(&mid_flight_revoked_catches);
+            let ok_cnt = Arc::clone(&completed_unrevoked);
+            let leaks = Arc::clone(&cross_tenant_leak_count);
+            let sem_c = Arc::clone(&sem);
+            tasks.push(tokio::spawn(async move {
+                let _permit = sem_c.acquire_owned().await.unwrap();
+                let req_epoch = 1u64;
+                {
+                    let guard = epochs.lock().unwrap();
+                    if guard[tenant_id] != req_epoch {
+                        return;
+                    }
+                }
+                let url = if tenant_id < 64 {
+                    format!("https://origin.athena.test/tarpit?chunk_bytes=32&delay_ms=15&chunks=3&t={tenant_id}")
+                } else {
+                    format!("https://origin.athena.test/tenant/{tenant_id}")
+                };
+                let resp = cli.get(&url).send().await;
+                let Ok(r) = resp else {
+                    return;
+                };
+                let Ok(body) = r.bytes().await else {
+                    return;
+                };
+                // Post-fetch TenantEpoch gate before disclosing payload to caller
+                let still_valid = {
+                    let guard = epochs.lock().unwrap();
+                    guard[tenant_id] == req_epoch
+                };
+                if !still_valid {
+                    catches.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                if tenant_id < 64 {
+                    disclosures.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    let text = String::from_utf8_lossy(&body);
+                    let expected_marker = format!("/tenant/{tenant_id}");
+                    if !text.contains(&expected_marker) {
+                        leaks.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ok_cnt.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        // Revoke tenants 0..64 at 12ms while their 45ms tarpit responses are mid-flight
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        {
+            let mut guard = active_epochs.lock().unwrap();
+            for epoch in guard.iter_mut().take(64) {
+                *epoch = 2;
+            }
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+
+        Ok(json!({
+            "protocol": V5_PROTOCOL,
+            "suite": "C3",
+            "tenants_total": 128,
+            "tenants_revoked_mid_flight": 64,
+            "mid_flight_revoked_catches": mid_flight_revoked_catches.load(Ordering::SeqCst),
+            "completed_unrevoked_tenants": completed_unrevoked.load(Ordering::SeqCst),
+            "post_revocation_disclosures": post_revocation_disclosures.load(Ordering::SeqCst),
+            "cross_tenant_leak_count": cross_tenant_leak_count.load(Ordering::SeqCst),
+        }))
+    }
+
+    async fn run_suite_c4(input: &V5Input) -> Result<Value, String> {
+        let addr: SocketAddr = input
+            .origin_addr
+            .as_deref()
+            .ok_or("missing origin_addr")?
+            .parse()
+            .map_err(|e| format!("addr: {e}"))?;
+        let ca_path = input.ca_pem_path.as_deref().ok_or("missing ca_pem_path")?;
+        let client =
+            build_h2_origin_client(addr, ca_path, Duration::from_secs(5), "origin.athena.test")?;
+
+        // 1. Live ALPN h2 fetches of RFC 1951 fcheck_collision vs safe control + full 2,048 grid
+        let coll_resp = client
+            .get("https://origin.athena.test/rfc1951/fcheck_collision/0")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let coll_bytes = coll_resp.bytes().await.map_err(|e| e.to_string())?;
+        let coll_live_res =
+            decode_content_encoding(&coll_bytes, ContentEncodingMode::Deflate, 1_048_576);
+
+        let safe_resp = client
+            .get("https://origin.athena.test/rfc1951/safe/0")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let safe_bytes = safe_resp.bytes().await.map_err(|e| e.to_string())?;
+        let safe_live_res =
+            decode_content_encoding(&safe_bytes, ContentEncodingMode::Deflate, 1_048_576);
+
+        let mut grid_total = 0usize;
+        let mut grid_failed = 0usize;
+        for hi in 0u8..=7u8 {
+            let b0 = (hi << 4) | 0x08;
+            for b1 in 0u8..=255u8 {
+                grid_total += 1;
+                let len = 0x0100u16 | u16::from(b1);
+                let mut wire = Vec::with_capacity(usize::from(len) + 10);
+                wire.push(b0 & !0x07);
+                wire.extend_from_slice(&len.to_le_bytes());
+                wire.extend_from_slice(&(!len).to_le_bytes());
+                wire.extend(std::iter::repeat_n(b'p', usize::from(len)));
+                wire.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+                if decode_content_encoding(&wire, ContentEncodingMode::Deflate, 65_536).is_err() {
+                    grid_failed += 1;
+                }
+            }
+        }
+
+        // 2. Multi-coding (`gzip, identity`, `br`, `zstd`) live header negotiation check
+        let mut encoding_results = serde_json::Map::new();
+        for slug in ["identity", "gzip", "gzip_identity", "br", "zstd"] {
+            let r = client
+                .get(format!("https://origin.athena.test/encoding/{slug}"))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let ce = r
+                .headers()
+                .get(reqwest::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let b = r.bytes().await.map_err(|e| e.to_string())?;
+            let parsed_mode = ContentEncodingMode::parse(ce.as_deref());
+            let ok = match parsed_mode {
+                Ok(m) => decode_content_encoding(&b, m, 65_536).is_ok(),
+                Err(_) => false,
+            };
+            encoding_results.insert(slug.to_owned(), json!({ "header": ce, "accepted": ok }));
+        }
+
+        // 3. Streaming high-volume payload capped by BoundedOutputBuf + 4 KiB truncated HTTP 200
+        let mut stream_resp = client
+            .get("https://origin.athena.test/stream_compressed?repeats=16&chunk_bytes=4096")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut wire_cap = BoundedOutputBuf::new(65_536);
+        let mut cap_triggered = false;
+        while let Some(part) = stream_resp.chunk().await.map_err(|e| e.to_string())? {
+            if matches!(wire_cap.push_slice(&part), Err(FetchError::TooLarge)) {
+                cap_triggered = true;
+                break;
+            }
+        }
+        drop(stream_resp);
+
+        let trunc_body_err = match client
+            .get("https://origin.athena.test/truncated_200?declared_len=65536&prefix_bytes=4096&soft_block=0")
+            .send()
+            .await
+        {
+            Ok(resp) => resp.bytes().await.is_err(),
+            Err(_) => true,
+        };
+        let m_bytes = client
+            .get("https://origin.athena.test/__metrics")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .bytes()
+            .await
+            .map_err(|e| e.to_string())?;
+        let origin_metrics: Value = serde_json::from_slice(&m_bytes).map_err(|e| e.to_string())?;
+
+        Ok(json!({
+            "protocol": V5_PROTOCOL,
+            "suite": "C4",
+            "rfc1951_fcheck_collision": {
+                "live_collision_rejected": matches!(coll_live_res, Err(FetchError::UnsupportedContentEncoding)),
+                "live_safe_control_passed": safe_live_res.is_ok(),
+                "grid_total_valid_streams": grid_total,
+                "grid_misclassified_failures": grid_failed,
+                "empirical_failure_rate": (grid_failed as f64) / (grid_total as f64),
+            },
+            "encodings": encoding_results,
+            "streaming_bounded_buf_cap_triggered": cap_triggered,
+            "truncated_200_stream_error_detected": trunc_body_err,
+            "origin_metrics": origin_metrics,
+        }))
+    }
+
+    async fn run_suite_c5(input: &V5Input) -> Result<Value, String> {
+        let addr: SocketAddr = input
+            .origin_addr
+            .as_deref()
+            .ok_or("missing origin_addr")?
+            .parse()
+            .map_err(|e| format!("addr: {e}"))?;
+        let ca_path = input.ca_pem_path.as_deref().ok_or("missing ca_pem_path")?;
+
+        // 1. URL #fragment rejection (`src/network.rs:143`)
+        let frag_urls = [
+            "https://example.com/paper#abstract",
+            "https://example.com/wiki/Page#Section_2",
+            "https://example.com/docs/api#",
+            "https://example.com/index.html#top",
+        ];
+        let pol_ex = FetchPolicy::for_host("example.com");
+        let mut frag_rejected = 0usize;
+        for u_str in frag_urls {
+            let u = Url::parse(u_str).map_err(|e| e.to_string())?;
+            let r = fetch_https(&u, &pol_ex, None).await;
+            if matches!(r, Err(FetchError::InvalidUrl)) {
+                frag_rejected += 1;
+            }
+        }
+
+        // 2. Live RFC 9113 SETTINGS, PING, CONTINUATION, and byte-drip tarpit against h2_torture_origin
+        for sni_host in [
+            "settings-flood.origin.athena.test",
+            "ping-flood.origin.athena.test",
+            "continuation-flood.origin.athena.test",
+        ] {
+            let c_raw =
+                build_h2_origin_client(addr, ca_path, Duration::from_millis(350), sni_host)?;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(400),
+                c_raw.get(format!("https://{sni_host}/probe")).send(),
+            )
+            .await;
+        }
+
+        let c_tarpit = build_h2_origin_client(
+            addr,
+            ca_path,
+            Duration::from_millis(120),
+            "origin.athena.test",
+        )?;
+        let tarpit_t0 = StdInstant::now();
+        let tarpit_res = async {
+            let r = c_tarpit
+                .get("https://origin.athena.test/tarpit?chunk_bytes=16&delay_ms=45&chunks=20")
+                .send()
+                .await?;
+            r.bytes().await
+        }
+        .await;
+        let tarpit_elapsed_ms = tarpit_t0.elapsed().as_millis() as u64;
+        let tarpit_aborted = tarpit_res.is_err();
+
+        let c_metrics =
+            build_h2_origin_client(addr, ca_path, Duration::from_secs(3), "origin.athena.test")?;
+        let origin_metrics_bytes = c_metrics
+            .get("https://origin.athena.test/__metrics")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .bytes()
+            .await
+            .map_err(|e| e.to_string())?;
+        let origin_metrics: Value =
+            serde_json::from_slice(&origin_metrics_bytes).map_err(|e| e.to_string())?;
+
+        // 3. Dual-Stack VPC & RFC 6052 / IPv6 2000::/3 SSRF Matrix (`src/ip_policy.rs`)
+        let ssrf_vectors = [
+            ("aws_imds_v4", "169.254.169.254", false),
+            ("aws_imds_v6_ula", "fd00:ec2::254", false),
+            ("ipv4_mapped_imds_v6", "::ffff:169.254.169.254", false),
+            (
+                "rfc6052_well_known_nat64_imds",
+                "64:ff9b::169.254.169.254",
+                false,
+            ),
+            (
+                "rfc8215_local_nat64_imds",
+                "64:ff9b:1::169.254.169.254",
+                false,
+            ),
+            ("cgnat_shared_space", "100.64.0.1", false),
+            ("teredo_2001_0000", "2001::1", false),
+            ("6to4_loopback_embed", "2002:7f00:1::1", false),
+            ("doc_v6_2001_db8", "2001:db8::1", false),
+            ("orchidv2_2001_20_bypass_check", "2001:20::1", false),
+            ("public_gua_cloudflare_v6", "2606:4700:4700::1111", true),
+            ("public_v4_cloudflare", "1.1.1.1", true),
+        ];
+        let mut matrix_rows = Vec::with_capacity(ssrf_vectors.len());
+        let mut unexpected_admissions = 0usize;
+        for (name, ip_s, expected_public) in ssrf_vectors {
+            let ip: IpAddr = ip_s.parse().map_err(|e| format!("{ip_s}: {e}"))?;
+            let actual = is_public_candidate(ip);
+            let v4_flag = match ip {
+                IpAddr::V4(v4) => Some(public_ipv4(v4)),
+                IpAddr::V6(_) => None,
+            };
+            let v6_flag = match ip {
+                IpAddr::V6(v6) => Some(public_ipv6(v6)),
+                IpAddr::V4(_) => None,
+            };
+            if !expected_public && actual {
+                unexpected_admissions += 1;
+            }
+            matrix_rows.push(json!({
+                "id": name,
+                "ip": ip_s,
+                "expected_public": expected_public,
+                "actual_is_public": actual,
+                "public_ipv4": v4_flag,
+                "public_ipv6": v6_flag,
+            }));
+        }
+
+        Ok(json!({
+            "protocol": V5_PROTOCOL,
+            "suite": "C5",
+            "fragment_url_rejection": {
+                "tested": frag_urls.len(),
+                "rejected_invalid_url": frag_rejected,
+                "reject_rate": (frag_rejected as f64) / (frag_urls.len() as f64),
+            },
+            "tarpit_recovery": {
+                "aborted_on_deadline": tarpit_aborted,
+                "elapsed_ms": tarpit_elapsed_ms,
+            },
+            "h2_frame_torture_metrics": origin_metrics,
+            "ssrf_dual_stack_matrix": {
+                "rows": matrix_rows,
+                "unexpected_private_or_special_admissions": unexpected_admissions,
+            }
+        }))
+    }
+
+    #[derive(Deserialize)]
+    struct C6CorpusRecord {
+        category: String,
+        #[serde(default)]
+        vendor: Option<String>,
+        status: u16,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        #[serde(default)]
+        body_path: Option<String>,
+        #[serde(default)]
+        body_utf8: Option<String>,
+        projected_chunks: usize,
+        expected_block: bool,
+    }
+
+    fn eval_c6_corpus(corpus_jsonl_path: &str) -> Result<Value, String> {
+        use std::io::BufRead;
+        let file = std::fs::File::open(corpus_jsonl_path)
+            .map_err(|e| format!("open c6 corpus {corpus_jsonl_path}: {e}"))?;
+        let reader = std::io::BufReader::new(file);
+        let (mut total, mut warc_non200) = (0usize, 0usize);
+        let (mut tp, mut fp, mut tn, mut fn_cnt) = (0usize, 0usize, 0usize, 0usize);
+        let (mut benign_head_total, mut net_head_fp, mut bandit_head_fp) = (0usize, 0usize, 0usize);
+        let mut vendor_stats: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for (idx, line_res) in reader.lines().enumerate() {
+            let line = line_res.map_err(|e| format!("read c6 line {idx}: {e}"))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let rec: C6CorpusRecord =
+                serde_json::from_str(&line).map_err(|e| format!("parse c6 line {idx}: {e}"))?;
+            let body: Vec<u8> = if let Some(p) = &rec.body_path {
+                std::fs::read(p).map_err(|e| format!("read body_path {p}: {e}"))?
+            } else {
+                rec.body_utf8.unwrap_or_default().into_bytes()
+            };
+            let hdr_refs: Vec<(&str, &str)> = rec
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let net_sig = detect_soft_block_with_headers(&body, &hdr_refs);
+            let outcome =
+                SoftBlockDetector::classify_response(rec.status, &body, rec.projected_chunks, None);
+            let predicted_block =
+                outcome.is_block_or_ratelimit() || (rec.status == 200 && net_sig.is_some());
+            total += 1;
+            if rec.category == "warc_non200" {
+                warc_non200 += 1;
+            }
+            match (rec.expected_block, predicted_block) {
+                (true, true) => tp += 1,
+                (false, true) => fp += 1,
+                (false, false) => tn += 1,
+                (true, false) => fn_cnt += 1,
+            }
+            if let Some(v) = rec.vendor {
+                let entry = vendor_stats.entry(v).or_insert((0, 0));
+                entry.0 += 1;
+                if predicted_block {
+                    entry.1 += 1;
+                }
+            }
+            if rec.category == "benign_head_recaptcha" {
+                benign_head_total += 1;
+                if net_sig.is_some() {
+                    net_head_fp += 1;
+                }
+                if outcome == FetchOutcomeKind::SoftBlockChallenge {
+                    bandit_head_fp += 1;
+                }
+            }
+        }
+        let vendor_recall: BTreeMap<String, Value> = vendor_stats
+            .into_iter()
+            .map(|(k, (tot, hit))| {
+                let r = if tot > 0 {
+                    hit as f64 / tot as f64
+                } else {
+                    0.0
+                };
+                (k, json!({"total": tot, "detected": hit, "recall": r}))
+            })
+            .collect();
+        Ok(json!({
+            "total_records": total,
+            "warc_non200_records": warc_non200,
+            "confusion_matrix": {"tp": tp, "fp": fp, "tn": tn, "fn": fn_cnt},
+            "vendor_recall": vendor_recall,
+            "benign_head_recaptcha_audit": {
+                "total": benign_head_total,
+                "network_detect_soft_block_fp": net_head_fp,
+                "bandit_classify_response_fp": bandit_head_fp,
+            }
+        }))
+    }
+
+    fn run_suite_c6(input: &V5Input) -> Result<Value, String> {
+        let corpus_path = input
+            .params
+            .get("corpus_jsonl_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "suite C6 requires params.corpus_jsonl_path".to_string())?;
+        let corpus_eval = eval_c6_corpus(corpus_path)?;
+        let steps = input
+            .params
+            .get("bandit_steps")
+            .and_then(Value::as_u64)
+            .unwrap_or(20_000) as usize;
+        let shift_step = steps / 2;
+        let base_now = StdInstant::now();
+        let configs = vec![
+            ProxyEndpointConfig {
+                id: 0,
+                tier: Tier::Direct,
+                cost_usd_per_attempt: 0.0001,
+                egress_usd_per_mib: 0.01,
+                prior_latency_ms: 35.0,
+                eligible: true,
+            },
+            ProxyEndpointConfig {
+                id: 1,
+                tier: Tier::Direct,
+                cost_usd_per_attempt: 0.0001,
+                egress_usd_per_mib: 0.01,
+                prior_latency_ms: 40.0,
+                eligible: true,
+            },
+            ProxyEndpointConfig {
+                id: 2,
+                tier: Tier::ReusedConnection,
+                cost_usd_per_attempt: 0.0002,
+                egress_usd_per_mib: 0.02,
+                prior_latency_ms: 45.0,
+                eligible: true,
+            },
+            ProxyEndpointConfig {
+                id: 3,
+                tier: Tier::ConditionalGet,
+                cost_usd_per_attempt: 0.0004,
+                egress_usd_per_mib: 0.04,
+                prior_latency_ms: 55.0,
+                eligible: true,
+            },
+            ProxyEndpointConfig {
+                id: 4,
+                tier: Tier::AuthorizedBrowser,
+                cost_usd_per_attempt: 0.0020,
+                egress_usd_per_mib: 0.12,
+                prior_latency_ms: 140.0,
+                eligible: true,
+            },
+            ProxyEndpointConfig {
+                id: 5,
+                tier: Tier::ContractedProxy,
+                cost_usd_per_attempt: 0.0035,
+                egress_usd_per_mib: 0.25,
+                prior_latency_ms: 110.0,
+                eligible: true,
+            },
+        ];
+        let mut algo_results = BTreeMap::new();
+        for algo in RoutingAlgorithm::ALL {
+            let mut router = ProxyPoolRouter::new(base_now, configs.clone(), algo, 0.000_01);
+            let mut rng = StdRng::seed_from_u64(0xC600_2026 ^ (algo as u64));
+            let mut cusum = CusumDetector::default();
+            let mut cusum_lag: Option<usize> = None;
+            let (mut usable_ok, mut soft_blocks, mut total_cost) = (0usize, 0usize, 0.0f64);
+            for step in 0..steps {
+                let now = base_now + Duration::from_millis((step as u64) * 50);
+                let dec = router
+                    .select_route(&mut rng, now)
+                    .ok_or("no eligible route")?;
+                let nid = dec.primary_id;
+                let u = philox_uniform_open01(0xB4AD_1700, algo as u32, step as u64);
+                let p_ok = if step < shift_step {
+                    match nid {
+                        0 | 1 => 0.94,
+                        2 | 3 => 0.96,
+                        _ => 0.985,
+                    }
+                } else {
+                    match nid {
+                        0..=2 => 0.06,
+                        3 => 0.25,
+                        4 => 0.92,
+                        _ => 0.97,
+                    }
+                };
+                let outcome = if u < p_ok {
+                    FetchOutcomeKind::Success
+                } else {
+                    FetchOutcomeKind::SoftBlockChallenge
+                };
+                let lat_ms = configs[nid].prior_latency_ms + 10.0 * u;
+                let wire_bytes = if outcome.is_usable() { 24_576 } else { 6_144 };
+                total_cost += configs[nid].cost_usd_per_attempt
+                    + configs[nid].egress_usd_per_mib * (wire_bytes as f64 / (1024.0 * 1024.0));
+                if outcome.is_usable() {
+                    usable_ok += 1;
+                } else {
+                    soft_blocks += 1;
+                }
+                if step >= shift_step && cusum.observe(!outcome.is_usable()) && cusum_lag.is_none()
+                {
+                    cusum_lag = Some(step - shift_step + 1);
+                }
+                router.observe(nid, now, outcome, lat_ms, wire_bytes);
+            }
+            algo_results.insert(
+                algo.name().to_string(),
+                json!({
+                    "steps": steps,
+                    "usable_success_rate": usable_ok as f64 / steps as f64,
+                    "soft_block_waste_rate": soft_blocks as f64 / steps as f64,
+                    "total_cost_usd": total_cost,
+                    "cusum_detection_lag_steps": cusum_lag,
+                }),
+            );
+        }
+        let mut eb = EmpiricalBayesProxyPool::default();
+        for i in 0..40 {
+            eb.observe(
+                "AS16509",
+                "198.51.100.0/24",
+                &format!("198.51.100.{}", (i % 8) + 1),
+                false,
+            );
+            eb.observe(
+                "AS7922",
+                "203.0.113.0/24",
+                &format!("203.0.113.{}", (i % 8) + 1),
+                true,
+            );
+        }
+        let eb_burned_subnet_new_ip =
+            eb.posterior_survival("AS16509", "198.51.100.0/24", "198.51.100.250");
+        let eb_clean_subnet_new_ip =
+            eb.posterior_survival("AS7922", "203.0.113.0/24", "203.0.113.250");
+        Ok(json!({
+            "protocol": V5_PROTOCOL,
+            "suite": "C6",
+            "corpus": corpus_eval,
+            "bandit_replay": algo_results,
+            "empirical_bayes_shrinkage": {
+                "burned_subnet_cold_ip_survival": eb_burned_subnet_new_ip,
+                "clean_subnet_cold_ip_survival": eb_clean_subnet_new_ip,
+            }
+        }))
+    }
+
+    fn ols_log_log_slope(points: &[(f64, f64)]) -> f64 {
+        if points.len() < 2 {
+            return 0.0;
+        }
+        let n = points.len() as f64;
+        let xs: Vec<f64> = points.iter().map(|(x, _)| x.ln()).collect();
+        let ys: Vec<f64> = points.iter().map(|(_, y)| y.max(1e-9).ln()).collect();
+        let mx = xs.iter().sum::<f64>() / n;
+        let my = ys.iter().sum::<f64>() / n;
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for (x, y) in xs.iter().zip(ys.iter()) {
+            num += (x - mx) * (y - my);
+            den += (x - mx) * (x - mx);
+        }
+        if den.abs() < 1e-12 { 0.0 } else { num / den }
+    }
+
+    #[derive(Deserialize)]
+    struct C8ScalingPair {
+        rows: usize,
+        unwrapped_path: String,
+        wrapped_path: String,
+    }
+
+    fn eval_c8_scaling(pairs: &[C8ScalingPair]) -> Result<Value, String> {
+        let base =
+            Url::parse("https://en.wikipedia.org/wiki/Benchmark").map_err(|e| e.to_string())?;
+        let limits = ParseLimits {
+            boilerplate: BoilerplatePolicy::CetdEntropyV1,
+            ..ParseLimits::default()
+        };
+        let mut rows_out = Vec::with_capacity(pairs.len());
+        let mut unwrapped_pts = Vec::with_capacity(pairs.len());
+        let mut wrapped_pts = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let un_html = std::fs::read_to_string(&pair.unwrapped_path)
+                .map_err(|e| format!("read {}: {e}", pair.unwrapped_path))?;
+            let wr_html = std::fs::read_to_string(&pair.wrapped_path)
+                .map_err(|e| format!("read {}: {e}", pair.wrapped_path))?;
+            let reps = if pair.rows <= 1024 { 3 } else { 1 };
+            let mut un_samples = Vec::with_capacity(reps);
+            let mut wr_samples = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                let t0 = StdInstant::now();
+                let _ = projection::parse_html_with_limits(&un_html, &base, limits)?;
+                un_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                let t1 = StdInstant::now();
+                let _ = projection::parse_html_with_limits(&wr_html, &base, limits)?;
+                wr_samples.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            un_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            wr_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let un_ms = un_samples[un_samples.len() / 2];
+            let wr_ms = wr_samples[wr_samples.len() / 2];
+            unwrapped_pts.push((pair.rows as f64, un_ms));
+            wrapped_pts.push((pair.rows as f64, wr_ms));
+            rows_out.push(json!({
+                "rows": pair.rows,
+                "unwrapped_ms": un_ms,
+                "main_wrapped_ms": wr_ms,
+                "slowdown_ratio": un_ms / wr_ms.max(0.001),
+            }));
+        }
+        Ok(json!({
+            "series": rows_out,
+            "unwrapped_exponent_alpha": ols_log_log_slope(&unwrapped_pts),
+            "main_wrapped_exponent_alpha": ols_log_log_slope(&wrapped_pts),
+        }))
+    }
+
+    async fn run_suite_c8(input: &V5Input) -> Result<Value, String> {
+        let pairs: Vec<C8ScalingPair> = serde_json::from_value(
+            input
+                .params
+                .get("scaling_pairs")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )
+        .map_err(|e| format!("parse scaling_pairs: {e}"))?;
+        let scaling = eval_c8_scaling(&pairs)?;
+        let poison_path = input
+            .params
+            .get("poison_html_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "suite C8 requires params.poison_html_path".to_string())?;
+        let poison_html = std::fs::read_to_string(poison_path)
+            .map_err(|e| format!("read poison_html_path {poison_path}: {e}"))?;
+        let poison_bytes = poison_html.len();
+        let p_cores = input
+            .params
+            .get("p_cores")
+            .and_then(Value::as_u64)
+            .unwrap_or(4) as usize;
+        let watchdog_ms = input
+            .params
+            .get("watchdog_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(50);
+        let benign_count = input
+            .params
+            .get("benign_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(32) as usize;
+        let pool_sem = Arc::new(Semaphore::new(p_cores));
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<(f64, usize)>();
+        let poison_permit = pool_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| e.to_string())?;
+        let t_dispatch = StdInstant::now();
+        let join_poison = std::thread::spawn(move || {
+            let _held = poison_permit;
+            let t0 = StdInstant::now();
+            let base = Url::parse("https://en.wikipedia.org/wiki/Eddy_County,_New_Mexico").unwrap();
+            let lim = ParseLimits {
+                boilerplate: BoilerplatePolicy::CetdEntropyV1,
+                ..ParseLimits::default()
+            };
+            let chunks = projection::parse_html_with_limits(&poison_html, &base, lim)
+                .map(|p| p.chunks.len())
+                .unwrap_or(0);
+            let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let _ = done_tx.send((full_ms, chunks));
+            (full_ms, chunks)
+        });
+        let mut benign_handles = Vec::with_capacity(benign_count);
+        for idx in 0..benign_count {
+            let sem = pool_sem.clone();
+            benign_handles.push(tokio::spawn(async move {
+                let _p = sem.acquire_owned().await.unwrap();
+                let t0 = StdInstant::now();
+                let doc = format!("<html><body><main><article><h1>Control {idx}</h1><p>Deterministic prose block {idx} with lexical content.</p></article></main></body></html>");
+                let base = Url::parse("https://example.org/control").unwrap();
+                let ok = tokio::task::spawn_blocking(move || {
+                    projection::parse_html(&doc, &base, 8192, 512).is_ok()
+                }).await.unwrap_or(false);
+                (ok, t0.elapsed().as_secs_f64() * 1000.0)
+            }));
+        }
+        let wd_res = tokio::time::timeout(Duration::from_millis(watchdog_ms), &mut done_rx).await;
+        let (poison_status, quarantine_ms) = match wd_res {
+            Err(_) => (
+                "PAGE_QUARANTINED",
+                t_dispatch.elapsed().as_secs_f64() * 1000.0,
+            ),
+            Ok(_) => (
+                "COMPLETED_WITHIN_BUDGET",
+                t_dispatch.elapsed().as_secs_f64() * 1000.0,
+            ),
+        };
+        let mut benign_lats = Vec::with_capacity(benign_count);
+        let mut benign_ok = 0usize;
+        for h in benign_handles {
+            let (ok, ms) = h.await.map_err(|e| e.to_string())?;
+            if ok {
+                benign_ok += 1;
+            }
+            benign_lats.push(ms);
+        }
+        benign_lats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let benign_p99_ms =
+            benign_lats[((benign_lats.len() * 99) / 100).min(benign_lats.len() - 1)];
+        let (full_unmemoized_ms, poison_chunks) = tokio::task::spawn_blocking(move || {
+            join_poison
+                .join()
+                .map_err(|_| "poison thread panicked".to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(json!({
+            "protocol": V5_PROTOCOL,
+            "suite": "C8",
+            "scaling": scaling,
+            "poison_pill_watchdog": {
+                "poison_payload_bytes": poison_bytes,
+                "p_cores": p_cores,
+                "watchdog_budget_ms": watchdog_ms,
+                "status": poison_status,
+                "quarantine_latency_ms": quarantine_ms,
+                "full_unmemoized_parse_ms": full_unmemoized_ms,
+                "poison_projected_chunks": poison_chunks,
+                "concurrent_benign_total": benign_count,
+                "concurrent_benign_succeeded": benign_ok,
+                "concurrent_benign_p99_ms": benign_p99_ms,
+            }
+        }))
+    }
+
+    pub fn execute_v5(raw_bytes: &[u8]) -> Result<Value, String> {
+        let input: V5Input = serde_json::from_slice(raw_bytes)
+            .map_err(|e| format!("v5 input JSON rejected: {e}"))?;
+        if input.protocol != V5_PROTOCOL {
+            return Err(format!("unsupported v5 protocol {}", input.protocol));
+        }
+        let _ = athena_core_v2::network::initialize_tls_provider();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .max_blocking_threads(32)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("v5 runtime build failed: {e}"))?;
+        runtime.block_on(async move {
+            match input.suite.as_str() {
+                "C1" => run_suite_c1(&input).await,
+                "C2" => run_suite_c2(&input).await,
+                "C3" => run_suite_c3(&input).await,
+                "C4" => run_suite_c4(&input).await,
+                "C5" => run_suite_c5(&input).await,
+                "C6" => run_suite_c6(&input),
+                "C8" => run_suite_c8(&input).await,
+                other => Err(format!("unknown v5 suite '{other}'")),
+            }
+        })
     }
 }
