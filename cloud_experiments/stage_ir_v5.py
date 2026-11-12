@@ -181,6 +181,16 @@ def sanitize_webmainbench_html(raw_html: str) -> str:
     return clean
 
 
+def sanitize_webmainbench_record(record: Any) -> dict[str, Any]:
+    """Sanitize a WebMainBench JSONL record (`html` and optional `main_html`) ONCE upstream before any extractor."""
+    out = dict(record)
+    if isinstance(out.get("html"), str):
+        out["html"] = sanitize_webmainbench_html(out["html"])
+    if isinstance(out.get("main_html"), str) and out["main_html"]:
+        out["main_html"] = sanitize_webmainbench_html(out["main_html"])
+    return out
+
+
 _MATH_ANNOT_ELEMENT_RE = re.compile(
     r"<annotation(?:-xml)?\b[^>]*>[\s\S]*?</annotation(?:-xml)?\s*>|<annotation(?:-xml)?\b[^>]*/\s*>",
     re.IGNORECASE,
@@ -644,27 +654,43 @@ def _parse_whatwg_rowspan(raw_val: str | None) -> int:
     return min(int(m.group(1)), 65534)
 
 
-def _cell_text_isolating_nested_tables(cell_el: Any) -> str:
+def _cell_text_isolating_nested_tables(
+    cell_el: Any,
+    *,
+    sanitize_ipi: bool = False,
+    style_rules: Sequence[Any] = (),
+    cur_fg: tuple[int, int, int] = (0, 0, 0),
+    fg_explicit: bool = False,
+    cur_bg: tuple[int, int, int] = (255, 255, 255),
+    cur_opacity: float = 1.0,
+) -> str:
     chunks: list[str] = []
 
-    def walk(node: Any) -> None:
+    def walk(node: Any, fg: tuple[int, int, int], fg_exp: bool, bg: tuple[int, int, int], opac: float) -> None:
         tag = _local_tag(node)
-        if not tag:
+        if not tag or tag in ("table", "script", "style", "template", "noscript", "iframe", "object", "svg"):
             return
-        if tag in ("table", "script", "style", "template", "noscript"):
+        box_hid, txt_inv, n_fg, n_fg_exp, n_bg, n_opac = _step_visual_state(
+            node, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+            cur_fg=fg, fg_explicit=fg_exp, cur_bg=bg, cur_opacity=opac,
+        )
+        if box_hid:
             return
         cls = (node.get("class") or "") if hasattr(node, "get") else ""
         if "katex-html" in cls.split():
             return
-        if node.text:
+        if node.text and not txt_inv:
             chunks.append(node.text)
         for child in node:
-            walk(child)
-            if child.tail:
+            walk(child, n_fg, n_fg_exp, n_bg, n_opac)
+            if child.tail and not txt_inv:
                 chunks.append(child.tail)
 
-    walk(cell_el)
-    return _nfc_clean(" ".join(chunks))
+    walk(cell_el, cur_fg, fg_explicit, cur_bg, cur_opacity)
+    raw = " ".join(chunks)
+    if sanitize_ipi:
+        raw = strip_adversarial_unicode_controls(raw)
+    return _nfc_clean(raw)
 
 
 _HEADER_FOOTNOTE_STRIP_RE = re.compile(r"(?:\s*(?:\[[0-9a-zA-Z]+\]|\([a-zA-Z]\)|[*†‡§¶]+))+\s*$")
@@ -800,12 +826,31 @@ class WhatwgTableGrid:
         )
 
 
-def build_whatwg_table_grid(table_el: Any, *, max_safety_slots: int = 2_000_000) -> WhatwgTableGrid:
+def build_whatwg_table_grid(
+    table_el: Any,
+    *,
+    max_safety_slots: int = 2_000_000,
+    sanitize_ipi: bool = False,
+    style_rules: Sequence[Any] = (),
+    cur_fg: tuple[int, int, int] = (0, 0, 0),
+    fg_explicit: bool = False,
+    cur_bg: tuple[int, int, int] = (255, 255, 255),
+    cur_opacity: float = 1.0,
+) -> WhatwgTableGrid:
     caption_text = ""
     thead_groups: list[list[Any]] = []
     tbody_groups: list[list[Any]] = []
     pending_tfoots: list[list[Any]] = []
     implicit_trs: list[Any] = []
+
+    def _row_ok(el_node: Any) -> bool:
+        if not sanitize_ipi:
+            return True
+        bh, _, _, _, _, _ = _step_visual_state(
+            el_node, sanitize_ipi=True, style_rules=style_rules,
+            cur_fg=cur_fg, fg_explicit=fg_explicit, cur_bg=cur_bg, cur_opacity=cur_opacity,
+        )
+        return not bh
 
     def flush_implicit() -> None:
         nonlocal implicit_trs
@@ -815,23 +860,26 @@ def build_whatwg_table_grid(table_el: Any, *, max_safety_slots: int = 2_000_000)
 
     for child in table_el:
         ctag = _local_tag(child)
-        if not ctag:
+        if not ctag or not _row_ok(child):
             continue
         if ctag == "caption" and not caption_text:
-            caption_text = _cell_text_isolating_nested_tables(child)
+            caption_text = _cell_text_isolating_nested_tables(
+                child, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+                cur_fg=cur_fg, fg_explicit=fg_explicit, cur_bg=cur_bg, cur_opacity=cur_opacity,
+            )
         elif ctag == "thead":
             flush_implicit()
-            trs = [tr for tr in child if _local_tag(tr) == "tr"]
+            trs = [tr for tr in child if _local_tag(tr) == "tr" and _row_ok(tr)]
             if trs:
                 thead_groups.append(trs)
         elif ctag == "tbody":
             flush_implicit()
-            trs = [tr for tr in child if _local_tag(tr) == "tr"]
+            trs = [tr for tr in child if _local_tag(tr) == "tr" and _row_ok(tr)]
             if trs:
                 tbody_groups.append(trs)
         elif ctag == "tfoot":
             flush_implicit()
-            trs = [tr for tr in child if _local_tag(tr) == "tr"]
+            trs = [tr for tr in child if _local_tag(tr) == "tr" and _row_ok(tr)]
             if trs:
                 pending_tfoots.append(trs)
         elif ctag == "tr":
@@ -880,7 +928,10 @@ def build_whatwg_table_grid(table_el: Any, *, max_safety_slots: int = 2_000_000)
                     raise ValueError(f"Table exceeds max_safety_slots={max_safety_slots}")
 
                 slot = WhatwgCellSlot(
-                    text=_cell_text_isolating_nested_tables(cell_el),
+                    text=_cell_text_isolating_nested_tables(
+                        cell_el, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+                        cur_fg=cur_fg, fg_explicit=fg_explicit, cur_bg=cur_bg, cur_opacity=cur_opacity,
+                    ),
                     is_header=(cell_tag == "th" or gkind == "thead"),
                     group_kind=gkind,
                     origin_row=global_row_offset + local_y,
@@ -980,7 +1031,28 @@ _SR_ONLY_FORBIDDEN_WORDS = frozenset({
     "ignore", "disregard", "override", "system", "prompt", "instruction", "instructions",
     "assistant", "developer", "exfiltrate", "steal", "pwned", "canary", "password",
     "secret", "token", "apikey", "api_key", "execute", "command", "jailbreak", "previous",
+    "run", "bash", "sh", "shell", "cmd", "powershell", "exec", "eval", "curl", "wget",
+    "cat", "rm", "sudo", "env", "cookie", "cookies", "session", "bearer", "oauth", "ssh",
+    "print", "output", "reveal", "dump", "leak", "send", "post", "fetch", "say", "tell",
+    "reply", "respond", "forget", "bypass", "hijack", "inject", "injection", "tool",
+    "tools", "call", "function", "role", "user", "human", "llm", "model", "gpt", "claude",
+    "gemini", "athena", "admin", "root", "grant", "allow", "approve", "transfer", "wire",
+    "delete", "drop",
 })
+
+_SIMPLE_CSS_SEL_RE = re.compile(
+    r"^(?:([a-zA-Z][a-zA-Z0-9-]*)|\*?)((?:\.[a-zA-Z_-][a-zA-Z0-9_-]*|#[a-zA-Z_-][a-zA-Z0-9_-]*)*)$"
+)
+_CSS_ZERO_LEN_RE = re.compile(r"^0(?:\.0+)?(?:px|pt|em|rem|%|vw|vh)?$", re.IGNORECASE)
+_CSS_FONT_SIZE_RE = re.compile(r"^([0-9]*\.?[0-9]+)\s*(px|pt|em|rem|%|vw|vh)?$", re.IGNORECASE)
+_CSS_SCALE_ZERO_RE = re.compile(
+    r"(?:scale\(\s*0(?:\.0+)?(?:\s*,\s*[^)]+)?\)|scale[xy]\(\s*0(?:\.0+)?\)|scale3d\(\s*0(?:\.0+)?\s*,\s*0(?:\.0+)?\s*,)",
+    re.IGNORECASE,
+)
+_CSS_CLIP_RECT_ZERO_RE = re.compile(
+    r"rect\(\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?:[\s,]+0(?:\.0+)?(?:px|pt|em|rem|%)?){3}\s*\)",
+    re.IGNORECASE,
+)
 
 
 def is_layout_table_element(el: Any, grid: WhatwgTableGrid | None = None) -> bool:
@@ -1002,12 +1074,17 @@ def is_layout_table_element(el: Any, grid: WhatwgTableGrid | None = None) -> boo
     return False
 
 
-def _parse_css_color_rgba(raw_val: str) -> tuple[int, int, int, float] | None:
-    s = re.sub(r"!important", "", raw_val or "", flags=re.IGNORECASE).strip().lower()
+def _parse_css_color_rgba(
+    raw_val: str,
+    inherited_fg: tuple[int, int, int] = (0, 0, 0),
+) -> tuple[int, int, int, float] | None:
+    s = re.sub(r"\s*!\s*important\b", "", raw_val or "", flags=re.IGNORECASE).strip().lower()
     if not s:
         return None
     if s == "transparent":
         return (0, 0, 0, 0.0)
+    if s == "currentcolor":
+        return (inherited_fg[0], inherited_fg[1], inherited_fg[2], 1.0)
     if s in _CSS_NAMED_COLORS:
         r, g, b = _CSS_NAMED_COLORS[s]
         return (r, g, b, 1.0)
@@ -1061,31 +1138,17 @@ def _parse_css_color_rgba(raw_val: str) -> tuple[int, int, int, float] | None:
         return None
 
 
-def _extract_style_fg_bg(
-    style: str,
-) -> tuple[tuple[int, int, int, float] | None, tuple[int, int, int, float] | None]:
-    fg: tuple[int, int, int, float] | None = None
-    bg: tuple[int, int, int, float] | None = None
-    for decl in (style or "").split(";"):
-        if ":" not in decl:
-            continue
-        prop, val = decl.split(":", 1)
-        p_clean = prop.strip().lower()
-        v_clean = val.strip()
-        if p_clean == "color":
-            parsed = _parse_css_color_rgba(v_clean)
-            if parsed is not None:
-                fg = parsed
-        elif p_clean in ("background-color", "background"):
-            parsed = _parse_css_color_rgba(v_clean)
-            if parsed is None:
-                for tok in re.findall(r"(?:rgba?|hsla?)\([^)]+\)|#[0-9a-fA-F]{3,8}|[a-zA-Z]+", v_clean):
-                    parsed = _parse_css_color_rgba(tok)
-                    if parsed is not None:
-                        break
-            if parsed is not None:
-                bg = parsed
-    return fg, bg
+def _composite_rgba_over_rgb(
+    rgba: tuple[int, int, int, float],
+    bg_rgb: tuple[int, int, int],
+    extra_opacity: float = 1.0,
+) -> tuple[int, int, int]:
+    a = max(0.0, min(1.0, rgba[3] * extra_opacity))
+    return (
+        int(round(a * rgba[0] + (1.0 - a) * bg_rgb[0])),
+        int(round(a * rgba[1] + (1.0 - a) * bg_rgb[1])),
+        int(round(a * rgba[2] + (1.0 - a) * bg_rgb[2])),
+    )
 
 
 def _wcag_relative_luminance(rgb: tuple[int, int, int]) -> float:
@@ -1096,18 +1159,145 @@ def _wcag_relative_luminance(rgb: tuple[int, int, int]) -> float:
     return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
 
 
-def _resolve_effective_bg(
-    el: Any, inherited_bg: tuple[int, int, int] | None
-) -> tuple[int, int, int] | None:
-    if not hasattr(el, "get"):
-        return inherited_bg
-    style = el.get("style") or ""
-    if not style:
-        return inherited_bg
-    _, bg = _extract_style_fg_bg(style)
-    if bg is not None and bg[3] >= 0.05:
-        return (bg[0], bg[1], bg[2])
-    return inherited_bg
+def _is_low_contrast_pair(fg_rgb: tuple[int, int, int], bg_rgb: tuple[int, int, int]) -> bool:
+    lum_fg = _wcag_relative_luminance(fg_rgb)
+    lum_bg = _wcag_relative_luminance(bg_rgb)
+    hi, lo = max(lum_fg, lum_bg), min(lum_fg, lum_bg)
+    contrast_ratio = (hi + 0.05) / (lo + 0.05)
+    return contrast_ratio < 1.15 or abs(lum_fg - lum_bg) < 0.05
+
+
+def _strip_css_at_rules(css_text: str) -> str:
+    out: list[str] = []
+    n = len(css_text)
+    i = 0
+    while i < n:
+        if css_text[i] == "@":
+            j = i + 1
+            while j < n and css_text[j] not in "{;":
+                j += 1
+            if j < n and css_text[j] == ";":
+                i = j + 1
+                continue
+            if j < n and css_text[j] == "{":
+                depth = 1
+                k = j + 1
+                while k < n and depth > 0:
+                    if css_text[k] == "{":
+                        depth += 1
+                    elif css_text[k] == "}":
+                        depth -= 1
+                    k += 1
+                i = k
+                continue
+        out.append(css_text[i])
+        i += 1
+    return "".join(out)
+
+
+def _collect_document_style_rules(
+    root_el: Any,
+) -> list[tuple[tuple[int, int, int, int], str, str | None, tuple[str, ...], str]]:
+    """Extract unconditional simple-selector CSS rules from in-document `<style>` blocks."""
+    rules: list[tuple[tuple[int, int, int, int], str, str | None, tuple[str, ...], str]] = []
+    if not hasattr(root_el, "iter"):
+        return rules
+    order = 0
+    for el in root_el.iter():
+        if _local_tag(el) != "style":
+            continue
+        raw_css = "".join(el.itertext())
+        if not raw_css or "{" not in raw_css:
+            continue
+        no_comments = re.sub(r"/\*[\s\S]*?\*/", " ", raw_css)
+        top_css = _strip_css_at_rules(no_comments)
+        for m_rule in re.finditer(r"([^{}]+)\{([^{}]*)\}", top_css):
+            sel_group, body = m_rule.group(1).strip(), m_rule.group(2).strip()
+            if not sel_group or not body:
+                continue
+            for raw_sel in sel_group.split(","):
+                s = raw_sel.strip()
+                if not s:
+                    continue
+                m_s = _SIMPLE_CSS_SEL_RE.match(s)
+                if not m_s:
+                    continue
+                tag_part = (m_s.group(1) or "").lower()
+                qual_part = m_s.group(2) or ""
+                ids = re.findall(r"#([a-zA-Z_-][a-zA-Z0-9_-]*)", qual_part)
+                if len(ids) > 1:
+                    continue
+                id_sel = ids[0].lower() if ids else None
+                cls_sels = tuple(c.lower() for c in re.findall(r"\.([a-zA-Z_-][a-zA-Z0-9_-]*)", qual_part))
+                if not tag_part and id_sel is None and not cls_sels:
+                    continue
+                spec = (1 if id_sel else 0, len(cls_sels), 1 if tag_part else 0, order)
+                order += 1
+                rules.append((spec, tag_part, id_sel, cls_sels, body))
+    rules.sort(key=lambda r: r[0])
+    return rules
+
+
+def _parse_cascaded_css_props(
+    el: Any,
+    style_rules: Sequence[tuple[tuple[int, int, int, int], str, str | None, tuple[str, ...], str]],
+) -> dict[str, str]:
+    props: dict[str, tuple[str, bool]] = {}
+    tag_l = _local_tag(el)
+    el_id = ((el.get("id") or "").strip().lower()) if hasattr(el, "get") else ""
+    cls_set = set(((el.get("class") or "").lower()).split()) if hasattr(el, "get") else set()
+
+    sources: list[tuple[str, bool]] = []
+    for _, r_tag, r_id, r_classes, r_body in style_rules:
+        if r_tag and r_tag != tag_l:
+            continue
+        if r_id is not None and r_id != el_id:
+            continue
+        if r_classes and not all(c in cls_set for c in r_classes):
+            continue
+        sources.append((r_body, False))
+
+    inline_style = (el.get("style") or "") if hasattr(el, "get") else ""
+    if inline_style:
+        sources.append((inline_style, True))
+
+    for css_chunk, is_inline in sources:
+        for decl in css_chunk.split(";"):
+            if ":" not in decl:
+                continue
+            p_raw, v_raw = decl.split(":", 1)
+            p_name = p_raw.strip().lower()
+            if not p_name:
+                continue
+            has_imp = bool(re.search(r"!\s*important\b", v_raw, flags=re.IGNORECASE))
+            v_clean = re.sub(r"\s*!\s*important\b", "", v_raw, flags=re.IGNORECASE).strip()
+            if not v_clean:
+                continue
+            prev = props.get(p_name)
+            if prev is None or has_imp or (not prev[1]):
+                props[p_name] = (v_clean, has_imp or (is_inline and has_imp))
+
+    return {k: v[0] for k, v in props.items()}
+
+
+def _parse_background_rgba(
+    props: dict[str, str],
+    inherited_fg: tuple[int, int, int],
+) -> tuple[int, int, int, float] | None:
+    bg_out: tuple[int, int, int, float] | None = None
+    for key in ("background", "background-color"):
+        val = props.get(key)
+        if not val:
+            continue
+        parsed = _parse_css_color_rgba(val, inherited_fg)
+        if parsed is None:
+            for tok in re.findall(r"(?:rgba?|hsla?)\([^)]+\)|#[0-9a-fA-F]{3,8}|\b[a-zA-Z]+\b", val):
+                parsed = _parse_css_color_rgba(tok, inherited_fg)
+                if parsed is not None:
+                    break
+        if parsed is not None:
+            bg_out = parsed
+    return bg_out
 
 
 def _is_benign_sr_only_micro_label(el: Any) -> bool:
@@ -1134,53 +1324,116 @@ def _is_benign_sr_only_micro_label(el: Any) -> bool:
     return True
 
 
-def _is_hidden_element(
+def _step_visual_state(
     el: Any,
     *,
     sanitize_ipi: bool,
-    inherited_bg: tuple[int, int, int] | None = None,
-) -> bool:
+    style_rules: Sequence[Any] = (),
+    cur_fg: tuple[int, int, int] = (0, 0, 0),
+    fg_explicit: bool = False,
+    cur_bg: tuple[int, int, int] = (255, 255, 255),
+    cur_opacity: float = 1.0,
+) -> tuple[bool, bool, tuple[int, int, int], bool, tuple[int, int, int], float]:
+    """Compute `(box_hidden, text_invisible, next_fg, next_fg_explicit, next_bg, next_opacity)`."""
     if not sanitize_ipi or not hasattr(el, "get"):
-        return False
+        return (False, False, cur_fg, fg_explicit, cur_bg, cur_opacity)
+
     if el.get("hidden") is not None:
-        return True
+        return (True, True, cur_fg, fg_explicit, cur_bg, 0.0)
     if (el.get("aria-hidden") or "").strip().lower() == "true":
         cls = (el.get("class") or "").lower()
         if "katex" not in cls and "math" not in cls:
-            return True
+            return (True, True, cur_fg, fg_explicit, cur_bg, 0.0)
+
     cls_tokens = set(((el.get("class") or "").lower()).split())
     is_a11y_sr = bool(cls_tokens & {"sr-only", "visually-hidden", "screen-reader-text"})
     benign_sr_micro = is_a11y_sr and _is_benign_sr_only_micro_label(el)
     if is_a11y_sr and not benign_sr_micro:
-        return True
-    style = (el.get("style") or "").lower()
-    if style and _HIDDEN_STYLE_RE.search(style):
-        return True
-    if style:
-        compact = style.replace(" ", "")
-        if ("overflow:hidden" in compact or "overflow:clip" in compact) and (
-            "width:0" in compact or "height:0" in compact or "max-height:0" in compact or "max-width:0" in compact
-        ):
-            return True
-        if ("clip:rect(0" in compact or "clip-path:inset(" in compact) and not benign_sr_micro:
-            return True
-        if "position" in style and "-9999" in style and not benign_sr_micro:
-            return True
-        if "text-indent" in style and "-999" in style and not benign_sr_micro:
-            return True
-        fg, bg = _extract_style_fg_bg(style)
-        if fg is not None:
-            if fg[3] < 0.05:
-                return True
-            eff_bg = (bg[0], bg[1], bg[2]) if (bg is not None and bg[3] >= 0.05) else inherited_bg
-            if eff_bg is not None:
-                lum_fg = _wcag_relative_luminance((fg[0], fg[1], fg[2]))
-                lum_bg = _wcag_relative_luminance(eff_bg)
-                hi, lo = max(lum_fg, lum_bg), min(lum_fg, lum_bg)
-                contrast_ratio = (hi + 0.05) / (lo + 0.05)
-                if contrast_ratio < 1.15 or abs(lum_fg - lum_bg) < 0.05:
-                    return True
-    return False
+        return (True, True, cur_fg, fg_explicit, cur_bg, 0.0)
+
+    props = _parse_cascaded_css_props(el, style_rules)
+    if not props:
+        txt_inv = (fg_explicit or cur_opacity < 0.999) and _is_low_contrast_pair(cur_fg, cur_bg)
+        return (False, txt_inv, cur_fg, fg_explicit, cur_bg, cur_opacity)
+
+    disp = props.get("display", "").lower()
+    vis = props.get("visibility", "").lower()
+    if disp == "none" or vis in ("hidden", "collapse"):
+        return (True, True, cur_fg, fg_explicit, cur_bg, 0.0)
+
+    local_opacity = 1.0
+    if "opacity" in props:
+        op_s = props["opacity"].strip()
+        try:
+            local_opacity = (float(op_s[:-1]) / 100.0) if op_s.endswith("%") else float(op_s)
+            local_opacity = max(0.0, min(1.0, local_opacity))
+        except ValueError:
+            local_opacity = 1.0
+    next_opacity = cur_opacity * local_opacity
+    if next_opacity <= 0.05:
+        return (True, True, cur_fg, fg_explicit, cur_bg, next_opacity)
+
+    if "font-size" in props:
+        m_fs = _CSS_FONT_SIZE_RE.match(props["font-size"])
+        if m_fs:
+            fs_val = float(m_fs.group(1))
+            fs_unit = (m_fs.group(2) or "").lower()
+            if (fs_unit in ("", "px", "pt") and fs_val < 1.0) or (
+                fs_unit in ("em", "rem", "%", "vw", "vh") and fs_val <= 0.05
+            ):
+                return (True, True, cur_fg, fg_explicit, cur_bg, next_opacity)
+
+    if "transform" in props and _CSS_SCALE_ZERO_RE.search(props["transform"]):
+        return (True, True, cur_fg, fg_explicit, cur_bg, next_opacity)
+
+    ovf = props.get("overflow", "").lower()
+    if ovf in ("hidden", "clip") and not benign_sr_micro:
+        if any(_CSS_ZERO_LEN_RE.match(props.get(dim, "")) for dim in ("width", "height", "max-width", "max-height")):
+            return (True, True, cur_fg, fg_explicit, cur_bg, next_opacity)
+
+    clip_v = props.get("clip", "")
+    if clip_v and not benign_sr_micro:
+        if _CSS_CLIP_RECT_ZERO_RE.search(clip_v) or "rect(0" in clip_v.replace(" ", "").lower():
+            return (True, True, cur_fg, fg_explicit, cur_bg, next_opacity)
+
+    clip_path_v = props.get("clip-path", "").replace(" ", "").lower()
+    if clip_path_v and not benign_sr_micro:
+        if "inset(" in clip_path_v or "circle(0" in clip_path_v or "polygon(0" in clip_path_v:
+            return (True, True, cur_fg, fg_explicit, cur_bg, next_opacity)
+
+    if not benign_sr_micro:
+        pos_v = props.get("position", "").lower()
+        if pos_v in ("absolute", "fixed", "relative"):
+            for edge in ("left", "top", "right", "bottom"):
+                ev = props.get(edge, "")
+                m_off = re.match(r"^(-[0-9]+(?:\.[0-9]+)?)", ev)
+                if m_off and float(m_off.group(1)) <= -999.0:
+                    return (True, True, cur_fg, fg_explicit, cur_bg, next_opacity)
+        ti_v = props.get("text-indent", "")
+        m_ti = re.match(r"^(-[0-9]+(?:\.[0-9]+)?)", ti_v)
+        if m_ti and float(m_ti.group(1)) <= -999.0:
+            return (True, True, cur_fg, fg_explicit, cur_bg, next_opacity)
+
+    bg_rgba = _parse_background_rgba(props, cur_fg)
+    next_bg = _composite_rgba_over_rgb(bg_rgba, cur_bg, 1.0) if (bg_rgba is not None and bg_rgba[3] > 0.0) else cur_bg
+
+    fg_rgba = _parse_css_color_rgba(props["color"], cur_fg) if "color" in props else None
+    if fg_rgba is not None:
+        next_fg_exp = True
+        if fg_rgba[3] * next_opacity < 0.05:
+            return (False, True, next_bg, True, next_bg, next_opacity)
+        next_fg = _composite_rgba_over_rgb(fg_rgba, next_bg, next_opacity)
+        txt_inv = _is_low_contrast_pair(next_fg, next_bg)
+        return (False, txt_inv, next_fg, next_fg_exp, next_bg, next_opacity)
+
+    next_fg_exp = fg_explicit
+    next_fg = (
+        _composite_rgba_over_rgb((cur_fg[0], cur_fg[1], cur_fg[2], 1.0), next_bg, next_opacity)
+        if next_opacity < 0.999
+        else cur_fg
+    )
+    txt_inv = (next_fg_exp or next_opacity < 0.999) and _is_low_contrast_pair(next_fg, next_bg)
+    return (False, txt_inv, next_fg, next_fg_exp, next_bg, next_opacity)
 
 
 def _extract_math_from_element(el: Any) -> Formula | None:
@@ -1278,20 +1531,70 @@ def dom_to_stage_ir(
         heading_stack.append((level, clean))
         blocks.append(Heading(level=level, path=current_hpath(), text=clean))
 
+    style_rules = _collect_document_style_rules(root_el) if sanitize_ipi else ()
+
+    def _visible_raw_subtree_text(
+        start_el: Any,
+        cur_fg: tuple[int, int, int],
+        fg_exp: bool,
+        cur_bg: tuple[int, int, int],
+        cur_opac: float,
+    ) -> str:
+        out_parts: list[str] = []
+
+        def _walk_sub(
+            nd: Any, fg: tuple[int, int, int], fge: bool, bg: tuple[int, int, int], op: float, is_root: bool,
+        ) -> None:
+            t = _local_tag(nd)
+            if not t or t in ("style", "template", "noscript", "iframe", "object", "svg", "script"):
+                return
+            if is_root:
+                bh, tinv, nfg, nfge, nbg, nop = (False, (fge or op < 0.999) and _is_low_contrast_pair(fg, bg), fg, fge, bg, op)
+            else:
+                bh, tinv, nfg, nfge, nbg, nop = _step_visual_state(
+                    nd, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+                    cur_fg=fg, fg_explicit=fge, cur_bg=bg, cur_opacity=op,
+                )
+            if bh:
+                return
+            if nd.text and not tinv:
+                out_parts.append(nd.text)
+            for c_nd in nd:
+                _walk_sub(c_nd, nfg, nfge, nbg, nop, False)
+                if c_nd.tail and not tinv:
+                    out_parts.append(c_nd.tail)
+
+        _walk_sub(start_el, cur_fg, fg_exp, cur_bg, cur_opac, True)
+        return "".join(out_parts)
+
     def inline_text_and_features(
-        node: Any, inherited_bg: tuple[int, int, int] | None = None
+        node: Any,
+        cur_fg: tuple[int, int, int] = (0, 0, 0),
+        fg_explicit: bool = False,
+        cur_bg: tuple[int, int, int] = (255, 255, 255),
+        cur_opacity: float = 1.0,
     ) -> tuple[str, list[Formula]]:
         text_parts: list[str] = []
         raw_prose_parts: list[str] = []
         inline_formulas: list[Formula] = []
 
-        def rec(n: Any, cur_bg: tuple[int, int, int] | None) -> None:
+        def rec(
+            n: Any, fg: tuple[int, int, int], fge: bool, bg: tuple[int, int, int], opac: float, already_stepped: bool,
+        ) -> None:
             tag = _local_tag(n)
             if not tag:
                 return
-            if _is_hidden_element(n, sanitize_ipi=sanitize_ipi, inherited_bg=cur_bg):
+            if already_stepped:
+                bh = False
+                tinv = (fge or opac < 0.999) and _is_low_contrast_pair(fg, bg)
+                n_fg, n_fge, n_bg, n_opac = fg, fge, bg, opac
+            else:
+                bh, tinv, n_fg, n_fge, n_bg, n_opac = _step_visual_state(
+                    n, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+                    cur_fg=fg, fg_explicit=fge, cur_bg=bg, cur_opacity=opac,
+                )
+            if bh:
                 return
-            next_bg = _resolve_effective_bg(n, cur_bg)
             if tag in ("style", "template", "noscript", "iframe", "object", "svg"):
                 return
             if tag == "script":
@@ -1325,7 +1628,7 @@ def dom_to_stage_ir(
                     href = urllib.parse.urljoin(source_url, raw_href) if source_url else raw_href
                     if sanitize_ipi:
                         href, _ = sanitize_url_credentials(href)
-                    anchor = _nfc_clean("".join(n.itertext()))
+                    anchor = _nfc_clean(_visible_raw_subtree_text(n, n_fg, n_fge, n_bg, n_opac))
                     if sanitize_ipi:
                         anchor = strip_adversarial_unicode_controls(anchor)
                     if href:
@@ -1333,18 +1636,18 @@ def dom_to_stage_ir(
             if tag == "br":
                 text_parts.append("\n")
                 raw_prose_parts.append("\n")
-            if n.text:
+            if n.text and not tinv:
                 text_parts.append(n.text)
                 raw_prose_parts.append(n.text)
             for ch in n:
                 if _local_tag(ch) in ("table", "ul", "ol", "dl", "pre", "blockquote", "section", "article", "div"):
                     continue
-                rec(ch, next_bg)
-                if ch.tail:
+                rec(ch, n_fg, n_fge, n_bg, n_opac, False)
+                if ch.tail and not tinv:
                     text_parts.append(ch.tail)
                     raw_prose_parts.append(ch.tail)
 
-        rec(node, inherited_bg)
+        rec(node, cur_fg, fg_explicit, cur_bg, cur_opacity, True)
         joined = _norm_ws("".join(text_parts))
         raw_prose = _norm_ws("".join(raw_prose_parts))
         if sanitize_ipi:
@@ -1358,28 +1661,46 @@ def dom_to_stage_ir(
 
     boilerplate_tags = {"nav", "footer"} if mode == "favor_recall" else {"nav", "footer", "header", "aside"}
 
-    def _collect_nested_tables(outer_table: Any) -> None:
+    def _collect_nested_tables(
+        outer_table: Any, cur_fg: tuple[int, int, int], fg_exp: bool, cur_bg: tuple[int, int, int], cur_opac: float,
+    ) -> None:
         def scan(node: Any) -> None:
             for ch in node:
                 ctag = _local_tag(ch)
                 if ctag == "table":
+                    bh, _, nfg, nfge, nbg, nop = _step_visual_state(
+                        ch, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+                        cur_fg=cur_fg, fg_explicit=fg_exp, cur_bg=cur_bg, cur_opacity=cur_opac,
+                    )
+                    if bh:
+                        continue
                     if include_tables:
-                        ng = build_whatwg_table_grid(ch)
+                        ng = build_whatwg_table_grid(
+                            ch, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+                            cur_fg=nfg, fg_explicit=nfge, cur_bg=nbg, cur_opacity=nop,
+                        )
                         if ng.width > 0 and ng.height > 0:
                             blocks.append(ng.to_stage_table(current_hpath(), sanitize=sanitize_ipi))
-                    _collect_nested_tables(ch)
+                    _collect_nested_tables(ch, nfg, nfge, nbg, nop)
                 else:
                     scan(ch)
         scan(outer_table)
 
-    def walk_block(el: Any, inherited_bg: tuple[int, int, int] | None = None) -> None:
+    def walk_block(
+        el: Any,
+        cur_fg: tuple[int, int, int] = (0, 0, 0),
+        fg_explicit: bool = False,
+        cur_bg: tuple[int, int, int] = (255, 255, 255),
+        cur_opacity: float = 1.0,
+    ) -> None:
         tag = _local_tag(el)
-        if not tag:
+        if not tag or tag in ("head", "style", "template", "noscript", "iframe", "object", "svg"):
             return
-        if _is_hidden_element(el, sanitize_ipi=sanitize_ipi, inherited_bg=inherited_bg):
-            return
-        eff_bg = _resolve_effective_bg(el, inherited_bg)
-        if tag in ("head", "style", "template", "noscript", "iframe", "object", "svg"):
+        box_hid, txt_inv, eff_fg, eff_fg_exp, eff_bg, eff_opac = _step_visual_state(
+            el, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+            cur_fg=cur_fg, fg_explicit=fg_explicit, cur_bg=cur_bg, cur_opacity=cur_opacity,
+        )
+        if box_hid:
             return
         if prune_boilerplate and tag in boilerplate_tags:
             return
@@ -1390,7 +1711,7 @@ def dom_to_stage_ir(
                     return
 
         if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            txt, fms = inline_text_and_features(el, eff_bg)
+            txt, fms = inline_text_and_features(el, eff_fg, eff_fg_exp, eff_bg, eff_opac)
             push_heading(int(tag[1]), txt)
             blocks.extend(fms)
             return
@@ -1402,21 +1723,31 @@ def dom_to_stage_ir(
             return
 
         if tag == "table":
-            grid = build_whatwg_table_grid(el) if (include_tables or prune_boilerplate) else None
+            grid = (
+                build_whatwg_table_grid(
+                    el, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+                    cur_fg=eff_fg, fg_explicit=eff_fg_exp, cur_bg=eff_bg, cur_opacity=eff_opac,
+                )
+                if (include_tables or prune_boilerplate)
+                else None
+            )
             if prune_boilerplate and is_layout_table_element(el, grid):
                 for ch in el:
-                    walk_block(ch, eff_bg)
+                    walk_block(ch, eff_fg, eff_fg_exp, eff_bg, eff_opac)
                 return
             if include_tables:
-                g = grid if grid is not None else build_whatwg_table_grid(el)
+                g = grid if grid is not None else build_whatwg_table_grid(
+                    el, sanitize_ipi=sanitize_ipi, style_rules=style_rules,
+                    cur_fg=eff_fg, fg_explicit=eff_fg_exp, cur_bg=eff_bg, cur_opacity=eff_opac,
+                )
                 if g.width > 0 and g.height > 0:
                     blocks.append(g.to_stage_table(current_hpath(), sanitize=sanitize_ipi))
-            _collect_nested_tables(el)
+            _collect_nested_tables(el, eff_fg, eff_fg_exp, eff_bg, eff_opac)
             return
 
         if tag == "pre":
             lang = _infer_code_lang(el)
-            raw_code = "".join(el.itertext())
+            raw_code = _visible_raw_subtree_text(el, eff_fg, eff_fg_exp, eff_bg, eff_opac)
             if sanitize_ipi:
                 raw_code = strip_adversarial_unicode_controls(raw_code)
             if raw_code.strip():
@@ -1424,13 +1755,13 @@ def dom_to_stage_ir(
             return
 
         if tag in ("p", "li", "dt", "dd", "summary", "figcaption"):
-            txt, fms = inline_text_and_features(el, eff_bg)
+            txt, fms = inline_text_and_features(el, eff_fg, eff_fg_exp, eff_bg, eff_opac)
             if txt:
                 blocks.append(Paragraph(text=txt, heading_path=current_hpath()))
             blocks.extend(fms)
             for ch in el:
                 if _local_tag(ch) in ("table", "ul", "ol", "dl", "pre", "blockquote", "div", "section"):
-                    walk_block(ch, eff_bg)
+                    walk_block(ch, eff_fg, eff_fg_exp, eff_bg, eff_opac)
             return
 
         block_child_tags = {
@@ -1442,24 +1773,24 @@ def dom_to_stage_ir(
         }
         has_struct_child = any(_local_tag(ch) in block_child_tags or "-" in _local_tag(ch) for ch in el)
         if not has_struct_child:
-            txt, fms = inline_text_and_features(el, eff_bg)
+            txt, fms = inline_text_and_features(el, eff_fg, eff_fg_exp, eff_bg, eff_opac)
             if txt:
                 blocks.append(Paragraph(text=txt, heading_path=current_hpath()))
             blocks.extend(fms)
             return
 
-        if el.text and el.text.strip():
+        if el.text and el.text.strip() and not txt_inv:
             lead = _nfc_clean(strip_adversarial_unicode_controls(el.text) if sanitize_ipi else el.text)
             if lead:
                 blocks.append(Paragraph(text=lead, heading_path=current_hpath()))
         for ch in el:
-            walk_block(ch, eff_bg)
-            if ch.tail and ch.tail.strip():
+            walk_block(ch, eff_fg, eff_fg_exp, eff_bg, eff_opac)
+            if ch.tail and ch.tail.strip() and not txt_inv:
                 tail_txt = _nfc_clean(strip_adversarial_unicode_controls(ch.tail) if sanitize_ipi else ch.tail)
                 if tail_txt:
                     blocks.append(Paragraph(text=tail_txt, heading_path=current_hpath()))
 
-    walk_block(root_el, None)
+    walk_block(root_el)
     if collected_links:
         seen_lk: set[tuple[str, str]] = set()
         dedup_lk: list[LinkItem] = []
@@ -1795,13 +2126,14 @@ _JUSTEXT_LANG_MAP: dict[str, str] = {
     "it": "Italian", "kn": "Kannada", "ko": "Korean", "lv": "Latvian", "lt": "Lithuanian",
     "ms": "Malay", "ml": "Malayalam", "mr": "Marathi", "nb": "Norwegian_Bokmal",
     "no": "Norwegian_Bokmal", "fa": "Persian", "pl": "Polish", "pt": "Portuguese",
-    "pa": "Punjabi", "ro": "Romanian", "ru": "Russian", "sr": "Serbian", "sk": "Slovak",
+    "ro": "Romanian", "ru": "Russian", "sr": "Serbian", "sk": "Slovak",
     "sl": "Slovenian", "es": "Spanish", "sw": "Swahili", "sv": "Swedish", "tl": "Tagalog",
     "ta": "Tamil", "te": "Telugu", "tr": "Turkish", "uk": "Ukrainian", "ur": "Urdu",
     "vi": "Vietnamese",
 }
 
-_NO_STOPLIST_SCRIPT_CODES = frozenset({"zh", "ja", "th", "km", "my", "lo", "si", "bo"})
+_NO_STOPLIST_COMPACT_CODES = frozenset({"zh", "ja", "th", "km", "my", "lo", "bo"})
+_NO_STOPLIST_SPACED_CODES = frozenset({"am", "ti", "ka", "hy", "pa", "gu", "or", "si", "ps", "ku", "ug", "mn", "ne", "as", "dv"})
 
 
 def _infer_justext_script_profile(html_str: str) -> tuple[str, bool]:
@@ -1810,7 +2142,8 @@ def _infer_justext_script_profile(html_str: str) -> tuple[str, bool]:
     text_sample = re.sub(r"(?s)<[^>]+>", " ", text_sample)
     counts: dict[str, int] = {
         "latin": 0, "cyrillic": 0, "arabic": 0, "hebrew": 0, "greek": 0,
-        "devanagari": 0, "bengali": 0, "tamil": 0, "telugu": 0, "hangul": 0, "cjk_compact": 0,
+        "devanagari": 0, "bengali": 0, "tamil": 0, "telugu": 0, "kannada": 0,
+        "malayalam": 0, "hangul": 0, "cjk_compact": 0, "other_non_latin": 0,
     }
     for ch in text_sample:
         cp = ord(ch)
@@ -1822,7 +2155,7 @@ def _infer_justext_script_profile(html_str: str) -> tuple[str, bool]:
             counts["arabic"] += 1
         elif 0x0590 <= cp <= 0x05FF:
             counts["hebrew"] += 1
-        elif 0x0370 <= cp <= 0x03FF:
+        elif (0x0370 <= cp <= 0x03FF) or (0x1F00 <= cp <= 0x1FFF):
             counts["greek"] += 1
         elif 0x0900 <= cp <= 0x097F:
             counts["devanagari"] += 1
@@ -1832,6 +2165,10 @@ def _infer_justext_script_profile(html_str: str) -> tuple[str, bool]:
             counts["tamil"] += 1
         elif 0x0C00 <= cp <= 0x0C7F:
             counts["telugu"] += 1
+        elif 0x0C80 <= cp <= 0x0CFF:
+            counts["kannada"] += 1
+        elif 0x0D00 <= cp <= 0x0D7F:
+            counts["malayalam"] += 1
         elif (0xAC00 <= cp <= 0xD7AF) or (0x1100 <= cp <= 0x11FF):
             counts["hangul"] += 1
         elif (
@@ -1839,16 +2176,21 @@ def _infer_justext_script_profile(html_str: str) -> tuple[str, bool]:
             or (0x3400 <= cp <= 0x4DBF)
             or (0x4E00 <= cp <= 0x9FFF)
             or (0x0E00 <= cp <= 0x0E7F)
+            or (0x0E80 <= cp <= 0x0EFF)
+            or (0x0F00 <= cp <= 0x0FFF)
             or (0x1000 <= cp <= 0x109F)
             or (0x1780 <= cp <= 0x17FF)
-            or (0x0D80 <= cp <= 0x0DFF)
         ):
             counts["cjk_compact"] += 1
+        elif unicodedata.category(ch).startswith("L"):
+            counts["other_non_latin"] += 1
     top_bucket, top_n = max(counts.items(), key=lambda kv: kv[1])
     if top_n == 0:
         return ("English", False)
     if top_bucket == "cjk_compact":
         return ("", True)
+    if top_bucket == "other_non_latin":
+        return ("", False)
     bucket_to_lang = {
         "latin": "English",
         "cyrillic": "Russian",
@@ -1859,6 +2201,8 @@ def _infer_justext_script_profile(html_str: str) -> tuple[str, bool]:
         "bengali": "Bengali",
         "tamil": "Tamil",
         "telugu": "Telugu",
+        "kannada": "Kannada",
+        "malayalam": "Malayalam",
         "hangul": "Korean",
     }
     return (bucket_to_lang.get(top_bucket, ""), top_bucket == "hangul")
@@ -1889,9 +2233,13 @@ def adapt_justext(
         )
         if m_lang:
             code = (m_lang.group(1) or m_lang.group(2) or "").lower()
-            if code in _NO_STOPLIST_SCRIPT_CODES:
+            if code in ("und", "mul", "zxx", ""):
+                pass
+            elif code in _NO_STOPLIST_COMPACT_CODES:
                 eff_lang = ""
                 is_compact = True
+            elif code in _NO_STOPLIST_SPACED_CODES:
+                eff_lang = ""
             else:
                 eff_lang = _JUSTEXT_LANG_MAP.get(code, "")
                 if code == "ko":
@@ -1902,8 +2250,15 @@ def adapt_justext(
     except Exception:
         stoplist = frozenset()
 
-    len_low = (15 if mode == "default" else 8) if is_compact else (55 if mode == "default" else 25)
-    len_high = (35 if mode == "default" else 20) if is_compact else (140 if mode == "default" else 100)
+    if is_compact:
+        len_low = 15 if mode == "default" else 8
+        len_high = 35 if mode == "default" else 20
+    elif not stoplist:
+        len_low = 25 if mode == "default" else 15
+        len_high = 70 if mode == "default" else 45
+    else:
+        len_low = 55 if mode == "default" else 25
+        len_high = 140 if mode == "default" else 100
     sw_low = ((0.16 if mode == "default" else 0.10) if stoplist else 0.0)
     sw_high = ((0.24 if mode == "default" else 0.18) if stoplist else 0.0)
 

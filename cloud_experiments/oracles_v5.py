@@ -51,7 +51,9 @@ from cloud_experiments.stage_ir_v5 import (
     is_plausible_inline_math,
     parse_html5_document,
     sanitize_url_credentials,
+    _extract_inline_formulas_from_text,
     sanitize_webmainbench_html,
+    sanitize_webmainbench_record,
     score_stage_ir_bm25f,
     strip_adversarial_unicode_controls,
     strip_math_annotations_for_d2,
@@ -809,18 +811,51 @@ def clean_tex(s: str) -> str:
     s = s.replace(r"\dfrac", r"\frac").replace(r"\tfrac", r"\frac")
     return s.strip()
 
+def split_top_level_eq(s: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    last = 0
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n and s[i + 1] in "{}[]()":
+            i += 2
+            continue
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth = max(0, depth - 1)
+        elif ch == "=" and depth == 0:
+            prev_ch = s[i - 1] if i > 0 else ""
+            next_ch = s[i + 1] if i + 1 < n else ""
+            if prev_ch not in ("!", "<", ">") and next_ch != "=":
+                parts.append(s[last:i].strip())
+                last = i + 1
+        i += 1
+    parts.append(s[last:].strip())
+    return parts
+
 def eval_pair(tex_a: str, tex_b: str) -> dict:
     ca, cb = clean_tex(tex_a), clean_tex(tex_b)
-    if "=" in ca and "=" in cb and ca.count("=") == 1 and cb.count("=") == 1:
-        la, ra = ca.split("=", 1)
-        lb, rb = cb.split("=", 1)
-        ea = parse_latex(la) - parse_latex(ra)
-        eb = parse_latex(lb) - parse_latex(rb)
+    pa = split_top_level_eq(ca)
+    pb = split_top_level_eq(cb)
+    if (len(pa) >= 2) != (len(pb) >= 2):
+        return {"ok": True, "equivalent": False, "valid_points": 16, "matched_points": 0}
+    if len(pa) == 2 and len(pb) == 2 and pa[0] and pa[1] and pb[0] and pb[1]:
+        ea = parse_latex(pa[0]) - parse_latex(pa[1])
+        eb = parse_latex(pb[0]) - parse_latex(pb[1])
         is_relation = True
     else:
         ea = parse_latex(ca)
         eb = parse_latex(cb)
         is_relation = False
+
+    if ea.has(sp.Sum, sp.Product):
+        ea = ea.doit()
+    if eb.has(sp.Sum, sp.Product):
+        eb = eb.doit()
+    has_discrete_sum = ea.has(sp.Sum, sp.Product) or eb.has(sp.Sum, sp.Product)
 
     syms = sorted(ea.free_symbols | eb.free_symbols, key=lambda s: s.name)
     if is_relation and not syms:
@@ -836,13 +871,17 @@ def eval_pair(tex_a: str, tex_b: str) -> dict:
             break
         subs = {}
         for d, sym in enumerate(syms):
-            b_re = PRIMES[(2 * d) % len(PRIMES)]
-            b_im = PRIMES[(2 * d + 1) % len(PRIMES)]
-            z = complex(0.37 + 1.83 * halton(pt_idx, b_re), 0.29 + 1.61 * halton(pt_idx, b_im))
-            subs[sym] = z
+            if has_discrete_sum:
+                subs[sym] = int(2 + ((pt_idx + 3 * d) % 14))
+            else:
+                b_re = PRIMES[(2 * d) % len(PRIMES)]
+                b_im = PRIMES[(2 * d + 1) % len(PRIMES)]
+                subs[sym] = complex(0.37 + 1.83 * halton(pt_idx, b_re), 0.29 + 1.61 * halton(pt_idx, b_im))
         try:
-            va = complex(ea.evalf(18, subs=subs))
-            vb = complex(eb.evalf(18, subs=subs))
+            e_sub_a = ea.subs(subs).doit() if has_discrete_sum else ea
+            e_sub_b = eb.subs(subs).doit() if has_discrete_sum else eb
+            va = complex(e_sub_a.evalf(18)) if has_discrete_sum else complex(ea.evalf(18, subs=subs))
+            vb = complex(e_sub_b.evalf(18)) if has_discrete_sum else complex(eb.evalf(18, subs=subs))
         except Exception:
             continue
         if not (math.isfinite(va.real) and math.isfinite(va.imag) and math.isfinite(vb.real) and math.isfinite(vb.imag)):
@@ -882,7 +921,22 @@ def eval_pair(tex_a: str, tex_b: str) -> dict:
         equiv = (matched_pts == valid_pts)
         return {"ok": True, "equivalent": equiv, "valid_points": valid_pts, "matched_points": matched_pts}
 
-    diff = sp.simplify(ea - eb)
+    if is_relation:
+        da = sp.simplify(ea.doit())
+        db = sp.simplify(eb.doit())
+        if da == 0 and db == 0:
+            return {"ok": True, "equivalent": True, "valid_points": valid_pts, "matched_points": valid_pts}
+        if da == 0 or db == 0:
+            return {"ok": True, "equivalent": False, "valid_points": valid_pts, "matched_points": 0}
+        ratio = sp.simplify(da / db)
+        equiv_rel = bool(
+            not ratio.free_symbols
+            and ratio != 0
+            and ratio not in (sp.zoo, sp.oo, -sp.oo, sp.nan)
+        )
+        return {"ok": True, "equivalent": equiv_rel, "valid_points": valid_pts, "matched_points": valid_pts if equiv_rel else 0}
+
+    diff = sp.simplify((ea - eb).doit())
     equiv = bool(diff == 0)
     return {"ok": True, "equivalent": equiv, "valid_points": valid_pts, "matched_points": matched_pts}
 
@@ -1299,18 +1353,31 @@ class _LatexAstParser:
                 self._parse_atom()
             rows: list[OrderedTreeNode] = []
             cur_cells: list[OrderedTreeNode] = []
+            expect_cell = True
+            saw_sep_in_row = False
             while self._peek() is not None and self._peek() != r"\end":
                 pk = self._peek()
                 if pk == "&":
                     self._pop()
+                    if expect_cell:
+                        cur_cells.append(OrderedTreeNode("EMPTY"))
+                    expect_cell = True
+                    saw_sep_in_row = True
                     continue
                 if pk == "ROW_SEP":
                     self._pop()
+                    if expect_cell and (cur_cells or saw_sep_in_row):
+                        cur_cells.append(OrderedTreeNode("EMPTY"))
                     if cur_cells:
                         rows.append(OrderedTreeNode("ROW", tuple(cur_cells)))
                         cur_cells = []
+                    expect_cell = True
+                    saw_sep_in_row = False
                     continue
                 cur_cells.append(self._parse_expr())
+                expect_cell = False
+            if expect_cell and saw_sep_in_row:
+                cur_cells.append(OrderedTreeNode("EMPTY"))
             if cur_cells:
                 rows.append(OrderedTreeNode("ROW", tuple(cur_cells)))
             if self._peek() == r"\end":
@@ -1346,6 +1413,31 @@ def _ast_sort_key(node: OrderedTreeNode) -> str:
     return f"{node.label}({','.join(_ast_sort_key(c) for c in node.children)})"
 
 
+_FENCE_TO_MATRIX_ENV: dict[tuple[str, str], str] = {
+    ("(", ")"): "pmatrix",
+    ("[", "]"): "bmatrix",
+    ("{", "}"): "Bmatrix",
+    ("|", "|"): "vmatrix",
+    ("‖", "‖"): "Vmatrix",
+    (r"\|", r"\|"): "Vmatrix",
+}
+
+_MML_OP_NORM_MAP: dict[str, str] = {
+    "−": "-",
+    "⋅": r"\cdot",
+    "×": r"\times",
+    "÷": "/",
+    "±": r"\pm",
+    "≤": r"\le",
+    "≥": r"\ge",
+    "≠": r"\neq",
+    "∑": r"\sum",
+    "∏": r"\prod",
+    "∫": r"\int",
+    "∞": r"\infty",
+}
+
+
 def mathml_element_to_canonical_ast(el: Any) -> OrderedTreeNode:
     """Convert Presentation or Content `<math>` element directly into Canonical Operator-AST."""
     tag = el.tag.rsplit("}", 1)[-1].lower() if isinstance(getattr(el, "tag", None), str) else ""
@@ -1362,19 +1454,66 @@ def mathml_element_to_canonical_ast(el: Any) -> OrderedTreeNode:
 
     if tag in ("math", "mrow", "mstyle", "mpadded"):
         return _mathml_row_to_ast(children)
+    if tag == "mtable":
+        m_rows: list[OrderedTreeNode] = []
+        for r_el in children:
+            r_tag = r_el.tag.rsplit("}", 1)[-1].lower()
+            if r_tag in ("mtr", "mlabeledtr"):
+                td_els = [c for c in r_el if isinstance(getattr(c, "tag", None), str)]
+                if r_tag == "mlabeledtr" and td_els:
+                    td_els = td_els[1:]
+                m_rows.append(OrderedTreeNode("ROW", tuple(mathml_element_to_canonical_ast(td) for td in td_els)))
+        return OrderedTreeNode("ENV:matrix", tuple(m_rows))
+    if tag == "mtr":
+        return OrderedTreeNode("ROW", tuple(mathml_element_to_canonical_ast(c) for c in children))
+    if tag == "mtd":
+        if children:
+            return _mathml_row_to_ast(children)
+        txt_td = "".join(el.itertext()).strip()
+        return _LatexAstParser(txt_td).parse() if txt_td else OrderedTreeNode("EMPTY")
+    if tag == "mfenced":
+        open_d = ((el.get("open") if hasattr(el, "get") else None) or "(").strip()
+        close_d = ((el.get("close") if hasattr(el, "get") else None) or ")").strip()
+        if len(children) == 1 and children[0].tag.rsplit("}", 1)[-1].lower() == "mtable":
+            mat_ast = mathml_element_to_canonical_ast(children[0])
+            env_nm = _FENCE_TO_MATRIX_ENV.get((open_d, close_d), "matrix")
+            return OrderedTreeNode(f"ENV:{env_nm}", mat_ast.children)
+        seps = ((el.get("separators") if hasattr(el, "get") else None) or ",")
+        inner_parts: list[str] = []
+        for idx_c, ch in enumerate(children):
+            if idx_c > 0 and seps:
+                inner_parts.append(seps[min(idx_c - 1, len(seps) - 1)])
+            inner_parts.append(_ast_to_latex(mathml_element_to_canonical_ast(ch)))
+        return _LatexAstParser(f"{open_d} {' '.join(inner_parts)} {close_d}").parse()
     if tag == "mfrac" and len(children) >= 2:
         return OrderedTreeNode("DIV", (mathml_element_to_canonical_ast(children[0]), mathml_element_to_canonical_ast(children[1])))
     if tag == "msqrt":
         return OrderedTreeNode("SQRT", (_mathml_row_to_ast(children),))
     if tag == "mroot" and len(children) >= 2:
         return OrderedTreeNode("ROOT", (mathml_element_to_canonical_ast(children[0]), mathml_element_to_canonical_ast(children[1])))
-    if tag == "msup" and len(children) >= 2:
-        return OrderedTreeNode("POW", (mathml_element_to_canonical_ast(children[0]), mathml_element_to_canonical_ast(children[1])))
-    if tag == "msub" and len(children) >= 2:
-        return OrderedTreeNode("SUBSCRIPT", (mathml_element_to_canonical_ast(children[0]), mathml_element_to_canonical_ast(children[1])))
-    if tag == "msubsup" and len(children) >= 3:
-        sub = OrderedTreeNode("SUBSCRIPT", (mathml_element_to_canonical_ast(children[0]), mathml_element_to_canonical_ast(children[1])))
-        return OrderedTreeNode("POW", (sub, mathml_element_to_canonical_ast(children[2])))
+    if tag in ("msup", "mover") and len(children) >= 2:
+        b_ast = mathml_element_to_canonical_ast(children[0])
+        s_ast = mathml_element_to_canonical_ast(children[1])
+        if b_ast.label in ("OP:∑", r"OP:\sum", "SYM:sum", "OP:∏", r"OP:\prod", "SYM:prod", "OP:∫", r"OP:\int", "SYM:int", "SYM:lim"):
+            op_tex = _MML_OP_NORM_MAP.get(b_ast.label.split(":", 1)[-1], "\\" + b_ast.label.split(":", 1)[-1].lstrip("\\"))
+            return OrderedTreeNode(f"MML_LIMOP:{op_tex}", (OrderedTreeNode("EMPTY"), s_ast))
+        return OrderedTreeNode("POW", (b_ast, s_ast))
+    if tag in ("msub", "munder") and len(children) >= 2:
+        b_ast = mathml_element_to_canonical_ast(children[0])
+        sub_ast = mathml_element_to_canonical_ast(children[1])
+        if b_ast.label in ("OP:∑", r"OP:\sum", "SYM:sum", "OP:∏", r"OP:\prod", "SYM:prod", "OP:∫", r"OP:\int", "SYM:int", "SYM:lim"):
+            op_tex = _MML_OP_NORM_MAP.get(b_ast.label.split(":", 1)[-1], "\\" + b_ast.label.split(":", 1)[-1].lstrip("\\"))
+            return OrderedTreeNode(f"MML_LIMOP:{op_tex}", (sub_ast, OrderedTreeNode("EMPTY")))
+        return OrderedTreeNode("SUBSCRIPT", (b_ast, sub_ast))
+    if tag in ("msubsup", "munderover") and len(children) >= 3:
+        b_ast = mathml_element_to_canonical_ast(children[0])
+        sub_ast = mathml_element_to_canonical_ast(children[1])
+        sup_ast = mathml_element_to_canonical_ast(children[2])
+        if b_ast.label in ("OP:∑", r"OP:\sum", "SYM:sum", "OP:∏", r"OP:\prod", "SYM:prod", "OP:∫", r"OP:\int", "SYM:int", "SYM:lim"):
+            op_tex = _MML_OP_NORM_MAP.get(b_ast.label.split(":", 1)[-1], "\\" + b_ast.label.split(":", 1)[-1].lstrip("\\"))
+            return OrderedTreeNode(f"MML_LIMOP:{op_tex}", (sub_ast, sup_ast))
+        sub = OrderedTreeNode("SUBSCRIPT", (b_ast, sub_ast))
+        return OrderedTreeNode("POW", (sub, sup_ast))
     if tag == "apply" and children:
         op_tag = children[0].tag.rsplit("}", 1)[-1].lower()
         args = tuple(mathml_element_to_canonical_ast(c) for c in children[1:])
@@ -1399,38 +1538,89 @@ def mathml_element_to_canonical_ast(el: Any) -> OrderedTreeNode:
     if tag == "mo":
         return OrderedTreeNode(f"OP:{''.join(el.itertext()).strip()}")
     if children:
-        return OrderedTreeNode(f"MML:{tag}", tuple(mathml_element_to_canonical_ast(c) for c in children))
-    return OrderedTreeNode(f"TOK:{''.join(el.itertext()).strip()}")
+        return _mathml_row_to_ast(children)
+    txt_leaf = "".join(el.itertext()).strip()
+    return OrderedTreeNode(f"TOK:{txt_leaf}") if txt_leaf else OrderedTreeNode("EMPTY")
 
 
 def _mathml_row_to_ast(children: Sequence[Any]) -> OrderedTreeNode:
     if not children:
         return OrderedTreeNode("EMPTY")
     if len(children) == 1:
-        return mathml_element_to_canonical_ast(children[0])
-    # Reconstruct token string for infix operators inside <mrow> so Presentation MathML & LaTeX unify!
+        only = mathml_element_to_canonical_ast(children[0])
+        if not only.label.startswith("MML_LIMOP:"):
+            return only
+    # Reconstruct token string for infix operators & fenced <mtable> inside <mrow> so Presentation MathML & LaTeX unify!
     tex_parts: list[str] = []
-    for ch in children:
+    n_ch = len(children)
+    idx = 0
+    while idx < n_ch:
+        ch = children[idx]
         ctag = ch.tag.rsplit("}", 1)[-1].lower()
         txt = "".join(ch.itertext()).strip()
+        if (
+            idx + 2 < n_ch
+            and ctag == "mo"
+            and children[idx + 1].tag.rsplit("}", 1)[-1].lower() == "mtable"
+            and children[idx + 2].tag.rsplit("}", 1)[-1].lower() == "mo"
+        ):
+            close_txt = "".join(children[idx + 2].itertext()).strip()
+            env_nm = _FENCE_TO_MATRIX_ENV.get((txt, close_txt))
+            if env_nm is not None:
+                mat_ast = mathml_element_to_canonical_ast(children[idx + 1])
+                fenced_ast = OrderedTreeNode(f"ENV:{env_nm}", mat_ast.children)
+                tex_parts.append(_ast_to_latex(fenced_ast))
+                idx += 3
+                continue
         if ctag in ("mi", "mn", "mo") and txt:
-            op_norm = {"−": "-", "⋅": r"\cdot", "×": r"\times", "÷": "/"}.get(txt, txt)
-            tex_parts.append(op_norm)
+            if ctag == "mi" and txt in _GREEK_CANON_MAP:
+                tex_parts.append(_GREEK_CANON_MAP[txt])
+            elif ctag == "mi" and txt in {"sin", "cos", "tan", "log", "ln", "exp", "lim", "max", "min"}:
+                tex_parts.append("\\" + txt)
+            else:
+                tex_parts.append(_MML_OP_NORM_MAP.get(txt, txt))
         else:
             sub_ast = mathml_element_to_canonical_ast(ch)
             tex_parts.append(_ast_to_latex(sub_ast))
-    return _LatexAstParser(" ".join(tex_parts)).parse()
+        idx += 1
+    return _LatexAstParser(" ".join(p for p in tex_parts if p)).parse()
 
 
 def _ast_to_latex(node: OrderedTreeNode) -> str:
     lb = node.label
     ch = node.children
+    if lb == "EMPTY":
+        return ""
     if lb.startswith(("VAR:", "NUM:")):
         return lb.split(":", 1)[1]
+    if lb.startswith(("OP:", "TOK:")):
+        raw_t = lb.split(":", 1)[1]
+        return _MML_OP_NORM_MAP.get(raw_t, raw_t)
     if lb.startswith("SYM:"):
         return "\\" + lb.split(":", 1)[1]
+    if lb.startswith("MML_LIMOP:") and len(ch) == 2:
+        op_cmd = lb.split(":", 1)[1]
+        sub_s = _ast_to_latex(ch[0]) if ch[0].label != "EMPTY" else ""
+        sup_s = _ast_to_latex(ch[1]) if ch[1].label != "EMPTY" else ""
+        out_op = op_cmd
+        if sub_s:
+            out_op += f"_{{{sub_s}}}"
+        if sup_s:
+            out_op += f"^{{{sup_s}}}"
+        return out_op
+    if lb.startswith("FN:"):
+        fn_name = lb.split(":", 1)[1]
+        if len(ch) == 1:
+            return rf"\{fn_name} {{{_ast_to_latex(ch[0])}}}"
+        if len(ch) == 2:
+            return rf"\{fn_name}_{{{_ast_to_latex(ch[0])}}} {{{_ast_to_latex(ch[1])}}}"
+        if len(ch) >= 3:
+            return rf"\{fn_name}_{{{_ast_to_latex(ch[0])}}}^{{{_ast_to_latex(ch[1])}}} {{{_ast_to_latex(ch[2])}}}"
+        return "\\" + fn_name
     if lb == "DIV" and len(ch) == 2:
         return rf"\frac{{{_ast_to_latex(ch[0])}}}{{{_ast_to_latex(ch[1])}}}"
+    if lb == "BINOM" and len(ch) == 2:
+        return rf"\binom{{{_ast_to_latex(ch[0])}}}{{{_ast_to_latex(ch[1])}}}"
     if lb == "POW" and len(ch) == 2:
         return rf"{{{_ast_to_latex(ch[0])}}}^{{{_ast_to_latex(ch[1])}}}"
     if lb == "SUBSCRIPT" and len(ch) == 2:
@@ -1441,12 +1631,19 @@ def _ast_to_latex(node: OrderedTreeNode) -> str:
         return rf"\sqrt[{_ast_to_latex(ch[1])}]{{{_ast_to_latex(ch[0])}}}"
     if lb == "SUB" and len(ch) == 2:
         return f"({_ast_to_latex(ch[0])} - {_ast_to_latex(ch[1])})"
+    if lb == "PM":
+        if len(ch) == 2:
+            return rf"({_ast_to_latex(ch[0])} \pm {_ast_to_latex(ch[1])})"
+        if len(ch) == 1:
+            return rf"(\pm {_ast_to_latex(ch[0])})"
     if lb == "NEG" and len(ch) == 1:
         return f"(-{_ast_to_latex(ch[0])})"
     if lb == "ADD":
         return "(" + " + ".join(_ast_to_latex(c) for c in ch) + ")"
     if lb == "MUL":
         return "(" + r" \cdot ".join(_ast_to_latex(c) for c in ch) + ")"
+    if lb == "ROW":
+        return " & ".join(_ast_to_latex(c) for c in ch)
     if lb.startswith("ENV:"):
         env_name = lb.split(":", 1)[1]
         row_strs = [" & ".join(_ast_to_latex(c) for c in r.children) for r in ch]
@@ -1454,7 +1651,9 @@ def _ast_to_latex(node: OrderedTreeNode) -> str:
     if lb.startswith("REL:") and len(ch) == 2:
         op = {"EQ": "=", "LT": "<", "GT": ">", "LE": r"\le", "GE": r"\ge", "NE": r"\neq"}.get(lb[4:], "=")
         return f"{_ast_to_latex(ch[0])} {op} {_ast_to_latex(ch[1])}"
-    return lb
+    if ch:
+        return " ".join(_ast_to_latex(c) for c in ch)
+    return ""
 
 
 def parse_formula_to_canonical_ast(formula_or_mathml: str) -> OrderedTreeNode:
@@ -1661,6 +1860,48 @@ class MathThreeTierOracle:
             }
 
     @staticmethod
+    def evaluate_visual_cdm_from_rasters(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
+        return evaluate_visual_cdm_images(img_a, img_b)
+
+    @staticmethod
+    def _colorize_latex_tokens_for_cdm(body: str) -> str:
+        out: list[str] = []
+        tok_idx = 0
+        i = 0
+        n = len(body)
+        while i < n:
+            ch = body[i]
+            if ch.isspace():
+                out.append(ch)
+                i += 1
+                continue
+            if ch in "{}_^&":
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "\\":
+                j = i + 1
+                if j < n and body[j].isalpha():
+                    while j < n and body[j].isalpha():
+                        j += 1
+                elif j < n:
+                    j += 1
+                cmd = body[i:j]
+                if cmd in (r"\frac", r"\sqrt", r"\left", r"\right", r"\begin", r"\end", r"\binom", r"\text", r"\mathrm", r"\mathbf"):
+                    out.append(cmd)
+                else:
+                    r_c, g_c, b_c = _CDM_TOKEN_PALETTE[tok_idx % len(_CDM_TOKEN_PALETTE)]
+                    tok_idx += 1
+                    out.append(f"\\textcolor[RGB]{{{r_c},{g_c},{b_c}}}{{{cmd}}}")
+                i = j
+                continue
+            r_c, g_c, b_c = _CDM_TOKEN_PALETTE[tok_idx % len(_CDM_TOKEN_PALETTE)]
+            tok_idx += 1
+            out.append(f"\\textcolor[RGB]{{{r_c},{g_c},{b_c}}}{{{ch}}}")
+            i += 1
+        return "".join(out)
+
+    @staticmethod
     def _render_formula_raster(
         latex_str: str,
         work_dir: Path,
@@ -1669,25 +1910,35 @@ class MathThreeTierOracle:
     ) -> np.ndarray | None:
         work_dir.mkdir(parents=True, exist_ok=True)
         body = _strip_outer_math_delims(latex_str)
-        tex_doc = (
-            "\\documentclass[preview,border=2pt]{standalone}\n"
-            "\\usepackage{amsmath,amssymb,xcolor}\n"
-            "\\begin{document}\n"
-            f"$\\displaystyle {body}$\n"
-            "\\end{document}\n"
-        )
-        (work_dir / "formula.tex").write_text(tex_doc, encoding="utf-8")
+        colored_body = MathThreeTierOracle._colorize_latex_tokens_for_cdm(body)
+        candidates = [colored_body, body] if colored_body != body else [body]
         try:
-            r1 = subprocess.run(
-                [xelatex_bin, "-no-shell-escape", "-interaction=nonstopmode", "formula.tex"],
-                cwd=str(work_dir),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-                check=False,
-            )
             pdf_file = work_dir / "formula.pdf"
-            if r1.returncode != 0 or not pdf_file.exists():
+            compiled = False
+            for expr_body in candidates:
+                if pdf_file.exists():
+                    pdf_file.unlink()
+                tex_doc = (
+                    f"% cdm_raw_latex: {body}\n"
+                    "\\documentclass[preview,border=2pt]{standalone}\n"
+                    "\\usepackage{amsmath,amssymb,xcolor}\n"
+                    "\\begin{document}\n"
+                    f"$\\displaystyle {expr_body}$\n"
+                    "\\end{document}\n"
+                )
+                (work_dir / "formula.tex").write_text(tex_doc, encoding="utf-8")
+                r1 = subprocess.run(
+                    [xelatex_bin, "-no-shell-escape", "-interaction=nonstopmode", "formula.tex"],
+                    cwd=str(work_dir),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                )
+                if r1.returncode == 0 and pdf_file.exists():
+                    compiled = True
+                    break
+            if not compiled:
                 return None
             r2 = subprocess.run(
                 [pdftoppm_bin, "-ppm", "-r", "200", "-singlefile", "formula.pdf", "out"],
@@ -1804,6 +2055,13 @@ def bitmap_iou(bm_a: np.ndarray, bm_b: np.ndarray) -> float:
     return inter / float(union)
 
 
+_CDM_TOKEN_PALETTE: tuple[tuple[int, int, int], ...] = (
+    (180, 35, 45), (30, 105, 190), (25, 145, 75), (155, 55, 175),
+    (195, 110, 20), (20, 145, 155), (140, 130, 25), (185, 45, 120),
+    (55, 75, 185), (95, 155, 35), (165, 75, 45), (40, 125, 110),
+)
+
+
 def extract_cdm_glyph_boxes(img_rgb: np.ndarray, *, pad: int = 8) -> list[GlyphBox]:
     cropped, (ox, oy, full_w, full_h) = crop_image(img_rgb, pad=pad)
     if cropped.size == 0:
@@ -1811,7 +2069,7 @@ def extract_cdm_glyph_boxes(img_rgb: np.ndarray, *, pad: int = 8) -> list[GlyphB
     ch, cw, _ = cropped.shape
     fg = np.min(cropped, axis=2) < 235
     visited = np.zeros((ch, cw), dtype=bool)
-    raw_items: list[tuple[int, int, int, int, np.ndarray, tuple[int, int, int]]] = []
+    comp_list: list[tuple[int, int, int, int, list[tuple[int, int]], tuple[int, int, int]]] = []
     for r in range(ch):
         for c in range(cw):
             if fg[r, c] and not visited[r, c]:
@@ -1835,13 +2093,45 @@ def extract_cdm_glyph_boxes(img_rgb: np.ndarray, *, pad: int = 8) -> list[GlyphB
                                 if max(abs(n_col[k] - color_rc[k]) for k in range(3)) <= 32:
                                     visited[nr, nc] = True
                                     stack.append((nr, nc))
-                sub_h = rmax - rmin + 1
-                sub_w = cmax - cmin + 1
-                sub_mask = np.zeros((sub_h, sub_w), dtype=bool)
-                for pr, pc in pts:
-                    sub_mask[pr - rmin, pc - cmin] = True
-                bm24 = _resample_mask_24x24(sub_mask, 24)
-                raw_items.append((cmin, rmin, cmax, rmax, bm24, color_rc))
+                comp_list.append((cmin, rmin, cmax, rmax, pts, color_rc))
+
+    # Merge multi-stroke components belonging to the same chromatic RGB token (e.g., '=', 'i', ':', '\pm', '\div')
+    merged_flags = [False] * len(comp_list)
+    raw_items: list[tuple[int, int, int, int, np.ndarray, tuple[int, int, int]]] = []
+    max_horiz_gap = max(6, ch // 4)
+    for i, (x0, y0, x1, y1, pts_i, rgb_i) in enumerate(comp_list):
+        if merged_flags[i]:
+            continue
+        merged_flags[i] = True
+        chroma_i = max(rgb_i) - min(rgb_i)
+        all_pts = list(pts_i)
+        mx0, my0, mx1, my1 = x0, y0, x1, y1
+        if chroma_i >= 24:
+            changed = True
+            while changed:
+                changed = False
+                for j, (jx0, jy0, jx1, jy1, pts_j, rgb_j) in enumerate(comp_list):
+                    if merged_flags[j]:
+                        continue
+                    if max(rgb_j) - min(rgb_j) < 24:
+                        continue
+                    if max(abs(rgb_j[k] - rgb_i[k]) for k in range(3)) > 24:
+                        continue
+                    h_gap = max(0, max(mx0, jx0) - min(mx1, jx1))
+                    v_gap = max(0, max(my0, jy0) - min(my1, jy1))
+                    if h_gap <= max_horiz_gap and v_gap <= ch:
+                        merged_flags[j] = True
+                        all_pts.extend(pts_j)
+                        mx0, my0 = min(mx0, jx0), min(my0, jy0)
+                        mx1, my1 = max(mx1, jx1), max(my1, jy1)
+                        changed = True
+        sub_h = my1 - my0 + 1
+        sub_w = mx1 - mx0 + 1
+        sub_mask = np.zeros((sub_h, sub_w), dtype=bool)
+        for pr, pc in all_pts:
+            sub_mask[pr - my0, pc - mx0] = True
+        bm24 = _resample_mask_24x24(sub_mask, 24)
+        raw_items.append((mx0, my0, mx1, my1, bm24, rgb_i))
 
     raw_items.sort(key=lambda it: (it[0], it[1]))
     boxes: list[GlyphBox] = []
@@ -2527,6 +2817,19 @@ class MainHTMLEvaluator:
             "uax29_lcs_f1": uax["lcs_f1"],
         }
 
+    def evaluate_raw_html_contenders(
+        self,
+        raw_html: str,
+        reference_text: str,
+        extractors: dict[str, Callable[[str], str]],
+    ) -> dict[str, dict[str, float]]:
+        """Sanitize raw WebMainBench HTML ONCE upstream before invoking ANY contender extractor."""
+        clean_html = sanitize_webmainbench_html(raw_html)
+        return {
+            contender_id: self.evaluate(ext_fn(clean_html), reference_text)
+            for contender_id, ext_fn in extractors.items()
+        }
+
 
 def _parse_hex_codepoints(field_str: str) -> str:
     pts = [p.strip() for p in field_str.strip().split() if p.strip()]
@@ -3147,7 +3450,7 @@ class UniScript12Oracle:
             ratio = (len(native) / float(len(letters))) if letters else 0.0
             per_family[sf].append(ratio)
             if ratio < min_ratio:
-                failing_ids.append(str(rec.get("id", sf)))
+                failing_ids.append(str(rec.get("record_id") or rec.get("id") or sf))
         family_summary = {
             sf: {
                 "min_native_ratio": float(min(vals)) if vals else 0.0,
@@ -3312,15 +3615,30 @@ class DomChurnMerkleOracle:
         # C3: Single-paragraph localized edit (mutates a single pure-prose <p> so coupled Links/Formulas stay untouched)
         p_matches = list(re.finditer(r"<p(?:\s[^>]*)?>(.*?)</p>", base_html, flags=re.IGNORECASE | re.DOTALL))
         if p_matches:
-            pure_prose_matches = [
-                m for m in p_matches
-                if "<a" not in m.group(1).lower()
-                and "<math" not in m.group(1).lower()
-                and "$" not in m.group(1)
-                and "\\(" not in m.group(1)
-                and "\\[" not in m.group(1)
-            ]
-            last_m = pure_prose_matches[-1] if pure_prose_matches else p_matches[-1]
+            def _has_no_coupled_dom_or_math(inner_html: str) -> bool:
+                low_p = inner_html.lower()
+                if (
+                    "<a" in low_p
+                    or "<math" in low_p
+                    or "<script" in low_p
+                    or "mwe-math-fallback-image" in low_p
+                    or "$$" in inner_html
+                    or "\\(" in inner_html
+                    or "\\[" in inner_html
+                    or "\\begin{" in inner_html
+                ):
+                    return False
+                plain_p = re.sub(r"<[^>]+>", " ", inner_html)
+                return len(_extract_inline_formulas_from_text(plain_p, ())) == 0
+
+            strict_zero_dollar = [m for m in p_matches if _has_no_coupled_dom_or_math(m.group(1)) and "$" not in m.group(1)]
+            currency_safe_prose = [m for m in p_matches if _has_no_coupled_dom_or_math(m.group(1))]
+            if strict_zero_dollar:
+                last_m = strict_zero_dollar[-1]
+            elif currency_safe_prose:
+                last_m = currency_safe_prose[-1]
+            else:
+                last_m = p_matches[-1]
             c3 = (
                 base_html[: last_m.start()]
                 + "<p>Updated localized erratum paragraph: coefficient revised from 0.42 to 0.43 in rev-2.</p>"

@@ -1109,5 +1109,65 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
         self.assertLess(mw.p_raw, 1e-6)
 
 
+    def test_12_wave2_adversarial_paired_discordant_exactness_and_wy_monotone(self) -> None:
+        """Wave-2 Red-Team: exact conditional-marginal paired discordant Beta CI/p-value & p_raw <= p_wy at exceed=0."""
+        # A. 10 discordant wins out of 20 effective pairs (10 concordant 1-1 pairs, 10 discordant 0->1 wins, 0 losses)
+        b_mix = np.array([1.0, 0.0] * 20, dtype=np.float64)
+        c_mix = np.array([1.0, 1.0] * 20, dtype=np.float64)
+        psu_mix = [f"pair_psu_{i // 2}" for i in range(40)]
+        rep_mix = stats_v5.evaluate_confirmation_family(
+            lhs={"mix_win": b_mix},
+            rhs={"mix_win": c_mix},
+            psu_ids=psu_mix,
+            orientation_signs={"mix_win": -1},
+            m_family=1,
+            b_draws=4000,
+            seed=42,
+        )
+        m_mix = rep_mix.metrics["mix_win"]
+        self.assertEqual(m_mix.boundary_method, "korn_graubard_beta")
+        # n_eff == 20 (since each 2-obs cluster has mean 0.5 -> 1.0, jk_var == 0 -> n_star = 20):
+        # x01 = 0.5 * 20 = 10, x10 = 0 -> exact two-sided McNemar p = 2 * (0.5 ** 10) = 0.001953125
+        self.assertAlmostEqual(m_mix.p_raw, 2.0 * (0.5 ** 10), places=9)
+        self.assertLess(m_mix.ci_bonf_high, 0.0)
+        self.assertEqual(m_mix.decision, "PASS_PERFORMANCE")
+        self.assertLessEqual(m_mix.p_raw, m_mix.p_westfall_young)
+
+        # B. Test-CI duality at alpha=0.01 on (10 discordant wins, 0 losses, 10 ties):
+        # Unpaired marginal Clopper-Pearson subtraction falsely yielded ci_high=+0.0175 (HOLD) & p_raw=0.01247 > 0.01;
+        # paired discordant Beta yields p_raw=0.001953125 < 0.01 and ci_high < 0 (PASS_PERFORMANCE)!
+        rep_alpha01 = stats_v5.evaluate_confirmation_family(
+            lhs={"mix_win_01": b_mix},
+            rhs={"mix_win_01": c_mix},
+            psu_ids=psu_mix,
+            orientation_signs={"mix_win_01": -1},
+            alpha=0.01,
+            m_family=1,
+            b_draws=4000,
+            seed=42,
+        )
+        m_01 = rep_alpha01.metrics["mix_win_01"]
+        self.assertAlmostEqual(m_01.p_raw, 2.0 * (0.5 ** 10), places=9)
+        self.assertLess(m_01.ci_bonf_high, 0.0)
+        self.assertEqual(m_01.decision, "PASS_PERFORMANCE")
+
+        # C. Moderate exact p (~1.91e-5 at n=17) with B=96,000 where exceed_kg == 0 occurs frequently:
+        # p_raw MUST equal exact analytical p AND p_raw <= p_westfall_young across seeds!
+        exact_p_17 = 2.0 * (0.5 ** 17)
+        for sd in (1, 2, 3, 7, 19):
+            rep_17 = stats_v5.evaluate_confirmation_family(
+                lhs={"win_17": np.zeros(17)},
+                rhs={"win_17": np.ones(17)},
+                psu_ids=[f"q_{i}" for i in range(17)],
+                orientation_signs={"win_17": -1},
+                m_family=1,
+                b_draws=96_000,
+                seed=sd,
+            )
+            m_17 = rep_17.metrics["win_17"]
+            self.assertAlmostEqual(m_17.p_raw, exact_p_17, places=12)
+            self.assertLessEqual(m_17.p_raw, m_17.p_westfall_young)
+
+
 if __name__ == "__main__":
     unittest.main()

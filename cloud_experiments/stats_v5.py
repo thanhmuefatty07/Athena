@@ -865,14 +865,32 @@ def _paired_discordant_beta_bounds_at_tail(
     n_star: float,
     tail: float,
 ) -> tuple[float, float]:
+    """Exact conditional-marginal paired discordant Beta bounds on (p01 - p10) = psi * (2 * theta - 1)."""
     t = float(np.clip(tail, 1e-300, 0.5))
-    x01 = float(np.clip(p01_hat, 0.0, 1.0)) * n_star
-    x10 = float(np.clip(p10_hat, 0.0, 1.0)) * n_star
-    l01 = 0.0 if x01 <= 1e-12 else float(sp_stats.beta.ppf(t, x01, max(1e-12, n_star - x01 + 1.0)))
-    u01 = 1.0 if (n_star - x01) <= 1e-12 else float(sp_stats.beta.ppf(1.0 - t, x01 + 1.0, max(1e-12, n_star - x01)))
-    l10 = 0.0 if x10 <= 1e-12 else float(sp_stats.beta.ppf(t, x10, max(1e-12, n_star - x10 + 1.0)))
-    u10 = 1.0 if (n_star - x10) <= 1e-12 else float(sp_stats.beta.ppf(1.0 - t, x10 + 1.0, max(1e-12, n_star - x10)))
-    return max(-1.0, l01 - u10), min(1.0, u01 - l10)
+    p01 = float(np.clip(p01_hat, 0.0, 1.0))
+    p10 = float(np.clip(p10_hat, 0.0, 1.0))
+    tot_p = p01 + p10
+    if tot_p > 1.0:
+        p01 /= tot_p
+        p10 /= tot_p
+    x01 = p01 * n_star
+    x10 = p10 * n_star
+    d = x01 + x10
+    if d <= 1e-12:
+        u_psi = 1.0 if n_star <= 1e-12 else float(sp_stats.beta.ppf(1.0 - t, 1.0, n_star))
+        return max(-1.0, -u_psi), min(1.0, u_psi)
+
+    th_lo = 0.0 if x01 <= 1e-12 else float(sp_stats.beta.ppf(t, x01, x10 + 1.0))
+    th_hi = 1.0 if x10 <= 1e-12 else float(sp_stats.beta.ppf(1.0 - t, x01 + 1.0, x10))
+    m_lo = 2.0 * th_lo - 1.0
+    m_hi = 2.0 * th_hi - 1.0
+
+    psi_lo = float(sp_stats.beta.ppf(t, d, max(1e-12, n_star - d + 1.0)))
+    psi_hi = 1.0 if (n_star - d) <= 1e-12 else float(sp_stats.beta.ppf(1.0 - t, d + 1.0, max(1e-12, n_star - d)))
+
+    lo = (psi_lo * m_lo) if m_lo >= 0.0 else (psi_hi * m_lo)
+    hi = (psi_hi * m_hi) if m_hi >= 0.0 else (psi_lo * m_hi)
+    return max(-1.0, float(lo)), min(1.0, float(hi))
 
 
 def _paired_discordant_exact_two_sided_p(
@@ -880,27 +898,22 @@ def _paired_discordant_exact_two_sided_p(
     p10_hat: float,
     n_star: float,
 ) -> float:
-    """Exact two-sided paired discordant Beta p-value dual to `_korn_graubard_paired_ci`."""
+    """Exact two-sided paired discordant Beta (McNemar) p-value dual to `_korn_graubard_paired_ci`."""
     if n_star <= 1.0 + 1e-9 or abs(p01_hat - p10_hat) <= 1e-12:
         return 1.0
-    lo_mid, hi_mid = _paired_discordant_beta_bounds_at_tail(p01_hat, p10_hat, n_star, 0.5)
-    if lo_mid <= 0.0 <= hi_mid:
+    p01 = float(np.clip(p01_hat, 0.0, 1.0))
+    p10 = float(np.clip(p10_hat, 0.0, 1.0))
+    tot_p = p01 + p10
+    if tot_p > 1.0:
+        p01 /= tot_p
+        p10 /= tot_p
+    x01 = p01 * n_star
+    x10 = p10 * n_star
+    if (x01 + x10) <= 1e-12:
         return 1.0
-    # Strictly monotone root-find on tail in (0, 0.5] where 0 touches the paired discordant Beta boundary
-    lo_t = 0.0
-    hi_t = 0.5
-    want_positive = (p01_hat > p10_hat)
-    for _ in range(60):
-        mid_t = 0.5 * (lo_t + hi_t)
-        if mid_t <= 1e-300:
-            break
-        d_lo, d_hi = _paired_discordant_beta_bounds_at_tail(p01_hat, p10_hat, n_star, mid_t)
-        excludes_zero = (d_lo > 0.0) if want_positive else (d_hi < 0.0)
-        if excludes_zero:
-            hi_t = mid_t
-        else:
-            lo_t = mid_t
-    return float(np.clip(2.0 * hi_t, 1e-300, 1.0))
+    k_max = max(x01, x10)
+    k_min = min(x01, x10)
+    return float(np.clip(2.0 * float(sp_stats.beta.cdf(0.5, k_max, k_min + 1.0)), 1e-300, 1.0))
 
 
 def _korn_graubard_paired_ci(
@@ -1137,9 +1150,7 @@ def evaluate_confirmation_family(
                 p_raw = 1.0
             else:
                 t_obs = float(sp_stats.norm.isf(max(1e-300, 0.5 * p_exact)))
-                exceed_kg = int(np.count_nonzero(t_boot_abs >= t_obs))
-                p_mc = min(1.0, float(exceed_kg + 1) / float(b_draws + 1))
-                p_raw = p_exact if exceed_kg == 0 else min(p_exact, p_mc)
+                p_raw = float(p_exact)
         else:
             draws = paired_cluster_bootstrap_draws(
                 base_num=b_num,
@@ -1226,7 +1237,7 @@ def evaluate_confirmation_family(
     for rank_fwd, orig_i in enumerate(order_wy):
         t_val = raw_entries[orig_i]["t_obs"]
         exceed = int(np.count_nonzero(suffix_max_by_rank[rank_fwd] >= t_val))
-        p_step = min(1.0, float(exceed + 1) / float(b_draws + 1))
+        p_step = max(raw_entries[orig_i]["p_raw"], min(1.0, float(exceed + 1) / float(b_draws + 1)))
         p_monotone = max(prev_p, p_step)
         p_wy_arr[orig_i] = p_monotone
         prev_p = p_monotone
