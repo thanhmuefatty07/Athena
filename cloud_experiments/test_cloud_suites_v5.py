@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import platform
@@ -55,30 +57,70 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertGreater(stall["stall_amplification_ratio"], 100.0)
 
         self.assertGreater(c1["g17a"]["q1_overcharge_bytes"], 0)
+        self.assertEqual(c1["g17a"]["wire_bytes_downloaded"], c1["g17a"]["q1_overcharge_bytes"])
         self.assertGreater(c1["g17a"]["q2_untracked_prepared_rank_bytes"], 0)
         self.assertEqual(c1["g17a"]["cache_retained_delta_q1_to_q2"], 0)
         self.assertEqual(c1["g17b"]["origin_200_fetches"], 2)
         self.assertEqual(c1["g17b"]["uncounted_expired_ttl_misses"], 1)
         self.assertEqual(c1["g17c"]["regime1_origin_fetches"], 2)
+        self.assertEqual(c1["g17c"]["regime1_upgraded_flights"], 1)
+        self.assertEqual(c1["g17c"]["regime2_fetches_after_5_nolinks_queries"], 1)
         self.assertEqual(c1["g17c"]["regime2_total_origin_fetches"], 9)
+        self.assertLess(
+            c1["g17c"]["regime2_nolinks_approx_bytes"],
+            c1["g17c"]["regime2_cache_max_bytes"],
+        )
+        self.assertGreater(
+            c1["g17c"]["regime2_with_links_approx_bytes"],
+            c1["g17c"]["regime2_cache_max_bytes"],
+        )
         self.assertTrue(c1["g17d"]["aborted_with_zero_blocks"])
+
+        urls = c1["origin_metrics"]["url_counts"]
+        self.assertEqual(urls["/etag_rotate/g17b"], 2)
+        self.assertEqual(urls["/g17c/doc/regime1"], 2)
+        self.assertEqual(urls["/g17c/link_heavy/regime2"], 9)
 
     def test_suite_c2_open_loop_singleflight_and_dieu_1_3(self) -> None:
         c2 = self.results["C2"]
         ol = c2["open_loop_200k"]
         self.assertEqual(ol["generator"], "philox_4x32_10")
+        self.assertEqual(ol["execution_mode"], "real_wall_clock_open_loop_mirror_engine")
         self.assertEqual(ol["total_arrivals_generated"], 200_000)
+        self.assertEqual(ol["real_requests_executed"], 200_000)
         self.assertEqual(ol["poisson"]["latency"]["sample_count"], 100_000)
         self.assertEqual(ol["hawkes"]["latency"]["sample_count"], 100_000)
-        self.assertGreater(ol["hawkes"]["fano_10ms"], 2.5)
-        self.assertGreaterEqual(
+        self.assertGreaterEqual(ol["poisson"]["fano_10ms"], 0.6)
+        self.assertLessEqual(ol["poisson"]["fano_10ms"], 2.0)
+        self.assertGreater(ol["hawkes"]["fano_10ms"], 4.0)
+        self.assertGreater(ol["poisson_revalidation_fetches"], 0)
+        self.assertGreater(ol["hawkes_revalidation_fetches"], 0)
+
+        for family in ("poisson", "hawkes"):
+            for mode in ("uncorrected_ns", "co_corrected_ns"):
+                q = ol[family]["latency"][mode]
+                self.assertLessEqual(q["p50"], q["p95"])
+                self.assertLessEqual(q["p95"], q["p99"])
+                self.assertLessEqual(q["p99"], q["p99_9"])
+                self.assertLessEqual(q["p99_9"], q["p99_99"])
+
+        self.assertGreater(
             ol["hawkes"]["latency"]["co_corrected_ns"]["p99"],
             ol["hawkes"]["latency"]["uncorrected_ns"]["p99"],
         )
+        self.assertGreater(
+            ol["hawkes"]["latency"]["co_corrected_ns"]["p99"],
+            ol["poisson"]["latency"]["co_corrected_ns"]["p99"],
+        )
 
-        self.assertTrue(c2["query1_vs_query2"]["same_entry_blake3_equal"])
+        q12 = c2["query1_vs_query2"]
+        self.assertTrue(q12["same_entry_blake3_equal"])
+        self.assertEqual(q12["q1_blake3"], q12["q2_blake3"])
+        self.assertEqual(q12["q2_blake3"], q12["q3_blake3"])
+
         frag = c2["heterogeneous_timeout_fragmentation"]
         self.assertEqual(frag["concurrent_callers"], 128)
+        self.assertEqual(frag["distinct_source_keys"], 128)
         self.assertEqual(frag["origin_fetches_triggered"], 128)
         self.assertEqual(frag["coalescing_efficiency"], 0.0)
 
@@ -91,17 +133,27 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertEqual(d13["available_while_os_thread_alive"], 0)
         self.assertTrue(d13["premature_acquire_rejected"])
         self.assertEqual(d13["available_after_os_thread_exit"], 1)
+        self.assertTrue(d13["live_parse_permit_observed_busy"])
+        self.assertEqual(d13["live_available_after_os_thread_exit"], 1)
         self.assertTrue(d13["dieu_1_3_satisfied"])
+
+    def test_suite_c2_arrivals_per_family_parameter_honored(self) -> None:
+        small = v5.run_suite_c2(arrivals_per_family=400)
+        ol = small["open_loop_200k"]
+        self.assertEqual(ol["arrivals_per_family"], 400)
+        self.assertEqual(ol["total_arrivals_generated"], 800)
+        self.assertEqual(ol["real_requests_executed"], 800)
 
     def test_suite_c3_tenant_epoch_revocation(self) -> None:
         c3 = self.results["C3"]
         self.assertEqual(c3["tenants_total"], 128)
         self.assertEqual(c3["tenants_revoked_mid_flight"], 64)
+        self.assertEqual(c3["mid_flight_revoked_catches"], 64)
         self.assertEqual(c3["completed_unrevoked_tenants"], 64)
         self.assertEqual(c3["post_revocation_disclosures"], 0)
         self.assertEqual(c3["cross_tenant_leak_count"], 0)
 
-    def test_suite_c4_rfc1951_encodings_and_bounds(self) -> None:
+    def test_suite_c4_rfc1951_encodings_zip_bomb_and_bounds(self) -> None:
         c4 = self.results["C4"]
         rfc = c4["rfc1951_fcheck_collision"]
         self.assertTrue(rfc["live_collision_rejected"])
@@ -113,10 +165,24 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertFalse(c4["encodings"]["gzip_identity"]["accepted"])
         self.assertFalse(c4["encodings"]["br"]["accepted"])
         self.assertFalse(c4["encodings"]["zstd"]["accepted"])
+
+        zb = c4["streaming_zip_bomb"]
+        self.assertLess(zb["wire_bytes"], 65_536)
+        self.assertEqual(zb["inflated_bytes"], 4_194_304)
+        self.assertGreater(zb["expansion_ratio"], 100.0)
+        self.assertTrue(zb["bounded_decode_rejected_too_large"])
+
+        self.assertEqual(c4["origin_metrics"]["zip_bomb_served"], 1)
+        self.assertEqual(
+            c4["origin_metrics"]["url_counts"][
+                "/stream_compressed?file=c4_stream_unit.gz&repeats=32&chunk_bytes=4096"
+            ],
+            1,
+        )
         self.assertTrue(c4["streaming_bounded_buf_cap_triggered"])
         self.assertTrue(c4["truncated_200_stream_error_detected"])
 
-    def test_suite_c5_h2_torture_fragment_and_dual_stack_ssrf(self) -> None:
+    def test_suite_c5_h2_torture_fragment_ipv6_and_dual_stack_ssrf(self) -> None:
         c5 = self.results["C5"]
         self.assertEqual(c5["fragment_url_rejection"]["reject_rate"], 1.0)
         self.assertTrue(c5["tarpit_recovery"]["aborted_on_deadline"])
@@ -128,7 +194,26 @@ class CloudSuitesV5Tests(unittest.TestCase):
             c5["ssrf_dual_stack_matrix"]["unexpected_private_or_special_admissions"], 0
         )
 
-    def test_suite_c6_warc_soft_blocks_and_bandit_replay(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = v5.main(["--internal-c5-netns-worker"])
+        self.assertEqual(rc, 0)
+        worker_out = json.loads(buf.getvalue())
+        self.assertEqual(worker_out["suite"], "C5")
+
+        with v5.running_h2_torture_origin(bind="[::1]:0") as banner6:
+            self.assertTrue(banner6["listening_addr"].startswith("[::1]:"))
+            c4_v6 = v5.invoke_service_probe_v5(
+                {
+                    "suite": "C4",
+                    "origin_addr": banner6["listening_addr"],
+                    "ca_pem_path": banner6["ca_pem_path"],
+                    "params": {},
+                }
+            )
+            self.assertTrue(c4_v6["streaming_zip_bomb"]["bounded_decode_rejected_too_large"])
+
+    def test_suite_c6_warc_soft_blocks_live_prefix_and_bandit_replay(self) -> None:
         c6 = self.results["C6"]
         self.assertEqual(c6["warc_intake_manifest"]["warc_response_records"], 7665)
         self.assertEqual(c6["corpus"]["warc_non200_records"], 7665)
@@ -138,6 +223,12 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertEqual(audit["total"], 16)
         self.assertEqual(audit["network_detect_soft_block_fp"], 8)
         self.assertEqual(audit["bandit_classify_response_fp"], 16)
+
+        live_px = c6["live_streaming_prefix_audit"]
+        self.assertTrue(live_px["big_head_20k_main_28k"]["early_prefix_4k_16k_false_positive"])
+        self.assertFalse(live_px["big_head_20k_main_28k"]["full_body_false_positive"])
+        self.assertTrue(live_px["div_prose"]["early_prefix_4k_16k_false_positive"])
+        self.assertTrue(live_px["div_prose"]["full_body_false_positive"])
 
         replay = c6["bandit_replay"]
         self.assertEqual(len(replay), 5)
@@ -175,6 +266,10 @@ class CloudSuitesV5Tests(unittest.TestCase):
             prov["extracted_html_sha256"],
             "2329a6c0594618b6536773ba0304d44b0fd3f921a81060d0f9191ed02a14af72",
         )
+        min_rep = c8["minimized_reproducer"]
+        self.assertEqual(min_rep["payload_bytes"], 570_252)
+        self.assertGreater(min_rep["cetd_vs_default_slowdown_ratio"], 20.0)
+
         sc = c8["scaling"]
         self.assertGreater(sc["unwrapped_exponent_alpha"], 1.8)
         self.assertLess(sc["main_wrapped_exponent_alpha"], 1.2)
@@ -190,17 +285,17 @@ class CloudSuitesV5Tests(unittest.TestCase):
     def test_linux_only_gates_and_argv_builders(self) -> None:
         cg_argv = v5.build_linux_cgroup_v2_faf_argv(["/bin/true"])
         self.assertIn("MemoryMax=268435456", cg_argv)
-        net_argv = v5.build_linux_netns_netem_argv(["/bin/true"], delay_ms=40, jitter_ms=10, loss_pct=1.0)
+        net_argv = v5.build_linux_netns_netem_argv(
+            ["/bin/true"], delay_ms=40, jitter_ms=10, loss_pct=1.0
+        )
         self.assertEqual(net_argv[:2], ["unshare", "-rn"])
+        c1_gate = self.results["C1"]["linux_cgroup_v2_256mib_faf_gate"]
+        c5_gate = self.results["C5"]["linux_netns_netem_gate"]
+        self.assertFalse(any("<" in arg for arg in c1_gate["planned_argv"]))
+        self.assertFalse(any("<" in arg for arg in c5_gate["planned_argv"]))
         if platform.system() != "Linux":
-            self.assertEqual(
-                self.results["C1"]["linux_cgroup_v2_256mib_faf_gate"]["status"],
-                v5.LINUX_GATE_NOT_RUN,
-            )
-            self.assertEqual(
-                self.results["C5"]["linux_netns_netem_gate"]["status"],
-                v5.LINUX_GATE_NOT_RUN,
-            )
+            self.assertEqual(c1_gate["status"], v5.LINUX_GATE_NOT_RUN)
+            self.assertEqual(c5_gate["status"], v5.LINUX_GATE_NOT_RUN)
 
     def test_edge_cases_tamper_and_unknown_suite(self) -> None:
         with self.assertRaises(ValueError):
@@ -223,7 +318,9 @@ class CloudSuitesV5Tests(unittest.TestCase):
                 res = service_lab.run_scenario(
                     sp_bin, scenario, scratch, isolate_process_tree=False
                 )
-                self.assertTrue(res["oracle_passed"], msg=f"{scenario['id']}: {res['oracle_errors']}")
+                self.assertTrue(
+                    res["oracle_passed"], msg=f"{scenario['id']}: {res['oracle_errors']}"
+                )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 

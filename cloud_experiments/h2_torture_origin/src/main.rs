@@ -90,7 +90,10 @@ struct OriginMetrics {
     ping_acks_received: AtomicU64,
     continuation_frames_sent: AtomicU64,
     goaway_frames_received: AtomicU64,
+    zip_bomb_served: AtomicU64,
     path_counts: Mutex<BTreeMap<String, u64>>,
+    url_counts: Mutex<BTreeMap<String, u64>>,
+    etag_revisions: Mutex<BTreeMap<String, u64>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,11 +114,13 @@ struct MetricsSnapshot {
     ping_acks_received: u64,
     continuation_frames_sent: u64,
     goaway_frames_received: u64,
+    zip_bomb_served: u64,
     path_counts: BTreeMap<String, u64>,
+    url_counts: BTreeMap<String, u64>,
 }
 
 impl OriginMetrics {
-    fn record_path(&self, path: &str, is_h2: bool) {
+    fn record_request(&self, path: &str, query: Option<&str>, is_h2: bool) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         if is_h2 {
             self.h2_requests.fetch_add(1, Ordering::Relaxed);
@@ -124,6 +129,13 @@ impl OriginMetrics {
         }
         if let Ok(mut guard) = self.path_counts.lock() {
             *guard.entry(path.to_owned()).or_insert(0) += 1;
+        }
+        let full_uri = match query {
+            Some(q) if !q.is_empty() => format!("{path}?{q}"),
+            _ => path.to_owned(),
+        };
+        if let Ok(mut guard) = self.url_counts.lock() {
+            *guard.entry(full_uri).or_insert(0) += 1;
         }
     }
 
@@ -144,7 +156,14 @@ impl OriginMetrics {
         self.ping_acks_received.store(0, Ordering::Relaxed);
         self.continuation_frames_sent.store(0, Ordering::Relaxed);
         self.goaway_frames_received.store(0, Ordering::Relaxed);
+        self.zip_bomb_served.store(0, Ordering::Relaxed);
         if let Ok(mut guard) = self.path_counts.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.url_counts.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.etag_revisions.lock() {
             guard.clear();
         }
     }
@@ -152,6 +171,11 @@ impl OriginMetrics {
     fn snapshot(&self) -> MetricsSnapshot {
         let path_counts = self
             .path_counts
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let url_counts = self
+            .url_counts
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
@@ -172,7 +196,9 @@ impl OriginMetrics {
             ping_acks_received: self.ping_acks_received.load(Ordering::Relaxed),
             continuation_frames_sent: self.continuation_frames_sent.load(Ordering::Relaxed),
             goaway_frames_received: self.goaway_frames_received.load(Ordering::Relaxed),
+            zip_bomb_served: self.zip_bomb_served.load(Ordering::Relaxed),
             path_counts,
+            url_counts,
         }
     }
 }
@@ -481,6 +507,117 @@ fn encode_rfc1952_stored(payload: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
+struct DeflateBitWriter {
+    out: Vec<u8>,
+    bit_buf: u32,
+    bit_count: u8,
+}
+
+impl DeflateBitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(cap),
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn push_bits_lsb(&mut self, val: u32, nbits: u8) {
+        let mask = if nbits == 32 {
+            u32::MAX
+        } else {
+            (1u32 << nbits) - 1
+        };
+        self.bit_buf |= (val & mask) << self.bit_count;
+        self.bit_count += nbits;
+        while self.bit_count >= 8 {
+            self.out.push((self.bit_buf & 0xff) as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+    }
+
+    fn push_huff_msb(&mut self, code: u16, nbits: u8) {
+        for shift in (0..nbits).rev() {
+            self.push_bits_lsb(u32::from((code >> shift) & 1), 1);
+        }
+    }
+
+    fn push_fixed_literal(&mut self, byte: u8) {
+        if byte <= 143 {
+            self.push_huff_msb(0x30 + u16::from(byte), 8);
+        } else {
+            self.push_huff_msb(0x190 + u16::from(byte - 144), 9);
+        }
+    }
+
+    fn finish_to_byte_boundary(&mut self) {
+        if self.bit_count > 0 {
+            self.out.push((self.bit_buf & 0xff) as u8);
+            self.bit_buf = 0;
+            self.bit_count = 0;
+        }
+    }
+}
+
+fn build_rfc1952_high_ratio_html_uncached(target_bytes: usize) -> Bytes {
+    const PREFIX: &[u8] = b"<!doctype html><html><body><main><article><h1>ZipBomb</h1><p>";
+    const SUFFIX: &[u8] = b"</p></article></main></body></html>";
+    let min_len = PREFIX.len() + SUFFIX.len() + 259;
+    let total_uncompressed = target_bytes.max(min_len);
+    let repeat_total = total_uncompressed - PREFIX.len() - SUFFIX.len();
+    let after_seed = repeat_total - 1;
+    let full_matches = after_seed / 258;
+    let tail_literals = after_seed % 258;
+
+    let mut bw = DeflateBitWriter::with_capacity((full_matches * 13).div_ceil(8) + 512);
+    bw.out
+        .extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x02, 0xff]);
+    bw.push_bits_lsb(1, 1);
+    bw.push_bits_lsb(0b01, 2);
+    for &b in PREFIX {
+        bw.push_fixed_literal(b);
+    }
+    bw.push_fixed_literal(b'a');
+    for _ in 0..full_matches {
+        bw.push_huff_msb(0xC5, 8);
+        bw.push_huff_msb(0x00, 5);
+    }
+    for _ in 0..tail_literals {
+        bw.push_fixed_literal(b'a');
+    }
+    for &b in SUFFIX {
+        bw.push_fixed_literal(b);
+    }
+    bw.push_huff_msb(0x00, 7);
+    bw.finish_to_byte_boundary();
+
+    let mut crc = crc32_ieee_slice(PREFIX, 0);
+    let block_a = [b'a'; 4096];
+    let mut rem_a = repeat_total;
+    while rem_a > 0 {
+        let step = rem_a.min(block_a.len());
+        crc = crc32_ieee_slice(&block_a[..step], crc);
+        rem_a -= step;
+    }
+    crc = crc32_ieee_slice(SUFFIX, crc);
+
+    bw.out.extend_from_slice(&crc.to_le_bytes());
+    bw.out
+        .extend_from_slice(&(total_uncompressed as u32).to_le_bytes());
+    Bytes::from(bw.out)
+}
+
+fn encode_rfc1952_high_ratio_html(target_bytes: usize) -> Bytes {
+    if target_bytes == 4_194_304 {
+        static DEFAULT_BOMB: OnceLock<Bytes> = OnceLock::new();
+        return DEFAULT_BOMB
+            .get_or_init(|| build_rfc1952_high_ratio_html_uncached(4_194_304))
+            .clone();
+    }
+    build_rfc1952_high_ratio_html_uncached(target_bytes)
+}
+
 fn encode_rfc7932_uncompressed(payload: &[u8]) -> Bytes {
     assert!(!payload.is_empty() && payload.len() <= 65_536);
     let m = (payload.len() - 1) as u32;
@@ -719,7 +856,7 @@ fn plan_route(
         };
     }
 
-    metrics.record_path(path, is_h2);
+    metrics.record_request(path, query, is_h2);
     let params = parse_query_params(query);
 
     if let Some(idx_raw) = path.strip_prefix("/rfc1951/fcheck_collision/") {
@@ -809,6 +946,26 @@ fn plan_route(
                 headers: vec![("content-type", "text/plain".to_owned())],
                 body: Bytes::from_static(b"unknown encoding fixture"),
             },
+        };
+    }
+
+    if path == "/zip_bomb" {
+        let target_bytes = params
+            .get("target_bytes")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4_194_304)
+            .clamp(65_536, 16_777_216);
+        let wire_chunk_bytes = params
+            .get("chunk_bytes")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4096)
+            .clamp(256, 65_536);
+        metrics.zip_bomb_served.fetch_add(1, Ordering::Relaxed);
+        return RoutePlan::RepeatedStream {
+            member: encode_rfc1952_high_ratio_html(target_bytes),
+            repeats: 1,
+            wire_chunk_bytes,
+            encoding: "gzip".to_owned(),
         };
     }
 
@@ -917,6 +1074,64 @@ fn plan_route(
             status,
             headers,
             body: Bytes::from(vec![b'E'; body_bytes]),
+        };
+    }
+
+    if let Some(id) = path.strip_prefix("/etag_rotate/") {
+        let rev = if let Ok(mut guard) = metrics.etag_revisions.lock() {
+            let entry = guard.entry(id.to_owned()).or_insert(0);
+            if if_none_match.is_some() && *entry >= 1 {
+                *entry += 1;
+                metrics.stale_200_count.fetch_add(1, Ordering::Relaxed);
+            } else if *entry == 0 {
+                *entry = 1;
+            }
+            *entry
+        } else {
+            1
+        };
+        let current_etag = format!("\"v{rev}-{id}\"");
+        let html = format!(
+            "<!doctype html><html><body><main><article><h1>ETag Rotate Resource {id} rev {rev}</h1><p>Stateful single-URL freshness revision {rev} for resource {id}.</p></article></main></body></html>"
+        );
+        return RoutePlan::Immediate {
+            status: StatusCode::OK,
+            headers: vec![
+                ("content-type", "text/html; charset=utf-8".to_owned()),
+                ("etag", current_etag),
+            ],
+            body: Bytes::from(html.into_bytes()),
+        };
+    }
+
+    if let Some(id) = path.strip_prefix("/corpus/doc/") {
+        let idx = id.parse::<usize>().unwrap_or(0);
+        let mut html = String::with_capacity(2048);
+        html.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>Corpus ");
+        html.push_str(id);
+        html.push_str("</title></head><body><main><article><h1>Systems Study ");
+        html.push_str(id);
+        html.push_str("</h1>");
+        for sec in 0..24 {
+            html.push_str("<p>Section ");
+            html.push_str(&sec.to_string());
+            html.push_str(" of document ");
+            html.push_str(id);
+            html.push_str(": alpha beta gamma delta consensus quorum latency tail shard epoch ");
+            if (idx + sec) % 2 == 0 {
+                html.push_str("deterministic retrieval witness block.</p>");
+            } else {
+                html.push_str("singleflight coalescing verification segment.</p>");
+            }
+        }
+        html.push_str("</article></main></body></html>");
+        return RoutePlan::Immediate {
+            status: StatusCode::OK,
+            headers: vec![
+                ("content-type", "text/html; charset=utf-8".to_owned()),
+                ("etag", format!("\"corpus-{id}\"")),
+            ],
+            body: Bytes::from(html.into_bytes()),
         };
     }
 
@@ -1342,30 +1557,24 @@ async fn handle_raw_h2_frames(
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or(1);
+            let mut hpack_block = Vec::with_capacity(32);
+            hpack_block.push(0x10);
+            hpack_block.push(9);
+            hpack_block.extend_from_slice(b"x-header0");
+            hpack_block.push(16);
+            hpack_block.extend_from_slice(b"vvvvvvvvvvvvvvvv");
+            let single_cont = encode_h2_frame(0x09, 0x00, sid, &hpack_block);
             let init_hdr = encode_h2_frame(0x01, 0x00, sid, &[0x88]);
-            if wr.write_all(&init_hdr).await.is_ok() {
-                let mut hpack_block = Vec::with_capacity(530);
-                hpack_block.push(0x10);
-                hpack_block.push(9);
-                hpack_block.extend_from_slice(b"x-header0");
-                hpack_block.push(0x7f);
-                hpack_block.push(0x80 | ((385u16 & 0x7f) as u8));
-                hpack_block.push((385u16 >> 7) as u8);
-                hpack_block.extend(std::iter::repeat_n(b'v', 512));
-
-                for i in 0..cfg.continuation_count {
-                    let frame = encode_h2_frame(0x09, 0x00, sid, &hpack_block);
-                    if wr.write_all(&frame).await.is_err() {
-                        break;
-                    }
-                    metrics
-                        .continuation_frames_sent
-                        .fetch_add(1, Ordering::Relaxed);
-                    if i % 8 == 7 && wr.flush().await.is_err() {
-                        break;
-                    }
-                }
-                let _ = wr.flush().await;
+            let mut burst =
+                Vec::with_capacity(init_hdr.len() + single_cont.len() * cfg.continuation_count);
+            burst.extend_from_slice(&init_hdr);
+            for _ in 0..cfg.continuation_count {
+                burst.extend_from_slice(&single_cont);
+            }
+            if wr.write_all(&burst).await.is_ok() && wr.flush().await.is_ok() {
+                metrics
+                    .continuation_frames_sent
+                    .fetch_add(cfg.continuation_count as u64, Ordering::Relaxed);
             }
             let _ = tokio::time::timeout(Duration::from_millis(300), reader_task).await;
         }
@@ -1781,8 +1990,121 @@ mod tests {
         }
         let snap: MetricsSnapshot = serde_json::from_slice(&raw_json).unwrap();
         assert_eq!(snap.path_counts.get("/g17c/doc/alpha"), Some(&2));
+        assert_eq!(snap.url_counts.get("/g17c/doc/alpha"), Some(&2));
         assert_eq!(snap.settings_frames_sent, 64);
         assert!(snap.tls_handshakes >= 2);
+        srv_task.abort();
+    }
+
+    #[test]
+    fn rfc1952_high_ratio_zip_bomb_headers_and_ratio() {
+        let compressed = encode_rfc1952_high_ratio_html(4_194_304);
+        assert!(compressed.len() < 32_768);
+        assert_eq!(&compressed[..3], &[0x1f, 0x8b, 0x08]);
+        let isize_le = u32::from_le_bytes(compressed[compressed.len() - 4..].try_into().unwrap());
+        assert_eq!(isize_le, 4_194_304);
+        let ratio = 4_194_304.0 / (compressed.len() as f64);
+        assert!(
+            ratio > 120.0,
+            "expected >120x compression ratio, got {ratio}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_alpn_h2_and_etag_rotate() {
+        let cfg = OriginConfig {
+            bind: "[::1]:0".to_owned(),
+            ..OriginConfig::default()
+        };
+        let bundle = ensure_tls_bundle(&cfg).expect("CA + leaf generation");
+        let (acceptor, _) =
+            load_tls_acceptor(&bundle.cert_pem_path, &bundle.key_pem_path, &cfg.alpn)
+                .expect("acceptor load");
+        let listener = TcpListener::bind(&cfg.bind).await.expect("bind [::1]:0");
+        let addr = listener.local_addr().expect("local_addr");
+        assert!(addr.is_ipv6());
+        let metrics = Arc::new(OriginMetrics::default());
+        let shared_cfg = Arc::new(cfg);
+        let srv_metrics = Arc::clone(&metrics);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                let c = Arc::clone(&shared_cfg);
+                let m = Arc::clone(&srv_metrics);
+                tokio::spawn(async move {
+                    serve_connection(tcp, acc, c, m).await;
+                });
+            }
+        });
+
+        let ca_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_file_iter(&bundle.ca_pem_path)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        let mut roots = RootCertStore::empty();
+        for cert in ca_certs {
+            roots.add(cert).unwrap();
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let sni = ServerName::try_from("origin.athena.test").unwrap();
+        let tls = connector.connect(sni, tcp).await.unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        let (mut send_req, h2_conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+
+        let req1 = Request::builder()
+            .method("GET")
+            .uri("https://origin.athena.test/etag_rotate/item1")
+            .body(())
+            .unwrap();
+        let (resp1_fut, _) = send_req.send_request(req1, true).unwrap();
+        let resp1 = resp1_fut.await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let etag1 = resp1
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(etag1, "\"v1-item1\"");
+
+        let req2 = Request::builder()
+            .method("GET")
+            .uri("https://origin.athena.test/etag_rotate/item1")
+            .header("if-none-match", &etag1)
+            .body(())
+            .unwrap();
+        let (resp2_fut, _) = send_req.send_request(req2, true).unwrap();
+        let resp2 = resp2_fut.await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let etag2 = resp2
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(etag2, "\"v2-item1\"");
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.stale_200_count, 1);
+        assert_eq!(snap.url_counts.get("/etag_rotate/item1"), Some(&2));
         srv_task.abort();
     }
 }

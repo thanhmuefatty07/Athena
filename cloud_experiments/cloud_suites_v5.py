@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+import fcntl
 import gzip
 import hashlib
 import json
@@ -13,7 +14,6 @@ from pathlib import Path
 import platform
 import secrets
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -38,9 +38,9 @@ CRAWLDIAGNOSTICS_DIR = PINNED_DATA_ROOT / "crawldiagnostics"
 
 def _cargo_env() -> dict[str, str]:
     env = os.environ.copy()
-    cargo_bin = str(Path.home() / ".cargo" / "bin")
-    if cargo_bin not in env.get("PATH", ""):
-        env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
+    for extra in ("/opt/homebrew/bin", str(Path.home() / ".cargo" / "bin")):
+        if Path(extra).is_dir() and extra not in env.get("PATH", "").split(":"):
+            env["PATH"] = f"{extra}:{env.get('PATH', '')}"
     env["CARGO_BUILD_JOBS"] = env.get("CARGO_BUILD_JOBS", "4")
     return env
 
@@ -95,35 +95,60 @@ def ensure_mcp_rust_bin() -> Path:
 def ensure_service_probe_bin() -> Path:
     sp_src = REPO_ROOT / "cloud_experiments" / "service_probe.rs"
     bin_path = REPO_ROOT / "target" / "release" / "service_probe"
-    ws = Path(tempfile.gettempdir()).resolve() / "athena_v5_probe_ws"
-    ws_sp = ws / "src" / "bin" / "service_probe.rs"
-    needs_build = (
-        not bin_path.is_file()
-        or not ws_sp.is_file()
-        or ws_sp.read_bytes() != sp_src.read_bytes()
-        or bin_path.stat().st_mtime < sp_src.stat().st_mtime
-    )
-    if needs_build:
-        ws.mkdir(parents=True, exist_ok=True)
-        for rel in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
-            src = REPO_ROOT / rel
-            if src.is_file():
-                shutil.copy2(src, ws / rel)
-        if (ws / "src").exists():
-            shutil.rmtree(ws / "src")
-        shutil.copytree(REPO_ROOT / "src", ws / "src")
-        (ws / "cloud_experiments").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(REPO_ROOT / "cloud_experiments" / "core_probe.rs", ws / "cloud_experiments" / "core_probe.rs")
-        ws_sp.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(sp_src, ws_sp)
-        env = _cargo_env()
-        env["CARGO_TARGET_DIR"] = str(REPO_ROOT / "target")
-        subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--offline", "--manifest-path", str(ws / "Cargo.toml"), "--bin", "service_probe"],
-            env=env,
-            check=True,
+    ws = Path(tempfile.gettempdir()).resolve() / f"athena_v5_probe_ws_{os.getuid()}"
+    ws.mkdir(parents=True, exist_ok=True)
+    lock_path = ws / ".build.lock"
+    with lock_path.open("w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        ws_sp = ws / "src" / "bin" / "service_probe.rs"
+        needs_build = (
+            not bin_path.is_file()
+            or not ws_sp.is_file()
+            or ws_sp.read_bytes() != sp_src.read_bytes()
+            or bin_path.stat().st_mtime < sp_src.stat().st_mtime
         )
+        if needs_build:
+            for rel in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+                src = REPO_ROOT / rel
+                if src.is_file():
+                    shutil.copy2(src, ws / rel)
+            if (ws / "src").exists():
+                shutil.rmtree(ws / "src")
+            shutil.copytree(REPO_ROOT / "src", ws / "src")
+            (ws / "cloud_experiments").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                REPO_ROOT / "cloud_experiments" / "core_probe.rs",
+                ws / "cloud_experiments" / "core_probe.rs",
+            )
+            ws_sp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sp_src, ws_sp)
+            env = _cargo_env()
+            env["CARGO_TARGET_DIR"] = str(REPO_ROOT / "target")
+            subprocess.run(
+                [
+                    "cargo",
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--offline",
+                    "--manifest-path",
+                    str(ws / "Cargo.toml"),
+                    "--bin",
+                    "service_probe",
+                ],
+                env=env,
+                check=True,
+            )
     return bin_path
+
+
+def _close_proc_pipes(proc: subprocess.Popen[Any]) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None and not stream.closed:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def invoke_service_probe_v5(payload: dict[str, Any], *, timeout_s: float = 120.0) -> dict[str, Any]:
@@ -180,9 +205,13 @@ def running_h2_torture_origin(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=2.0)
+        _close_proc_pipes(proc)
 
 
-def build_linux_cgroup_v2_faf_argv(inner_argv: list[str], memory_max_bytes: int = 256 * 1024 * 1024) -> list[str]:
+def build_linux_cgroup_v2_faf_argv(
+    inner_argv: list[str],
+    memory_max_bytes: int = 256 * 1024 * 1024,
+) -> list[str]:
     return [
         "systemd-run",
         "--user",
@@ -196,46 +225,104 @@ def build_linux_cgroup_v2_faf_argv(inner_argv: list[str], memory_max_bytes: int 
     ]
 
 
-def run_linux_cgroup_v2_faf_gate(inner_argv: list[str]) -> dict[str, Any]:
-    planned_argv = build_linux_cgroup_v2_faf_argv(inner_argv)
+def _run_direct_cgroupfs_v2(inner_argv: list[str], memory_max_bytes: int) -> dict[str, Any] | None:
+    cg_root = Path("/sys/fs/cgroup")
+    if not (cg_root / "cgroup.controllers").is_file() or not os.access(cg_root, os.W_OK):
+        return None
+    cg_dir = cg_root / f"athena_c1_faf_{os.getpid()}_{secrets.token_hex(4)}"
+    try:
+        cg_dir.mkdir(parents=False, exist_ok=False)
+        (cg_dir / "memory.max").write_text(f"{memory_max_bytes}\n", encoding="ascii")
+        swap_max = cg_dir / "memory.swap.max"
+        if swap_max.exists():
+            swap_max.write_text("0\n", encoding="ascii")
+        script = f'echo $$ > "{cg_dir / "cgroup.procs"}" && exec "$@"'
+        cmd = ["sh", "-ec", script, "athena-cgv2", *inner_argv]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90.0, check=False)
+        return {
+            "status": "PASS" if res.returncode == 0 else "FAF_ABORT",
+            "driver": "cgroupfs_v2_direct",
+            "exit_code": res.returncode,
+            "faf": 0 if res.returncode == 0 else 1,
+            "memory_max_bytes": memory_max_bytes,
+            "planned_argv": build_linux_cgroup_v2_faf_argv(inner_argv, memory_max_bytes),
+        }
+    except OSError:
+        return None
+    finally:
+        try:
+            if cg_dir.exists():
+                cg_dir.rmdir()
+        except OSError:
+            pass
+
+
+def run_linux_cgroup_v2_faf_gate(
+    inner_argv: list[str],
+    *,
+    memory_max_bytes: int = 256 * 1024 * 1024,
+) -> dict[str, Any]:
+    planned_argv = build_linux_cgroup_v2_faf_argv(inner_argv, memory_max_bytes)
     if platform.system() != "Linux" or not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
         return {
             "status": LINUX_GATE_NOT_RUN,
             "host_os": platform.system(),
-            "memory_max_bytes": 256 * 1024 * 1024,
+            "memory_max_bytes": memory_max_bytes,
             "planned_argv": planned_argv,
         }
-    if shutil.which("systemd-run") is None:
-        return {
-            "status": LINUX_GATE_NOT_RUN,
-            "host_os": "Linux (systemd-run unavailable)",
-            "memory_max_bytes": 256 * 1024 * 1024,
-            "planned_argv": planned_argv,
-        }
-    res = subprocess.run(planned_argv, capture_output=True, text=True, timeout=90.0, check=False)
+    if shutil.which("systemd-run") is not None:
+        probe = subprocess.run(
+            build_linux_cgroup_v2_faf_argv(["true"], memory_max_bytes),
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        if probe.returncode == 0:
+            res = subprocess.run(planned_argv, capture_output=True, text=True, timeout=90.0, check=False)
+            return {
+                "status": "PASS" if res.returncode == 0 else "FAF_ABORT",
+                "driver": "systemd-run",
+                "exit_code": res.returncode,
+                "faf": 0 if res.returncode == 0 else 1,
+                "memory_max_bytes": memory_max_bytes,
+                "planned_argv": planned_argv,
+            }
+    direct = _run_direct_cgroupfs_v2(inner_argv, memory_max_bytes)
+    if direct is not None:
+        return direct
     return {
-        "status": "PASS" if res.returncode == 0 else "FAF_ABORT",
-        "exit_code": res.returncode,
-        "faf": 0 if res.returncode == 0 else 1,
-        "memory_max_bytes": 256 * 1024 * 1024,
+        "status": LINUX_GATE_NOT_RUN,
+        "host_os": "Linux (no user systemd-run bus or writable cgroupfs v2)",
+        "memory_max_bytes": memory_max_bytes,
         "planned_argv": planned_argv,
     }
 
 
 def run_suite_c1() -> dict[str, Any]:
-    with running_h2_torture_origin() as banner:
-        probe_out = invoke_service_probe_v5(
-            {
+    sp_bin = ensure_service_probe_bin()
+    with tempfile.TemporaryDirectory(prefix="athena-v5-c1-") as tmp:
+        c1_inp = Path(tmp) / "c1_input.json"
+        with running_h2_torture_origin() as banner:
+            payload = {
+                "protocol": V5_PROTOCOL,
                 "suite": "C1",
                 "origin_addr": banner["listening_addr"],
                 "ca_pem_path": banner["ca_pem_path"],
                 "params": {},
             }
-        )
-    sp_bin = ensure_service_probe_bin()
-    probe_out["linux_cgroup_v2_256mib_faf_gate"] = run_linux_cgroup_v2_faf_gate(
-        [str(sp_bin), "<c1_input.json>"]
-    )
+            c1_inp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+            probe_out = invoke_service_probe_v5(
+                {
+                    "suite": "C1",
+                    "origin_addr": banner["listening_addr"],
+                    "ca_pem_path": banner["ca_pem_path"],
+                    "params": {},
+                }
+            )
+            probe_out["linux_cgroup_v2_256mib_faf_gate"] = run_linux_cgroup_v2_faf_gate(
+                [str(sp_bin), str(c1_inp)]
+            )
     return probe_out
 
 
@@ -264,12 +351,13 @@ def run_suite_c3() -> dict[str, Any]:
 
 
 def prepare_c4_fixtures(fixture_dir: Path) -> Path:
-    fixture_dir.mkdir(parents=True, exist_ok=True)
     paragraphs = [
-        f"<p>Section {i}: {hashlib.sha256(f'c4-fixture-{i}'.encode('ascii')).hexdigest()}</p>"
+        f"<p>Streaming segment {i}: {hashlib.sha256(f'c4-fixture-{i}'.encode('ascii')).hexdigest()}</p>"
         for i in range(256)
     ]
-    doc = ("<html><body><main><article>" + "\n".join(paragraphs) + "</article></main></body></html>").encode("utf-8")
+    doc = (
+        "<html><body><main><article>" + "\n".join(paragraphs) + "</article></main></body></html>"
+    ).encode("utf-8")
     gz_path = fixture_dir / "c4_stream_unit.gz"
     gz_path.write_bytes(gzip.compress(doc, compresslevel=6))
     return gz_path
@@ -340,9 +428,9 @@ def run_linux_netns_netem_gate(inner_argv: list[str]) -> dict[str, Any]:
     }
 
 
-def run_suite_c5() -> dict[str, Any]:
+def _run_c5_inner_worker() -> dict[str, Any]:
     with running_h2_torture_origin() as banner:
-        probe_out = invoke_service_probe_v5(
+        return invoke_service_probe_v5(
             {
                 "suite": "C5",
                 "origin_addr": banner["listening_addr"],
@@ -350,9 +438,12 @@ def run_suite_c5() -> dict[str, Any]:
                 "params": {},
             }
         )
-    sp_bin = ensure_service_probe_bin()
+
+
+def run_suite_c5() -> dict[str, Any]:
+    probe_out = _run_c5_inner_worker()
     probe_out["linux_netns_netem_gate"] = run_linux_netns_netem_gate(
-        [str(sp_bin), "<c5_input.json>"]
+        [sys.executable, "-B", str(Path(__file__).resolve()), "--internal-c5-netns-worker"]
     )
     return probe_out
 
@@ -465,16 +556,19 @@ def run_suite_c6(*, crawldiag_dir: Path = CRAWLDIAGNOSTICS_DIR, bandit_steps: in
     with tempfile.TemporaryDirectory(prefix="athena-c6-corpus-") as tmp:
         jsonl_path = Path(tmp) / "c6_corpus.jsonl"
         manifest = build_c6_corpus_jsonl(jsonl_path, crawldiag_dir=crawldiag_dir)
-        out = invoke_service_probe_v5(
-            {
-                "suite": "C6",
-                "params": {
-                    "corpus_jsonl_path": str(jsonl_path),
-                    "bandit_steps": bandit_steps,
+        with running_h2_torture_origin() as banner:
+            out = invoke_service_probe_v5(
+                {
+                    "suite": "C6",
+                    "origin_addr": banner["listening_addr"],
+                    "ca_pem_path": banner["ca_pem_path"],
+                    "params": {
+                        "corpus_jsonl_path": str(jsonl_path),
+                        "bandit_steps": bandit_steps,
+                    },
                 },
-            },
-            timeout_s=180.0,
-        )
+                timeout_s=180.0,
+            )
     out["warc_intake_manifest"] = manifest
     return out
 
@@ -560,6 +654,7 @@ def run_suite_c7(
                 proc.kill()
                 proc.wait(timeout=2.0)
         stderr_thread.join(timeout=1.0)
+        _close_proc_pipes(proc)
 
     disconnect_controls = mcp_driver._run_http_disconnect_controls(
         rust_bin, Path(sys.executable), Path("unused"), sdks=("rust",)
@@ -627,6 +722,7 @@ def run_suite_c8(
 ) -> dict[str, Any]:
     provenance = verify_poison_pill_manifest(poison_dir)
     poison_html = poison_dir / "eddy_county_new_mexico_response_544318512.html"
+    min_repro = poison_dir / "minimized_non_main_linked_table_4096rows.html"
     with tempfile.TemporaryDirectory(prefix="athena-c8-scale-") as tmp:
         tmp_dir = Path(tmp)
         pairs: list[dict[str, Any]] = []
@@ -641,6 +737,7 @@ def run_suite_c8(
                 "suite": "C8",
                 "params": {
                     "scaling_pairs": pairs,
+                    "minimized_reproducer_path": str(min_repro),
                     "poison_html_path": str(poison_html),
                     "p_cores": 4,
                     "watchdog_ms": 50,
@@ -699,7 +796,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Suite(s) to execute; defaults to C1..C8.",
     )
     parser.add_argument("--jsonl-out", type=Path, default=None, help="Optional JSONL telemetry output path.")
+    parser.add_argument("--internal-c5-netns-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.internal_c5_netns_worker:
+        c5_out = _run_c5_inner_worker()
+        if not c5_out["tarpit_recovery"]["aborted_on_deadline"]:
+            return 1
+        if c5_out["ssrf_dual_stack_matrix"]["unexpected_private_or_special_admissions"] != 0:
+            return 1
+        print(json.dumps(c5_out, separators=(",", ":")))
+        return 0
     selected = tuple(args.suite) if args.suite else tuple(SUITE_RUNNERS.keys())
     results = run_all_suites_v5(suites=selected, jsonl_out=args.jsonl_out)
     print(json.dumps({"protocol": V5_PROTOCOL, "suites": results}, indent=2))

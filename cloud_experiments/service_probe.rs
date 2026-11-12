@@ -1441,7 +1441,8 @@ mod v5_suites {
         ip_policy::{is_public_candidate, public_ipv4, public_ipv6},
         network::{
             BoundedOutputBuf, ContentEncodingMode, FetchError, FetchPolicy,
-            decode_content_encoding, detect_soft_block_with_headers, fetch_https,
+            decode_content_encoding, detect_soft_block, detect_soft_block_with_headers,
+            fetch_https,
         },
         orchestrator::{CacheConfig, CacheStats, projection_retained_bytes},
         projection::{self, BoilerplatePolicy, ParseLimits, Projection},
@@ -1459,7 +1460,7 @@ mod v5_suites {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant as StdInstant};
-    use tokio::sync::Semaphore;
+    use tokio::sync::{Notify, Semaphore};
     use url::Url;
 
     pub const V5_PROTOCOL: &str = "athena-cloud-suites-v5/1";
@@ -1559,11 +1560,25 @@ mod v5_suites {
             return 1.0;
         }
         let max_t = *arrivals_ns.last().unwrap_or(&0);
-        let bins = ((max_t / window_ns) as usize + 1).clamp(16, 16_384);
-        let mut counts = vec![0u32; bins];
+        if max_t == 0 {
+            return 1.0;
+        }
+        let eff_window_ns = if max_t >= window_ns.saturating_mul(8) {
+            window_ns
+        } else {
+            (max_t / 16).max(1)
+        };
+        let full_bins = ((max_t / eff_window_ns) as usize).clamp(2, 32_768);
+        let cutoff_ns = (full_bins as u64).saturating_mul(eff_window_ns);
+        let mut counts = vec![0u32; full_bins];
         for &t in arrivals_ns {
-            let b = ((t / window_ns) as usize).min(bins - 1);
-            counts[b] += 1;
+            if t >= cutoff_ns {
+                break;
+            }
+            let b = (t / eff_window_ns) as usize;
+            if b < full_bins {
+                counts[b] += 1;
+            }
         }
         let n = counts.len() as f64;
         let mean = counts.iter().map(|&c| f64::from(c)).sum::<f64>() / n;
@@ -1579,98 +1594,6 @@ mod v5_suites {
             .sum::<f64>()
             / (n - 1.0);
         var / mean
-    }
-
-    fn simulate_open_loop_quantiles(
-        seed: u64,
-        arrivals_ns: &[u64],
-        workers: usize,
-        base_service_ns: u64,
-        stall_every: usize,
-        stall_ns: u64,
-    ) -> Value {
-        let mut lane_free_ns = vec![0u64; workers.max(1)];
-        let mut co_corrected = Vec::with_capacity(arrivals_ns.len());
-        let mut uncorrected = Vec::with_capacity(arrivals_ns.len());
-        for (idx, &sched_ns) in arrivals_ns.iter().enumerate() {
-            let (lane_idx, &earliest_free) = lane_free_ns
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &free)| free)
-                .unwrap();
-            let u = philox_uniform_open01(seed, 4, idx as u64);
-            let jitter_ns = ((-u.ln()).min(8.0) * (base_service_ns as f64 * 0.35)) as u64;
-            let pause_ns = if stall_every > 0 && idx > 0 && idx % stall_every == 0 {
-                stall_ns
-            } else {
-                0
-            };
-            let service_ns = base_service_ns + jitter_ns + pause_ns;
-            let dispatch_ns = sched_ns.max(earliest_free);
-            let finish_ns = dispatch_ns + service_ns;
-            lane_free_ns[lane_idx] = finish_ns;
-            uncorrected.push(service_ns);
-            co_corrected.push(finish_ns - sched_ns);
-        }
-        uncorrected.sort_unstable();
-        co_corrected.sort_unstable();
-        json!({
-            "sample_count": arrivals_ns.len(),
-            "uncorrected_ns": {
-                "p50": quantile_sorted_ns(&uncorrected, 0.50),
-                "p95": quantile_sorted_ns(&uncorrected, 0.95),
-                "p99": quantile_sorted_ns(&uncorrected, 0.99),
-                "p99_9": quantile_sorted_ns(&uncorrected, 0.999),
-                "p99_99": quantile_sorted_ns(&uncorrected, 0.9999),
-            },
-            "co_corrected_ns": {
-                "p50": quantile_sorted_ns(&co_corrected, 0.50),
-                "p95": quantile_sorted_ns(&co_corrected, 0.95),
-                "p99": quantile_sorted_ns(&co_corrected, 0.99),
-                "p99_9": quantile_sorted_ns(&co_corrected, 0.999),
-                "p99_99": quantile_sorted_ns(&co_corrected, 0.9999),
-            },
-        })
-    }
-
-    fn run_c2_open_loop_arrival_study(params: &Value) -> Result<Value, String> {
-        let seed = params
-            .get("seed")
-            .and_then(Value::as_u64)
-            .unwrap_or(20_261_105);
-        let n_each = params
-            .get("arrivals_per_process")
-            .and_then(Value::as_u64)
-            .unwrap_or(100_000) as usize;
-        let sample_url = Url::parse("https://origin.athena.test/cal").map_err(|e| e.to_string())?;
-        let cal_html = "<!doctype html><html><body><main><article><h1>Calibration</h1><p>Empirical service calibration paragraph alpha beta gamma delta.</p></article></main></body></html>";
-        let cal_t0 = StdInstant::now();
-        for _ in 0..64 {
-            let p =
-                projection::parse_html_with_limits(cal_html, &sample_url, ParseLimits::default())
-                    .map_err(|e| e.to_string())?;
-            let _ = aae::export_jsonl_with_limit(&p, &sample_url, 0, Some("alpha beta"), 4, 65_536)
-                .map_err(|e| e.to_string())?;
-        }
-        let measured_unit_ns = (cal_t0.elapsed().as_nanos() as u64 / 64).max(25_000);
-        let base_service_ns = measured_unit_ns.max(400_000);
-
-        let poisson = generate_poisson_arrivals_ns(seed, n_each, 9_500.0);
-        let hawkes =
-            generate_hawkes_arrivals_ns(seed ^ 0x55AA_55AA, n_each, 3_800.0, 6_200.0, 10_000.0);
-        let poisson_fano = fano_dispersion(&poisson, 10_000_000);
-        let hawkes_fano = fano_dispersion(&hawkes, 10_000_000);
-        let poisson_q =
-            simulate_open_loop_quantiles(seed, &poisson, 8, base_service_ns, 2_000, 18_000_000);
-        let hawkes_q =
-            simulate_open_loop_quantiles(seed ^ 1, &hawkes, 8, base_service_ns, 2_000, 18_000_000);
-        Ok(json!({
-            "generator": "philox_4x32_10",
-            "total_arrivals_generated": poisson.len() + hawkes.len(),
-            "calibrated_parse_export_ns": measured_unit_ns,
-            "poisson": { "fano_10ms": poisson_fano, "latency": poisson_q },
-            "hawkes": { "fano_10ms": hawkes_fano, "latency": hawkes_q },
-        }))
     }
 
     #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -1745,7 +1668,6 @@ mod v5_suites {
     struct MirrorSourceCache {
         config: CacheConfig,
         shards: [Mutex<Vec<MirrorCachedEntry>>; MIRROR_SHARDS],
-        eviction_lock: Mutex<()>,
         hits: AtomicUsize,
         revalidated_304: AtomicUsize,
         misses: AtomicUsize,
@@ -1758,7 +1680,6 @@ mod v5_suites {
             Self {
                 config,
                 shards: std::array::from_fn(|_| Mutex::new(Vec::new())),
-                eviction_lock: Mutex::new(()),
                 hits: AtomicUsize::new(0),
                 revalidated_304: AtomicUsize::new(0),
                 misses: AtomicUsize::new(0),
@@ -1878,9 +1799,6 @@ mod v5_suites {
                 return;
             }
             let now = StdInstant::now();
-            let Ok(_evict_guard) = self.eviction_lock.lock() else {
-                return;
-            };
             let shard_idx = Self::shard_index(&key);
             if let Ok(mut guard) = self.shards[shard_idx].lock()
                 && let Some(pos) = guard.iter().position(|e| e.key == key)
@@ -1954,7 +1872,7 @@ mod v5_suites {
             .resolve_to_addrs(host, &[origin_addr])
             .connect_timeout(timeout)
             .timeout(timeout)
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(8)
             .build()
             .map_err(|e| format!("client build: {e}"))
     }
@@ -1964,17 +1882,30 @@ mod v5_suites {
         source_flights: SingleFlight<MirrorSourceKey, MirrorSourceContent, String>,
         upgraded_source_flights: SingleFlight<MirrorSourceKey, MirrorSourceContent, String>,
         cache: Arc<MirrorSourceCache>,
+        cpu_permits: Arc<Semaphore>,
+        parse_boilerplate: BoilerplatePolicy,
         origin_fetches: AtomicUsize,
         upgraded_fetches: AtomicUsize,
     }
 
     impl MirrorEngine {
         fn new(client: Client, cache_cfg: CacheConfig) -> Self {
+            Self::with_cpu_workers(client, cache_cfg, 8, BoilerplatePolicy::FullDom)
+        }
+
+        fn with_cpu_workers(
+            client: Client,
+            cache_cfg: CacheConfig,
+            max_cpu_workers: usize,
+            parse_boilerplate: BoilerplatePolicy,
+        ) -> Self {
             Self {
                 client,
                 source_flights: SingleFlight::new(),
                 upgraded_source_flights: SingleFlight::new(),
                 cache: Arc::new(MirrorSourceCache::new(cache_cfg)),
+                cpu_permits: Arc::new(Semaphore::new(max_cpu_workers.max(1))),
+                parse_boilerplate,
                 origin_fetches: AtomicUsize::new(0),
                 upgraded_fetches: AtomicUsize::new(0),
             }
@@ -1984,9 +1915,10 @@ mod v5_suites {
             &self,
             is_upgrade: bool,
             source_key: MirrorSourceKey,
-            fetch_url: Url,
             need_links: bool,
         ) -> Result<Arc<MirrorSourceContent>, String> {
+            let fetch_url =
+                Url::parse(&source_key.url).map_err(|e| format!("invalid source_key.url: {e}"))?;
             let flights = if is_upgrade {
                 &self.upgraded_source_flights
             } else {
@@ -1994,6 +1926,8 @@ mod v5_suites {
             };
             let client = self.client.clone();
             let cache = Arc::clone(&self.cache);
+            let cpu_permits = Arc::clone(&self.cpu_permits);
+            let boilerplate = self.parse_boilerplate;
             flights
                 .call(source_key.clone(), || async move {
                     let (fresh_hit, stale_cand) = cache.lookup(&source_key, need_links);
@@ -2024,15 +1958,28 @@ mod v5_suites {
                     }
                     let bytes = resp.bytes().await.map_err(|e| format!("body: {e}"))?;
                     let bytes_downloaded = bytes.len();
-                    let html = std::str::from_utf8(&bytes).map_err(|_| "utf8".to_string())?;
-                    let page = projection::parse_html_with_limits(
-                        html,
-                        &fetch_url,
-                        ParseLimits {
-                            include_links: need_links,
-                            ..ParseLimits::default()
-                        },
-                    )
+                    let html_owned = std::str::from_utf8(&bytes)
+                        .map_err(|_| "utf8".to_string())?
+                        .to_owned();
+                    let permit = cpu_permits
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| format!("cpu_permit: {e}"))?;
+                    let url_for_parse = fetch_url.clone();
+                    let page = tokio::task::spawn_blocking(move || {
+                        let _permit_guard = permit;
+                        projection::parse_html_with_limits(
+                            &html_owned,
+                            &url_for_parse,
+                            ParseLimits {
+                                include_links: need_links,
+                                boilerplate,
+                                ..ParseLimits::default()
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("parse join: {e}"))?
                     .map_err(|e| e.to_string())?;
                     let approx_bytes =
                         bytes_downloaded.saturating_add(projection_retained_bytes(&page));
@@ -2048,7 +1995,9 @@ mod v5_suites {
                         approx_bytes,
                     });
                     cache.insert(source_key, Arc::clone(&content));
-                    Ok((*content).cached_hit())
+                    let mut fresh = (*content).cached_hit();
+                    fresh.bytes_downloaded = bytes_downloaded;
+                    Ok(fresh)
                 })
                 .await
                 .map_err(|e| match e {
@@ -2060,18 +2009,17 @@ mod v5_suites {
         async fn retrieve_aae(
             &self,
             source_key: MirrorSourceKey,
-            fetch_url: Url,
             query: &str,
             link_mode: LinkMode,
         ) -> Result<(String, Arc<MirrorSourceContent>), String> {
+            let fetch_url =
+                Url::parse(&source_key.url).map_err(|e| format!("invalid source_key.url: {e}"))?;
             let need_links = link_mode != LinkMode::None;
             let mut source = self
-                .resolve_flight(false, source_key.clone(), fetch_url.clone(), need_links)
+                .resolve_flight(false, source_key.clone(), need_links)
                 .await?;
             if need_links && !source.links_extracted {
-                source = self
-                    .resolve_flight(true, source_key, fetch_url.clone(), true)
-                    .await?;
+                source = self.resolve_flight(true, source_key, true).await?;
             }
             let eval_idx = source.query_evaluations.fetch_add(1, Ordering::Relaxed);
             let prepared_ref = if eval_idx > 0 {
@@ -2096,6 +2044,264 @@ mod v5_suites {
             .map_err(|e| e.to_string())?;
             Ok((jsonl, source))
         }
+    }
+
+    async fn execute_real_open_loop_family(
+        seed: u64,
+        arrivals_ns: &[u64],
+        workers: usize,
+        engine: Arc<MirrorEngine>,
+        corpus_keys: Arc<Vec<MirrorSourceKey>>,
+    ) -> Result<(Value, usize, usize), String> {
+        const QUERIES: [&str; 8] = [
+            "alpha beta consensus",
+            "quorum latency tail",
+            "shard epoch witness",
+            "singleflight coalescing segment",
+            "gamma delta deterministic",
+            "beta quorum epoch",
+            "alpha tail witness",
+            "consensus shard latency",
+        ];
+        let total = arrivals_ns.len();
+        let arrivals = Arc::new(arrivals_ns.to_vec());
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let fetches_before = engine.origin_fetches.load(Ordering::SeqCst);
+        let epoch = StdInstant::now();
+        let mut handles = Vec::with_capacity(workers.max(1));
+        for _ in 0..workers.max(1) {
+            let arr_c = Arc::clone(&arrivals);
+            let idx_c = Arc::clone(&next_idx);
+            let eng_c = Arc::clone(&engine);
+            let keys_c = Arc::clone(&corpus_keys);
+            handles.push(tokio::spawn(async move {
+                let mut local_samples: Vec<(u64, u64)> =
+                    Vec::with_capacity(total / workers.max(1) + 64);
+                loop {
+                    let idx = idx_c.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let sched = Duration::from_nanos(arr_c[idx]);
+                    loop {
+                        let now = epoch.elapsed();
+                        if now >= sched {
+                            break;
+                        }
+                        let diff = sched - now;
+                        if diff > Duration::from_millis(2) {
+                            tokio::time::sleep(diff - Duration::from_millis(1)).await;
+                        } else if diff > Duration::from_micros(50) {
+                            tokio::task::yield_now().await;
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    let t_start = epoch.elapsed();
+                    let pick = philox_4x32_10(
+                        [idx as u32, (idx >> 32) as u32, 9, 0xC200_2026],
+                        [seed as u32, (seed >> 32) as u32],
+                    );
+                    let key_idx = (pick[0] as usize) % keys_c.len();
+                    let query = QUERIES[(pick[1] as usize) & 7];
+                    let _ = eng_c
+                        .retrieve_aae(keys_c[key_idx].clone(), query, LinkMode::None)
+                        .await?;
+                    let t_done = epoch.elapsed();
+                    let svc_ns = t_done.saturating_sub(t_start).as_nanos() as u64;
+                    let co_ns = t_done.saturating_sub(sched).as_nanos() as u64;
+                    local_samples.push((svc_ns, co_ns));
+                }
+                Ok::<Vec<(u64, u64)>, String>(local_samples)
+            }));
+        }
+
+        let mut uncorrected = Vec::with_capacity(total);
+        let mut co_corrected = Vec::with_capacity(total);
+        for h in handles {
+            let local = h
+                .await
+                .map_err(|e| format!("open-loop worker join: {e}"))??;
+            for (svc_ns, co_ns) in local {
+                uncorrected.push(svc_ns);
+                co_corrected.push(co_ns);
+            }
+        }
+        let elapsed_wall_ms = epoch.elapsed().as_secs_f64() * 1000.0;
+        let fetches_delta = engine
+            .origin_fetches
+            .load(Ordering::SeqCst)
+            .saturating_sub(fetches_before);
+        uncorrected.sort_unstable();
+        co_corrected.sort_unstable();
+        let count_exec = co_corrected.len();
+        let summary = json!({
+            "sample_count": count_exec,
+            "elapsed_wall_ms": elapsed_wall_ms,
+            "live_origin_fetches": fetches_delta,
+            "uncorrected_ns": {
+                "p50": quantile_sorted_ns(&uncorrected, 0.50),
+                "p95": quantile_sorted_ns(&uncorrected, 0.95),
+                "p99": quantile_sorted_ns(&uncorrected, 0.99),
+                "p99_9": quantile_sorted_ns(&uncorrected, 0.999),
+                "p99_99": quantile_sorted_ns(&uncorrected, 0.9999),
+            },
+            "co_corrected_ns": {
+                "p50": quantile_sorted_ns(&co_corrected, 0.50),
+                "p95": quantile_sorted_ns(&co_corrected, 0.95),
+                "p99": quantile_sorted_ns(&co_corrected, 0.99),
+                "p99_9": quantile_sorted_ns(&co_corrected, 0.999),
+                "p99_99": quantile_sorted_ns(&co_corrected, 0.9999),
+            },
+        });
+        Ok((summary, count_exec, fetches_delta))
+    }
+
+    async fn run_c2_open_loop_arrival_study(
+        client: &Client,
+        params: &Value,
+    ) -> Result<Value, String> {
+        let seed = params
+            .get("seed")
+            .and_then(Value::as_u64)
+            .unwrap_or(20_261_105);
+        let n_each = params
+            .get("arrivals_per_family")
+            .or_else(|| params.get("arrivals_per_process"))
+            .and_then(Value::as_u64)
+            .unwrap_or(100_000) as usize;
+        let workers = params
+            .get("open_loop_workers")
+            .and_then(Value::as_u64)
+            .unwrap_or(2)
+            .clamp(1, 8) as usize;
+
+        let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
+            "origin.athena.test",
+        )));
+        let corpus_keys: Arc<Vec<MirrorSourceKey>> = Arc::new(
+            (0..32usize)
+                .map(|idx| MirrorSourceKey {
+                    url: format!("https://origin.athena.test/corpus/doc/{idx}"),
+                    tenant_partition: "t-c2-openloop".to_owned(),
+                    policy: Arc::clone(&pkey),
+                })
+                .collect(),
+        );
+
+        let cal_engine = MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 128,
+                max_bytes: 16 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+        );
+        for k in corpus_keys.iter() {
+            let _ = cal_engine
+                .retrieve_aae(k.clone(), "alpha beta consensus", LinkMode::None)
+                .await?;
+            let _ = cal_engine
+                .retrieve_aae(k.clone(), "quorum latency tail", LinkMode::None)
+                .await?;
+        }
+        let cal_iters = 2048usize;
+        let cal_t0 = StdInstant::now();
+        for i in 0..cal_iters {
+            let _ = cal_engine
+                .retrieve_aae(
+                    corpus_keys[i % corpus_keys.len()].clone(),
+                    "alpha beta consensus",
+                    LinkMode::None,
+                )
+                .await?;
+        }
+        let measured_unit_ns = (cal_t0.elapsed().as_nanos() as u64 / cal_iters as u64).max(1_000);
+        let capacity_hz = (workers as f64) * 1e9 / (measured_unit_ns as f64);
+        let lambda_hz = (0.30 * capacity_hz).clamp(18_000.0, 36_000.0);
+
+        let branching_ratio = 0.97;
+        let mu_hz = lambda_hz * (1.0 - branching_ratio);
+        let beta_hz = 1_200.0;
+        let alpha_hz = beta_hz * branching_ratio;
+
+        let mut poisson = generate_poisson_arrivals_ns(seed, n_each, lambda_hz);
+        let mut hawkes =
+            generate_hawkes_arrivals_ns(seed ^ 0x55AA_55AA, n_each, mu_hz, alpha_hz, beta_hz);
+        let target_span_ns = ((n_each as f64) * 1e9 / lambda_hz).max(1.0);
+        if let Some(&last_p) = poisson.last()
+            && last_p > 0
+        {
+            let scale = target_span_ns / (last_p as f64);
+            for t in &mut poisson {
+                *t = ((*t as f64) * scale) as u64;
+            }
+        }
+        if let Some(&last_h) = hawkes.last()
+            && last_h > 0
+        {
+            let scale = target_span_ns / (last_h as f64);
+            for t in &mut hawkes {
+                *t = ((*t as f64) * scale) as u64;
+            }
+        }
+        let poisson_fano = fano_dispersion(&poisson, 10_000_000);
+        let hawkes_fano = fano_dispersion(&hawkes, 10_000_000);
+
+        let ttl_open_loop = Duration::from_millis(250);
+        let poisson_engine = Arc::new(MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 128,
+                max_bytes: 16 * 1024 * 1024,
+                ttl: ttl_open_loop,
+            },
+        ));
+        for k in corpus_keys.iter() {
+            let _ = poisson_engine
+                .retrieve_aae(k.clone(), "alpha beta consensus", LinkMode::None)
+                .await?;
+        }
+        let (poisson_q, poisson_exec, poisson_fetches) = execute_real_open_loop_family(
+            seed,
+            &poisson,
+            workers,
+            poisson_engine,
+            Arc::clone(&corpus_keys),
+        )
+        .await?;
+
+        let hawkes_engine = Arc::new(MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 128,
+                max_bytes: 16 * 1024 * 1024,
+                ttl: ttl_open_loop,
+            },
+        ));
+        for k in corpus_keys.iter() {
+            let _ = hawkes_engine
+                .retrieve_aae(k.clone(), "alpha beta consensus", LinkMode::None)
+                .await?;
+        }
+        let (hawkes_q, hawkes_exec, hawkes_fetches) =
+            execute_real_open_loop_family(seed ^ 1, &hawkes, workers, hawkes_engine, corpus_keys)
+                .await?;
+
+        Ok(json!({
+            "generator": "philox_4x32_10",
+            "execution_mode": "real_wall_clock_open_loop_mirror_engine",
+            "workers": workers,
+            "arrivals_per_family": n_each,
+            "total_arrivals_generated": poisson.len() + hawkes.len(),
+            "real_requests_executed": poisson_exec + hawkes_exec,
+            "calibrated_retrieve_aae_ns": measured_unit_ns,
+            "target_mean_rate_hz": lambda_hz,
+            "poisson_revalidation_fetches": poisson_fetches,
+            "hawkes_revalidation_fetches": hawkes_fetches,
+            "poisson": { "fano_10ms": poisson_fano, "latency": poisson_q },
+            "hawkes": { "fano_10ms": hawkes_fano, "latency": hawkes_q },
+        }))
     }
 
     fn run_c1_siphash_and_mutex_stall() -> Result<Value, String> {
@@ -2206,7 +2412,6 @@ mod v5_suites {
 
         let c_evict = Arc::clone(&stall_cache);
         let t_evict = std::thread::spawn(move || c_evict.evict_oldest_across_shards());
-        // Give evict_oldest_across_shards 4ms to lock shard 0, store guard in `oldest`, and block on shard 15.
         std::thread::sleep(Duration::from_millis(4));
 
         let stalled_t0 = StdInstant::now();
@@ -2248,6 +2453,10 @@ mod v5_suites {
         let ca_path = input.ca_pem_path.as_deref().ok_or("missing ca_pem_path")?;
         let client =
             build_h2_origin_client(addr, ca_path, Duration::from_secs(5), "origin.athena.test")?;
+        let _ = client
+            .get("https://origin.athena.test/__reset")
+            .send()
+            .await;
         let policy_key = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
             "origin.athena.test",
         )));
@@ -2270,24 +2479,14 @@ mod v5_suites {
             policy: Arc::clone(&policy_key),
         };
         let (_, src_q1) = eng_g17a
-            .retrieve_aae(
-                key_g17a.clone(),
-                url_g17a.clone(),
-                "empirical ranking",
-                LinkMode::None,
-            )
+            .retrieve_aae(key_g17a.clone(), "empirical ranking", LinkMode::None)
             .await?;
         let stats_q1 = eng_g17a.cache.stats();
         let proj_bytes = projection_retained_bytes(&src_q1.page);
         let q1_overcharge_bytes = stats_q1.retained_bytes.saturating_sub(proj_bytes);
 
         let (_, src_q2) = eng_g17a
-            .retrieve_aae(
-                key_g17a,
-                url_g17a.clone(),
-                "cache retention",
-                LinkMode::None,
-            )
+            .retrieve_aae(key_g17a, "cache retention", LinkMode::None)
             .await?;
         let stats_q2 = eng_g17a.cache.stats();
         let q2_untracked_prepared_bytes = src_q2
@@ -2298,7 +2497,7 @@ mod v5_suites {
             .retained_bytes
             .saturating_sub(stats_q1.retained_bytes);
 
-        // G17(b): Expired-TTL 200 OK miss is uncounted in CacheStats.misses (`orchestrator.rs:296-311`)
+        // G17(b): Single-URL expired-TTL 200 OK miss uncounted in CacheStats.misses (`orchestrator.rs:296-311`)
         let eng_g17b = MirrorEngine::new(
             client.clone(),
             CacheConfig {
@@ -2307,21 +2506,17 @@ mod v5_suites {
                 ttl: Duration::from_millis(30),
             },
         );
-        let url_g17b_init =
-            Url::parse("https://origin.athena.test/etag/g17b").map_err(|e| e.to_string())?;
-        let url_g17b_stale = Url::parse("https://origin.athena.test/etag/g17b?stale=1")
-            .map_err(|e| e.to_string())?;
         let key_g17b = MirrorSourceKey {
-            url: url_g17b_init.to_string(),
+            url: "https://origin.athena.test/etag_rotate/g17b".to_owned(),
             tenant_partition: "t-g17b".to_owned(),
             policy: Arc::clone(&policy_key),
         };
         let _ = eng_g17b
-            .retrieve_aae(key_g17b.clone(), url_g17b_init, "freshness", LinkMode::None)
+            .retrieve_aae(key_g17b.clone(), "freshness", LinkMode::None)
             .await?;
         tokio::time::sleep(Duration::from_millis(45)).await;
         let _ = eng_g17b
-            .retrieve_aae(key_g17b, url_g17b_stale, "freshness", LinkMode::None)
+            .retrieve_aae(key_g17b, "freshness", LinkMode::None)
             .await?;
         let stats_g17b = eng_g17b.cache.stats();
 
@@ -2334,54 +2529,56 @@ mod v5_suites {
                 ttl: Duration::from_secs(300),
             },
         ));
-        let url_r1 =
-            Url::parse("https://origin.athena.test/g17c/doc/regime1").map_err(|e| e.to_string())?;
         let key_r1 = MirrorSourceKey {
-            url: url_r1.to_string(),
+            url: "https://origin.athena.test/g17c/doc/regime1".to_owned(),
             tenant_partition: "t-g17c-r1".to_owned(),
             policy: Arc::clone(&policy_key),
         };
         let e1 = Arc::clone(&eng_g17c_r1);
         let k1 = key_r1.clone();
-        let u1 = url_r1.clone();
         let mut fut_leader =
-            Box::pin(async move { e1.retrieve_aae(k1, u1, "alpha", LinkMode::None).await });
+            Box::pin(async move { e1.retrieve_aae(k1, "alpha", LinkMode::None).await });
         let _ = futures_util::poll!(&mut fut_leader);
         let e2 = Arc::clone(&eng_g17c_r1);
         let k2 = key_r1;
-        let u2 = url_r1;
-        let fut_follower = async move { e2.retrieve_aae(k2, u2, "beta", LinkMode::All).await };
+        let fut_follower = async move { e2.retrieve_aae(k2, "beta", LinkMode::All).await };
         let (r1_a, r1_b) = tokio::join!(fut_leader, fut_follower);
         let _ = (r1_a?, r1_b?);
         let r1_origin_fetches = eng_g17c_r1.origin_fetches.load(Ordering::SeqCst);
         let r1_upgraded_fetches = eng_g17c_r1.upgraded_fetches.load(Ordering::SeqCst);
 
         // G17(c) Regime 2: Link-inflated approx_bytes > cache.max_bytes -> unbounded Nx re-download loop
+        let r2_max_bytes = 409_600usize;
         let eng_g17c_r2 = MirrorEngine::new(
             client.clone(),
             CacheConfig {
                 max_entries: 64,
-                max_bytes: 163_840,
+                max_bytes: r2_max_bytes,
                 ttl: Duration::from_secs(300),
             },
         );
-        let url_r2 = Url::parse("https://origin.athena.test/g17c/link_heavy/regime2")
-            .map_err(|e| e.to_string())?;
         let key_r2 = MirrorSourceKey {
-            url: url_r2.to_string(),
+            url: "https://origin.athena.test/g17c/link_heavy/regime2".to_owned(),
             tenant_partition: "t-g17c-r2".to_owned(),
             policy: Arc::clone(&policy_key),
         };
         let (_, r2_nolinks) = eng_g17c_r2
-            .retrieve_aae(key_r2.clone(), url_r2.clone(), "alpha", LinkMode::None)
+            .retrieve_aae(key_r2.clone(), "alpha", LinkMode::None)
             .await?;
         let nolinks_approx_bytes = r2_nolinks.approx_bytes;
+        for nl_idx in 0..4usize {
+            let q = format!("alpha nolinks {nl_idx}");
+            let _ = eng_g17c_r2
+                .retrieve_aae(key_r2.clone(), &q, LinkMode::None)
+                .await?;
+        }
+        let r2_fetches_after_nolinks_repeats = eng_g17c_r2.origin_fetches.load(Ordering::SeqCst);
         let mut with_links_approx_bytes = 0usize;
         let n_link_queries = 8usize;
         for q_idx in 0..n_link_queries {
             let q = format!("alpha {q_idx}");
             let (_, src_l) = eng_g17c_r2
-                .retrieve_aae(key_r2.clone(), url_r2.clone(), &q, LinkMode::All)
+                .retrieve_aae(key_r2.clone(), &q, LinkMode::All)
                 .await?;
             with_links_approx_bytes = src_l.approx_bytes;
         }
@@ -2436,9 +2633,10 @@ mod v5_suites {
                 "regime1_upgraded_flights": r1_upgraded_fetches,
                 "regime2_link_queries": n_link_queries,
                 "regime2_total_origin_fetches": r2_origin_fetches,
+                "regime2_fetches_after_5_nolinks_queries": r2_fetches_after_nolinks_repeats,
                 "regime2_nolinks_approx_bytes": nolinks_approx_bytes,
                 "regime2_with_links_approx_bytes": with_links_approx_bytes,
-                "regime2_cache_max_bytes": 163_840,
+                "regime2_cache_max_bytes": r2_max_bytes,
             },
             "g17d": {
                 "full_jsonl_bytes": full_jsonl.len(),
@@ -2450,7 +2648,7 @@ mod v5_suites {
         }))
     }
 
-    async fn verify_dieu_1_3_permit_retention() -> Result<Value, String> {
+    async fn verify_dieu_1_3_permit_retention(client: &Client) -> Result<Value, String> {
         let sem = Arc::new(Semaphore::new(1));
         let sem_worker = Arc::clone(&sem);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2483,22 +2681,72 @@ mod v5_suites {
         let joined_cleanly = worker_jh.await.map_err(|_| "worker panicked")?;
         let available_after_os_thread_exit = sem.available_permits();
 
+        // Live MirrorEngine CPU-worker permit retention under mid-parse async caller cancellation:
+        let eng_live = Arc::new(MirrorEngine::with_cpu_workers(
+            client.clone(),
+            CacheConfig {
+                max_entries: 16,
+                max_bytes: 8 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+            1,
+            BoilerplatePolicy::CetdEntropyV1,
+        ));
+        let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
+            "origin.athena.test",
+        )));
+        let heavy_key = MirrorSourceKey {
+            url: "https://origin.athena.test/g17c/link_heavy/dieu13?links=2200&paragraphs=24"
+                .to_owned(),
+            tenant_partition: "t-dieu13".to_owned(),
+            policy: pkey,
+        };
+        let eng_caller = Arc::clone(&eng_live);
+        let live_caller = tokio::spawn(async move {
+            eng_caller
+                .retrieve_aae(heavy_key, "alpha", LinkMode::All)
+                .await
+        });
+        let wait_t0 = StdInstant::now();
+        let mut observed_busy = false;
+        while wait_t0.elapsed() < Duration::from_millis(500) {
+            if eng_live.cpu_permits.available_permits() == 0 {
+                observed_busy = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        live_caller.abort();
+        let _ = live_caller.await;
+        let live_available_immediately_after_abort = eng_live.cpu_permits.available_permits();
+        let _reacquired = tokio::time::timeout(
+            Duration::from_secs(3),
+            Arc::clone(&eng_live.cpu_permits).acquire_owned(),
+        )
+        .await
+        .map_err(|_| "live cpu_permits never released after OS thread exit")?
+        .map_err(|e| e.to_string())?;
+        drop(_reacquired);
+        let live_available_after_os_thread_exit = eng_live.cpu_permits.available_permits();
+
         Ok(json!({
             "available_while_os_thread_alive": available_while_os_thread_alive,
             "premature_acquire_rejected": premature_acquire_rejected,
             "os_thread_joined": joined_cleanly,
             "available_after_os_thread_exit": available_after_os_thread_exit,
+            "live_parse_permit_observed_busy": observed_busy,
+            "live_available_immediately_after_abort": live_available_immediately_after_abort,
+            "live_available_after_os_thread_exit": live_available_after_os_thread_exit,
             "dieu_1_3_satisfied": available_while_os_thread_alive == 0
                 && premature_acquire_rejected
                 && joined_cleanly
-                && available_after_os_thread_exit == 1,
+                && available_after_os_thread_exit == 1
+                && observed_busy
+                && live_available_after_os_thread_exit == 1,
         }))
     }
 
     async fn run_suite_c2(input: &V5Input) -> Result<Value, String> {
-        let open_loop = run_c2_open_loop_arrival_study(&input.params)?;
-        let dieu_1_3 = verify_dieu_1_3_permit_retention().await?;
-
         let addr: SocketAddr = input
             .origin_addr
             .as_deref()
@@ -2509,7 +2757,10 @@ mod v5_suites {
         let client =
             build_h2_origin_client(addr, ca_path, Duration::from_secs(5), "origin.athena.test")?;
 
-        // 1. Query-1 vs Query-2+ blake3 output determinism (`orchestrator.rs:760`) + ranker parity
+        let open_loop = run_c2_open_loop_arrival_study(&client, &input.params).await?;
+        let dieu_1_3 = verify_dieu_1_3_permit_retention(&client).await?;
+
+        // 1. Query-1 vs Query-2 vs Query-3 blake3 output determinism (`orchestrator.rs:760`) + ranker parity
         let eng_q = MirrorEngine::new(
             client.clone(),
             CacheConfig {
@@ -2518,42 +2769,30 @@ mod v5_suites {
                 ttl: Duration::from_secs(300),
             },
         );
-        let url_q =
-            Url::parse("https://origin.athena.test/g17c/doc/qparity?links=16&paragraphs=32")
-                .map_err(|e| e.to_string())?;
         let pkey_base = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
             "origin.athena.test",
         )));
         let skey_q = MirrorSourceKey {
-            url: url_q.to_string(),
+            url: "https://origin.athena.test/g17c/doc/qparity?links=16&paragraphs=32".to_owned(),
             tenant_partition: "t-c2".to_owned(),
             policy: Arc::clone(&pkey_base),
         };
+        let multi_query = "retention ranking empirical alpha";
         let (q1_jsonl, src_q) = eng_q
-            .retrieve_aae(
-                skey_q.clone(),
-                url_q.clone(),
-                "empirical ranking retention",
-                LinkMode::None,
-            )
+            .retrieve_aae(skey_q.clone(), multi_query, LinkMode::None)
             .await?;
         let (q2_jsonl, _) = eng_q
-            .retrieve_aae(
-                skey_q,
-                url_q.clone(),
-                "empirical ranking retention",
-                LinkMode::None,
-            )
+            .retrieve_aae(skey_q.clone(), multi_query, LinkMode::None)
+            .await?;
+        let (q3_jsonl, _) = eng_q
+            .retrieve_aae(skey_q, multi_query, LinkMode::None)
             .await?;
         let q1_blake3 = blake3::hash(q1_jsonl.as_bytes()).to_hex().to_string();
         let q2_blake3 = blake3::hash(q2_jsonl.as_bytes()).to_hex().to_string();
-        let bm25_hl = rank::highlight_indices(&src_q.page.chunks, "empirical ranking retention", 6);
-        let hybrid_hl = rank::hybrid_rrf_simhash_highlight_indices(
-            &src_q.page.chunks,
-            "empirical ranking retention",
-            6,
-            3,
-        );
+        let q3_blake3 = blake3::hash(q3_jsonl.as_bytes()).to_hex().to_string();
+        let bm25_hl = rank::highlight_indices(&src_q.page.chunks, multi_query, 6);
+        let hybrid_hl =
+            rank::hybrid_rrf_simhash_highlight_indices(&src_q.page.chunks, multi_query, 6, 3);
 
         // 2. Heterogeneous-timeout PolicyKey fragmentation (`orchestrator.rs:124-131`)
         let _ = client
@@ -2568,9 +2807,7 @@ mod v5_suites {
                 ttl: Duration::from_secs(300),
             },
         ));
-        let url_frag =
-            Url::parse("https://origin.athena.test/tarpit?chunk_bytes=64&delay_ms=10&chunks=2")
-                .map_err(|e| e.to_string())?;
+        let url_frag_str = "https://origin.athena.test/tarpit?chunk_bytes=64&delay_ms=10&chunks=2";
         let mut distinct_keys = HashSet::new();
         let mut frag_handles = Vec::with_capacity(128);
         for i in 0..128u64 {
@@ -2578,15 +2815,14 @@ mod v5_suites {
             pol.request_timeout = Duration::from_millis(2000 + i);
             let pk = Arc::new(MirrorPolicyKey::from(&pol));
             let sk = MirrorSourceKey {
-                url: url_frag.to_string(),
+                url: url_frag_str.to_owned(),
                 tenant_partition: "t-frag".to_owned(),
                 policy: pk,
             };
             distinct_keys.insert(sk.clone());
             let eng_c = Arc::clone(&eng_frag);
-            let u_c = url_frag.clone();
             frag_handles.push(tokio::spawn(async move {
-                eng_c.resolve_flight(false, sk, u_c, false).await
+                eng_c.resolve_flight(false, sk, false).await
             }));
         }
         for h in frag_handles {
@@ -2651,7 +2887,8 @@ mod v5_suites {
             "query1_vs_query2": {
                 "q1_blake3": q1_blake3,
                 "q2_blake3": q2_blake3,
-                "same_entry_blake3_equal": q1_blake3 == q2_blake3,
+                "q3_blake3": q3_blake3,
+                "same_entry_blake3_equal": q1_blake3 == q2_blake3 && q2_blake3 == q3_blake3,
                 "q1_bm25_highlights": bm25_hl,
                 "hybrid_rrf_highlights": hybrid_hl,
                 "bm25_vs_hybrid_divergent": bm25_hl != hybrid_hl,
@@ -2681,22 +2918,39 @@ mod v5_suites {
         let ca_path = input.ca_pem_path.as_deref().ok_or("missing ca_pem_path")?;
         let client =
             build_h2_origin_client(addr, ca_path, Duration::from_secs(5), "origin.athena.test")?;
+        let engine = Arc::new(MirrorEngine::new(
+            client.clone(),
+            CacheConfig {
+                max_entries: 256,
+                max_bytes: 16 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+        ));
+        let policy_key = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
+            "origin.athena.test",
+        )));
 
         let active_epochs: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![1u64; 128]));
         let post_revocation_disclosures = Arc::new(AtomicUsize::new(0));
         let mid_flight_revoked_catches = Arc::new(AtomicUsize::new(0));
         let completed_unrevoked = Arc::new(AtomicUsize::new(0));
         let cross_tenant_leak_count = Arc::new(AtomicUsize::new(0));
+        let in_flight_revokable = Arc::new(AtomicUsize::new(0));
+        let all_revokable_in_flight = Arc::new(Notify::new());
 
-        let sem = Arc::new(Semaphore::new(32));
+        let sem = Arc::new(Semaphore::new(128));
         let mut tasks = Vec::with_capacity(128);
         for tenant_id in 0..128usize {
             let cli = client.clone();
+            let eng = Arc::clone(&engine);
+            let pkey = Arc::clone(&policy_key);
             let epochs = Arc::clone(&active_epochs);
             let disclosures = Arc::clone(&post_revocation_disclosures);
             let catches = Arc::clone(&mid_flight_revoked_catches);
             let ok_cnt = Arc::clone(&completed_unrevoked);
             let leaks = Arc::clone(&cross_tenant_leak_count);
+            let inflight = Arc::clone(&in_flight_revokable);
+            let notify = Arc::clone(&all_revokable_in_flight);
             let sem_c = Arc::clone(&sem);
             tasks.push(tokio::spawn(async move {
                 let _permit = sem_c.acquire_owned().await.unwrap();
@@ -2707,33 +2961,48 @@ mod v5_suites {
                         return;
                     }
                 }
-                let url = if tenant_id < 64 {
-                    format!("https://origin.athena.test/tarpit?chunk_bytes=32&delay_ms=15&chunks=3&t={tenant_id}")
-                } else {
-                    format!("https://origin.athena.test/tenant/{tenant_id}")
-                };
-                let resp = cli.get(&url).send().await;
-                let Ok(r) = resp else {
-                    return;
-                };
-                let Ok(body) = r.bytes().await else {
-                    return;
-                };
-                // Post-fetch TenantEpoch gate before disclosing payload to caller
-                let still_valid = {
-                    let guard = epochs.lock().unwrap();
-                    guard[tenant_id] == req_epoch
-                };
-                if !still_valid {
-                    catches.fetch_add(1, Ordering::SeqCst);
-                    return;
-                }
                 if tenant_id < 64 {
+                    let url = format!(
+                        "https://origin.athena.test/tarpit?chunk_bytes=32&delay_ms=30&chunks=3&t={tenant_id}"
+                    );
+                    if inflight.fetch_add(1, Ordering::SeqCst) + 1 == 64 {
+                        notify.notify_waiters();
+                    }
+                    let Ok(r) = cli.get(&url).send().await else {
+                        return;
+                    };
+                    let Ok(_body) = r.bytes().await else {
+                        return;
+                    };
+                    let still_valid = {
+                        let guard = epochs.lock().unwrap();
+                        guard[tenant_id] == req_epoch
+                    };
+                    if !still_valid {
+                        catches.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
                     disclosures.fetch_add(1, Ordering::SeqCst);
                 } else {
-                    let text = String::from_utf8_lossy(&body);
+                    let skey = MirrorSourceKey {
+                        url: format!("https://origin.athena.test/tenant/{tenant_id}"),
+                        tenant_partition: format!("tenant-{tenant_id}:epoch-{req_epoch}"),
+                        policy: pkey,
+                    };
+                    let Ok((jsonl, _)) = eng.retrieve_aae(skey, "alpha beta", LinkMode::None).await
+                    else {
+                        return;
+                    };
+                    let still_valid = {
+                        let guard = epochs.lock().unwrap();
+                        guard[tenant_id] == req_epoch
+                    };
+                    if !still_valid {
+                        catches.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
                     let expected_marker = format!("/tenant/{tenant_id}");
-                    if !text.contains(&expected_marker) {
+                    if !jsonl.contains(&expected_marker) {
                         leaks.fetch_add(1, Ordering::SeqCst);
                     }
                     ok_cnt.fetch_add(1, Ordering::SeqCst);
@@ -2741,7 +3010,10 @@ mod v5_suites {
             }));
         }
 
-        // Revoke tenants 0..64 at 12ms while their 45ms tarpit responses are mid-flight
+        let notified = all_revokable_in_flight.notified();
+        if in_flight_revokable.load(Ordering::SeqCst) < 64 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+        }
         tokio::time::sleep(Duration::from_millis(12)).await;
         {
             let mut guard = active_epochs.lock().unwrap();
@@ -2775,6 +3047,10 @@ mod v5_suites {
         let ca_path = input.ca_pem_path.as_deref().ok_or("missing ca_pem_path")?;
         let client =
             build_h2_origin_client(addr, ca_path, Duration::from_secs(5), "origin.athena.test")?;
+        let _ = client
+            .get("https://origin.athena.test/__reset")
+            .send()
+            .await;
 
         // 1. Live ALPN h2 fetches of RFC 1951 fcheck_collision vs safe control + full 2,048 grid
         let coll_resp = client
@@ -2836,9 +3112,42 @@ mod v5_suites {
             encoding_results.insert(slug.to_owned(), json!({ "header": ce, "accepted": ok }));
         }
 
-        // 3. Streaming high-volume payload capped by BoundedOutputBuf + 4 KiB truncated HTTP 200
+        // 3a. True Streaming Zip-Bomb (`/zip_bomb`) — small wire (< 32 KiB) inflating to 4 MiB > 256 KiB cap
+        let mut bomb_resp = client
+            .get("https://origin.athena.test/zip_bomb?target_bytes=4194304&chunk_bytes=4096")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut bomb_wire = BoundedOutputBuf::new(262_144);
+        while let Some(part) = bomb_resp.chunk().await.map_err(|e| e.to_string())? {
+            bomb_wire
+                .push_slice(&part)
+                .map_err(|e| format!("unexpected wire overflow on zip_bomb: {e:?}"))?;
+        }
+        let bomb_wire_bytes = bomb_wire.freeze();
+        let bomb_wire_len = bomb_wire_bytes.len();
+        let bomb_bounded_res =
+            decode_content_encoding(&bomb_wire_bytes, ContentEncodingMode::Gzip, 262_144);
+        let bomb_full_inflated =
+            decode_content_encoding(&bomb_wire_bytes, ContentEncodingMode::Gzip, 8 * 1024 * 1024)
+                .map_err(|e| format!("zip_bomb full RFC1952 verification failed: {e:?}"))?;
+        let bomb_inflated_len = bomb_full_inflated.len();
+        let bomb_ratio = (bomb_inflated_len as f64) / (bomb_wire_len.max(1) as f64);
+
+        // 3b. Streaming multi-member wire payload capped by BoundedOutputBuf (`stream_fixture_name`)
+        let stream_url = match input
+            .params
+            .get("stream_fixture_name")
+            .and_then(Value::as_str)
+        {
+            Some(name) if !name.is_empty() => format!(
+                "https://origin.athena.test/stream_compressed?file={name}&repeats=32&chunk_bytes=4096"
+            ),
+            _ => "https://origin.athena.test/stream_compressed?repeats=16&chunk_bytes=4096"
+                .to_owned(),
+        };
         let mut stream_resp = client
-            .get("https://origin.athena.test/stream_compressed?repeats=16&chunk_bytes=4096")
+            .get(&stream_url)
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -2852,6 +3161,7 @@ mod v5_suites {
         }
         drop(stream_resp);
 
+        // 4. 4 KiB truncated HTTP 200 stream error check
         let trunc_body_err = match client
             .get("https://origin.athena.test/truncated_200?declared_len=65536&prefix_bytes=4096&soft_block=0")
             .send()
@@ -2881,6 +3191,13 @@ mod v5_suites {
                 "empirical_failure_rate": (grid_failed as f64) / (grid_total as f64),
             },
             "encodings": encoding_results,
+            "streaming_zip_bomb": {
+                "wire_bytes": bomb_wire_len,
+                "inflated_bytes": bomb_inflated_len,
+                "expansion_ratio": bomb_ratio,
+                "bounded_max_body_bytes": 262_144,
+                "bounded_decode_rejected_too_large": matches!(bomb_bounded_res, Err(FetchError::TooLarge)),
+            },
             "streaming_bounded_buf_cap_triggered": cap_triggered,
             "truncated_200_stream_error_detected": trunc_body_err,
             "origin_metrics": origin_metrics,
@@ -3126,13 +3443,63 @@ mod v5_suites {
         }))
     }
 
-    fn run_suite_c6(input: &V5Input) -> Result<Value, String> {
+    async fn eval_c6_live_streaming_prefix(
+        origin_addr: &str,
+        ca_pem_path: &str,
+    ) -> Result<Value, String> {
+        let addr: SocketAddr = origin_addr.parse().map_err(|e| format!("addr: {e}"))?;
+        let client = build_h2_origin_client(
+            addr,
+            ca_pem_path,
+            Duration::from_secs(5),
+            "origin.athena.test",
+        )?;
+        let mut out = serde_json::Map::new();
+        for mode in ["big_head_20k_main_28k", "div_prose"] {
+            let mut resp = client
+                .get(format!(
+                    "https://origin.athena.test/benign_head_recaptcha/{mode}"
+                ))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut buf = Vec::new();
+            let mut early_prefix_fp_sig: Option<&'static str> = None;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                buf.extend_from_slice(&chunk);
+                if early_prefix_fp_sig.is_none() && (4096..=16_384).contains(&buf.len()) {
+                    early_prefix_fp_sig = detect_soft_block(&buf[..buf.len().min(16_384)]);
+                }
+            }
+            if early_prefix_fp_sig.is_none() && buf.len() >= 16_384 {
+                early_prefix_fp_sig = detect_soft_block(&buf[..16_384]);
+            }
+            let full_body_sig = detect_soft_block(&buf);
+            out.insert(
+                mode.to_owned(),
+                json!({
+                    "total_bytes": buf.len(),
+                    "early_prefix_4k_16k_false_positive": early_prefix_fp_sig.is_some(),
+                    "early_prefix_signature": early_prefix_fp_sig,
+                    "full_body_false_positive": full_body_sig.is_some(),
+                    "full_body_signature": full_body_sig,
+                }),
+            );
+        }
+        Ok(Value::Object(out))
+    }
+
+    async fn run_suite_c6(input: &V5Input) -> Result<Value, String> {
         let corpus_path = input
             .params
             .get("corpus_jsonl_path")
             .and_then(Value::as_str)
             .ok_or_else(|| "suite C6 requires params.corpus_jsonl_path".to_string())?;
         let corpus_eval = eval_c6_corpus(corpus_path)?;
+        let live_prefix_audit = match (input.origin_addr.as_deref(), input.ca_pem_path.as_deref()) {
+            (Some(addr), Some(ca)) => eval_c6_live_streaming_prefix(addr, ca).await?,
+            _ => Value::Null,
+        };
         let steps = input
             .params
             .get("bandit_steps")
@@ -3272,6 +3639,7 @@ mod v5_suites {
             "protocol": V5_PROTOCOL,
             "suite": "C6",
             "corpus": corpus_eval,
+            "live_streaming_prefix_audit": live_prefix_audit,
             "bandit_replay": algo_results,
             "empirical_bayes_shrinkage": {
                 "burned_subnet_cold_ip_survival": eb_burned_subnet_new_ip,
@@ -3361,6 +3729,50 @@ mod v5_suites {
         )
         .map_err(|e| format!("parse scaling_pairs: {e}"))?;
         let scaling = eval_c8_scaling(&pairs)?;
+
+        let minimized_reproducer = match input
+            .params
+            .get("minimized_reproducer_path")
+            .and_then(Value::as_str)
+        {
+            Some(min_path) => {
+                let min_html = std::fs::read_to_string(min_path)
+                    .map_err(|e| format!("read minimized_reproducer_path {min_path}: {e}"))?;
+                let base = Url::parse("https://en.wikipedia.org/wiki/Benchmark")
+                    .map_err(|e| e.to_string())?;
+                let t_def = StdInstant::now();
+                let def_proj = projection::parse_html_with_limits(
+                    &min_html,
+                    &base,
+                    ParseLimits {
+                        boilerplate: BoilerplatePolicy::FullDom,
+                        ..ParseLimits::default()
+                    },
+                )?;
+                let default_ms = t_def.elapsed().as_secs_f64() * 1000.0;
+
+                let t_cetd = StdInstant::now();
+                let cetd_proj = projection::parse_html_with_limits(
+                    &min_html,
+                    &base,
+                    ParseLimits {
+                        boilerplate: BoilerplatePolicy::CetdEntropyV1,
+                        ..ParseLimits::default()
+                    },
+                )?;
+                let cetd_ms = t_cetd.elapsed().as_secs_f64() * 1000.0;
+                json!({
+                    "payload_bytes": min_html.len(),
+                    "default_boilerplate_ms": default_ms,
+                    "cetd_entropy_v1_ms": cetd_ms,
+                    "cetd_vs_default_slowdown_ratio": cetd_ms / default_ms.max(0.001),
+                    "default_chunks": def_proj.chunks.len(),
+                    "cetd_chunks": cetd_proj.chunks.len(),
+                })
+            }
+            None => Value::Null,
+        };
+
         let poison_path = input
             .params
             .get("poison_html_path")
@@ -3455,6 +3867,7 @@ mod v5_suites {
             "protocol": V5_PROTOCOL,
             "suite": "C8",
             "scaling": scaling,
+            "minimized_reproducer": minimized_reproducer,
             "poison_pill_watchdog": {
                 "poison_payload_bytes": poison_bytes,
                 "p_cores": p_cores,
@@ -3490,7 +3903,7 @@ mod v5_suites {
                 "C3" => run_suite_c3(&input).await,
                 "C4" => run_suite_c4(&input).await,
                 "C5" => run_suite_c5(&input).await,
-                "C6" => run_suite_c6(&input),
+                "C6" => run_suite_c6(&input).await,
                 "C8" => run_suite_c8(&input).await,
                 other => Err(format!("unknown v5 suite '{other}'")),
             }
