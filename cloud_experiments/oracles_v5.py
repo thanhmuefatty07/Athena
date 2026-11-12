@@ -276,6 +276,264 @@ def table_to_ordered_tree(tbl: Table, *, structure_only: bool = False) -> Ordere
     return OrderedTreeNode("table", tuple(groups))
 
 
+
+
+def _table_unified_grid_and_bboxes(tbl: Table) -> tuple[list[list[str]], list[list[tuple[int, int, int, int]]]]:
+    """Build unified (M x N) normalized cell text matrix and Smock et al. relative span bboxes."""
+    all_rows_raw: list[tuple[str, ...]] = [
+        *tbl.headers,
+        *tbl.grid_2d,
+        *tbl.footer_rows,
+    ]
+    if not all_rows_raw:
+        return [], []
+    n_cols = max((len(r) for r in all_rows_raw), default=0)
+    if n_cols == 0:
+        return [], []
+    n_rows = len(all_rows_raw)
+    texts: list[list[str]] = [
+        [" ".join((r[c] if c < len(r) else "").split()).casefold() for c in range(n_cols)]
+        for r in all_rows_raw
+    ]
+
+    h_len = len(tbl.headers)
+    b_len = len(tbl.grid_2d)
+    bboxes: list[list[tuple[int, int, int, int]]] = [
+        [(0, 0, 1, 1) for _ in range(n_cols)]
+        for _ in range(n_rows)
+    ]
+    if tbl.cell_origins and len(tbl.cell_origins) == b_len:
+        origin_bounds: dict[tuple[int, int], list[int]] = {}
+        for r_idx, orig_row in enumerate(tbl.cell_origins):
+            for c_idx in range(min(n_cols, len(orig_row))):
+                orig = orig_row[c_idx]
+                b = origin_bounds.get(orig)
+                if b is None:
+                    origin_bounds[orig] = [r_idx, r_idx + 1, c_idx, c_idx + 1]
+                else:
+                    if r_idx < b[0]:
+                        b[0] = r_idx
+                    if r_idx + 1 > b[1]:
+                        b[1] = r_idx + 1
+                    if c_idx < b[2]:
+                        b[2] = c_idx
+                    if c_idx + 1 > b[3]:
+                        b[3] = c_idx + 1
+        for r_idx, orig_row in enumerate(tbl.cell_origins):
+            abs_r = h_len + r_idx
+            for c_idx in range(min(n_cols, len(orig_row))):
+                r0, r1, c0, c1 = origin_bounds[orig_row[c_idx]]
+                bboxes[abs_r][c_idx] = (c0 - c_idx, r0 - r_idx, c1 - c_idx, r1 - r_idx)
+    return texts, bboxes
+
+
+def _bbox_iou_int(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    if a == b:
+        return 1.0
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = float((ix1 - ix0) * (iy1 - iy0))
+    area_a = float((a[2] - a[0]) * (a[3] - a[1]))
+    area_b = float((b[2] - b[0]) * (b[3] - b[1]))
+    denom = area_a + area_b - inter
+    return (inter / denom) if denom > 0.0 else 1.0
+
+
+def _lcs_str_similarity(a: str, b: str) -> float:
+    if a == b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    # Cap per-cell LCS length at 128 chars to bound worst-case DP while preserving exact cell text match
+    sa = a[:128]
+    sb = b[:128]
+    if len(sa) < len(sb):
+        sa, sb = sb, sa
+    prev = [0] * (len(sb) + 1)
+    for ch_a in sa:
+        cur = [0]
+        p_diag = 0
+        for j, ch_b in enumerate(sb):
+            p_up = prev[j + 1]
+            if ch_a == ch_b:
+                val = p_diag + 1
+            else:
+                val = p_up if p_up >= cur[-1] else cur[-1]
+            cur.append(val)
+            p_diag = p_up
+        prev = cur
+    lcs_len = prev[-1]
+    return (2.0 * float(lcs_len)) / float(len(sa) + len(sb))
+
+
+def _dp_1d_max_weight_matching(weight_mat: np.ndarray) -> tuple[float, list[tuple[int, int]]]:
+    """1D order-preserving maximum-weight matching (Smock et al. 2023 Factored 2D-MSS inner step)."""
+    m, n = weight_mat.shape
+    if m == 0 or n == 0:
+        return 0.0, []
+    dp = np.zeros((m + 1, n + 1), dtype=np.float64)
+    move = np.zeros((m + 1, n + 1), dtype=np.uint8)  # 1=diag, 2=up, 3=left
+    for i in range(1, m + 1):
+        w_row = weight_mat[i - 1]
+        dp_prev = dp[i - 1]
+        dp_cur = dp[i]
+        mv_cur = move[i]
+        for j in range(1, n + 1):
+            v_diag = dp_prev[j - 1] + float(w_row[j - 1])
+            v_up = dp_prev[j]
+            v_left = dp_cur[j - 1]
+            if v_diag >= v_up and v_diag >= v_left:
+                dp_cur[j] = v_diag
+                mv_cur[j] = 1
+            elif v_up >= v_left:
+                dp_cur[j] = v_up
+                mv_cur[j] = 2
+            else:
+                dp_cur[j] = v_left
+                mv_cur[j] = 3
+    pairs: list[tuple[int, int]] = []
+    i, j = m, n
+    while i > 0 and j > 0:
+        mv = int(move[i, j])
+        if mv == 1:
+            pairs.append((i - 1, j - 1))
+            i -= 1
+            j -= 1
+        elif mv == 2:
+            i -= 1
+        else:
+            j -= 1
+    pairs.reverse()
+    return float(dp[m, n]), pairs
+
+
+def _factored_2d_mss_f1(sim_4d: np.ndarray) -> float:
+    """Compute Smock et al. (CVPR 2023) Factored 2D-MSS F1 from 4D pairwise cell similarity tensor (Ma, Na, Mb, Nb)."""
+    ma, na, mb, nb = sim_4d.shape
+    area_sum = float(ma * na + mb * nb)
+    if area_sum <= 0.0:
+        return 1.0
+    if ma == 0 or na == 0 or mb == 0 or nb == 0:
+        return 0.0
+
+    best_score = 0.0
+    # Seed 1: initialize column pairs via row-averaged column similarity, then alternate row/col DP twice
+    col_init = sim_4d.mean(axis=(0, 2))
+    _, col_pairs = _dp_1d_max_weight_matching(col_init)
+    for _ in range(2):
+        if not col_pairs:
+            break
+        ca_idx = [p[0] for p in col_pairs]
+        cb_idx = [p[1] for p in col_pairs]
+        row_w = sim_4d[:, ca_idx, :, cb_idx].sum(axis=0)
+        r_score, row_pairs = _dp_1d_max_weight_matching(row_w)
+        if r_score > best_score:
+            best_score = r_score
+        if not row_pairs:
+            break
+        ra_idx = [p[0] for p in row_pairs]
+        rb_idx = [p[1] for p in row_pairs]
+        col_w = sim_4d[ra_idx, :, rb_idx, :].sum(axis=0)
+        c_score, col_pairs = _dp_1d_max_weight_matching(col_w)
+        if c_score > best_score:
+            best_score = c_score
+
+    # Seed 2: symmetric row-first initialization so GriTS(A, B) == GriTS(B, A)
+    row_init = sim_4d.mean(axis=(1, 3))
+    _, row_pairs = _dp_1d_max_weight_matching(row_init)
+    for _ in range(2):
+        if not row_pairs:
+            break
+        ra_idx = [p[0] for p in row_pairs]
+        rb_idx = [p[1] for p in row_pairs]
+        col_w = sim_4d[ra_idx, :, rb_idx, :].sum(axis=0)
+        c_score, col_pairs = _dp_1d_max_weight_matching(col_w)
+        if c_score > best_score:
+            best_score = c_score
+        if not col_pairs:
+            break
+        ca_idx = [p[0] for p in col_pairs]
+        cb_idx = [p[1] for p in col_pairs]
+        row_w = sim_4d[:, ca_idx, :, cb_idx].sum(axis=0)
+        r_score, row_pairs = _dp_1d_max_weight_matching(row_w)
+        if r_score > best_score:
+            best_score = r_score
+
+    return min(1.0, max(0.0, (2.0 * best_score) / area_sum))
+
+
+def compute_grits_metrics(candidate: Table, reference: Table, *, max_cells_exact: int = 2500) -> dict[str, float]:
+    """Compute Smock et al. (CVPR 2023) `GriTS_Top` (topology IoU) and `GriTS_Con` (cell content LCS) in [0, 1]."""
+    cand_txt, cand_box = _table_unified_grid_and_bboxes(candidate)
+    ref_txt, ref_box = _table_unified_grid_and_bboxes(reference)
+
+    ma = len(cand_txt)
+    na = len(cand_txt[0]) if ma > 0 else 0
+    mb = len(ref_txt)
+    nb = len(ref_txt[0]) if mb > 0 else 0
+
+    if ma * na == 0 and mb * nb == 0:
+        return {"grits_top": 1.0, "grits_con": 1.0}
+    if ma * na == 0 or mb * nb == 0:
+        return {"grits_top": 0.0, "grits_con": 0.0}
+
+    # Fast path when tables are identical
+    if ma == mb and na == nb and cand_box == ref_box and cand_txt == ref_txt:
+        return {"grits_top": 1.0, "grits_con": 1.0}
+
+    # Bound huge grid dimensions while preserving header + head/tail body rows
+    if ma * mb > max_cells_exact and ma > 64:
+        keep_a = list(range(32)) + list(range(ma - 32, ma))
+        cand_txt = [cand_txt[i] for i in keep_a]
+        cand_box = [cand_box[i] for i in keep_a]
+        ma = len(cand_txt)
+    if ma * mb > max_cells_exact and mb > 64:
+        keep_b = list(range(32)) + list(range(mb - 32, mb))
+        ref_txt = [ref_txt[i] for i in keep_b]
+        ref_box = [ref_box[i] for i in keep_b]
+        mb = len(ref_txt)
+
+    sim_top = np.empty((ma, na, mb, nb), dtype=np.float64)
+    sim_con = np.empty((ma, na, mb, nb), dtype=np.float64)
+    box_cache: dict[tuple[tuple[int, int, int, int], tuple[int, int, int, int]], float] = {}
+    lcs_cache: dict[tuple[str, str], float] = {}
+
+    for ia in range(ma):
+        c_boxes_row = cand_box[ia]
+        c_txts_row = cand_txt[ia]
+        for ja in range(na):
+            ba = c_boxes_row[ja]
+            ta = c_txts_row[ja]
+            for ib in range(mb):
+                r_boxes_row = ref_box[ib]
+                r_txts_row = ref_txt[ib]
+                for jb in range(nb):
+                    bb = r_boxes_row[jb]
+                    tb = r_txts_row[jb]
+                    bk = (ba, bb)
+                    tv = box_cache.get(bk)
+                    if tv is None:
+                        tv = _bbox_iou_int(ba, bb)
+                        box_cache[bk] = tv
+                    sim_top[ia, ja, ib, jb] = tv
+
+                    tk = (ta, tb)
+                    cv = lcs_cache.get(tk)
+                    if cv is None:
+                        cv = _lcs_str_similarity(ta, tb)
+                        lcs_cache[tk] = cv
+                    sim_con[ia, ja, ib, jb] = cv
+
+    return {
+        "grits_top": _factored_2d_mss_f1(sim_top),
+        "grits_con": _factored_2d_mss_f1(sim_con),
+    }
+
+
 def _table_anchor_tokens(tbl: Table) -> Counter[str]:
     bag: Counter[str] = Counter()
     if tbl.caption:
@@ -360,18 +618,23 @@ class RelTableSqlOracle:
         n_cand = len(candidate_tables)
         n_ref = len(reference_tables)
         if n_ref == 0:
+            empty_ok = 1.0 if n_cand == 0 else 0.0
             return {
                 "matched_pairs": [],
-                "mean_teds": 1.0 if n_cand == 0 else 0.0,
-                "mean_s_teds": 1.0 if n_cand == 0 else 0.0,
+                "mean_teds": empty_ok,
+                "mean_s_teds": empty_ok,
+                "mean_grits_top": empty_ok,
+                "mean_grits_con": empty_ok,
                 "table_recall": 1.0,
-                "table_precision": 1.0 if n_cand == 0 else 0.0,
+                "table_precision": empty_ok,
             }
         if n_cand == 0:
             return {
                 "matched_pairs": [],
                 "mean_teds": 0.0,
                 "mean_s_teds": 0.0,
+                "mean_grits_top": 0.0,
+                "mean_grits_con": 0.0,
                 "table_recall": 0.0,
                 "table_precision": 0.0,
             }
@@ -400,6 +663,8 @@ class RelTableSqlOracle:
         matched_pairs: list[dict[str, Any]] = []
         teds_sum = 0.0
         steds_sum = 0.0
+        gtop_sum = 0.0
+        gcon_sum = 0.0
 
         for ci, rj in zip(row_ind.tolist(), col_ind.tolist()):
             anchor_sim = float(sim_mat[ci, rj])
@@ -415,8 +680,11 @@ class RelTableSqlOracle:
                 table_to_ordered_tree(ct, structure_only=True),
                 table_to_ordered_tree(rt, structure_only=True),
             )
+            grits = compute_grits_metrics(ct, rt)
             teds_sum += teds
             steds_sum += steds
+            gtop_sum += grits["grits_top"]
+            gcon_sum += grits["grits_con"]
             matched_pairs.append(
                 {
                     "cand_idx": ci,
@@ -424,14 +692,18 @@ class RelTableSqlOracle:
                     "anchor_similarity": anchor_sim,
                     "teds": teds,
                     "s_teds": steds,
+                    "grits_top": grits["grits_top"],
+                    "grits_con": grits["grits_con"],
                 }
             )
 
-        # Unmatched reference tables contribute 0.0 to macro recall-weighted TEDS
+        # Unmatched reference tables contribute 0.0 to macro recall-weighted TEDS & GriTS
         return {
             "matched_pairs": matched_pairs,
             "mean_teds": teds_sum / float(n_ref),
             "mean_s_teds": steds_sum / float(n_ref),
+            "mean_grits_top": gtop_sum / float(n_ref),
+            "mean_grits_con": gcon_sum / float(n_ref),
             "table_recall": len(matched_pairs) / float(n_ref),
             "table_precision": len(matched_pairs) / float(n_cand),
         }

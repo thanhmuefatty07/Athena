@@ -30,6 +30,8 @@ if "TIKTOKEN_CACHE_DIR" not in os.environ and _DEFAULT_TIKTOKEN_CACHE.is_dir():
 import html5lib
 import xml.etree.ElementTree as ET
 import lxml.etree as LET
+import lxml.html as LH
+import html
 
 ET.register_namespace("", "http://www.w3.org/1998/Math/MathML")
 
@@ -1813,8 +1815,18 @@ def adapt_clean_html(
     mode: ContenderMode = "default",
     prune_boilerplate: bool = True,
     sanitize_ipi: bool = True,
+    parsed_doc: Any | None = None,
+    precomputed_dom_ir: AthenaStageIR | None = None,
 ) -> AthenaStageIR:
-    doc = parse_html5_document(html_str)
+    if precomputed_dom_ir is not None:
+        return AthenaStageIR(
+            doc_id=doc_id,
+            source_url=source_url,
+            contender_id=contender_id,
+            mode=mode,
+            blocks=precomputed_dom_ir.blocks,
+        )
+    doc = parsed_doc if parsed_doc is not None else parse_html5_document(html_str)
     return dom_to_stage_ir(
         doc,
         doc_id=doc_id,
@@ -1941,6 +1953,8 @@ def adapt_trafilatura(
     mode: ContenderMode = "default",
     include_tables: bool | None = None,
     sanitize_ipi: bool = False,
+    parsed_doc: Any | None = None,
+    precomputed_dom_ir: AthenaStageIR | None = None,
 ) -> AthenaStageIR:
     import trafilatura
 
@@ -1959,16 +1973,20 @@ def adapt_trafilatura(
 
     src_tables: list[Table] = []
     if use_tables and (html_str or "").strip():
-        dom_aux = dom_to_stage_ir(
-            parse_html5_document(html_str),
-            doc_id=doc_id,
-            source_url=source_url,
-            contender_id=f"trafilatura:{mode}",
-            mode=mode,
-            prune_boilerplate=True,
-            include_tables=True,
-            sanitize_ipi=sanitize_ipi,
-        )
+        if precomputed_dom_ir is not None:
+            dom_aux = precomputed_dom_ir
+        else:
+            doc = parsed_doc if parsed_doc is not None else parse_html5_document(html_str)
+            dom_aux = dom_to_stage_ir(
+                doc,
+                doc_id=doc_id,
+                source_url=source_url,
+                contender_id=f"trafilatura:{mode}",
+                mode=mode,
+                prune_boilerplate=True,
+                include_tables=True,
+                sanitize_ipi=sanitize_ipi,
+            )
         src_tables = [b for b in dom_aux.blocks if isinstance(b, Table)]
     used_src_tables: set[int] = set()
 
@@ -2215,56 +2233,73 @@ def adapt_justext(
     source_url: str = "",
     mode: ContenderMode = "default",
     stoplist_lang: str | None = None,
+    stoplist: Iterable[str] | None = None,
+    language_independent: bool = False,
+    stopwords_low: float | None = None,
+    stopwords_high: float | None = None,
+    contender_id: str | None = None,
     sanitize_ipi: bool = False,
+    parsed_doc: Any | None = None,
+    precomputed_dom_ir: AthenaStageIR | None = None,
 ) -> AthenaStageIR:
     import justext
 
+    cid = contender_id or (f"justext_lang_indep:{mode}" if language_independent else f"justext:{mode}")
     if not (html_str or "").strip():
-        return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"justext:{mode}", mode=mode, blocks=())
+        return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=cid, mode=mode, blocks=())
 
     inferred_lang, is_compact = _infer_justext_script_profile(html_str)
-    eff_lang = stoplist_lang if stoplist_lang is not None else inferred_lang
-    m_html_tag = re.search(r"<html\b[^>]*>", html_str[:4096], re.IGNORECASE)
-    if m_html_tag and stoplist_lang is None:
-        m_lang = re.search(
-            r"""(?<![\w-])(?:xml:)?lang\s*=\s*(?:["']([a-zA-Z]{2,3})(?:-[a-zA-Z0-9]+)*["']|([a-zA-Z]{2,3})\b)""",
-            m_html_tag.group(0),
-            re.IGNORECASE,
-        )
-        if m_lang:
-            code = (m_lang.group(1) or m_lang.group(2) or "").lower()
-            if code in ("und", "mul", "zxx", ""):
-                pass
-            elif code in _NO_STOPLIST_COMPACT_CODES:
-                eff_lang = ""
-                is_compact = True
-            elif code in _NO_STOPLIST_SPACED_CODES:
-                eff_lang = ""
-            else:
-                eff_lang = _JUSTEXT_LANG_MAP.get(code, "")
-                if code == "ko":
+    if language_independent:
+        # Upstream language-independent mode: coerce mutable set() -> frozenset() because
+        # justext.core.define_stoplist uses @lru_cache and raises TypeError on mutable set().
+        eff_stoplist: frozenset[str] = frozenset()
+    elif stoplist is not None:
+        eff_stoplist = frozenset(stoplist)
+    else:
+        eff_lang = stoplist_lang if stoplist_lang is not None else inferred_lang
+        m_html_tag = re.search(r"<html\b[^>]*>", html_str[:4096], re.IGNORECASE)
+        if m_html_tag and stoplist_lang is None:
+            m_lang = re.search(
+                r"""(?<![\w-])(?:xml:)?lang\s*=\s*(?:["']([a-zA-Z]{2,3})(?:-[a-zA-Z0-9]+)*["']|([a-zA-Z]{2,3})\b)""",
+                m_html_tag.group(0),
+                re.IGNORECASE,
+            )
+            if m_lang:
+                code = (m_lang.group(1) or m_lang.group(2) or "").lower()
+                if code in ("und", "mul", "zxx", ""):
+                    pass
+                elif code in _NO_STOPLIST_COMPACT_CODES:
+                    eff_lang = ""
                     is_compact = True
-
-    try:
-        stoplist = justext.get_stoplist(eff_lang) if eff_lang else frozenset()
-    except Exception:
-        stoplist = frozenset()
+                elif code in _NO_STOPLIST_SPACED_CODES:
+                    eff_lang = ""
+                else:
+                    eff_lang = _JUSTEXT_LANG_MAP.get(code, "")
+                    if code == "ko":
+                        is_compact = True
+        try:
+            eff_stoplist = frozenset(justext.get_stoplist(eff_lang)) if eff_lang else frozenset()
+        except Exception:
+            eff_stoplist = frozenset()
 
     if is_compact:
         len_low = 15 if mode == "default" else 8
         len_high = 35 if mode == "default" else 20
-    elif not stoplist:
+    elif not eff_stoplist:
         len_low = 25 if mode == "default" else 15
         len_high = 70 if mode == "default" else 45
     else:
         len_low = 55 if mode == "default" else 25
         len_high = 140 if mode == "default" else 100
-    sw_low = ((0.16 if mode == "default" else 0.10) if stoplist else 0.0)
-    sw_high = ((0.24 if mode == "default" else 0.18) if stoplist else 0.0)
+
+    default_sw_low = ((0.16 if mode == "default" else 0.10) if eff_stoplist else 0.0)
+    default_sw_high = ((0.24 if mode == "default" else 0.18) if eff_stoplist else 0.0)
+    sw_low = float(stopwords_low) if stopwords_low is not None else default_sw_low
+    sw_high = float(stopwords_high) if stopwords_high is not None else default_sw_high
 
     paras = justext.justext(
         html_str,
-        stoplist,
+        eff_stoplist,
         length_low=len_low,
         length_high=len_high,
         stopwords_low=sw_low,
@@ -2284,20 +2319,24 @@ def adapt_justext(
             retained_chunks.append(txt)
 
     if not retained_chunks:
-        return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"justext:{mode}", mode=mode, blocks=())
+        return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=cid, mode=mode, blocks=())
 
-    dom_ir = dom_to_stage_ir(
-        parse_html5_document(html_str),
-        doc_id=doc_id,
-        source_url=source_url,
-        contender_id=f"justext:{mode}",
-        mode=mode,
-        prune_boilerplate=True,
-        include_tables=True,
-        sanitize_ipi=sanitize_ipi,
-    )
+    if precomputed_dom_ir is not None:
+        dom_ir = precomputed_dom_ir
+    else:
+        doc = parsed_doc if parsed_doc is not None else parse_html5_document(html_str)
+        dom_ir = dom_to_stage_ir(
+            doc,
+            doc_id=doc_id,
+            source_url=source_url,
+            contender_id=cid,
+            mode=mode,
+            prune_boilerplate=True,
+            include_tables=True,
+            sanitize_ipi=sanitize_ipi,
+        )
     aligned_blocks = _align_retained_text_with_dom_ir(retained_chunks, dom_ir)
-    return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"justext:{mode}", mode=mode, blocks=aligned_blocks)
+    return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=cid, mode=mode, blocks=aligned_blocks)
 
 
 def adapt_resiliparse(
@@ -2306,7 +2345,10 @@ def adapt_resiliparse(
     doc_id: str = "",
     source_url: str = "",
     mode: ContenderMode = "default",
+    preserve_formatting: Literal["minimal_html"] | bool = "minimal_html",
     sanitize_ipi: bool = False,
+    parsed_doc: Any | None = None,
+    precomputed_dom_ir: AthenaStageIR | None = None,
 ) -> AthenaStageIR:
     from resiliparse.extract.html2text import extract_plain_text
 
@@ -2316,12 +2358,22 @@ def adapt_resiliparse(
     main_txt = extract_plain_text(
         html_str,
         main_content=True,
+        preserve_formatting=preserve_formatting,
         alt_texts=False,
-        links=False,
+        links=(preserve_formatting == "minimal_html"),
         comments=False,
     )
+    if preserve_formatting == "minimal_html" and main_txt:
+        try:
+            frag = LH.fragment_fromstring(f"<div>{main_txt}</div>")
+            plain_lines = "".join(frag.itertext()).splitlines()
+        except Exception:
+            plain_lines = html.unescape(re.sub(r"<[^>]+>", " ", main_txt)).splitlines()
+    else:
+        plain_lines = (main_txt or "").splitlines()
+
     retained_chunks: list[str] = []
-    for line in (main_txt or "").splitlines():
+    for line in plain_lines:
         s_line = strip_adversarial_unicode_controls(line) if sanitize_ipi else line
         clean_line = _nfc_clean(s_line)
         if clean_line:
@@ -2330,16 +2382,20 @@ def adapt_resiliparse(
     if not retained_chunks:
         return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"resiliparse:{mode}", mode=mode, blocks=())
 
-    dom_ir = dom_to_stage_ir(
-        parse_html5_document(html_str),
-        doc_id=doc_id,
-        source_url=source_url,
-        contender_id=f"resiliparse:{mode}",
-        mode=mode,
-        prune_boilerplate=True,
-        include_tables=True,
-        sanitize_ipi=sanitize_ipi,
-    )
+    if precomputed_dom_ir is not None:
+        dom_ir = precomputed_dom_ir
+    else:
+        doc = parsed_doc if parsed_doc is not None else parse_html5_document(html_str)
+        dom_ir = dom_to_stage_ir(
+            doc,
+            doc_id=doc_id,
+            source_url=source_url,
+            contender_id=f"resiliparse:{mode}",
+            mode=mode,
+            prune_boilerplate=True,
+            include_tables=True,
+            sanitize_ipi=sanitize_ipi,
+        )
     aligned_blocks = _align_retained_text_with_dom_ir(retained_chunks, dom_ir)
     return AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=f"resiliparse:{mode}", mode=mode, blocks=aligned_blocks)
 
