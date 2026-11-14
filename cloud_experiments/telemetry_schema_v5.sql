@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS rsm_surfaces_v5 (
 CREATE TABLE IF NOT EXISTS cart_failure_rules_v5 (
     run_id TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
+    split TEXT NOT NULL DEFAULT 'dev_discovery' CHECK (split = 'dev_discovery'),
     metric_id TEXT NOT NULL,
     rule_id INTEGER NOT NULL,
     depth INTEGER NOT NULL,
@@ -317,6 +318,7 @@ OPTIONS (labels = [("datacloud", "antigravity")]);
 CREATE TABLE IF NOT EXISTS `athena-core-research-261017.athena_telemetry_v5.cart_failure_rules_v5` (
     run_id STRING NOT NULL,
     recorded_at TIMESTAMP NOT NULL,
+    split STRING NOT NULL,
     metric_id STRING NOT NULL,
     rule_id INT64 NOT NULL,
     depth INT64 NOT NULL,

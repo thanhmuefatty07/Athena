@@ -21,6 +21,7 @@ import os
 
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,7 +31,7 @@ import math
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 import pyarrow as pa
@@ -45,7 +46,7 @@ SCHEMA_SQL_PATH = Path(__file__).resolve().with_name("telemetry_schema_v5.sql")
 DEFAULT_TIKTOKEN_CACHE_DIR = DEFAULT_PINNED_ROOT / "tiktoken_cache"
 
 TOKEN_BUDGETS_O200K: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
-BYTE_FRAME_BUDGETS: tuple[int, ...] = (1024, 4096, 16384, 65536)
+BYTE_FRAME_BUDGETS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 16384, 32768)
 
 
 @dataclass(frozen=True)
@@ -554,6 +555,7 @@ class CartFailureRule:
     mean_residual_regret: float
     std_residual_regret: float
     impurity_gain: float
+    split: str = "dev_discovery"
 
 
 class _CartNode:
@@ -592,13 +594,63 @@ def mine_cart_residual_failures(
     max_depth: int = 4,
     min_samples_leaf: int = 10,
     ccp_alpha: float = 1e-4,
+    *,
+    split: str = "dev_discovery",
+    splits: Sequence[str] | None = None,
+    psu_ids: Sequence[str] | None = None,
+    locked_confirm_psus: Iterable[str] | None = None,
 ) -> list[CartFailureRule]:
-    """Fit a depth-bounded ccp_alpha-pruned regression tree emitting executable SQL predicates."""
+    """Fit a depth-bounded ccp_alpha-pruned regression tree emitting executable SQL predicates (`dev_discovery` only)."""
     del metric_id  # Recorded by caller / telemetry sink
+    if not isinstance(split, str) or split.strip() != "dev_discovery":
+        raise ValueError(
+            f"Constitutional Zero-Leakage Veto: CART failure mining is strictly forbidden on split={split!r}; "
+            "only 'dev_discovery' is permitted."
+        )
     y = np.asarray(residual_regrets, dtype=np.float64)
     if y.ndim != 1 or y.shape[0] == 0:
         raise ValueError("residual_regrets must be a non-empty 1D array")
     n_total = int(y.shape[0])
+    if splits is not None:
+        if len(splits) != n_total:
+            raise ValueError(f"splits length {len(splits)} != {n_total}")
+        for row_idx, row_split in enumerate(splits):
+            if not isinstance(row_split, str) or row_split.strip() != "dev_discovery":
+                raise ValueError(
+                    f"Constitutional Zero-Leakage Veto: CART input row {row_idx} has split={row_split!r}; "
+                    "only 'dev_discovery' is permitted."
+                )
+    if "split" in features:
+        feat_splits = list(features["split"])
+        if len(feat_splits) != n_total:
+            raise ValueError(f"Feature 'split' length {len(feat_splits)} != {n_total}")
+        for row_idx, row_split in enumerate(feat_splits):
+            if str(row_split).strip() != "dev_discovery":
+                raise ValueError(
+                    f"Constitutional Zero-Leakage Veto: CART feature row {row_idx} has split={row_split!r}; "
+                    "only 'dev_discovery' is permitted."
+                )
+    locked_set = {str(p) for p in locked_confirm_psus} if locked_confirm_psus is not None else set()
+    if psu_ids is not None:
+        if len(psu_ids) != n_total:
+            raise ValueError(f"psu_ids length {len(psu_ids)} != {n_total}")
+        if locked_set:
+            for row_idx, pid in enumerate(psu_ids):
+                if str(pid) in locked_set:
+                    raise ValueError(
+                        f"Constitutional Zero-Leakage Veto: CART input row {row_idx} psu_id={pid!r} "
+                        "belongs to locked_confirm_psus."
+                    )
+    if locked_set and "psu_id" in features:
+        feat_psus = list(features["psu_id"])
+        if len(feat_psus) != n_total:
+            raise ValueError(f"Feature 'psu_id' length {len(feat_psus)} != {n_total}")
+        for row_idx, pid in enumerate(feat_psus):
+            if str(pid) in locked_set:
+                raise ValueError(
+                    f"Constitutional Zero-Leakage Veto: CART feature row {row_idx} psu_id={pid!r} "
+                    "belongs to locked_confirm_psus."
+                )
     if max_depth < 1 or max_depth > 8:
         raise ValueError(f"max_depth must be in [1, 8], got {max_depth}")
 
@@ -747,6 +799,7 @@ def mine_cart_residual_failures(
                 mean_residual_regret=lf.mean_val,
                 std_residual_regret=lf.std_val,
                 impurity_gain=lf.gain_from_parent,
+                split="dev_discovery",
             )
         )
     return rules
@@ -780,15 +833,13 @@ class AutucCurveResult:
 
 
 def _multiset_prf(cand_tokens: Sequence[int], gold_counter: Counter[int], gold_total: int) -> tuple[float, float, float]:
-    if gold_total == 0:
-        return (1.0, 1.0, 1.0) if len(cand_tokens) == 0 else (0.0, 1.0, 0.0)
-    if not cand_tokens:
+    if gold_total <= 0 or not cand_tokens:
         return (0.0, 0.0, 0.0)
     c_cnt = Counter(cand_tokens)
     overlap = sum(min(cnt, gold_counter[tok]) for tok, cnt in c_cnt.items() if tok in gold_counter)
-    prec = float(overlap) / float(len(cand_tokens))
-    rec = float(overlap) / float(gold_total)
-    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+    prec = min(1.0, max(0.0, float(overlap) / float(len(cand_tokens))))
+    rec = min(1.0, max(0.0, float(overlap) / float(gold_total)))
+    f1 = min(1.0, max(0.0, (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0))
     return prec, rec, f1
 
 
@@ -798,7 +849,7 @@ def compute_autuc_o200k(
     token_budgets: Sequence[int] = TOKEN_BUDGETS_O200K,
     byte_budgets: Sequence[int] = BYTE_FRAME_BUDGETS,
 ) -> AutucCurveResult:
-    """Compute airgapped `o200k_base` Area Under Token/Byte Utility Curve across 64..4096 tokens & 1..64 KiB."""
+    """Compute airgapped `o200k_base` Area Under Token/Byte Utility Curve across 64..4096 tokens & 512..32768 bytes."""
     enc = _get_offline_o200k_encoder()
     gold_toks = enc.encode_ordinary(gold_text)
     cand_toks = enc.encode_ordinary(candidate_text)
@@ -809,33 +860,49 @@ def compute_autuc_o200k(
     t_f1: list[float] = []
     t_rec: list[float] = []
     for b_tok in t_budgets:
-        att_gold = min(int(b_tok), gold_total)
-        _, r_b, f1_b = _multiset_prf(cand_toks[:b_tok], gold_counter, att_gold)
+        b_tok_lim = max(0, int(b_tok))
+        cand_pref_t = cand_toks[:b_tok_lim]
+        gold_pref_t = gold_toks[:b_tok_lim]
+        _, r_b, f1_b = _multiset_prf(cand_pref_t, Counter(gold_pref_t), len(gold_pref_t))
         t_f1.append(f1_b)
         t_rec.append(r_b)
 
-    gold_bytes = gold_text.encode("utf-8")
-    cand_bytes = candidate_text.encode("utf-8")
+    def _cum_token_byte_lengths(toks: Sequence[int]) -> list[int]:
+        cum = [0]
+        acc = 0
+        for tok in toks:
+            acc += len(enc.decode_single_token_bytes(tok))
+            cum.append(acc)
+        return cum
+
+    gold_cum_bytes = _cum_token_byte_lengths(gold_toks)
+    cand_cum_bytes = _cum_token_byte_lengths(cand_toks)
     b_budgets = tuple(int(b) for b in byte_budgets)
     b_f1: list[float] = []
     for b_lim in b_budgets:
-        gold_att_toks = len(enc.encode_ordinary(gold_bytes[:b_lim].decode("utf-8", errors="ignore")))
-        sliced_str = cand_bytes[:b_lim].decode("utf-8", errors="ignore")
-        sliced_toks = enc.encode_ordinary(sliced_str)
-        _, _, f1_b = _multiset_prf(sliced_toks, gold_counter, max(1, min(gold_total, gold_att_toks)) if gold_total > 0 else 0)
+        b_lim_int = max(0, int(b_lim))
+        k_cand = max(0, bisect_right(cand_cum_bytes, b_lim_int) - 1)
+        k_gold = max(0, bisect_right(gold_cum_bytes, b_lim_int) - 1)
+        cand_pref_b = cand_toks[:k_cand]
+        gold_pref_b = gold_toks[:k_gold]
+        _, _, f1_b = _multiset_prf(cand_pref_b, Counter(gold_pref_b), len(gold_pref_b))
         b_f1.append(f1_b)
 
     if len(t_budgets) >= 2:
         log_t = np.log2(np.asarray(t_budgets, dtype=np.float64))
-        autuc_tok = float(np.trapezoid(np.asarray(t_f1, dtype=np.float64), log_t) / (log_t[-1] - log_t[0]))
+        span_t = float(log_t[-1] - log_t[0])
+        raw_t = float(np.trapezoid(np.asarray(t_f1, dtype=np.float64), log_t) / span_t) if span_t > 0.0 else (float(t_f1[0]) if t_f1 else 0.0)
+        autuc_tok = min(1.0, max(0.0, raw_t))
     else:
-        autuc_tok = float(t_f1[0]) if t_f1 else 0.0
+        autuc_tok = min(1.0, max(0.0, float(t_f1[0]))) if t_f1 else 0.0
 
     if len(b_budgets) >= 2:
         log_b = np.log2(np.asarray(b_budgets, dtype=np.float64))
-        autuc_b = float(np.trapezoid(np.asarray(b_f1, dtype=np.float64), log_b) / (log_b[-1] - log_b[0]))
+        span_b = float(log_b[-1] - log_b[0])
+        raw_b = float(np.trapezoid(np.asarray(b_f1, dtype=np.float64), log_b) / span_b) if span_b > 0.0 else (float(b_f1[0]) if b_f1 else 0.0)
+        autuc_b = min(1.0, max(0.0, raw_b))
     else:
-        autuc_b = float(b_f1[0]) if b_f1 else 0.0
+        autuc_b = min(1.0, max(0.0, float(b_f1[0]))) if b_f1 else 0.0
 
     full_p, full_r, full_f1 = _multiset_prf(cand_toks, gold_counter, gold_total)
     return AutucCurveResult(
@@ -1317,6 +1384,11 @@ class CausalDiscoveryEngine:
         min_samples_leaf: int = 10,
         ccp_alpha: float = 1e-4,
         recorded_at: str | None = None,
+        *,
+        split: str = "dev_discovery",
+        splits: Sequence[str] | None = None,
+        psu_ids: Sequence[str] | None = None,
+        locked_confirm_psus: Iterable[str] | None = None,
     ) -> list[CartFailureRule]:
         ts = recorded_at or _utc_now_iso()
         rules = mine_cart_residual_failures(
@@ -1326,11 +1398,16 @@ class CausalDiscoveryEngine:
             max_depth=max_depth,
             min_samples_leaf=min_samples_leaf,
             ccp_alpha=ccp_alpha,
+            split=split,
+            splits=splits,
+            psu_ids=psu_ids,
+            locked_confirm_psus=locked_confirm_psus,
         )
         rows = [
             (
                 str(run_id),
                 ts,
+                str(r.split),
                 str(metric_id),
                 int(r.rule_id),
                 int(r.depth),
@@ -1346,9 +1423,9 @@ class CausalDiscoveryEngine:
             self.conn.executemany(
                 """
                 INSERT OR REPLACE INTO cart_failure_rules_v5 (
-                    run_id, recorded_at, metric_id, rule_id, depth, predicate_sql,
+                    run_id, recorded_at, split, metric_id, rule_id, depth, predicate_sql,
                     n_samples, mean_residual_regret, std_residual_regret, impurity_gain
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )

@@ -86,9 +86,9 @@
   "schema": "athena-v5-pinned-manifest/1",
   "telemetry_schema": {
     "bigquery_dataset": "athena-core-research-261017.athena_telemetry_v5",
-    "byte_size": 10892,
+    "byte_size": 12355,
     "relpath": "cloud_experiments/telemetry_schema_v5.sql",
-    "sha256": "1f95324cd7ca48d7f314a4e5dbdcdd420f7d874b09e964760e103fd08a947705",
+    "sha256": "0c0b770104405b342b498492a1eb32e8a181b0f455ccba88acc26c96dccf2a0b",
     "strict_tables": [
       "runs_v5",
       "page_observations_v5",

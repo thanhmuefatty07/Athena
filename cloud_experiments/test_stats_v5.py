@@ -1169,5 +1169,177 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
             self.assertLessEqual(m_17.p_raw, m_17.p_westfall_young)
 
 
+    def test_13_autuc_byte_grid_empty_empty_cart_split_veto_and_portable_root(self) -> None:
+        from collections import Counter
+
+        # A. Exact BYTE_FRAME_BUDGETS and empty-empty / one-sided 0.0 invariants
+        self.assertEqual(causal_v5.BYTE_FRAME_BUDGETS, (512, 1024, 2048, 4096, 8192, 16384, 32768))
+        self.assertEqual(causal_v5._multiset_prf([], Counter(), 0), (0.0, 0.0, 0.0))
+        self.assertEqual(causal_v5._multiset_prf([1, 2], Counter(), 0), (0.0, 0.0, 0.0))
+        self.assertEqual(causal_v5._multiset_prf([], Counter([1]), 1), (0.0, 0.0, 0.0))
+
+        with mock.patch.object(socket, "socket", side_effect=RuntimeError("Network prohibited")):
+            for cand_e, gold_e in (("", ""), ("", "Non-empty gold"), ("Non-empty cand", "")):
+                empty_res = causal_v5.compute_autuc_o200k(cand_e, gold_e)
+                self.assertEqual(empty_res.byte_budgets, causal_v5.BYTE_FRAME_BUDGETS)
+                self.assertEqual(empty_res.autuc_token, 0.0)
+                self.assertEqual(empty_res.autuc_byte, 0.0)
+                self.assertEqual(empty_res.full_precision, 0.0)
+                self.assertEqual(empty_res.full_recall, 0.0)
+                self.assertEqual(empty_res.full_f1, 0.0)
+                self.assertTrue(all(v == 0.0 for v in empty_res.token_f1_curve))
+                self.assertTrue(all(v == 0.0 for v in empty_res.token_recall_curve))
+                self.assertTrue(all(v == 0.0 for v in empty_res.byte_f1_curve))
+
+            # B. Strict [0.0, 1.0] invariant on short reference vs very long multi-byte UTF-8 candidates
+            cases = [
+                ("Giá\n", ("Tiếng Việt 日本語テスト 🧪 e\u0301 " * 600)),
+                ("🧪日本語", ("𐍈漢字かなvietnamese café résumé " * 800)),
+                ("Tiếng Việt 日本語 🧪", ("Tiếng Việt 日本語 🧪 " * 150)),
+                (("Tiếng Việt 日本語 🧪 " * 300), "Tiếng Việt 日本語 🧪"),
+            ]
+            for gold_txt, cand_txt in cases:
+                res = causal_v5.compute_autuc_o200k(cand_txt, gold_txt)
+                self.assertEqual(res.byte_budgets, (512, 1024, 2048, 4096, 8192, 16384, 32768))
+                for val in (
+                    res.autuc_token,
+                    res.autuc_byte,
+                    res.full_precision,
+                    res.full_recall,
+                    res.full_f1,
+                    *res.token_f1_curve,
+                    *res.token_recall_curve,
+                    *res.byte_f1_curve,
+                ):
+                    self.assertTrue(math.isfinite(val), f"Non-finite AUTUC value: {val}")
+                    self.assertGreaterEqual(val, 0.0)
+                    self.assertLessEqual(val, 1.0)
+
+            # Verify exact greedy K*(512) prefix invariance on multi-byte UTF-8:
+            # once candidate prefix exceeds 512 bytes, appending arbitrary UTF-8 tail tokens leaves byte_f1_curve[0] invariant.
+            prefix_gt_512b = "Tiếng Việt 日本語 🧪 " * 35
+            r_pref = causal_v5.compute_autuc_o200k(prefix_gt_512b, prefix_gt_512b[:400])
+            r_ext = causal_v5.compute_autuc_o200k(prefix_gt_512b + ("漢字🧪" * 300), prefix_gt_512b[:400])
+            self.assertAlmostEqual(r_pref.byte_f1_curve[0], r_ext.byte_f1_curve[0], places=12)
+
+        # C. CART locked_confirm ValueError veto (split != 'dev_discovery' and psu_id in locked_confirm_psus)
+        rng = np.random.default_rng(7711)
+        n_rows = 120
+        scripts = ["Arabic" if i % 4 == 0 else "Latin" for i in range(n_rows)]
+        regrets = rng.normal(0.05, 0.02, size=n_rows)
+        regrets[np.array([s == "Arabic" for s in scripts])] += 0.35
+        psus = [f"site-{i % 15}.example" for i in range(n_rows)]
+        feats = {"script_family": scripts, "dom_depth": np.arange(n_rows, dtype=np.float64)}
+
+        with self.assertRaises(ValueError):
+            causal_v5.mine_cart_residual_failures(feats, regrets, metric_id="m", split="locked_confirm")
+        with self.assertRaises(ValueError):
+            causal_v5.mine_cart_residual_failures(
+                feats,
+                regrets,
+                metric_id="m",
+                splits=["dev_discovery"] * (n_rows - 1) + ["locked_confirm"],
+            )
+        with self.assertRaises(ValueError):
+            causal_v5.mine_cart_residual_failures(
+                {**feats, "split": ["dev_discovery"] * (n_rows - 1) + ["locked_confirm"]},
+                regrets,
+                metric_id="m",
+            )
+        with self.assertRaises(ValueError):
+            causal_v5.mine_cart_residual_failures(
+                feats,
+                regrets,
+                metric_id="m",
+                psu_ids=psus,
+                locked_confirm_psus={psus[3]},
+            )
+        with self.assertRaises(ValueError):
+            causal_v5.mine_cart_residual_failures(
+                {**feats, "psu_id": psus},
+                regrets,
+                metric_id="m",
+                locked_confirm_psus={psus[0]},
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sqlite_path = td_path / "cart_veto_test.sqlite"
+            parquet_dir = td_path / "parquet"
+            engine = causal_v5.CausalDiscoveryEngine(sqlite_path=sqlite_path, parquet_dir=parquet_dir)
+            try:
+                run_id = "run_cart_split_veto_001"
+                engine.register_run(
+                    run_id=run_id,
+                    plane="mac",
+                    host_arch="aarch64-apple-darwin",
+                    git_commit="61a9cad911a05cdaf593db87ddbfdf2161d37481",
+                    track="TrackB",
+                    mode="ModeA",
+                    split="dev_discovery",
+                    seed=20261114,
+                    config={"m_family": 24},
+                )
+                with self.assertRaises(ValueError):
+                    engine.run_and_record_cart(
+                        run_id=run_id,
+                        metric_id="m_veto",
+                        features=feats,
+                        residual_regrets=regrets,
+                        split="locked_confirm",
+                    )
+                with self.assertRaises(ValueError):
+                    engine.run_and_record_cart(
+                        run_id=run_id,
+                        metric_id="m_veto_psu",
+                        features=feats,
+                        residual_regrets=regrets,
+                        psu_ids=psus,
+                        locked_confirm_psus={psus[1]},
+                    )
+
+                rules = engine.run_and_record_cart(
+                    run_id=run_id,
+                    metric_id="m_ok",
+                    features=feats,
+                    residual_regrets=regrets,
+                    psu_ids=psus,
+                    locked_confirm_psus={"heldout-only.example"},
+                )
+                self.assertGreaterEqual(len(rules), 1)
+                self.assertTrue(all(r.split == "dev_discovery" for r in rules))
+
+                parquet_paths = engine.export_all_parquet_zstd()
+            finally:
+                engine.close()
+
+            pq_path = parquet_paths["cart_failure_rules_v5"]
+            tbl = pq.read_table(pq_path)
+            self.assertIn("split", tbl.column_names)
+            self.assertEqual(set(tbl["split"].to_pylist()), {"dev_discovery"})
+
+            conn = sqlite3.connect(sqlite_path)
+            try:
+                stored_splits = {r[0] for r in conn.execute("SELECT split FROM cart_failure_rules_v5").fetchall()}
+                self.assertEqual(stored_splits, {"dev_discovery"})
+                with self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute(
+                        """
+                        INSERT INTO cart_failure_rules_v5 (
+                            run_id, recorded_at, split, metric_id, rule_id, depth, predicate_sql,
+                            n_samples, mean_residual_regret, std_residual_regret, impurity_gain
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (run_id, "2026-11-14T00:00:00Z", "locked_confirm", "m_bad", 999, 1, "1=1", 10, 0.2, 0.05, 0.01),
+                    )
+            finally:
+                conn.close()
+
+        # D. Portable DEFAULT_PINNED_ROOT resolution via ATHENA_PINNED_CORPORA_ROOT
+        with tempfile.TemporaryDirectory() as env_dir:
+            with mock.patch.dict(os.environ, {"ATHENA_PINNED_CORPORA_ROOT": env_dir}):
+                self.assertEqual(stats_v5.resolve_default_pinned_root().resolve(), Path(env_dir).resolve())
+
+
 if __name__ == "__main__":
     unittest.main()

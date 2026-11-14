@@ -1109,5 +1109,50 @@ class TestWave1RedTeamAuditFixes(unittest.TestCase):
         self.assertGreater(full_u["mean_uax29_f1"], 0.10)
 
 
+class TestWorker2OraclesAndTrackBV5(unittest.TestCase):
+    """Manifest SHA-256 verification and Track B full-eval smoke/resume checks."""
+
+    def test_telemetry_schema_manifest_sha256_and_track_b_smoke_resume(self) -> None:
+        import hashlib
+        from cloud_experiments import run_track_b_full_eval_v5 as tb_eval
+
+        manifest_path = Path(__file__).resolve().with_name("v5_pinned_manifest.json")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        ts_meta = manifest["telemetry_schema"]
+        sql_path = Path(__file__).resolve().parent.parent / ts_meta["relpath"]
+        self.assertTrue(sql_path.is_file(), f"Missing {sql_path}")
+
+        sql_bytes = sql_path.read_bytes()
+        self.assertEqual(len(sql_bytes), ts_meta["byte_size"])
+        self.assertEqual(hashlib.sha256(sql_bytes).hexdigest(), ts_meta["sha256"])
+
+        sql_text = sql_bytes.decode("utf-8")
+        self.assertIn("split TEXT NOT NULL DEFAULT 'dev_discovery' CHECK (split = 'dev_discovery')", sql_text)
+
+        # Verify missing contender fails closed (never synthesizes fake scores)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError):
+                tb_eval.run_track_b_evaluation(
+                    ["--smoke", "--workers", "1", "--contenders", "goose3", "--output-dir", td]
+                )
+
+        # Verify real --smoke run across all 8 pinned corpora + deterministic --resume idempotency
+        with tempfile.TemporaryDirectory() as td:
+            s1 = tb_eval.run_track_b_evaluation(["--smoke", "--workers", "2", "--output-dir", td])
+            self.assertEqual(s1["executed_shards"], s1["total_shards"])
+            self.assertEqual(s1["resumed_shards"], 0)
+            self.assertEqual(
+                set(s1["dataset_summaries"].keys()),
+                {"wcxb", "webmainbench", "nq", "wikimedia", "uniscript12", "cc_warc", "non_utf8", "pathological_4mib"},
+            )
+            self.assertIn("athena_core", s1["contender_versions"])
+
+            s2 = tb_eval.run_track_b_evaluation(["--smoke", "--resume", "--workers", "2", "--output-dir", td])
+            self.assertEqual(s2["executed_shards"], 0)
+            self.assertEqual(s2["resumed_shards"], s1["total_shards"])
+            self.assertEqual(s2["total_scored_rows"], s1["total_scored_rows"])
+            self.assertEqual(s2["deterministic_digest_sha256"], s1["deterministic_digest_sha256"])
+
+
 if __name__ == "__main__":
     unittest.main()

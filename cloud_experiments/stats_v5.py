@@ -41,7 +41,24 @@ from scipy import special as sp_special
 from scipy import stats as sp_stats
 
 
-DEFAULT_PINNED_ROOT = Path("/Users/ngohuy/athena_data/v5_pinned")
+def resolve_default_pinned_root() -> Path:
+    """Resolve pinned corpora root cleanly via env -> repo corpora_v5 -> ~/corpora_v5 -> ~/athena_data/v5_pinned."""
+    env_override = os.environ.get("ATHENA_PINNED_CORPORA_ROOT")
+    if env_override:
+        return Path(env_override).expanduser()
+    repo_root = Path(__file__).resolve().parent.parent
+    for cand in (
+        repo_root / "corpora_v5",
+        Path(__file__).resolve().parent / "corpora_v5",
+        Path("/Users/ngohuy/corpora_v5"),
+        Path("/Users/ngohuy/athena_data/v5_pinned"),
+    ):
+        if cand.exists():
+            return cand
+    return Path("/Users/ngohuy/athena_data/v5_pinned")
+
+
+DEFAULT_PINNED_ROOT = resolve_default_pinned_root()
 DEFAULT_PSL_PATH = DEFAULT_PINNED_ROOT / "psl" / "public_suffix_list.dat"
 DEFAULT_PSL_SHA256 = "b726c0248a4b6bbb2ece1a9cf98644afaf90469f9508435e3901ebe85655ebee"
 
@@ -126,7 +143,12 @@ class CorpusPsuResolver:
         psl_path: Path | str | None = None,
         expected_sha256: str | None = DEFAULT_PSL_SHA256,
     ) -> None:
-        resolved_path = Path(psl_path) if psl_path is not None else DEFAULT_PSL_PATH
+        if psl_path is not None:
+            resolved_path = Path(psl_path)
+        elif os.environ.get("ATHENA_PINNED_CORPORA_ROOT"):
+            resolved_path = resolve_default_pinned_root() / "psl" / "public_suffix_list.dat"
+        else:
+            resolved_path = DEFAULT_PSL_PATH
         if not resolved_path.is_file():
             raise FileNotFoundError(f"Offline Mozilla PSL file not found: {resolved_path}")
         raw_bytes = resolved_path.read_bytes()
