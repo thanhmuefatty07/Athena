@@ -742,6 +742,68 @@ fn build_g17c_html(doc_id: &str, link_count: usize, paragraphs: usize) -> Bytes 
     Bytes::from(html.into_bytes())
 }
 
+fn build_g17c_multi_topic_html(doc_id: &str, link_count: usize, paragraphs: usize) -> Bytes {
+    let mut html = String::with_capacity(link_count * 110 + paragraphs * 280 + 1024);
+    html.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>Athena G17c Multi ");
+    html.push_str(doc_id);
+    html.push_str("</title></head><body><main><article><h1>Document ");
+    html.push_str(doc_id);
+    html.push_str(" Multi-Topic Retrieval Corpus</h1>");
+    html.push_str("<p>Navigation sidebar footer cookie notice retention ranking empirical boilerplate repeat.</p>");
+    html.push_str("<p>Navigation sidebar footer cookie notice retention ranking empirical boilerplate repeat.</p>");
+    let topics = [
+        (
+            "Retrieval Consensus and Cache Retention",
+            "empirical retrieval cache retention ranking consensus freshness accounting projection",
+        ),
+        (
+            "Compression Deflate and Huffman Streaming",
+            "compression deflate huffman zip_bomb bounded streaming decode expansion ratio",
+        ),
+        (
+            "Multi-Tenant Adaptive Bandit Routing",
+            "adaptive contextual bandit routing origin proxy cost cusum shrinkage survival",
+        ),
+        (
+            "Network Admission and Dual-Stack Isolation",
+            "dual_stack ssrf ipv6 cgroups netns isolation firewall admission deadline",
+        ),
+    ];
+    for (idx, (heading, terms)) in topics.iter().enumerate() {
+        html.push_str("<h2>Section ");
+        html.push_str(&idx.to_string());
+        html.push_str(": ");
+        html.push_str(heading);
+        html.push_str("</h2>");
+        let per_sec = (paragraphs / topics.len()).max(2);
+        for p in 0..per_sec {
+            html.push_str("<p>Section ");
+            html.push_str(&idx.to_string());
+            html.push_str(" paragraph ");
+            html.push_str(&p.to_string());
+            html.push_str(" for document ");
+            html.push_str(doc_id);
+            html.push_str(": ");
+            html.push_str(terms);
+            html.push_str(".</p>");
+        }
+    }
+    html.push_str("<section><h2>References</h2><ul>");
+    for i in 0..link_count {
+        html.push_str("<li><a href=\"https://example.org/research/corpus/");
+        html.push_str(doc_id);
+        html.push_str("/citation/");
+        html.push_str(&i.to_string());
+        html.push_str("?anchor=sec-");
+        html.push_str(&i.to_string());
+        html.push_str("\">Ref ");
+        html.push_str(&i.to_string());
+        html.push_str("</a></li>");
+    }
+    html.push_str("</ul></section></article></main></body></html>");
+    Bytes::from(html.into_bytes())
+}
+
 fn build_benign_recaptcha_article(mode: &str) -> Bytes {
     let mut html = String::with_capacity(32_768);
     html.push_str("<!doctype html><html><head><meta charset=\"utf-8\">");
@@ -1180,13 +1242,19 @@ fn plan_route(
             .get("paragraphs")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(16);
+        let multi_topic = params.get("multi_topic").is_some_and(|v| v == "1");
+        let body = if multi_topic {
+            build_g17c_multi_topic_html(id, links, paragraphs)
+        } else {
+            build_g17c_html(id, links, paragraphs)
+        };
         return RoutePlan::Immediate {
             status: StatusCode::OK,
             headers: vec![
                 ("content-type", "text/html; charset=utf-8".to_owned()),
                 ("etag", format!("\"g17c-doc-{id}\"")),
             ],
-            body: build_g17c_html(id, links, paragraphs),
+            body,
         };
     }
 

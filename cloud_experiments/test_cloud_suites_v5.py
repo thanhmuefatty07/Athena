@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ import platform
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from cloud_experiments import cloud_suites_v5 as v5
 from cloud_experiments import service_lab
@@ -81,6 +82,14 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertEqual(urls["/g17c/doc/regime1"], 2)
         self.assertEqual(urls["/g17c/link_heavy/regime2"], 9)
 
+        red = c1["real_engine_direct"]
+        self.assertEqual(red["engine_type"], "athena_core_v2::orchestrator::Engine")
+        self.assertTrue(red["offline_contracts"]["zero_pending_overloaded"])
+        self.assertTrue(red["offline_contracts"]["url_and_ip_gates_rejected_cleanly"])
+        sweep_cg = c1["linux_cgroup_v2_faf_sweep"]
+        self.assertEqual(set(sweep_cg.keys()), {"128M", "256M", "512M"})
+        self.assertEqual(c1["linux_cgroup_v2_256mib_faf_gate"]["memory_max_bytes"], 268_435_456)
+
     def test_suite_c2_open_loop_singleflight_and_dieu_1_3(self) -> None:
         c2 = self.results["C2"]
         ol = c2["open_loop_200k"]
@@ -114,9 +123,47 @@ class CloudSuitesV5Tests(unittest.TestCase):
         )
 
         q12 = c2["query1_vs_query2"]
+        self.assertGreater(q12["chunk_count"], 1)
+        self.assertEqual(q12["origin_fetches"], 1)
+        self.assertFalse(q12["prepared_rank_initialized_after_q1"])
+        self.assertTrue(q12["prepared_rank_initialized_after_q2"])
         self.assertTrue(q12["same_entry_blake3_equal"])
         self.assertEqual(q12["q1_blake3"], q12["q2_blake3"])
         self.assertEqual(q12["q2_blake3"], q12["q3_blake3"])
+        self.assertEqual(q12["q1_bm25_highlights"], q12["q2_prepared_rank_highlights"])
+        self.assertFalse(q12["prepared_rank_changed_highlights"])
+        self.assertTrue(q12["bm25_vs_hybrid_divergent"])
+        self.assertTrue(q12["q_diff_diverged_from_q1"])
+        self.assertNotEqual(q12["q_diff_blake3"], q12["q1_blake3"])
+        self.assertTrue(q12["q_diff_highlights_disjoint_from_q1"])
+        self.assertFalse(q12["q_diff_prepared_rank_changed_highlights"])
+
+        red = c2["real_engine_direct"]
+        self.assertEqual(red["engine_type"], "athena_core_v2::orchestrator::Engine")
+        oc = red["offline_contracts"]
+        self.assertTrue(oc["zero_pending_overloaded"])
+        self.assertTrue(oc["url_and_ip_gates_rejected_cleanly"])
+        pfrag = oc["policy_key_128_timeout_fragmentation"]
+        self.assertEqual(pfrag["concurrent_callers"], 128)
+        self.assertEqual(pfrag["denied_loopback_count"], 128)
+        self.assertEqual(pfrag["overloaded_count"], 0)
+        self.assertEqual(pfrag["cache_entries_after_denial"], 0)
+        sb = oc["ranker_split_brain_audit"]
+        self.assertGreater(sb["chunk_count"], 1)
+        self.assertEqual(sb["q1_blake3"], sb["q2_blake3"])
+        self.assertFalse(sb["prepared_rank_changed_highlights"])
+        self.assertTrue(sb["q1_vs_q2_prepared_rank_blake3_equal"])
+        self.assertTrue(sb["engine_bm25_vs_breakthrough_bm25f_divergent"])
+        self.assertTrue(sb["engine_bm25_vs_breakthrough_hybrid_divergent"])
+        self.assertTrue(sb["q_diff_diverged_from_q1"])
+        self.assertFalse(sb["q_diff_prepared_rank_changed_highlights"])
+        live_audit = red["live_https_q1_vs_q2_audit"]
+        self.assertIn(live_audit["status"], {"EXECUTED_LIVE_HTTPS", "SKIPPED_OFFLINE"})
+        if live_audit["status"] == "EXECUTED_LIVE_HTTPS":
+            self.assertGreaterEqual(live_audit["chunk_count"], 1)
+            self.assertEqual(live_audit["q2_bytes_downloaded"], 0)
+            self.assertTrue(live_audit["same_cached_entry_q1_eq_q2_blake3"])
+            self.assertTrue(bool(live_audit["q5_change_reason"]))
 
         frag = c2["heterogeneous_timeout_fragmentation"]
         self.assertEqual(frag["concurrent_callers"], 128)
@@ -152,6 +199,11 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertEqual(c3["completed_unrevoked_tenants"], 64)
         self.assertEqual(c3["post_revocation_disclosures"], 0)
         self.assertEqual(c3["cross_tenant_leak_count"], 0)
+        self.assertEqual(
+            c3["real_engine_tenant_gate"]["engine_type"],
+            "athena_core_v2::orchestrator::Engine",
+        )
+        self.assertTrue(c3["real_engine_tenant_gate"]["empty_tenant_partition_rejected"])
 
     def test_suite_c4_rfc1951_encodings_zip_bomb_and_bounds(self) -> None:
         c4 = self.results["C4"]
@@ -181,6 +233,18 @@ class CloudSuitesV5Tests(unittest.TestCase):
         )
         self.assertTrue(c4["streaming_bounded_buf_cap_triggered"])
         self.assertTrue(c4["truncated_200_stream_error_detected"])
+        self.assertIn("linux_cgroup_v2_256mib_faf_gate", c4)
+        self.assertIn("linux_netns_netem_gate", c4)
+        self.assertIn("cgroups_mode", c4)
+        self.assertIn("netem_mode", c4)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = v5.main(["--internal-c4-worker"])
+        self.assertEqual(rc, 0)
+        c4_worker_out = json.loads(buf.getvalue())
+        self.assertEqual(c4_worker_out["suite"], "C4")
+        self.assertTrue(c4_worker_out["streaming_zip_bomb"]["bounded_decode_rejected_too_large"])
 
     def test_suite_c5_h2_torture_fragment_ipv6_and_dual_stack_ssrf(self) -> None:
         c5 = self.results["C5"]
@@ -193,6 +257,12 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertEqual(
             c5["ssrf_dual_stack_matrix"]["unexpected_private_or_special_admissions"], 0
         )
+        zb5 = c5["bounded_zip_bomb"]
+        self.assertLess(zb5["wire_bytes"], 65_536)
+        self.assertEqual(zb5["inflated_bytes"], 4_194_304)
+        self.assertEqual(zb5["bounded_max_body_bytes"], 262_144)
+        self.assertGreater(zb5["expansion_ratio"], 100.0)
+        self.assertTrue(zb5["bounded_decode_rejected_too_large"])
 
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -230,16 +300,95 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertTrue(live_px["div_prose"]["early_prefix_4k_16k_false_positive"])
         self.assertTrue(live_px["div_prose"]["full_body_false_positive"])
 
+        cfg = c6["storm_replay_config"]
+        self.assertEqual(cfg["steps"], 1_000_000)
+        self.assertEqual(cfg["generator"], "philox_4x32_10_crn")
+        self.assertEqual(cfg["policy_rng"], "philox_4x32_10")
+        self.assertFalse(cfg["std_rng_used"])
+        self.assertEqual(cfg["crn_coupling_key"], "(step, nid)")
+        self.assertTrue(cfg["paired_crn_algo_invariant"])
+        self.assertGreaterEqual(cfg["crn_samples_checked"], 128)
+        self.assertEqual(cfg["primary_metric_18"], "usd_per_1k_usable_pages")
+
         replay = c6["bandit_replay"]
-        self.assertEqual(len(replay), 5)
+        expected_policies = {
+            "athena_origin_contextual_eb_v1",
+            "athena_adaptive_contextual_v1",
+            "discounted_thompson",
+            "sliding_window_ucb1_tuned",
+            "static_round_robin",
+            "exp3_adversarial",
+        }
+        self.assertEqual(len(replay), 6)
+        self.assertEqual(set(replay.keys()), expected_policies)
+        for policy_name, row in replay.items():
+            self.assertEqual(row["steps"], 1_000_000, msg=policy_name)
+            expected_m18 = 1000.0 * row["total_cost_usd"] / max(row["usable_pages"], 1)
+            self.assertAlmostEqual(
+                row["usd_per_1k_usable_pages"], expected_m18, places=9, msg=policy_name
+            )
+            self.assertEqual(
+                row["usd_per_1k_usable_pages"],
+                row["cost_per_1k_usable_pages_usd"],
+                msg=policy_name,
+            )
         self.assertGreater(
             replay["athena_adaptive_contextual_v1"]["usable_success_rate"],
             replay["static_round_robin"]["usable_success_rate"],
         )
+        self.assertGreater(
+            replay["athena_origin_contextual_eb_v1"]["usable_success_rate"],
+            replay["static_round_robin"]["usable_success_rate"],
+        )
+        self.assertLess(
+            replay["athena_origin_contextual_eb_v1"]["usd_per_1k_usable_pages"],
+            replay["athena_adaptive_contextual_v1"]["usd_per_1k_usable_pages"],
+        )
+        self.assertLess(
+            replay["athena_origin_contextual_eb_v1"]["soft_block_waste_rate"],
+            replay["static_round_robin"]["soft_block_waste_rate"],
+        )
+        for policy_name, row in replay.items():
+            psu = row["psu_origin_cost_per_1k_usd"]
+            self.assertEqual(psu["psu_count"], 500, msg=policy_name)
+            self.assertGreater(row["usd_per_1k_usable_pages"], 0.0, msg=policy_name)
+            self.assertLessEqual(psu["min"], psu["p50"], msg=policy_name)
+            self.assertLessEqual(psu["p50"], psu["p90"], msg=policy_name)
+            self.assertLessEqual(psu["p90"], psu["p99"], msg=policy_name)
+            self.assertLessEqual(psu["p99"], psu["max"], msg=policy_name)
         eb = c6["empirical_bayes_shrinkage"]
         self.assertLess(
             eb["burned_subnet_cold_ip_survival"], eb["clean_subnet_cold_ip_survival"]
         )
+
+    def test_suite_c6_cli_steps_override_and_crn_determinism(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = v5.main(["--suite", "C6", "--c6-steps", "512"])
+        self.assertEqual(rc, 0)
+        cli_c6 = json.loads(buf.getvalue())["suites"]["C6"]
+        self.assertEqual(cli_c6["storm_replay_config"]["steps"], 512)
+        self.assertTrue(cli_c6["storm_replay_config"]["paired_crn_algo_invariant"])
+        self.assertEqual(cli_c6["storm_replay_config"]["crn_samples_checked"], 128)
+        self.assertEqual(len(cli_c6["bandit_replay"]), 6)
+
+        run_a = v5.run_suite_c6(bandit_steps=512, seed=0x12345678)
+        run_b = v5.run_suite_c6(bandit_steps=512, seed=0x12345678)
+        self.assertEqual(run_a["storm_replay_config"]["crn_coupling_key"], "(step, nid)")
+        self.assertTrue(run_a["storm_replay_config"]["paired_crn_algo_invariant"])
+        for pname in run_a["bandit_replay"]:
+            row_a = run_a["bandit_replay"][pname]
+            row_b = run_b["bandit_replay"][pname]
+            self.assertEqual(row_a["steps"], 512)
+            self.assertEqual(row_a["usable_pages"], row_b["usable_pages"])
+            self.assertAlmostEqual(row_a["total_cost_usd"], row_b["total_cost_usd"], places=12)
+            self.assertAlmostEqual(
+                row_a["usd_per_1k_usable_pages"], row_b["usd_per_1k_usable_pages"], places=12
+            )
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            v5.main(["--suite", "C6", "--c6-steps", "0"])
+        self.assertNotEqual(cm.exception.code, 0)
 
     def test_suite_c7_mcp_concurrency_and_cancellation(self) -> None:
         c7 = self.results["C7"]
@@ -255,6 +404,28 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertEqual(cancel["status"], "PASS")
         self.assertTrue(cancel["producer_exit_observed"])
         self.assertLess(cancel["child_stop_ms"], 50.0)
+
+        gw = c7["persistent_streamable_http_gateway"]
+        self.assertEqual(gw["mode"], "persistent_multitenant_streamable_http")
+        self.assertEqual(
+            [r["concurrency"] for r in gw["concurrency_sweep"]],
+            [1, 8, 32, 64, 128, 256],
+        )
+        for row in gw["concurrency_sweep"]:
+            self.assertEqual(row["http_200"], row["concurrency"])
+            self.assertEqual(row["errors"], 0)
+            self.assertEqual(
+                row["admitted_success"] + row["admission_saturated"], row["concurrency"]
+            )
+        gw_cancel = gw["cancellation"]
+        self.assertTrue(gw_cancel["notification_cancelled_cleanly"])
+        self.assertLess(gw_cancel["notification_cancel_ms"], 50.0)
+        self.assertLess(gw_cancel["disconnect_cancel_ms"], 50.0)
+        self.assertEqual(gw_cancel["post_cancel_active_handlers"], 0)
+
+        cliff = c7["cliff_comparison"]
+        self.assertEqual(cliff["max_concurrency_tested"], 256)
+        self.assertGreater(cliff["admitted_throughput_speedup_ratio"], 1.0)
 
     def test_suite_c8_poison_pill_quadratic_scaling_and_watchdog(self) -> None:
         c8 = self.results["C8"]
@@ -285,17 +456,57 @@ class CloudSuitesV5Tests(unittest.TestCase):
     def test_linux_only_gates_and_argv_builders(self) -> None:
         cg_argv = v5.build_linux_cgroup_v2_faf_argv(["/bin/true"])
         self.assertIn("MemoryMax=268435456", cg_argv)
+        self.assertIn("MemorySwapMax=0", cg_argv)
         net_argv = v5.build_linux_netns_netem_argv(
             ["/bin/true"], delay_ms=40, jitter_ms=10, loss_pct=1.0
         )
         self.assertEqual(net_argv[:2], ["unshare", "-rn"])
+        self.assertIn("netem delay 40ms 10ms loss 1%", " ".join(net_argv))
+
         c1_gate = self.results["C1"]["linux_cgroup_v2_256mib_faf_gate"]
+        c4_cg_gate = self.results["C4"]["linux_cgroup_v2_256mib_faf_gate"]
+        c4_net_gate = self.results["C4"]["linux_netns_netem_gate"]
         c5_gate = self.results["C5"]["linux_netns_netem_gate"]
-        self.assertFalse(any("<" in arg for arg in c1_gate["planned_argv"]))
-        self.assertFalse(any("<" in arg for arg in c5_gate["planned_argv"]))
-        if platform.system() != "Linux":
-            self.assertEqual(c1_gate["status"], v5.LINUX_GATE_NOT_RUN)
-            self.assertEqual(c5_gate["status"], v5.LINUX_GATE_NOT_RUN)
+        for gate in (c1_gate, c4_cg_gate, c4_net_gate, c5_gate):
+            self.assertFalse(any("<" in arg for arg in gate["planned_argv"]))
+
+        if platform.system() == "Darwin":
+            for cg_gate in (c1_gate, c4_cg_gate):
+                self.assertEqual(cg_gate["status"], "SKIPPED_PLATFORM_UNSUPPORTED")
+                self.assertEqual(cg_gate["cgroups_mode"], "darwin_rlimit_baseline")
+                self.assertEqual(cg_gate["host_os"], "Darwin")
+                self.assertTrue(bool(cg_gate.get("reason")))
+                self.assertIsNone(cg_gate["faf"])
+                self.assertIsNone(cg_gate["oom_kill"])
+            for net_gate in (c4_net_gate, c5_gate):
+                self.assertEqual(net_gate["status"], "SKIPPED_PLATFORM_UNSUPPORTED")
+                self.assertEqual(net_gate["netem_mode"], "darwin_loopback_baseline")
+                self.assertEqual(net_gate["host_os"], "Darwin")
+                self.assertTrue(bool(net_gate.get("reason")))
+        elif platform.system() != "Linux":
+            for gate in (c1_gate, c4_cg_gate, c4_net_gate, c5_gate):
+                self.assertEqual(gate["status"], "SKIPPED_PLATFORM_UNSUPPORTED")
+                self.assertTrue(bool(gate.get("reason")))
+        else:
+            for cg_gate in (c1_gate, c4_cg_gate):
+                self.assertIn(cg_gate["status"], {"PASS", "SKIPPED_PLATFORM_UNSUPPORTED"})
+                if cg_gate["status"] == "PASS":
+                    self.assertEqual(cg_gate["cgroups_mode"], "live_cgroups_v2")
+                    self.assertEqual(cg_gate["faf"], 0)
+                    self.assertEqual(cg_gate["oom_kill"], 0)
+            for net_gate in (c4_net_gate, c5_gate):
+                self.assertIn(net_gate["status"], {"PASS", "SKIPPED_PLATFORM_UNSUPPORTED"})
+                if net_gate["status"] == "PASS":
+                    self.assertEqual(net_gate["netem_mode"], "live_linux_netns")
+
+        with mock.patch("cloud_experiments.cloud_suites_v5.platform.system", return_value="Darwin"):
+            sim_cg = v5.run_linux_cgroup_v2_faf_gate(["/bin/true"], memory_max_bytes="256M")
+            sim_net = v5.run_linux_netns_netem_gate(["/bin/true"])
+        self.assertEqual(sim_cg["status"], "SKIPPED_PLATFORM_UNSUPPORTED")
+        self.assertEqual(sim_cg["cgroups_mode"], "darwin_rlimit_baseline")
+        self.assertIsNone(sim_cg["faf"])
+        self.assertEqual(sim_net["status"], "SKIPPED_PLATFORM_UNSUPPORTED")
+        self.assertEqual(sim_net["netem_mode"], "darwin_loopback_baseline")
 
     def test_edge_cases_tamper_and_unknown_suite(self) -> None:
         with self.assertRaises(ValueError):

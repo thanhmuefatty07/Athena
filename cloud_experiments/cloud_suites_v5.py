@@ -11,12 +11,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import http.client
 import platform
+import resource
 import secrets
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Iterator
 
@@ -28,7 +33,7 @@ from cloud_experiments import warc_ingest
 from cloud_experiments.mcp_sdk import driver as mcp_driver
 
 V5_PROTOCOL = "athena-cloud-suites-v5/1"
-LINUX_GATE_NOT_RUN = "[NOT_RUN — requires Linux kernel cgroups v2 / netns]"
+LINUX_GATE_NOT_RUN = "SKIPPED_PLATFORM_UNSUPPORTED"
 PINNED_DATA_ROOT = Path(
     os.environ.get("ATHENA_V5_PINNED_DIR", str(Path.home() / "athena_data" / "v5_pinned"))
 )
@@ -41,14 +46,22 @@ def _cargo_env() -> dict[str, str]:
     for extra in ("/opt/homebrew/bin", str(Path.home() / ".cargo" / "bin")):
         if Path(extra).is_dir() and extra not in env.get("PATH", "").split(":"):
             env["PATH"] = f"{extra}:{env.get('PATH', '')}"
-    env["CARGO_BUILD_JOBS"] = env.get("CARGO_BUILD_JOBS", "4")
+    env["CARGO_BUILD_JOBS"] = env.get("CARGO_BUILD_JOBS", "3")
     return env
+
+
+def _binary_needs_rebuild(bin_path: Path, watch_paths: list[Path]) -> bool:
+    if not bin_path.is_file():
+        return True
+    bin_mtime = bin_path.stat().st_mtime
+    return any(path.is_file() and path.stat().st_mtime > bin_mtime for path in watch_paths)
 
 
 def ensure_h2_torture_origin_bin() -> Path:
     manifest = REPO_ROOT / "cloud_experiments" / "h2_torture_origin" / "Cargo.toml"
     bin_path = manifest.parent / "target" / "release" / "h2_torture_origin"
-    if not bin_path.is_file():
+    watch = [manifest, manifest.parent / "Cargo.lock", manifest.parent / "src" / "main.rs"]
+    if _binary_needs_rebuild(bin_path, watch):
         subprocess.run(
             ["cargo", "build", "--release", "--locked", "--offline", "--manifest-path", str(manifest)],
             env=_cargo_env(),
@@ -59,7 +72,13 @@ def ensure_h2_torture_origin_bin() -> Path:
 
 def ensure_core_probe_bin() -> Path:
     bin_path = REPO_ROOT / "target" / "release" / "core_probe"
-    if not bin_path.is_file():
+    watch = [
+        REPO_ROOT / "Cargo.toml",
+        REPO_ROOT / "Cargo.lock",
+        REPO_ROOT / "cloud_experiments" / "core_probe.rs",
+        *(REPO_ROOT / "src").rglob("*.rs"),
+    ]
+    if _binary_needs_rebuild(bin_path, watch):
         subprocess.run(
             [
                 "cargo",
@@ -83,7 +102,8 @@ def ensure_core_probe_bin() -> Path:
 def ensure_mcp_rust_bin() -> Path:
     manifest = REPO_ROOT / "cloud_experiments" / "mcp_sdk" / "rust" / "Cargo.toml"
     bin_path = manifest.parent / "target" / "release" / "athena-mcp-rust-fixture"
-    if not bin_path.is_file():
+    watch = [manifest, manifest.parent / "Cargo.lock", manifest.parent / "src" / "main.rs"]
+    if _binary_needs_rebuild(bin_path, watch):
         subprocess.run(
             ["cargo", "build", "--release", "--locked", "--offline", "--manifest-path", str(manifest)],
             env=_cargo_env(),
@@ -208,44 +228,88 @@ def running_h2_torture_origin(
         _close_proc_pipes(proc)
 
 
+def _normalize_memory_max(memory_max: int | str) -> tuple[str, int]:
+    if isinstance(memory_max, int):
+        return str(memory_max), memory_max
+    raw = memory_max.strip().upper()
+    if raw.endswith("MIB"):
+        mib = int(raw[:-3])
+        return f"{mib}M", mib * 1024 * 1024
+    if raw.endswith("M"):
+        mib = int(raw[:-1])
+        return f"{mib}M", mib * 1024 * 1024
+    val = int(raw)
+    return str(val), val
+
+
 def build_linux_cgroup_v2_faf_argv(
     inner_argv: list[str],
-    memory_max_bytes: int = 256 * 1024 * 1024,
+    memory_max_bytes: int | str = 256 * 1024 * 1024,
+    *,
+    user_scope: bool | None = None,
 ) -> list[str]:
-    return [
-        "systemd-run",
-        "--user",
+    mem_spec, _ = _normalize_memory_max(memory_max_bytes)
+    use_user = (isinstance(memory_max_bytes, int)) if user_scope is None else user_scope
+    cmd = ["systemd-run"]
+    if use_user:
+        cmd.append("--user")
+    cmd.extend([
         "--scope",
         "-p",
-        f"MemoryMax={memory_max_bytes}",
+        f"MemoryMax={mem_spec}",
         "-p",
         "MemorySwapMax=0",
         "--",
         *inner_argv,
-    ]
+    ])
+    return cmd
 
 
-def _run_direct_cgroupfs_v2(inner_argv: list[str], memory_max_bytes: int) -> dict[str, Any] | None:
+def _parse_cgroup_oom_kills(events_path: Path) -> int:
+    if not events_path.is_file():
+        return 0
+    try:
+        for line in events_path.read_text(encoding="ascii").splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[0] == "oom_kill":
+                return int(parts[1])
+    except (OSError, ValueError):
+        return 0
+    return 0
+
+
+def _run_direct_cgroupfs_v2(
+    inner_argv: list[str],
+    memory_max: int | str,
+) -> dict[str, Any] | None:
+    mem_spec, mem_bytes = _normalize_memory_max(memory_max)
     cg_root = Path("/sys/fs/cgroup")
     if not (cg_root / "cgroup.controllers").is_file() or not os.access(cg_root, os.W_OK):
         return None
     cg_dir = cg_root / f"athena_c1_faf_{os.getpid()}_{secrets.token_hex(4)}"
     try:
         cg_dir.mkdir(parents=False, exist_ok=False)
-        (cg_dir / "memory.max").write_text(f"{memory_max_bytes}\n", encoding="ascii")
+        (cg_dir / "memory.max").write_text(f"{mem_bytes}\n", encoding="ascii")
         swap_max = cg_dir / "memory.swap.max"
         if swap_max.exists():
             swap_max.write_text("0\n", encoding="ascii")
         script = f'echo $$ > "{cg_dir / "cgroup.procs"}" && exec "$@"'
         cmd = ["sh", "-ec", script, "athena-cgv2", *inner_argv]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=90.0, check=False)
+        oom_kills = _parse_cgroup_oom_kills(cg_dir / "memory.events")
+        if res.returncode in (-9, 137) and oom_kills == 0:
+            oom_kills = 1
+        faf = 0 if (res.returncode == 0 and oom_kills == 0) else 1
         return {
-            "status": "PASS" if res.returncode == 0 else "FAF_ABORT",
+            "status": "PASS" if faf == 0 else "FAF_ABORT",
+            "cgroups_mode": "live_cgroups_v2",
             "driver": "cgroupfs_v2_direct",
             "exit_code": res.returncode,
-            "faf": 0 if res.returncode == 0 else 1,
-            "memory_max_bytes": memory_max_bytes,
-            "planned_argv": build_linux_cgroup_v2_faf_argv(inner_argv, memory_max_bytes),
+            "faf": faf,
+            "oom_kill": oom_kills,
+            "memory_max_spec": mem_spec,
+            "memory_max_bytes": mem_bytes,
+            "planned_argv": build_linux_cgroup_v2_faf_argv(inner_argv, memory_max, user_scope=False),
         }
     except OSError:
         return None
@@ -260,41 +324,62 @@ def _run_direct_cgroupfs_v2(inner_argv: list[str], memory_max_bytes: int) -> dic
 def run_linux_cgroup_v2_faf_gate(
     inner_argv: list[str],
     *,
-    memory_max_bytes: int = 256 * 1024 * 1024,
+    memory_max_bytes: int | str = 256 * 1024 * 1024,
 ) -> dict[str, Any]:
-    planned_argv = build_linux_cgroup_v2_faf_argv(inner_argv, memory_max_bytes)
+    mem_spec, mem_bytes = _normalize_memory_max(memory_max_bytes)
+    planned_argv = build_linux_cgroup_v2_faf_argv(inner_argv, memory_max_bytes, user_scope=False)
     if platform.system() != "Linux" or not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+        mode = "darwin_rlimit_baseline" if platform.system() == "Darwin" else "non_linux_baseline"
         return {
             "status": LINUX_GATE_NOT_RUN,
+            "cgroups_mode": mode,
             "host_os": platform.system(),
-            "memory_max_bytes": memory_max_bytes,
+            "reason": "Linux kernel cgroups v2 unavailable on non-Linux host",
+            "memory_max_spec": mem_spec,
+            "memory_max_bytes": mem_bytes,
+            "faf": None,
+            "oom_kill": None,
             "planned_argv": planned_argv,
         }
     if shutil.which("systemd-run") is not None:
-        probe = subprocess.run(
-            build_linux_cgroup_v2_faf_argv(["true"], memory_max_bytes),
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-            check=False,
-        )
-        if probe.returncode == 0:
-            res = subprocess.run(planned_argv, capture_output=True, text=True, timeout=90.0, check=False)
-            return {
-                "status": "PASS" if res.returncode == 0 else "FAF_ABORT",
-                "driver": "systemd-run",
-                "exit_code": res.returncode,
-                "faf": 0 if res.returncode == 0 else 1,
-                "memory_max_bytes": memory_max_bytes,
-                "planned_argv": planned_argv,
-            }
+        scope_candidates = (False, True) if os.geteuid() == 0 else (True, False)
+        for use_user in scope_candidates:
+            probe_cmd = build_linux_cgroup_v2_faf_argv(["true"], memory_max_bytes, user_scope=use_user)
+            probe = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=15.0, check=False)
+            if probe.returncode == 0:
+                exec_argv = build_linux_cgroup_v2_faf_argv(
+                    inner_argv, memory_max_bytes, user_scope=use_user
+                )
+                res = subprocess.run(exec_argv, capture_output=True, text=True, timeout=90.0, check=False)
+                oom_kill = (
+                    1
+                    if (res.returncode in (-9, 137) or "oom-kill" in res.stderr.lower())
+                    else 0
+                )
+                faf = 0 if (res.returncode == 0 and oom_kill == 0) else 1
+                return {
+                    "status": "PASS" if faf == 0 else "FAF_ABORT",
+                    "cgroups_mode": "live_cgroups_v2",
+                    "driver": "systemd-run-user" if use_user else "systemd-run-system",
+                    "exit_code": res.returncode,
+                    "faf": faf,
+                    "oom_kill": oom_kill,
+                    "memory_max_spec": mem_spec,
+                    "memory_max_bytes": mem_bytes,
+                    "planned_argv": exec_argv,
+                }
     direct = _run_direct_cgroupfs_v2(inner_argv, memory_max_bytes)
     if direct is not None:
         return direct
     return {
         "status": LINUX_GATE_NOT_RUN,
-        "host_os": "Linux (no user systemd-run bus or writable cgroupfs v2)",
-        "memory_max_bytes": memory_max_bytes,
+        "cgroups_mode": "linux_unprivileged_fallback",
+        "host_os": "Linux (no systemd-run scope bus or writable cgroupfs v2)",
+        "reason": "No writable cgroupfs v2 delegation or systemd-run scope bus",
+        "memory_max_spec": mem_spec,
+        "memory_max_bytes": mem_bytes,
+        "faf": None,
+        "oom_kill": None,
         "planned_argv": planned_argv,
     }
 
@@ -320,9 +405,19 @@ def run_suite_c1() -> dict[str, Any]:
                     "params": {},
                 }
             )
-            probe_out["linux_cgroup_v2_256mib_faf_gate"] = run_linux_cgroup_v2_faf_gate(
-                [str(sp_bin), str(c1_inp)]
-            )
+            sweep: dict[str, dict[str, Any]] = {}
+            for cap_spec in ("128M", "256M", "512M"):
+                sweep[cap_spec] = run_linux_cgroup_v2_faf_gate(
+                    [str(sp_bin), str(c1_inp)],
+                    memory_max_bytes=cap_spec,
+                )
+            probe_out["linux_cgroup_v2_faf_sweep"] = sweep
+            probe_out["linux_cgroup_v2_256mib_faf_gate"] = sweep["256M"]
+            probe_out["cgroups_mode"] = sweep["256M"]["cgroups_mode"]
+            if platform.system() == "Darwin":
+                probe_out["darwin_children_maxrss_raw"] = resource.getrusage(
+                    resource.RUSAGE_CHILDREN
+                ).ru_maxrss
     return probe_out
 
 
@@ -363,7 +458,7 @@ def prepare_c4_fixtures(fixture_dir: Path) -> Path:
     return gz_path
 
 
-def run_suite_c4() -> dict[str, Any]:
+def _run_c4_inner_worker() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="athena-c4-fix-") as tmp:
         fix_dir = Path(tmp)
         prepare_c4_fixtures(fix_dir)
@@ -378,6 +473,22 @@ def run_suite_c4() -> dict[str, Any]:
             )
 
 
+def run_suite_c4() -> dict[str, Any]:
+    probe_out = _run_c4_inner_worker()
+    c4_worker_cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--internal-c4-worker"]
+    cgroup_gate = run_linux_cgroup_v2_faf_gate(c4_worker_cmd, memory_max_bytes="256M")
+    netem_gate = run_linux_netns_netem_gate(c4_worker_cmd)
+    probe_out["linux_cgroup_v2_256mib_faf_gate"] = cgroup_gate
+    probe_out["cgroups_mode"] = cgroup_gate["cgroups_mode"]
+    probe_out["linux_netns_netem_gate"] = netem_gate
+    probe_out["netem_mode"] = netem_gate["netem_mode"]
+    if platform.system() == "Darwin":
+        probe_out["darwin_children_maxrss_raw"] = resource.getrusage(
+            resource.RUSAGE_CHILDREN
+        ).ru_maxrss
+    return probe_out
+
+
 def build_linux_netns_netem_argv(
     inner_argv: list[str],
     *,
@@ -387,7 +498,7 @@ def build_linux_netns_netem_argv(
 ) -> list[str]:
     script = (
         f"ip link set lo up && "
-        f"tc qdisc add dev lo root netem delay {delay_ms}ms {jitter_ms}ms loss {loss_pct}% && "
+        f"tc qdisc add dev lo root netem delay {delay_ms}ms {jitter_ms}ms loss {loss_pct:g}% && "
         f'exec "$@"'
     )
     return ["unshare", "-rn", "sh", "-ec", script, "athena-netem", *inner_argv]
@@ -396,15 +507,24 @@ def build_linux_netns_netem_argv(
 def run_linux_netns_netem_gate(inner_argv: list[str]) -> dict[str, Any]:
     planned_argv = build_linux_netns_netem_argv(inner_argv)
     if platform.system() != "Linux":
+        netem_mode = (
+            "darwin_loopback_baseline"
+            if platform.system() == "Darwin"
+            else "non_linux_loopback_baseline"
+        )
         return {
             "status": LINUX_GATE_NOT_RUN,
+            "netem_mode": netem_mode,
             "host_os": platform.system(),
+            "reason": "Linux kernel network namespaces + tc netem unavailable on non-Linux host",
             "planned_argv": planned_argv,
         }
     if shutil.which("unshare") is None or shutil.which("tc") is None or shutil.which("ip") is None:
         return {
             "status": LINUX_GATE_NOT_RUN,
+            "netem_mode": "linux_unprivileged_loopback_fallback",
             "host_os": "Linux (missing unshare/tc/ip)",
+            "reason": "Missing unshare, tc, or ip binary on Linux host",
             "planned_argv": planned_argv,
         }
     probe = subprocess.run(
@@ -417,14 +537,32 @@ def run_linux_netns_netem_gate(inner_argv: list[str]) -> dict[str, Any]:
     if probe.returncode != 0:
         return {
             "status": LINUX_GATE_NOT_RUN,
+            "netem_mode": "linux_unprivileged_loopback_fallback",
             "host_os": f"Linux ({probe.stderr.strip()[:120]})",
+            "reason": "Unprivileged netns/tc netem probe failed",
             "planned_argv": planned_argv,
         }
     res = subprocess.run(planned_argv, capture_output=True, text=True, timeout=90.0, check=False)
+    worker_summary: dict[str, Any] | None = None
+    out_txt = res.stdout.strip()
+    if out_txt:
+        try:
+            parsed = json.loads(out_txt.splitlines()[-1])
+            if isinstance(parsed, dict):
+                worker_summary = {
+                    "h2_frame_torture_metrics": parsed.get("h2_frame_torture_metrics"),
+                    "bounded_zip_bomb": parsed.get("bounded_zip_bomb"),
+                    "streaming_zip_bomb": parsed.get("streaming_zip_bomb"),
+                    "tarpit_recovery": parsed.get("tarpit_recovery"),
+                }
+        except ValueError:
+            worker_summary = None
     return {
         "status": "PASS" if res.returncode == 0 else "FAIL",
+        "netem_mode": "live_linux_netns",
         "exit_code": res.returncode,
         "planned_argv": planned_argv,
+        "worker_summary": worker_summary,
     }
 
 
@@ -442,9 +580,11 @@ def _run_c5_inner_worker() -> dict[str, Any]:
 
 def run_suite_c5() -> dict[str, Any]:
     probe_out = _run_c5_inner_worker()
-    probe_out["linux_netns_netem_gate"] = run_linux_netns_netem_gate(
+    gate = run_linux_netns_netem_gate(
         [sys.executable, "-B", str(Path(__file__).resolve()), "--internal-c5-netns-worker"]
     )
+    probe_out["linux_netns_netem_gate"] = gate
+    probe_out["netem_mode"] = gate["netem_mode"]
     return probe_out
 
 
@@ -552,25 +692,345 @@ def build_c6_corpus_jsonl(out_jsonl: Path, crawldiag_dir: Path = CRAWLDIAGNOSTIC
     return {"warc_response_records": warc_count, "control_records": len(controls)}
 
 
-def run_suite_c6(*, crawldiag_dir: Path = CRAWLDIAGNOSTICS_DIR, bandit_steps: int = 20_000) -> dict[str, Any]:
+def run_suite_c6(
+    *,
+    crawldiag_dir: Path = CRAWLDIAGNOSTICS_DIR,
+    bandit_steps: int = 1_000_000,
+    num_origins: int = 500,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "bandit_steps": bandit_steps,
+        "num_origins": num_origins,
+    }
+    if seed is not None:
+        params["seed"] = seed
     with tempfile.TemporaryDirectory(prefix="athena-c6-corpus-") as tmp:
         jsonl_path = Path(tmp) / "c6_corpus.jsonl"
         manifest = build_c6_corpus_jsonl(jsonl_path, crawldiag_dir=crawldiag_dir)
+        params["corpus_jsonl_path"] = str(jsonl_path)
         with running_h2_torture_origin() as banner:
             out = invoke_service_probe_v5(
                 {
                     "suite": "C6",
                     "origin_addr": banner["listening_addr"],
                     "ca_pem_path": banner["ca_pem_path"],
-                    "params": {
-                        "corpus_jsonl_path": str(jsonl_path),
-                        "bandit_steps": bandit_steps,
-                    },
+                    "params": params,
                 },
-                timeout_s=180.0,
+                timeout_s=240.0,
             )
     out["warc_intake_manifest"] = manifest
     return out
+
+
+@contextmanager
+def running_c7_engine_daemon(origin_addr: str, ca_pem_path: str) -> Iterator[str]:
+    sp_bin = ensure_service_probe_bin()
+    proc = subprocess.Popen(
+        [str(sp_bin), "--v5-c7-engine-daemon", "0", origin_addr, ca_pem_path],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_cargo_env(),
+    )
+    try:
+        assert proc.stdout is not None
+        banner_line = proc.stdout.readline().strip()
+        if not banner_line:
+            err = proc.stderr.read() if proc.stderr else ""
+            raise RuntimeError(f"c7 engine daemon exited before banner: {err}")
+        banner = json.loads(banner_line)
+        yield str(banner["listening_addr"])
+    finally:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        _close_proc_pipes(proc)
+
+
+def _fetch_gateway_diagnostics(port: int, token: str) -> dict[str, Any]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    try:
+        conn.request(
+            "GET",
+            "/mcp/diagnostics",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Host": f"127.0.0.1:{port}",
+            },
+        )
+        resp = conn.getresponse()
+        raw = resp.read(65_536)
+        if resp.status != 200:
+            raise RuntimeError(f"diagnostics HTTP {resp.status}: {raw!r}")
+        return json.loads(raw.decode("utf-8"))
+    finally:
+        conn.close()
+
+
+def _run_persistent_gateway_benchmark(
+    rust_bin: Path,
+    core_probe: Path,
+    concurrency_levels: tuple[int, ...],
+) -> dict[str, Any]:
+    tool_name = mcp_driver.CONTRACT["tool_name"]
+    token = secrets.token_urlsafe(32)
+    gw_port = mcp_driver._reserve_port()
+    with running_h2_torture_origin() as banner:
+        with running_c7_engine_daemon(banner["listening_addr"], banner["ca_pem_path"]) as daemon_addr:
+            env = {
+                key: os.environ[key]
+                for key in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP")
+                if key in os.environ
+            }
+            env.update({
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "RUST_LOG": "off",
+                "ATHENA_L03_AUTH_TOKEN": token,
+                "ATHENA_CORE_PROBE_BIN": str(core_probe),
+                "ATHENA_PERSISTENT_ENGINE_ADDR": daemon_addr,
+                "ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY": "512",
+            })
+            gw_proc = subprocess.Popen(
+                [str(rust_bin), "http-persistent", str(gw_port)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+                bufsize=0,
+            )
+            stderr_buf = bytearray()
+
+            def _drain_gw_stderr() -> None:
+                assert gw_proc.stderr is not None
+                while True:
+                    chunk = gw_proc.stderr.read(4096)
+                    if not chunk:
+                        return
+                    if len(stderr_buf) < 65_536:
+                        stderr_buf.extend(chunk[: 65_536 - len(stderr_buf)])
+
+            stderr_thread = threading.Thread(target=_drain_gw_stderr, daemon=True)
+            stderr_thread.start()
+            try:
+                mcp_driver._wait_for_http(gw_proc, gw_port, stderr_buf, stderr_thread)
+
+                def _one_persistent_call(req_id: str, tenant_id: str) -> tuple[int, bool, bool, float]:
+                    msg = mcp_driver._request(
+                        "tools/call",
+                        req_id,
+                        {
+                            "name": tool_name,
+                            "arguments": {
+                                "fixture_case": "short",
+                                "tenant_id": tenant_id,
+                            },
+                        },
+                    )
+                    status, decoded, _, elapsed_ns = mcp_driver._http_exchange(gw_port, msg, token)
+                    is_sat = False
+                    is_ok = False
+                    if status == 200 and isinstance(decoded, dict):
+                        res_obj = decoded.get("result", {})
+                        is_err = bool(res_obj.get("isError"))
+                        content = res_obj.get("content", [])
+                        content_txt = (
+                            str(content[0].get("text", ""))
+                            if (isinstance(content, list) and content and isinstance(content[0], dict))
+                            else ""
+                        )
+                        if "CORE_PROBE_ADMISSION_SATURATED" in content_txt:
+                            is_sat = True
+                        elif not is_err and '"type":"meta"' in content_txt:
+                            is_ok = True
+                    return status, is_ok, is_sat, elapsed_ns / 1_000_000.0
+
+                sweep_rows: list[dict[str, Any]] = []
+                for conc in concurrency_levels:
+                    t0 = time.perf_counter()
+                    lats: list[float] = []
+                    http_200 = 0
+                    admitted = 0
+                    saturated = 0
+                    errors = 0
+                    with ThreadPoolExecutor(max_workers=min(conc, 64)) as pool:
+                        futs = [
+                            pool.submit(
+                                _one_persistent_call,
+                                f"c7p-{conc}-{i}",
+                                f"tenant-{i % 32:02d}",
+                            )
+                            for i in range(conc)
+                        ]
+                        for fut in as_completed(futs):
+                            st, ok_flag, sat_flag, ms = fut.result()
+                            lats.append(ms)
+                            if st == 200:
+                                http_200 += 1
+                            if ok_flag:
+                                admitted += 1
+                            elif sat_flag:
+                                saturated += 1
+                            else:
+                                errors += 1
+                    wall_s = max(time.perf_counter() - t0, 1e-6)
+                    lats.sort()
+                    sweep_rows.append({
+                        "concurrency": conc,
+                        "http_200": http_200,
+                        "admitted_success": admitted,
+                        "admission_saturated": saturated,
+                        "errors": errors,
+                        "throughput_rps": conc / wall_s,
+                        "admitted_rps": admitted / wall_s,
+                        "p50_ms": lats[len(lats) // 2],
+                        "p95_ms": lats[min(len(lats) - 1, (len(lats) * 95) // 100)],
+                        "p99_ms": lats[min(len(lats) - 1, (len(lats) * 99) // 100)],
+                    })
+
+                # Vector A: notifications/cancelled against in-flight hold_ms=2000 RPC (<50ms)
+                cancel_req_id = "c7p-cancel-notif-1"
+                hold_msg = mcp_driver._request(
+                    "tools/call",
+                    cancel_req_id,
+                    {
+                        "name": tool_name,
+                        "arguments": {
+                            "fixture_case": "short",
+                            "tenant_id": "tenant-00",
+                            "hold_ms": 2000,
+                        },
+                    },
+                )
+                with ThreadPoolExecutor(max_workers=1) as cpool:
+                    hold_fut = cpool.submit(mcp_driver._http_exchange, gw_port, hold_msg, token)
+                    deadline = time.perf_counter() + 2.0
+                    while time.perf_counter() < deadline:
+                        diag_mid = _fetch_gateway_diagnostics(gw_port, token)
+                        if int(diag_mid.get("active_handlers", 0)) >= 1:
+                            break
+                        time.sleep(0.002)
+                    notif_body = json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": cancel_req_id, "reason": "client_timeout"},
+                    }, separators=(",", ":")).encode("utf-8")
+                    t_cancel0 = time.perf_counter()
+                    c_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                    try:
+                        c_conn.request(
+                            "POST",
+                            "/mcp",
+                            body=notif_body,
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Content-Type": "application/json",
+                                "Mcp-Method": "notifications/cancelled",
+                                "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
+                                "Host": f"127.0.0.1:{gw_port}",
+                                "Origin": f"http://127.0.0.1:{gw_port}",
+                            },
+                        )
+                        c_resp = c_conn.getresponse()
+                        c_resp.read()
+                        notif_status = c_resp.status
+                    finally:
+                        c_conn.close()
+                    hold_st, hold_dec, _, _ = hold_fut.result(timeout=3.0)
+                    while _fetch_gateway_diagnostics(gw_port, token).get("active_handlers", 1) != 0:
+                        if time.perf_counter() - t_cancel0 > 1.0:
+                            break
+                        time.sleep(0.001)
+                    notification_cancel_ms = (time.perf_counter() - t_cancel0) * 1000.0
+                hold_cancelled_cleanly = (
+                    notif_status == 202
+                    and hold_st == 200
+                    and isinstance(hold_dec, dict)
+                    and "CORE_PROBE_CANCELLED" in json.dumps(hold_dec)
+                )
+
+                # Vector B: Abrupt client TCP RST disconnect (SO_LINGER=0) during hold_ms=2000 (<50ms)
+                pre_diag = _fetch_gateway_diagnostics(gw_port, token)
+                pre_cancelled = int(pre_diag.get("cancelled_rpcs", 0))
+                disc_req_id = "c7p-cancel-rst-1"
+                disc_payload = json.dumps(
+                    mcp_driver._request(
+                        "tools/call",
+                        disc_req_id,
+                        {
+                            "name": tool_name,
+                            "arguments": {
+                                "fixture_case": "short",
+                                "tenant_id": "tenant-01",
+                                "hold_ms": 2000,
+                            },
+                        },
+                    ),
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                raw_http = (
+                    f"POST /mcp HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{gw_port}\r\n"
+                    f"Origin: http://127.0.0.1:{gw_port}\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    f"Accept: application/json, text/event-stream\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Mcp-Method: tools/call\r\n"
+                    f"Mcp-Name: {tool_name}\r\n"
+                    f"MCP-Protocol-Version: {mcp_driver.PROTOCOL_VERSION}\r\n"
+                    f"Content-Length: {len(disc_payload)}\r\n"
+                    f"\r\n"
+                ).encode("ascii") + disc_payload
+                sock = socket.create_connection(("127.0.0.1", gw_port), timeout=5.0)
+                sock.sendall(raw_http)
+                deadline_b = time.perf_counter() + 2.0
+                while time.perf_counter() < deadline_b:
+                    if int(_fetch_gateway_diagnostics(gw_port, token).get("active_handlers", 0)) >= 1:
+                        break
+                    time.sleep(0.002)
+                t_disc0 = time.perf_counter()
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                sock.close()
+                while True:
+                    d_now = _fetch_gateway_diagnostics(gw_port, token)
+                    if (
+                        int(d_now.get("active_handlers", 1)) == 0
+                        and int(d_now.get("cancelled_rpcs", 0)) > pre_cancelled
+                    ):
+                        break
+                    if time.perf_counter() - t_disc0 > 1.0:
+                        break
+                    time.sleep(0.001)
+                disconnect_cancel_ms = (time.perf_counter() - t_disc0) * 1000.0
+                final_diag = _fetch_gateway_diagnostics(gw_port, token)
+                return {
+                    "mode": "persistent_multitenant_streamable_http",
+                    "max_concurrency_configured": 512,
+                    "concurrency_sweep": sweep_rows,
+                    "cancellation": {
+                        "notification_cancel_ms": notification_cancel_ms,
+                        "notification_cancelled_cleanly": hold_cancelled_cleanly,
+                        "disconnect_cancel_ms": disconnect_cancel_ms,
+                        "post_cancel_active_handlers": int(final_diag.get("active_handlers", -1)),
+                    },
+                    "diagnostics": final_diag,
+                }
+            finally:
+                if gw_proc.poll() is None:
+                    gw_proc.terminate()
+                    try:
+                        gw_proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        gw_proc.kill()
+                        gw_proc.wait(timeout=2.0)
+                stderr_thread.join(timeout=1.0)
+                _close_proc_pipes(gw_proc)
 
 
 def run_suite_c7(
@@ -641,6 +1101,7 @@ def run_suite_c7(
                 "admission_saturated": saturated,
                 "errors": errors,
                 "throughput_rps": conc / wall_s,
+                "admitted_rps": admitted / wall_s,
                 "p50_ms": lats[len(lats) // 2],
                 "p95_ms": lats[min(len(lats) - 1, (len(lats) * 95) // 100)],
                 "p99_ms": lats[min(len(lats) - 1, (len(lats) * 99) // 100)],
@@ -659,12 +1120,35 @@ def run_suite_c7(
     disconnect_controls = mcp_driver._run_http_disconnect_controls(
         rust_bin, Path(sys.executable), Path("unused"), sdks=("rust",)
     )
+    persistent_gw = _run_persistent_gateway_benchmark(rust_bin, core_probe, concurrency_levels)
+    sub_peak = sweep_rows[-1]
+    pers_peak = persistent_gw["concurrency_sweep"][-1]
+    sub_adm_rps = max(float(sub_peak["admitted_rps"]), 1e-6)
+    pers_adm_rps = float(pers_peak["admitted_rps"])
+    cliff_comparison = {
+        "max_concurrency_tested": int(pers_peak["concurrency"]),
+        "subprocess_admitted_at_max_conc": int(sub_peak["admitted_success"]),
+        "subprocess_saturated_at_max_conc": int(sub_peak["admission_saturated"]),
+        "persistent_admitted_at_max_conc": int(pers_peak["admitted_success"]),
+        "persistent_saturated_at_max_conc": int(pers_peak["admission_saturated"]),
+        "subprocess_admitted_rps": float(sub_peak["admitted_rps"]),
+        "persistent_admitted_rps": pers_adm_rps,
+        "admitted_throughput_speedup_ratio": pers_adm_rps / sub_adm_rps,
+    }
     return {
         "protocol": V5_PROTOCOL,
         "suite": "C7",
         "max_inflight_configured": 8,
         "concurrency_sweep": sweep_rows,
         "cancellation_disconnect": disconnect_controls[0],
+        "subprocess_per_rpc_cliff": {
+            "mode": "rmcp_subprocess_per_rpc",
+            "max_inflight_configured": 8,
+            "concurrency_sweep": sweep_rows,
+            "cancellation_disconnect": disconnect_controls[0],
+        },
+        "persistent_streamable_http_gateway": persistent_gw,
+        "cliff_comparison": cliff_comparison,
     }
 
 
@@ -772,13 +1256,16 @@ def run_all_suites_v5(
     *,
     suites: tuple[str, ...] = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8"),
     jsonl_out: Path | None = None,
+    c6_steps: int = 1_000_000,
 ) -> dict[str, dict[str, Any]]:
+    if c6_steps < 1:
+        raise ValueError(f"c6_steps must be >= 1, got {c6_steps}")
     results: dict[str, dict[str, Any]] = {}
     for sid in suites:
         runner = SUITE_RUNNERS.get(sid)
         if runner is None:
             raise ValueError(f"unknown suite ID: {sid}")
-        res = runner()
+        res = run_suite_c6(bandit_steps=c6_steps) if sid == "C6" else runner()
         results[sid] = res
         if jsonl_out is not None:
             jsonl_out.parent.mkdir(parents=True, exist_ok=True)
@@ -796,18 +1283,49 @@ def main(argv: list[str] | None = None) -> int:
         help="Suite(s) to execute; defaults to C1..C8.",
     )
     parser.add_argument("--jsonl-out", type=Path, default=None, help="Optional JSONL telemetry output path.")
+    parser.add_argument(
+        "--c6-steps",
+        type=int,
+        default=1_000_000,
+        help="Bandit replay steps for Suite C6 (default: 1000000).",
+    )
+    parser.add_argument("--internal-c4-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--internal-c5-netns-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.c6_steps < 1:
+        parser.error("--c6-steps must be >= 1")
+    if args.internal_c4_worker:
+        c4_out = _run_c4_inner_worker()
+        if not c4_out.get("rfc1951_fcheck_collision", {}).get("live_collision_rejected"):
+            return 1
+        if not c4_out.get("streaming_zip_bomb", {}).get("bounded_decode_rejected_too_large"):
+            return 1
+        if not c4_out.get("streaming_bounded_buf_cap_triggered"):
+            return 1
+        if not c4_out.get("truncated_200_stream_error_detected"):
+            return 1
+        print(json.dumps(c4_out, separators=(",", ":")))
+        return 0
     if args.internal_c5_netns_worker:
         c5_out = _run_c5_inner_worker()
         if not c5_out["tarpit_recovery"]["aborted_on_deadline"]:
             return 1
         if c5_out["ssrf_dual_stack_matrix"]["unexpected_private_or_special_admissions"] != 0:
             return 1
+        ft = c5_out.get("h2_frame_torture_metrics", {})
+        if (
+            int(ft.get("settings_frames_sent", 0)) < 2048
+            or int(ft.get("ping_frames_sent", 0)) < 2048
+            or int(ft.get("continuation_frames_sent", 0)) < 64
+        ):
+            return 1
+        zb = c5_out.get("bounded_zip_bomb", {})
+        if not zb.get("bounded_decode_rejected_too_large"):
+            return 1
         print(json.dumps(c5_out, separators=(",", ":")))
         return 0
     selected = tuple(args.suite) if args.suite else tuple(SUITE_RUNNERS.keys())
-    results = run_all_suites_v5(suites=selected, jsonl_out=args.jsonl_out)
+    results = run_all_suites_v5(suites=selected, jsonl_out=args.jsonl_out, c6_steps=args.c6_steps)
     print(json.dumps({"protocol": V5_PROTOCOL, "suites": results}, indent=2))
     return 0
 

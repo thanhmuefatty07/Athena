@@ -329,11 +329,11 @@ impl ServerHandler for FixtureServer {
 }
 
 fn core_fixture_input(fixture_case: &str) -> Result<Vec<u8>, McpError> {
-    static FIXTURES: OnceLock<serde_json::Value> = OnceLock::new();
-    let fixtures = FIXTURES.get_or_init(|| {
-        serde_json::from_str(include_str!("../../core_fixtures.json"))
-            .expect("pinned core fixtures must be valid JSON")
-    });
+    static FIXTURES: OnceLock<Option<serde_json::Value>> = OnceLock::new();
+    let fixtures = FIXTURES
+        .get_or_init(|| serde_json::from_str(include_str!("../../core_fixtures.json")).ok())
+        .as_ref()
+        .ok_or_else(|| McpError::internal_error("pinned core fixtures must be valid JSON", None))?;
     let input = fixtures
         .get(fixture_case)
         .and_then(|fixture| fixture.get("input"))
@@ -574,6 +574,468 @@ async fn run_http(port: u16, limiter: Arc<InflightLimiter>) -> Result<(), Box<dy
     Ok(())
 }
 
+struct PersistentGatewayState {
+    limiter: Arc<InflightLimiter>,
+    engine_addr: Option<std::net::SocketAddr>,
+    conn_pool: std::sync::Mutex<Vec<tokio::net::TcpStream>>,
+    warm_short: String,
+    warm_long: String,
+    inflight_cancellations:
+        std::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
+    distinct_tenants: std::sync::Mutex<std::collections::HashSet<String>>,
+    active_handlers: AtomicUsize,
+    total_admitted_rpcs: AtomicUsize,
+    cancelled_rpcs: AtomicUsize,
+    cancelled_notifications_received: AtomicUsize,
+}
+
+struct ActiveCallGuard {
+    state: Arc<PersistentGatewayState>,
+    req_id: String,
+    hold_ms: u64,
+    completed: bool,
+}
+
+impl ActiveCallGuard {
+    fn register(
+        state: &Arc<PersistentGatewayState>,
+        req_id: String,
+        hold_ms: u64,
+        ct: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        state.active_handlers.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut map) = state.inflight_cancellations.lock() {
+            map.insert(req_id.clone(), ct);
+        }
+        Self {
+            state: Arc::clone(state),
+            req_id,
+            hold_ms,
+            completed: false,
+        }
+    }
+
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.inflight_cancellations.lock() {
+            map.remove(&self.req_id);
+        }
+        if !self.completed {
+            self.state.cancelled_rpcs.fetch_add(1, Ordering::AcqRel);
+            if let Some(addr) = self.state.engine_addr
+                && self.hold_ms > 0
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let req_id = self.req_id.clone();
+                handle.spawn(async move {
+                    send_engine_cancel(addr, &req_id).await;
+                });
+            }
+        }
+        self.state.active_handlers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PersistentFixtureArgs {
+    fixture_case: FixtureCase,
+    #[serde(default)]
+    tenant_id: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    hold_ms: Option<u64>,
+}
+
+#[derive(Clone)]
+struct PersistentGatewayServer {
+    state: Arc<PersistentGatewayState>,
+}
+
+async fn send_engine_cancel(addr: std::net::SocketAddr, req_id: &str) {
+    if let Ok(Ok(mut stream)) = tokio::time::timeout(
+        Duration::from_millis(50),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    {
+        let _ = stream.set_nodelay(true);
+        let msg = serde_json::json!({
+            "op": "cancel",
+            "request_id": req_id,
+        });
+        if let Ok(mut line) = serde_json::to_vec(&msg) {
+            line.push(b'\n');
+            let _ = stream.write_all(&line).await;
+        }
+    }
+}
+
+async fn query_persistent_backend(
+    state: &PersistentGatewayState,
+    req_id: &str,
+    tenant: &str,
+    fixture_case: &str,
+    query: Option<&str>,
+    hold_ms: u64,
+) -> Result<String, McpError> {
+    let Some(addr) = state.engine_addr else {
+        if hold_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(hold_ms.min(10_000))).await;
+        }
+        return match fixture_case {
+            "short" => Ok(state.warm_short.clone()),
+            "long" => Ok(state.warm_long.clone()),
+            _ => Err(McpError::invalid_params("unknown fixture case", None)),
+        };
+    };
+
+    let pooled = state.conn_pool.lock().ok().and_then(|mut pool| pool.pop());
+    let mut stream = match pooled {
+        Some(s) => s,
+        None => {
+            let s = tokio::net::TcpStream::connect(addr)
+                .await
+                .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_CONNECT_FAILED", None))?;
+            let _ = s.set_nodelay(true);
+            s
+        }
+    };
+
+    let req_json = serde_json::json!({
+        "op": "retrieve",
+        "request_id": req_id,
+        "tenant_id": tenant,
+        "fixture_case": fixture_case,
+        "query": query.unwrap_or("empirical retention ranking"),
+        "hold_ms": hold_ms,
+    });
+    let mut req_bytes = serde_json::to_vec(&req_json)
+        .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_ENCODE_FAILED", None))?;
+    req_bytes.push(b'\n');
+
+    if stream.write_all(&req_bytes).await.is_err() {
+        stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_RECONNECT_FAILED", None))?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .write_all(&req_bytes)
+            .await
+            .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_WRITE_FAILED", None))?;
+    }
+
+    let mut resp_buf = Vec::with_capacity(4096);
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_READ_FAILED", None))?;
+        if n == 0 {
+            return Err(McpError::internal_error("PERSISTENT_ENGINE_EOF", None));
+        }
+        if resp_buf.len() + n > 262_144 {
+            return Err(McpError::internal_error(
+                "PERSISTENT_ENGINE_TOO_LARGE",
+                None,
+            ));
+        }
+        if let Some(nl_pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+            resp_buf.extend_from_slice(&chunk[..nl_pos]);
+            break;
+        }
+        resp_buf.extend_from_slice(&chunk[..n]);
+    }
+
+    if let Ok(mut pool) = state.conn_pool.lock()
+        && pool.len() < 256
+    {
+        pool.push(stream);
+    }
+
+    let parsed: serde_json::Value = serde_json::from_slice(&resp_buf)
+        .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_BAD_JSON", None))?;
+    if parsed.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        let err_msg = parsed
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("PERSISTENT_ENGINE_ERROR");
+        return Err(McpError::internal_error(err_msg.to_string(), None));
+    }
+    let aae = parsed
+        .get("aae_jsonl")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| McpError::internal_error("PERSISTENT_ENGINE_MISSING_AAE", None))?;
+    Ok(aae.to_string())
+}
+
+#[tool_router]
+impl PersistentGatewayServer {
+    fn new(state: Arc<PersistentGatewayState>) -> Self {
+        Self { state }
+    }
+
+    #[tool(
+        description = "Run multi-tenant persistent retrieval through Athena's in-memory core without per-RPC subprocess spawning."
+    )]
+    async fn athena_fixture(
+        &self,
+        Parameters(args): Parameters<PersistentFixtureArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(_permit) = self.state.limiter.try_acquire() else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "CORE_PROBE_ADMISSION_SATURATED".to_string(),
+            )]));
+        };
+        self.state
+            .total_admitted_rpcs
+            .fetch_add(1, Ordering::Relaxed);
+        let header_tenant = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.headers.get("x-athena-tenant"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let tenant = args
+            .tenant_id
+            .or(header_tenant)
+            .unwrap_or_else(|| "tenant-default".to_string());
+        if let Ok(mut set) = self.state.distinct_tenants.lock() {
+            set.insert(tenant.clone());
+        }
+        let req_id = match &context.id {
+            rmcp::model::NumberOrString::Number(n) => n.to_string(),
+            rmcp::model::NumberOrString::String(s) => s.to_string(),
+        };
+        let hold_ms = args.hold_ms.unwrap_or(0);
+        let mut guard =
+            ActiveCallGuard::register(&self.state, req_id.clone(), hold_ms, context.ct.clone());
+        let fixture_case = match args.fixture_case {
+            FixtureCase::Long => "long",
+            FixtureCase::Short => "short",
+        };
+        let result = async {
+            notify_core_started(&context).await?;
+            tokio::select! {
+                res = query_persistent_backend(
+                    &self.state,
+                    &req_id,
+                    &tenant,
+                    fixture_case,
+                    args.query.as_deref(),
+                    hold_ms,
+                ) => {
+                    guard.mark_completed();
+                    res
+                }
+                _ = context.ct.cancelled() => {
+                    guard.mark_completed();
+                    self.state.cancelled_rpcs.fetch_add(1, Ordering::AcqRel);
+                    if let Some(addr) = self.state.engine_addr
+                        && hold_ms > 0
+                    {
+                        send_engine_cancel(addr, &req_id).await;
+                    }
+                    Err(McpError::internal_error("CORE_PROBE_CANCELLED", None))
+                }
+            }
+        }
+        .await;
+        Ok(match result {
+            Ok(payload) => CallToolResult::success(vec![ContentBlock::text(payload)]),
+            Err(error) => {
+                CallToolResult::error(vec![ContentBlock::text(error.message.to_string())])
+            }
+        })
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for PersistentGatewayServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "athena-mcp-persistent-gateway",
+                "0.1.0",
+            ))
+            .with_protocol_version(ProtocolVersion::V_2026_07_28)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
+    }
+}
+
+async fn persistent_gateway_middleware(
+    state: Arc<PersistentGatewayState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if request.method() == axum::http::Method::GET && request.uri().path() == "/mcp/diagnostics" {
+        let tenants = state.distinct_tenants.lock().map(|s| s.len()).unwrap_or(0);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "mode": "persistent_multitenant_streamable_http",
+            "active_handlers": state.active_handlers.load(Ordering::Acquire),
+            "total_admitted_rpcs": state.total_admitted_rpcs.load(Ordering::Relaxed),
+            "distinct_tenants": tenants,
+            "cancelled_rpcs": state.cancelled_rpcs.load(Ordering::Acquire),
+            "cancelled_notifications_received": state.cancelled_notifications_received.load(Ordering::Acquire),
+            "subprocess_spawns": 0,
+        }))
+        .unwrap_or_default();
+        let mut resp = StatusCode::OK.into_response();
+        resp.headers_mut()
+            .insert("content-type", HeaderValue::from_static("application/json"));
+        *resp.body_mut() = Body::from(body);
+        return resp;
+    }
+
+    let is_cancel_method = request.method() == axum::http::Method::POST
+        && request
+            .headers()
+            .get("mcp-method")
+            .and_then(|v| v.to_str().ok())
+            == Some("notifications/cancelled")
+        && request
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok())
+            == Some("2026-07-28");
+    if is_cancel_method {
+        let (_, body) = request.into_parts();
+        let Ok(bytes) = to_bytes(body, 65_536).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && val.get("method").and_then(serde_json::Value::as_str)
+                == Some("notifications/cancelled")
+        {
+            state
+                .cancelled_notifications_received
+                .fetch_add(1, Ordering::AcqRel);
+            let target_id = val
+                .get("params")
+                .and_then(|p| p.get("requestId"))
+                .and_then(|id| match id {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                });
+            if let Some(req_id) = target_id {
+                let ct = state
+                    .inflight_cancellations
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&req_id).cloned());
+                if let Some(token) = ct {
+                    token.cancel();
+                }
+                if let Some(addr) = state.engine_addr {
+                    send_engine_cancel(addr, &req_id).await;
+                }
+            }
+            return StatusCode::ACCEPTED.into_response();
+        }
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    next.run(request).await
+}
+
+async fn warm_fallback_payload(case_name: &str) -> String {
+    let Ok(executable) = env::var("ATHENA_CORE_PROBE_BIN") else {
+        return String::new();
+    };
+    let Ok(input) = core_fixture_input(case_name) else {
+        return String::new();
+    };
+    let Ok(mut child) = Command::new(executable)
+        .args(["export", "-", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return String::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&input).await;
+    }
+    let Ok(out) = child.wait_with_output().await else {
+        return String::new();
+    };
+    String::from_utf8(out.stdout).unwrap_or_default()
+}
+
+async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
+    let max_conc = env::var("ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(512)
+        .clamp(1, 4096);
+    let engine_addr = env::var("ATHENA_PERSISTENT_ENGINE_ADDR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<std::net::SocketAddr>())
+        .transpose()?;
+    let (warm_short, warm_long) = if engine_addr.is_none() {
+        (
+            warm_fallback_payload("short").await,
+            warm_fallback_payload("long").await,
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let state = Arc::new(PersistentGatewayState {
+        limiter: Arc::new(InflightLimiter::new(max_conc)),
+        engine_addr,
+        conn_pool: std::sync::Mutex::new(Vec::with_capacity(64)),
+        warm_short,
+        warm_long,
+        inflight_cancellations: std::sync::Mutex::new(std::collections::HashMap::new()),
+        distinct_tenants: std::sync::Mutex::new(std::collections::HashSet::new()),
+        active_handlers: AtomicUsize::new(0),
+        total_admitted_rpcs: AtomicUsize::new(0),
+        cancelled_rpcs: AtomicUsize::new(0),
+        cancelled_notifications_received: AtomicUsize::new(0),
+    });
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_stateless_protocol_metadata_required(true)
+        .with_json_response(true)
+        .with_sse_keep_alive(None)
+        .with_max_request_body_bytes(65_536)
+        .with_allowed_origins([origin]);
+    let svc_state = Arc::clone(&state);
+    let service = StreamableHttpService::new(
+        move || Ok(PersistentGatewayServer::new(Arc::clone(&svc_state))),
+        LocalSessionManager::default().into(),
+        config,
+    );
+    let mw_state = Arc::clone(&state);
+    let app = Router::new()
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn(require_modern_protocol))
+        .layer(middleware::from_fn(move |req, next| {
+            let st = Arc::clone(&mw_state);
+            persistent_gateway_middleware(st, req, next)
+        }))
+        .layer(middleware::from_fn(authorize));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    eprintln!("MCP_READY {port}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let limiter = Arc::new(InflightLimiter::new(parse_max_inflight_probes()?));
@@ -596,6 +1058,72 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             run_http(port, limiter).await
         }
-        _ => Err("usage: athena-mcp-rust-fixture stdio | http <port>".into()),
+        Some("http-persistent") => {
+            let port = args
+                .next()
+                .ok_or("http-persistent requires a port")?
+                .parse::<u16>()?;
+            if args.next().is_some() {
+                return Err("unexpected argument".into());
+            }
+            run_http_persistent(port).await
+        }
+        _ => Err(
+            "usage: athena-mcp-rust-fixture stdio | http <port> | http-persistent <port>".into(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inflight_limiter_and_active_guard_drop_accounting() {
+        let limiter = Arc::new(InflightLimiter::new(2));
+        let p1 = limiter.try_acquire().expect("permit 1");
+        let p2 = limiter.try_acquire().expect("permit 2");
+        assert!(limiter.try_acquire().is_none());
+        drop(p1);
+        assert!(limiter.try_acquire().is_some());
+        drop(p2);
+
+        let state = Arc::new(PersistentGatewayState {
+            limiter,
+            engine_addr: None,
+            conn_pool: std::sync::Mutex::new(Vec::new()),
+            warm_short: String::new(),
+            warm_long: String::new(),
+            inflight_cancellations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            distinct_tenants: std::sync::Mutex::new(std::collections::HashSet::new()),
+            active_handlers: AtomicUsize::new(0),
+            total_admitted_rpcs: AtomicUsize::new(0),
+            cancelled_rpcs: AtomicUsize::new(0),
+            cancelled_notifications_received: AtomicUsize::new(0),
+        });
+        {
+            let _dropped = ActiveCallGuard::register(
+                &state,
+                "r-drop".to_string(),
+                0,
+                tokio_util::sync::CancellationToken::new(),
+            );
+            assert_eq!(state.active_handlers.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(state.active_handlers.load(Ordering::Acquire), 0);
+        assert_eq!(state.cancelled_rpcs.load(Ordering::Acquire), 1);
+
+        {
+            let mut ok_guard = ActiveCallGuard::register(
+                &state,
+                "r-ok".to_string(),
+                0,
+                tokio_util::sync::CancellationToken::new(),
+            );
+            ok_guard.mark_completed();
+        }
+        assert_eq!(state.cancelled_rpcs.load(Ordering::Acquire), 1);
+        assert!(constant_time_eq(b"Bearer tok1", b"Bearer tok1"));
+        assert!(!constant_time_eq(b"Bearer tok1", b"Bearer tok2"));
     }
 }
