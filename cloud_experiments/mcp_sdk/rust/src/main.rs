@@ -576,6 +576,7 @@ async fn run_http(port: u16, limiter: Arc<InflightLimiter>) -> Result<(), Box<dy
 
 struct PersistentGatewayState {
     limiter: Arc<InflightLimiter>,
+    allowed_origin: String,
     engine_addr: Option<std::net::SocketAddr>,
     conn_pool: std::sync::Mutex<Vec<tokio::net::TcpStream>>,
     warm_short: String,
@@ -584,6 +585,7 @@ struct PersistentGatewayState {
         std::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
     distinct_tenants: std::sync::Mutex<std::collections::HashSet<String>>,
     active_handlers: AtomicUsize,
+    peak_active_handlers: AtomicUsize,
     total_admitted_rpcs: AtomicUsize,
     cancelled_rpcs: AtomicUsize,
     cancelled_notifications_received: AtomicUsize,
@@ -603,7 +605,8 @@ impl ActiveCallGuard {
         hold_ms: u64,
         ct: tokio_util::sync::CancellationToken,
     ) -> Self {
-        state.active_handlers.fetch_add(1, Ordering::AcqRel);
+        let cur = state.active_handlers.fetch_add(1, Ordering::AcqRel) + 1;
+        state.peak_active_handlers.fetch_max(cur, Ordering::AcqRel);
         if let Ok(mut map) = state.inflight_cancellations.lock() {
             map.insert(req_id.clone(), ct);
         }
@@ -873,21 +876,65 @@ impl ServerHandler for PersistentGatewayServer {
     }
 }
 
+async fn fetch_engine_stats(addr: std::net::SocketAddr) -> Option<serde_json::Value> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let _ = stream.set_nodelay(true);
+    stream.write_all(b"{\"op\":\"stats\"}\n").await.ok()?;
+    let mut resp_buf = Vec::with_capacity(512);
+    let mut chunk = [0_u8; 512];
+    loop {
+        let n = tokio::time::timeout(Duration::from_millis(250), stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 || resp_buf.len() + n > 16_384 {
+            return None;
+        }
+        if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+            resp_buf.extend_from_slice(&chunk[..pos]);
+            break;
+        }
+        resp_buf.extend_from_slice(&chunk[..n]);
+    }
+    serde_json::from_slice(&resp_buf).ok()
+}
+
 async fn persistent_gateway_middleware(
     state: Arc<PersistentGatewayState>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    if let Some(origin_hdr) = request.headers().get("origin") {
+        let valid_origin = origin_hdr
+            .to_str()
+            .is_ok_and(|val| val == state.allowed_origin);
+        if !valid_origin {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+
     if request.method() == axum::http::Method::GET && request.uri().path() == "/mcp/diagnostics" {
         let tenants = state.distinct_tenants.lock().map(|s| s.len()).unwrap_or(0);
+        let engine_stats = match state.engine_addr {
+            Some(addr) => fetch_engine_stats(addr).await,
+            None => None,
+        };
         let body = serde_json::to_vec(&serde_json::json!({
             "mode": "persistent_multitenant_streamable_http",
             "active_handlers": state.active_handlers.load(Ordering::Acquire),
+            "peak_active_handlers": state.peak_active_handlers.load(Ordering::Acquire),
             "total_admitted_rpcs": state.total_admitted_rpcs.load(Ordering::Relaxed),
             "distinct_tenants": tenants,
             "cancelled_rpcs": state.cancelled_rpcs.load(Ordering::Acquire),
             "cancelled_notifications_received": state.cancelled_notifications_received.load(Ordering::Acquire),
             "subprocess_spawns": 0,
+            "engine_cache_stats": engine_stats,
         }))
         .unwrap_or_default();
         let mut resp = StatusCode::OK.into_response();
@@ -993,8 +1040,10 @@ async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
     } else {
         (String::new(), String::new())
     };
+    let origin = format!("http://127.0.0.1:{port}");
     let state = Arc::new(PersistentGatewayState {
         limiter: Arc::new(InflightLimiter::new(max_conc)),
+        allowed_origin: origin.clone(),
         engine_addr,
         conn_pool: std::sync::Mutex::new(Vec::with_capacity(64)),
         warm_short,
@@ -1002,12 +1051,11 @@ async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
         inflight_cancellations: std::sync::Mutex::new(std::collections::HashMap::new()),
         distinct_tenants: std::sync::Mutex::new(std::collections::HashSet::new()),
         active_handlers: AtomicUsize::new(0),
+        peak_active_handlers: AtomicUsize::new(0),
         total_admitted_rpcs: AtomicUsize::new(0),
         cancelled_rpcs: AtomicUsize::new(0),
         cancelled_notifications_received: AtomicUsize::new(0),
     });
-
-    let origin = format!("http://127.0.0.1:{port}");
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_stateless_protocol_metadata_required(true)
@@ -1090,6 +1138,7 @@ mod tests {
 
         let state = Arc::new(PersistentGatewayState {
             limiter,
+            allowed_origin: "http://127.0.0.1:0".to_string(),
             engine_addr: None,
             conn_pool: std::sync::Mutex::new(Vec::new()),
             warm_short: String::new(),
@@ -1097,6 +1146,7 @@ mod tests {
             inflight_cancellations: std::sync::Mutex::new(std::collections::HashMap::new()),
             distinct_tenants: std::sync::Mutex::new(std::collections::HashSet::new()),
             active_handlers: AtomicUsize::new(0),
+            peak_active_handlers: AtomicUsize::new(0),
             total_admitted_rpcs: AtomicUsize::new(0),
             cancelled_rpcs: AtomicUsize::new(0),
             cancelled_notifications_received: AtomicUsize::new(0),
@@ -1109,6 +1159,7 @@ mod tests {
                 tokio_util::sync::CancellationToken::new(),
             );
             assert_eq!(state.active_handlers.load(Ordering::Acquire), 1);
+            assert_eq!(state.peak_active_handlers.load(Ordering::Acquire), 1);
         }
         assert_eq!(state.active_handlers.load(Ordering::Acquire), 0);
         assert_eq!(state.cancelled_rpcs.load(Ordering::Acquire), 1);

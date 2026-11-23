@@ -151,18 +151,39 @@ class CloudSuitesV5Tests(unittest.TestCase):
         sb = oc["ranker_split_brain_audit"]
         self.assertGreater(sb["chunk_count"], 1)
         self.assertEqual(sb["q1_blake3"], sb["q2_blake3"])
+        self.assertEqual(sb["q1_blake3"], sb["q2_plus_blake3"])
         self.assertFalse(sb["prepared_rank_changed_highlights"])
         self.assertTrue(sb["q1_vs_q2_prepared_rank_blake3_equal"])
+        self.assertTrue(sb["q1_vs_q2_plus_prepared_rank_blake3_equal"])
         self.assertTrue(sb["engine_bm25_vs_breakthrough_bm25f_divergent"])
         self.assertTrue(sb["engine_bm25_vs_breakthrough_hybrid_divergent"])
         self.assertTrue(sb["q_diff_diverged_from_q1"])
         self.assertFalse(sb["q_diff_prepared_rank_changed_highlights"])
+        parity = c2["direct_vs_mirror_q1_q2_parity"]
+        self.assertEqual(parity["direct_engine"], "athena_core_v2::orchestrator::Engine")
+        self.assertEqual(parity["mirror_engine"], "service_probe::MirrorEngine")
+        self.assertTrue(parity["parity_verified"])
         live_audit = red["live_https_q1_vs_q2_audit"]
         self.assertIn(live_audit["status"], {"EXECUTED_LIVE_HTTPS", "SKIPPED_OFFLINE"})
         if live_audit["status"] == "EXECUTED_LIVE_HTTPS":
             self.assertGreaterEqual(live_audit["chunk_count"], 1)
             self.assertEqual(live_audit["q2_bytes_downloaded"], 0)
+            self.assertEqual(live_audit["q2_plus_bytes_downloaded"], 0)
+            self.assertEqual(live_audit["q3_diff_query_bytes_downloaded"], 0)
             self.assertTrue(live_audit["same_cached_entry_q1_eq_q2_blake3"])
+            self.assertTrue(live_audit["same_cached_entry_q1_eq_q2_plus_blake3"])
+            self.assertFalse(live_audit["prepared_rank_changed_highlights"])
+            self.assertEqual(
+                live_audit["q1_highlighted_blocks"], live_audit["q2_highlighted_blocks"]
+            )
+            self.assertEqual(
+                live_audit["q2_highlighted_blocks"], live_audit["q2_plus_highlighted_blocks"]
+            )
+            if live_audit["chunk_count"] > 3:
+                self.assertTrue(live_audit["q3_diff_diverged_from_q1"])
+                self.assertNotEqual(
+                    live_audit["q1_highlighted_blocks"], live_audit["q3_diff_highlighted_blocks"]
+                )
             self.assertTrue(bool(live_audit["q5_change_reason"]))
 
         frag = c2["heterogeneous_timeout_fragmentation"]
@@ -345,12 +366,23 @@ class CloudSuitesV5Tests(unittest.TestCase):
             replay["athena_adaptive_contextual_v1"]["usd_per_1k_usable_pages"],
         )
         self.assertLess(
+            replay["athena_origin_contextual_eb_v1"]["usd_per_1k_usable_pages"],
+            replay["static_round_robin"]["usd_per_1k_usable_pages"],
+        )
+        self.assertLess(
             replay["athena_origin_contextual_eb_v1"]["soft_block_waste_rate"],
             replay["static_round_robin"]["soft_block_waste_rate"],
         )
+        paired_crn = c6["paired_psu_crn_comparison"]
+        for cmp_key in ("eb_vs_global_athena", "eb_vs_static_round_robin"):
+            cmp_row = paired_crn[cmp_key]
+            self.assertEqual(cmp_row["paired_psu_count"], 500, msg=cmp_key)
+            self.assertLess(cmp_row["mean_delta_usd_per_1k"], 0.0, msg=cmp_key)
+            self.assertLess(cmp_row["ci95_usd_per_1k"][1], 0.0, msg=cmp_key)
         for policy_name, row in replay.items():
             psu = row["psu_origin_cost_per_1k_usd"]
             self.assertEqual(psu["psu_count"], 500, msg=policy_name)
+            self.assertEqual(psu["visited_psu_count"], 500, msg=policy_name)
             self.assertGreater(row["usd_per_1k_usable_pages"], 0.0, msg=policy_name)
             self.assertLessEqual(psu["min"], psu["p50"], msg=policy_name)
             self.assertLessEqual(psu["p50"], psu["p90"], msg=policy_name)
@@ -386,6 +418,14 @@ class CloudSuitesV5Tests(unittest.TestCase):
                 row_a["usd_per_1k_usable_pages"], row_b["usd_per_1k_usable_pages"], places=12
             )
 
+        sparse_c6 = v5.run_suite_c6(bandit_steps=32, seed=0x5150)
+        for pname, prow in sparse_c6["bandit_replay"].items():
+            psu_s = prow["psu_origin_cost_per_1k_usd"]
+            self.assertEqual(psu_s["psu_count"], 500, msg=pname)
+            self.assertLessEqual(psu_s["visited_psu_count"], 32, msg=pname)
+            self.assertGreater(psu_s["visited_psu_count"], 0, msg=pname)
+            self.assertGreater(psu_s["min"], 0.0, msg=pname)
+
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
             v5.main(["--suite", "C6", "--c6-steps", "0"])
         self.assertNotEqual(cm.exception.code, 0)
@@ -417,6 +457,23 @@ class CloudSuitesV5Tests(unittest.TestCase):
             self.assertEqual(
                 row["admitted_success"] + row["admission_saturated"], row["concurrency"]
             )
+        self.assertEqual(gw["aae_validated_tenants"], 32)
+        sec = gw["security_boundaries"]
+        self.assertTrue(sec["unauthorized_401"])
+        self.assertTrue(sec["bad_origin_mcp_403"])
+        self.assertTrue(sec["bad_origin_diagnostics_403"])
+        self.assertTrue(sec["legacy_protocol_400"])
+
+        diag = gw["diagnostics"]
+        self.assertEqual(diag["subprocess_spawns"], 0)
+        self.assertEqual(diag["distinct_tenants"], 32)
+        self.assertGreater(diag["peak_active_handlers"], 1)
+        eng_st = diag["engine_cache_stats"]
+        self.assertIsNotNone(eng_st)
+        self.assertEqual(eng_st["entries"], 32)
+        self.assertEqual(eng_st["origin_fetches"], 32)
+        self.assertGreaterEqual(eng_st["hits"], 489)
+
         gw_cancel = gw["cancellation"]
         self.assertTrue(gw_cancel["notification_cancelled_cleanly"])
         self.assertLess(gw_cancel["notification_cancel_ms"], 50.0)
@@ -425,7 +482,12 @@ class CloudSuitesV5Tests(unittest.TestCase):
 
         cliff = c7["cliff_comparison"]
         self.assertEqual(cliff["max_concurrency_tested"], 256)
-        self.assertGreater(cliff["admitted_throughput_speedup_ratio"], 1.0)
+        self.assertEqual(cliff["persistent_admitted_at_max_conc"], 256)
+        self.assertEqual(cliff["persistent_saturated_at_max_conc"], 0)
+        self.assertEqual(cliff["persistent_saturation_rate_at_max_conc"], 0.0)
+        self.assertGreater(cliff["subprocess_saturated_at_max_conc"], 128)
+        self.assertGreater(cliff["subprocess_saturation_rate_at_max_conc"], 0.5)
+        self.assertGreater(cliff["admitted_throughput_speedup_ratio"], 1.5)
 
     def test_suite_c8_poison_pill_quadratic_scaling_and_watchdog(self) -> None:
         c8 = self.results["C8"]
@@ -513,6 +575,16 @@ class CloudSuitesV5Tests(unittest.TestCase):
             v5.run_all_suites_v5(suites=("C99",))
         with self.assertRaises(RuntimeError):
             v5.invoke_service_probe_v5({"suite": "UNKNOWN"})
+        with v5.running_h2_torture_origin() as b_bad:
+            with self.assertRaises(RuntimeError):
+                v5.invoke_service_probe_v5(
+                    {
+                        "suite": "C1",
+                        "origin_addr": b_bad["listening_addr"],
+                        "ca_pem_path": b_bad["ca_pem_path"],
+                        "params": {"real_engine_live_url": "not-a-valid-url"},
+                    }
+                )
         with tempfile.TemporaryDirectory(prefix="athena-tamper-") as tmp:
             tdir = Path(tmp)
             shutil.copytree(v5.POISON_PILLS_DIR, tdir, dirs_exist_ok=True)

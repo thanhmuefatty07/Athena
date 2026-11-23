@@ -2273,20 +2273,27 @@ mod v5_suites {
                 .retrieve_aae(k.clone(), "quorum latency tail", LinkMode::None)
                 .await?;
         }
-        let cal_iters = 2048usize;
-        let cal_t0 = StdInstant::now();
-        for i in 0..cal_iters {
-            let _ = cal_engine
-                .retrieve_aae(
-                    corpus_keys[i % corpus_keys.len()].clone(),
-                    "alpha beta consensus",
-                    LinkMode::None,
-                )
-                .await?;
+        let mut best_window_unit_ns = u64::MAX;
+        let cal_window = 512usize;
+        for w in 0..5usize {
+            let w_t0 = StdInstant::now();
+            for i in 0..cal_window {
+                let _ = cal_engine
+                    .retrieve_aae(
+                        corpus_keys[(w * cal_window + i) % corpus_keys.len()].clone(),
+                        "alpha beta consensus",
+                        LinkMode::None,
+                    )
+                    .await?;
+            }
+            if w > 0 {
+                let unit_ns = (w_t0.elapsed().as_nanos() as u64 / cal_window as u64).max(1_000);
+                best_window_unit_ns = best_window_unit_ns.min(unit_ns);
+            }
         }
-        let measured_unit_ns = (cal_t0.elapsed().as_nanos() as u64 / cal_iters as u64).max(1_000);
+        let measured_unit_ns = best_window_unit_ns;
         let capacity_hz = (workers as f64) * 1e9 / (measured_unit_ns as f64);
-        let lambda_hz = (0.30 * capacity_hz).clamp(18_000.0, 36_000.0);
+        let lambda_hz = (0.42 * capacity_hz).clamp(24_000.0, 44_000.0);
 
         let branching_ratio = 0.97;
         let mu_hz = lambda_hz * (1.0 - branching_ratio);
@@ -2510,6 +2517,232 @@ mod v5_suites {
         }))
     }
 
+    fn extract_highlighted_block_indices(aae_jsonl: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in aae_jsonl.lines() {
+            let Ok(val) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if val.get("type").and_then(Value::as_str) == Some("block")
+                && val.get("highlight").and_then(Value::as_bool) == Some(true)
+                && let Some(id_str) = val.get("id").and_then(Value::as_str)
+            {
+                out.push(id_str.to_owned());
+            }
+        }
+        out
+    }
+
+    async fn probe_live_https_q1_vs_q2_plus(url_str: &str) -> Result<Value, String> {
+        let live_parsed = Url::parse(url_str).map_err(|e| e.to_string())?;
+        let live_host = live_parsed
+            .host_str()
+            .ok_or("real_engine_live_url missing host")?
+            .to_owned();
+        let mut live_pol = FetchPolicy::for_host(&live_host);
+        live_pol.connect_timeout = Duration::from_secs(4);
+        live_pol.request_timeout = Duration::from_secs(6);
+
+        let real_live_eng = Engine::with_config(EngineConfig {
+            max_origin_inflight: 8,
+            max_cpu_workers: 8,
+            max_html_nodes: 8192,
+            max_pending: 64,
+            cache: CacheConfig {
+                max_entries: 64,
+                max_bytes: 8 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+        });
+        let opts_nolinks = RetrieveOptions {
+            include_links: false,
+            link_mode: LinkMode::None,
+            highlight_limit: 3,
+            bypass_cache: false,
+        };
+        let opts_links_hl = RetrieveOptions {
+            include_links: true,
+            link_mode: LinkMode::HighlightedOnly,
+            highlight_limit: 3,
+            bypass_cache: false,
+        };
+        let (same_query, diff_query) = if live_host.contains("iana.org") {
+            (
+                "reserved domains rfc special",
+                "internationalized arabic cyrillic script",
+            )
+        } else if live_host.contains("rfc-editor.org") {
+            (
+                "invalid localhost example domain",
+                "security considerations dns",
+            )
+        } else {
+            (
+                "documentation domain examples",
+                "permission operations avoid",
+            )
+        };
+        let rkey_same = RequestKey {
+            url: url_str.to_owned(),
+            tenant_partition: "t-real-live".to_owned(),
+            query: same_query.to_owned(),
+        };
+        let rkey_diff_query = RequestKey {
+            url: url_str.to_owned(),
+            tenant_partition: "t-real-live".to_owned(),
+            query: diff_query.to_owned(),
+        };
+
+        let out_q1 = real_live_eng
+            .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let stats_q1 = real_live_eng.cache_stats();
+        let q1_chunk_count = out_q1
+            .aae_jsonl
+            .lines()
+            .next()
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            .and_then(|v| v.get("total_blocks").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let q1_blake3 = blake3::hash(out_q1.aae_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
+        let q1_hl = extract_highlighted_block_indices(&out_q1.aae_jsonl);
+
+        let out_q2 = real_live_eng
+            .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
+            .await
+            .map_err(|e| format!("real Engine Q2 failed: {e:?}"))?;
+        let stats_q2 = real_live_eng.cache_stats();
+        let q2_blake3 = blake3::hash(out_q2.aae_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
+        let q2_hl = extract_highlighted_block_indices(&out_q2.aae_jsonl);
+
+        let out_q2_plus = real_live_eng
+            .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
+            .await
+            .map_err(|e| format!("real Engine Q2+ failed: {e:?}"))?;
+        let stats_q2_plus = real_live_eng.cache_stats();
+        let q2_plus_blake3 = blake3::hash(out_q2_plus.aae_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
+        let q2_plus_hl = extract_highlighted_block_indices(&out_q2_plus.aae_jsonl);
+
+        let out_q3_diff = real_live_eng
+            .retrieve_with_options(rkey_diff_query, live_pol.clone(), opts_nolinks)
+            .await
+            .map_err(|e| format!("real Engine Q3 diff query failed: {e:?}"))?;
+        let stats_q3 = real_live_eng.cache_stats();
+        let q3_diff_blake3 = blake3::hash(out_q3_diff.aae_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
+        let q3_diff_hl = extract_highlighted_block_indices(&out_q3_diff.aae_jsonl);
+
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let out_q4_upgrade = real_live_eng
+            .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_links_hl)
+            .await
+            .map_err(|e| format!("real Engine Q4 link upgrade failed: {e:?}"))?;
+        let stats_q4 = real_live_eng.cache_stats();
+        let q4_upgrade_blake3 = blake3::hash(out_q4_upgrade.aae_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
+        let out_q5_repeat_q1 = real_live_eng
+            .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
+            .await
+            .map_err(|e| format!("real Engine Q5 repeat Q1 failed: {e:?}"))?;
+        let stats_q5 = real_live_eng.cache_stats();
+        let q5_repeat_q1_blake3 = blake3::hash(out_q5_repeat_q1.aae_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
+
+        let real_ttl_eng = Engine::with_config(EngineConfig {
+            max_origin_inflight: 4,
+            max_cpu_workers: 4,
+            max_html_nodes: 8192,
+            max_pending: 32,
+            cache: CacheConfig {
+                max_entries: 16,
+                max_bytes: 4 * 1024 * 1024,
+                ttl: Duration::from_millis(25),
+            },
+        });
+        let ttl_out_1 = real_ttl_eng
+            .retrieve(rkey_same.clone(), live_pol.clone())
+            .await
+            .map_err(|e| format!("real TTL Engine Q1 failed: {e:?}"))?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let ttl_out_2 = real_ttl_eng
+            .retrieve(rkey_same, live_pol)
+            .await
+            .map_err(|e| format!("real TTL Engine Q2 failed: {e:?}"))?;
+        let ttl_stats = real_ttl_eng.cache_stats();
+        let ttl_q1_blake3 = blake3::hash(ttl_out_1.aae_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
+        let ttl_q2_blake3 = blake3::hash(ttl_out_2.aae_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
+
+        let prepared_changed_hl = q1_hl != q2_hl || q2_hl != q2_plus_hl;
+
+        Ok(json!({
+            "status": "EXECUTED_LIVE_HTTPS",
+            "url": url_str,
+            "chunk_count": q1_chunk_count,
+            "q1_status": out_q1.status,
+            "q1_bytes_downloaded": out_q1.bytes_downloaded,
+            "q2_bytes_downloaded": out_q2.bytes_downloaded,
+            "q2_plus_bytes_downloaded": out_q2_plus.bytes_downloaded,
+            "q3_diff_query_bytes_downloaded": out_q3_diff.bytes_downloaded,
+            "q4_link_upgrade_bytes_downloaded": out_q4_upgrade.bytes_downloaded,
+            "q5_post_upgrade_repeat_q1_bytes_downloaded": out_q5_repeat_q1.bytes_downloaded,
+            "q1_retained_bytes": stats_q1.retained_bytes,
+            "q2_retained_bytes_after_prepared_rank_init": stats_q2.retained_bytes,
+            "retained_bytes_delta_q1_to_q2": stats_q2.retained_bytes.saturating_sub(stats_q1.retained_bytes),
+            "q1_overcharges_wire_bytes": stats_q1.retained_bytes > out_q1.bytes_downloaded && out_q1.bytes_downloaded > 0,
+            "q1_blake3": q1_blake3,
+            "q2_blake3": q2_blake3,
+            "q2_plus_blake3": q2_plus_blake3,
+            "q3_diff_query_blake3": q3_diff_blake3,
+            "q4_link_upgrade_blake3": q4_upgrade_blake3,
+            "q5_post_upgrade_repeat_q1_blake3": q5_repeat_q1_blake3,
+            "q1_highlighted_blocks": q1_hl,
+            "q2_highlighted_blocks": q2_hl,
+            "q2_plus_highlighted_blocks": q2_plus_hl,
+            "q3_diff_highlighted_blocks": q3_diff_hl,
+            "prepared_rank_changed_highlights": prepared_changed_hl,
+            "same_cached_entry_q1_eq_q2_blake3": q1_blake3 == q2_blake3,
+            "same_cached_entry_q1_eq_q2_plus_blake3": q1_blake3 == q2_plus_blake3,
+            "q3_diff_diverged_from_q1": q3_diff_blake3 != q1_blake3,
+            "link_upgrade_mutated_identical_q1_blake3": q5_repeat_q1_blake3 != q1_blake3,
+            "q5_change_reason": if q5_repeat_q1_blake3 != q1_blake3 {
+                "upgraded_source_flights_refetched_new_observed_at_ms"
+            } else {
+                "unchanged"
+            },
+            "cache_progression": {
+                "after_q1": { "hits": stats_q1.hits, "misses": stats_q1.misses, "entries": stats_q1.entries },
+                "after_q2": { "hits": stats_q2.hits, "misses": stats_q2.misses, "entries": stats_q2.entries },
+                "after_q2_plus": { "hits": stats_q2_plus.hits, "misses": stats_q2_plus.misses, "entries": stats_q2_plus.entries },
+                "after_q3_diff_query": { "hits": stats_q3.hits, "misses": stats_q3.misses, "entries": stats_q3.entries },
+                "after_q4_link_upgrade": { "hits": stats_q4.hits, "misses": stats_q4.misses, "entries": stats_q4.entries },
+                "after_q5_repeat_q1": { "hits": stats_q5.hits, "misses": stats_q5.misses, "entries": stats_q5.entries },
+            },
+            "ttl_expiry_g17b": {
+                "q1_bytes_downloaded": ttl_out_1.bytes_downloaded,
+                "q2_bytes_downloaded": ttl_out_2.bytes_downloaded,
+                "reported_hits": ttl_stats.hits,
+                "reported_misses": ttl_stats.misses,
+                "reported_revalidated_304": ttl_stats.revalidated_304,
+                "uncounted_expired_ttl_200_miss": ttl_out_2.bytes_downloaded > 0 && ttl_stats.misses == 1 && ttl_stats.revalidated_304 == 0,
+                "ttl_q1_vs_q2_blake3_changed": ttl_q1_blake3 != ttl_q2_blake3,
+            }
+        }))
+    }
+
     async fn run_real_engine_direct_verification(params: &Value) -> Result<Value, String> {
         let eng_zero = Engine::with_pending_limit(1, 1, 0);
         let pol_local = FetchPolicy::for_host("localhost");
@@ -2709,182 +2942,56 @@ mod v5_suites {
             rank::highlight_indices(&split_proj.chunks, split_query_diff, 3);
         let q_diff_prepared_bm25_hl = prepared_rank.top_indices(split_query_diff, 3);
 
-        let live_url_str = params
-            .get("real_engine_live_url")
-            .and_then(Value::as_str)
-            .unwrap_or("https://example.com/");
-        let live_parsed = Url::parse(live_url_str).map_err(|e| e.to_string())?;
-        let live_host = live_parsed
-            .host_str()
-            .ok_or("real_engine_live_url missing host")?
-            .to_owned();
-        let mut live_pol = FetchPolicy::for_host(&live_host);
-        live_pol.connect_timeout = Duration::from_secs(4);
-        live_pol.request_timeout = Duration::from_secs(6);
+        let q2_plus_engine_jsonl = aae::export_jsonl_with_link_mode_and_prepared(
+            &split_proj,
+            &split_url,
+            1_700_000_000_000,
+            Some(split_query),
+            3,
+            262_144,
+            LinkMode::None,
+            Some(&prepared_rank),
+        )
+        .map_err(|e| e.to_string())?;
+        let q2_plus_engine_split_blake3 = blake3::hash(q2_plus_engine_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
 
-        let real_live_eng = Engine::with_config(EngineConfig {
-            max_origin_inflight: 8,
-            max_cpu_workers: 8,
-            max_html_nodes: 4096,
-            max_pending: 64,
-            cache: CacheConfig {
-                max_entries: 64,
-                max_bytes: 8 * 1024 * 1024,
-                ttl: Duration::from_secs(300),
-            },
-        });
-        let opts_nolinks = RetrieveOptions {
-            include_links: false,
-            link_mode: LinkMode::None,
-            highlight_limit: 6,
-            bypass_cache: false,
-        };
-        let opts_links_hl = RetrieveOptions {
-            include_links: true,
-            link_mode: LinkMode::HighlightedOnly,
-            highlight_limit: 6,
-            bypass_cache: false,
-        };
-        let rkey_same = RequestKey {
-            url: live_url_str.to_owned(),
-            tenant_partition: "t-real-live".to_owned(),
-            query: "documentation domain examples".to_owned(),
-        };
-        let rkey_diff_query = RequestKey {
-            url: live_url_str.to_owned(),
-            tenant_partition: "t-real-live".to_owned(),
-            query: "permission operations avoid".to_owned(),
-        };
-
-        let live_probe = match real_live_eng
-            .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
-            .await
-        {
-            Ok(out_q1) => {
-                let stats_q1 = real_live_eng.cache_stats();
-                let q1_chunk_count = out_q1
-                    .aae_jsonl
-                    .lines()
-                    .next()
-                    .and_then(|line| serde_json::from_str::<Value>(line).ok())
-                    .and_then(|v| v.get("total_blocks").and_then(Value::as_u64))
-                    .unwrap_or(0);
-                let q1_blake3 = blake3::hash(out_q1.aae_jsonl.as_bytes())
-                    .to_hex()
-                    .to_string();
-                let out_q2 = real_live_eng
-                    .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
-                    .await
-                    .map_err(|e| format!("real Engine Q2 failed: {e:?}"))?;
-                let stats_q2 = real_live_eng.cache_stats();
-                let q2_blake3 = blake3::hash(out_q2.aae_jsonl.as_bytes())
-                    .to_hex()
-                    .to_string();
-                let out_q3_diff = real_live_eng
-                    .retrieve_with_options(rkey_diff_query, live_pol.clone(), opts_nolinks)
-                    .await
-                    .map_err(|e| format!("real Engine Q3 diff query failed: {e:?}"))?;
-                let stats_q3 = real_live_eng.cache_stats();
-                let q3_diff_blake3 = blake3::hash(out_q3_diff.aae_jsonl.as_bytes())
-                    .to_hex()
-                    .to_string();
-                tokio::time::sleep(Duration::from_millis(3)).await;
-                let out_q4_upgrade = real_live_eng
-                    .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_links_hl)
-                    .await
-                    .map_err(|e| format!("real Engine Q4 link upgrade failed: {e:?}"))?;
-                let stats_q4 = real_live_eng.cache_stats();
-                let q4_upgrade_blake3 = blake3::hash(out_q4_upgrade.aae_jsonl.as_bytes())
-                    .to_hex()
-                    .to_string();
-                let out_q5_repeat_q1 = real_live_eng
-                    .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
-                    .await
-                    .map_err(|e| format!("real Engine Q5 repeat Q1 failed: {e:?}"))?;
-                let stats_q5 = real_live_eng.cache_stats();
-                let q5_repeat_q1_blake3 = blake3::hash(out_q5_repeat_q1.aae_jsonl.as_bytes())
-                    .to_hex()
-                    .to_string();
-
-                let real_ttl_eng = Engine::with_config(EngineConfig {
-                    max_origin_inflight: 4,
-                    max_cpu_workers: 4,
-                    max_html_nodes: 4096,
-                    max_pending: 32,
-                    cache: CacheConfig {
-                        max_entries: 16,
-                        max_bytes: 4 * 1024 * 1024,
-                        ttl: Duration::from_millis(25),
-                    },
-                });
-                let ttl_out_1 = real_ttl_eng
-                    .retrieve(rkey_same.clone(), live_pol.clone())
-                    .await
-                    .map_err(|e| format!("real TTL Engine Q1 failed: {e:?}"))?;
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                let ttl_out_2 = real_ttl_eng
-                    .retrieve(rkey_same, live_pol)
-                    .await
-                    .map_err(|e| format!("real TTL Engine Q2 failed: {e:?}"))?;
-                let ttl_stats = real_ttl_eng.cache_stats();
-                let ttl_q1_blake3 = blake3::hash(ttl_out_1.aae_jsonl.as_bytes())
-                    .to_hex()
-                    .to_string();
-                let ttl_q2_blake3 = blake3::hash(ttl_out_2.aae_jsonl.as_bytes())
-                    .to_hex()
-                    .to_string();
-
-                json!({
-                    "status": "EXECUTED_LIVE_HTTPS",
-                    "url": live_url_str,
-                    "chunk_count": q1_chunk_count,
-                    "q1_status": out_q1.status,
-                    "q1_bytes_downloaded": out_q1.bytes_downloaded,
-                    "q2_bytes_downloaded": out_q2.bytes_downloaded,
-                    "q3_diff_query_bytes_downloaded": out_q3_diff.bytes_downloaded,
-                    "q4_link_upgrade_bytes_downloaded": out_q4_upgrade.bytes_downloaded,
-                    "q5_post_upgrade_repeat_q1_bytes_downloaded": out_q5_repeat_q1.bytes_downloaded,
-                    "q1_retained_bytes": stats_q1.retained_bytes,
-                    "q2_retained_bytes_after_prepared_rank_init": stats_q2.retained_bytes,
-                    "retained_bytes_delta_q1_to_q2": stats_q2.retained_bytes.saturating_sub(stats_q1.retained_bytes),
-                    "q1_overcharges_wire_bytes": stats_q1.retained_bytes > out_q1.bytes_downloaded && out_q1.bytes_downloaded > 0,
-                    "q1_blake3": q1_blake3,
-                    "q2_blake3": q2_blake3,
-                    "q3_diff_query_blake3": q3_diff_blake3,
-                    "q4_link_upgrade_blake3": q4_upgrade_blake3,
-                    "q5_post_upgrade_repeat_q1_blake3": q5_repeat_q1_blake3,
-                    "same_cached_entry_q1_eq_q2_blake3": q1_blake3 == q2_blake3,
-                    "q3_diff_diverged_from_q1": q3_diff_blake3 != q1_blake3,
-                    "link_upgrade_mutated_identical_q1_blake3": q5_repeat_q1_blake3 != q1_blake3,
-                    "q5_change_reason": if q5_repeat_q1_blake3 != q1_blake3 {
-                        "upgraded_source_flights_refetched_new_observed_at_ms"
-                    } else {
-                        "unchanged"
-                    },
-                    "cache_progression": {
-                        "after_q1": { "hits": stats_q1.hits, "misses": stats_q1.misses, "entries": stats_q1.entries },
-                        "after_q2": { "hits": stats_q2.hits, "misses": stats_q2.misses, "entries": stats_q2.entries },
-                        "after_q3_diff_query": { "hits": stats_q3.hits, "misses": stats_q3.misses, "entries": stats_q3.entries },
-                        "after_q4_link_upgrade": { "hits": stats_q4.hits, "misses": stats_q4.misses, "entries": stats_q4.entries },
-                        "after_q5_repeat_q1": { "hits": stats_q5.hits, "misses": stats_q5.misses, "entries": stats_q5.entries },
-                    },
-                    "ttl_expiry_g17b": {
-                        "q1_bytes_downloaded": ttl_out_1.bytes_downloaded,
-                        "q2_bytes_downloaded": ttl_out_2.bytes_downloaded,
-                        "reported_hits": ttl_stats.hits,
-                        "reported_misses": ttl_stats.misses,
-                        "reported_revalidated_304": ttl_stats.revalidated_304,
-                        "uncounted_expired_ttl_200_miss": ttl_out_2.bytes_downloaded > 0 && ttl_stats.misses == 1 && ttl_stats.revalidated_304 == 0,
-                        "ttl_q1_vs_q2_blake3_changed": ttl_q1_blake3 != ttl_q2_blake3,
+        let candidate_urls: Vec<&str> =
+            match params.get("real_engine_live_url").and_then(Value::as_str) {
+                Some(explicit) => {
+                    let parsed = Url::parse(explicit).map_err(|e| e.to_string())?;
+                    if parsed.host_str().is_none() {
+                        return Err("real_engine_live_url missing host".to_owned());
                     }
-                })
+                    vec![explicit]
+                }
+                None => vec![
+                    "https://www.iana.org/domains/reserved",
+                    "https://www.rfc-editor.org/rfc/rfc2606.html",
+                    "https://example.com/",
+                ],
+            };
+        let mut live_probe = Value::Null;
+        let mut last_err = String::new();
+        for cand in &candidate_urls {
+            match probe_live_https_q1_vs_q2_plus(cand).await {
+                Ok(val) => {
+                    live_probe = val;
+                    break;
+                }
+                Err(err) => {
+                    last_err = err;
+                }
             }
-            Err(err) => json!({
+        }
+        if live_probe.is_null() {
+            live_probe = json!({
                 "status": "SKIPPED_OFFLINE",
-                "url": live_url_str,
-                "reason": format!("{err:?}"),
-            }),
-        };
+                "url": candidate_urls.first().copied().unwrap_or("https://www.iana.org/domains/reserved"),
+                "reason": last_err,
+            });
+        }
 
         Ok(json!({
             "engine_type": "athena_core_v2::orchestrator::Engine",
@@ -2902,12 +3009,14 @@ mod v5_suites {
                     "chunk_count": split_proj.chunks.len(),
                     "q1_blake3": q1_engine_split_blake3,
                     "q2_blake3": q2_engine_split_blake3,
+                    "q2_plus_blake3": q2_plus_engine_split_blake3,
                     "engine_q1_bm25_highlights": engine_bm25_hl,
                     "engine_q2_prepared_rank_highlights": prepared_bm25_hl,
                     "prepared_rank_changed_highlights": engine_bm25_hl != prepared_bm25_hl,
                     "breakthrough_bm25f_highlights": bm25f_hl,
                     "breakthrough_hybrid_rrf_highlights": hybrid_rrf_hl,
                     "q1_vs_q2_prepared_rank_blake3_equal": q1_engine_split_blake3 == q2_engine_split_blake3,
+                    "q1_vs_q2_plus_prepared_rank_blake3_equal": q1_engine_split_blake3 == q2_plus_engine_split_blake3,
                     "engine_bm25_vs_breakthrough_bm25f_divergent": engine_bm25_hl != bm25f_hl,
                     "engine_bm25_vs_breakthrough_hybrid_divergent": engine_bm25_hl != hybrid_rrf_hl,
                     "distinct_query": split_query_diff,
@@ -3390,6 +3499,46 @@ mod v5_suites {
         }
 
         let real_engine_direct = run_real_engine_direct_verification(&input.params).await?;
+        let direct_offline_sb =
+            &real_engine_direct["offline_contracts"]["ranker_split_brain_audit"];
+        let direct_live = &real_engine_direct["live_https_q1_vs_q2_audit"];
+        let mirror_q1_eq_q2_plus = q1_blake3 == q2_blake3 && q2_blake3 == q3_blake3;
+        let mirror_no_hl_drift = bm25_hl == q2_prepared_hl && q_diff_bm25_hl == q_diff_prepared_hl;
+        let direct_offline_ok = direct_offline_sb["q1_vs_q2_prepared_rank_blake3_equal"]
+            .as_bool()
+            .unwrap_or(false)
+            && direct_offline_sb["q1_vs_q2_plus_prepared_rank_blake3_equal"]
+                .as_bool()
+                .unwrap_or(false)
+            && !direct_offline_sb["prepared_rank_changed_highlights"]
+                .as_bool()
+                .unwrap_or(true)
+            && direct_offline_sb["q_diff_diverged_from_q1"]
+                .as_bool()
+                .unwrap_or(false);
+        let direct_live_ok = if direct_live["status"].as_str() == Some("EXECUTED_LIVE_HTTPS") {
+            direct_live["same_cached_entry_q1_eq_q2_blake3"]
+                .as_bool()
+                .unwrap_or(false)
+                && direct_live["same_cached_entry_q1_eq_q2_plus_blake3"]
+                    .as_bool()
+                    .unwrap_or(false)
+                && !direct_live["prepared_rank_changed_highlights"]
+                    .as_bool()
+                    .unwrap_or(true)
+        } else {
+            true
+        };
+        let direct_vs_mirror_parity = json!({
+            "direct_engine": "athena_core_v2::orchestrator::Engine",
+            "mirror_engine": "service_probe::MirrorEngine",
+            "mirror_q1_eq_q2_eq_q3_blake3": mirror_q1_eq_q2_plus,
+            "mirror_prepared_rank_preserved_highlights": mirror_no_hl_drift,
+            "direct_offline_q1_eq_q2_eq_q2_plus": direct_offline_ok,
+            "direct_live_status": direct_live["status"],
+            "direct_live_q1_eq_q2_eq_q2_plus": direct_live_ok,
+            "parity_verified": mirror_q1_eq_q2_plus && mirror_no_hl_drift && direct_offline_ok && direct_live_ok,
+        });
 
         Ok(json!({
             "protocol": V5_PROTOCOL,
@@ -3401,6 +3550,7 @@ mod v5_suites {
                 "mode": "hybrid_direct_and_loopback_harness",
             },
             "real_engine_direct": real_engine_direct,
+            "direct_vs_mirror_q1_q2_parity": direct_vs_mirror_parity,
             "open_loop_200k": open_loop,
             "dieu_1_3_permit_retention": dieu_1_3,
             "query1_vs_query2": {
@@ -4219,7 +4369,19 @@ mod v5_suites {
             (origin_id, u)
         };
 
-        let eval_one_policy = |spec: PolicySpec| -> Result<(String, Value), String> {
+        const ARM_TOPOLOGY: [(&str, &str, &str); 8] = [
+            ("AS16509", "198.51.100.0/24", "198.51.100.11"),
+            ("AS16509", "198.51.100.0/24", "198.51.100.12"),
+            ("AS16509", "198.51.101.0/24", "198.51.101.21"),
+            ("AS16509", "198.51.101.0/24", "198.51.101.22"),
+            ("AS13335", "203.0.113.0/24", "203.0.113.31"),
+            ("AS13335", "203.0.113.0/24", "203.0.113.32"),
+            ("AS7922", "192.0.2.0/24", "192.0.2.41"),
+            ("AS7018", "198.18.0.0/24", "198.18.0.51"),
+        ];
+
+        type PolicyEvalOut = (String, Value, Vec<f64>, Vec<u32>);
+        let eval_one_policy = |spec: PolicySpec| -> Result<PolicyEvalOut, String> {
             let mut global_router = match spec {
                 PolicySpec::GlobalAlgo(algo) => Some(ProxyPoolRouter::new(
                     base_now,
@@ -4242,12 +4404,25 @@ mod v5_suites {
                     .collect(),
                 PolicySpec::GlobalAlgo(_) => Vec::new(),
             };
+            let mut eb_clusters: Vec<EmpiricalBayesProxyPool> = match spec {
+                PolicySpec::OriginContextualAthenaEb => {
+                    (0..8).map(|_| EmpiricalBayesProxyPool::default()).collect()
+                }
+                PolicySpec::GlobalAlgo(_) => Vec::new(),
+            };
+            let mut eb_cusum: Vec<CusumDetector> = match spec {
+                PolicySpec::OriginContextualAthenaEb => {
+                    (0..8).map(|_| CusumDetector::default()).collect()
+                }
+                PolicySpec::GlobalAlgo(_) => Vec::new(),
+            };
             let mut rng = PhiloxRng::new(crn_seed, spec.rng_salt());
             let mut cusum = CusumDetector::default();
             let mut cusum_lag: Option<usize> = None;
             let mut usable_ok = 0usize;
             let mut soft_blocks = 0usize;
             let mut total_cost = 0.0f64;
+            let mut origin_visits = vec![0u32; num_origins];
             let mut origin_usable = vec![0u32; num_origins];
             let mut origin_cost = vec![0.0f64; num_origins];
             let mut first_exp3_floor_collapse_step: Option<usize> = None;
@@ -4261,10 +4436,29 @@ mod v5_suites {
                         .ok_or("no eligible route")?
                         .primary_id
                 } else {
-                    cluster_routers[waf_regime]
+                    let cand = cluster_routers[waf_regime]
                         .select_route(&mut rng, now)
                         .ok_or("no eligible cluster route")?
-                        .primary_id
+                        .primary_id;
+                    let eb_pool = &eb_clusters[waf_regime];
+                    let est_wire_mib = 24_576.0 / (1024.0 * 1024.0);
+                    let mut best_arm = cand;
+                    let mut best_obj = f64::INFINITY;
+                    for (idx, &(asn, sub, ip)) in ARM_TOPOLOGY.iter().enumerate() {
+                        let eb_surv = eb_pool.posterior_survival(asn, sub, ip);
+                        if eb_surv >= 0.42 || idx >= 6 {
+                            let step_usd = configs[idx].cost_usd_per_attempt
+                                + configs[idx].egress_usd_per_mib * est_wire_mib
+                                + 0.000_001 * configs[idx].prior_latency_ms;
+                            let cand_bonus = if idx == cand { 0.99 } else { 1.0 };
+                            let obj = (step_usd / eb_surv.max(0.05)) * cand_bonus;
+                            if obj < best_obj {
+                                best_obj = obj;
+                                best_arm = idx;
+                            }
+                        }
+                    }
+                    best_arm
                 };
                 let (_, u) = crn_env_draw(step, nid);
                 let p_ok = if step < shift_step {
@@ -4344,6 +4538,7 @@ mod v5_suites {
                 let step_cost = configs[nid].cost_usd_per_attempt
                     + configs[nid].egress_usd_per_mib * (wire_bytes as f64 / (1024.0 * 1024.0));
                 total_cost += step_cost;
+                origin_visits[origin_id] += 1;
                 origin_cost[origin_id] += step_cost;
                 if outcome.is_usable() {
                     usable_ok += 1;
@@ -4367,15 +4562,41 @@ mod v5_suites {
                     }
                 } else {
                     cluster_routers[waf_regime].observe(nid, now, outcome, lat_ms, wire_bytes);
+                    let eb_pool = &mut eb_clusters[waf_regime];
+                    if eb_cusum[waf_regime].observe(!outcome.is_usable()) {
+                        for (s, f) in eb_pool.asn_counts.values_mut() {
+                            *s = 1.0 + 0.15 * (*s - 1.0);
+                            *f = 1.0 + 0.15 * (*f - 1.0);
+                        }
+                        for (s, f) in eb_pool.subnet_counts.values_mut() {
+                            *s *= 0.15;
+                            *f *= 0.15;
+                        }
+                        for (s, f) in eb_pool.ip_counts.values_mut() {
+                            *s *= 0.15;
+                            *f *= 0.15;
+                        }
+                    }
+                    let (asn, sub, ip) = ARM_TOPOLOGY[nid];
+                    eb_pool.observe(asn, sub, ip, outcome.is_usable());
                 }
             }
 
             let cost_per_1k_usable = 1000.0 * total_cost / (usable_ok.max(1) as f64);
-            let mut psu_costs: Vec<f64> = origin_cost
+            let raw_origin_psu_costs: Vec<f64> = origin_cost
                 .iter()
                 .zip(origin_usable.iter())
                 .map(|(&c, &u_cnt)| 1000.0 * c / f64::from(u_cnt.max(1)))
                 .collect();
+            let mut psu_costs: Vec<f64> = raw_origin_psu_costs
+                .iter()
+                .zip(origin_visits.iter())
+                .filter_map(|(&cost_k, &vis)| (vis > 0).then_some(cost_k))
+                .collect();
+            let visited_psu_count = psu_costs.len();
+            if psu_costs.is_empty() {
+                psu_costs.push(cost_per_1k_usable);
+            }
             psu_costs.sort_by(|a, b| a.total_cmp(b));
             let psu_n = psu_costs.len() as f64;
             let psu_mean = psu_costs.iter().sum::<f64>() / psu_n;
@@ -4412,6 +4633,7 @@ mod v5_suites {
                 "psu_origin_cost_per_1k_usd".into(),
                 json!({
                     "psu_count": num_origins,
+                    "visited_psu_count": visited_psu_count,
                     "mean": psu_mean,
                     "std": psu_var.sqrt(),
                     "p50": psu_costs[psu_costs.len() / 2],
@@ -4436,10 +4658,15 @@ mod v5_suites {
                     json!(first_exp3_floor_collapse_step),
                 );
             }
-            Ok((spec.key_name().to_string(), Value::Object(entry)))
+            Ok((
+                spec.key_name().to_string(),
+                Value::Object(entry),
+                raw_origin_psu_costs,
+                origin_visits,
+            ))
         };
 
-        let computed: Vec<Result<(String, Value), String>> = std::thread::scope(|s| {
+        let computed: Vec<Result<PolicyEvalOut, String>> = std::thread::scope(|s| {
             let handles: Vec<_> = specs
                 .iter()
                 .copied()
@@ -4453,10 +4680,59 @@ mod v5_suites {
                 .unwrap_or_else(|e| vec![Err(e)])
         });
         let mut algo_results = BTreeMap::new();
+        let mut psu_vectors: BTreeMap<String, (Vec<f64>, Vec<u32>)> = BTreeMap::new();
         for item in computed {
-            let (k, v) = item?;
+            let (k, v, raw_psu, vis) = item?;
+            psu_vectors.insert(k.clone(), (raw_psu, vis));
             algo_results.insert(k, v);
         }
+        let compute_paired_psu_delta = |cand_key: &str, base_key: &str| -> Value {
+            let Some((cand_vec, cand_vis)) = psu_vectors.get(cand_key) else {
+                return Value::Null;
+            };
+            let Some((base_vec, base_vis)) = psu_vectors.get(base_key) else {
+                return Value::Null;
+            };
+            let diffs: Vec<f64> = cand_vec
+                .iter()
+                .zip(base_vec.iter())
+                .zip(cand_vis.iter().zip(base_vis.iter()))
+                .filter_map(|((&c, &b), (&cv, &bv))| (cv > 0 && bv > 0).then_some(c - b))
+                .collect();
+            if diffs.is_empty() {
+                return json!({ "paired_psu_count": 0 });
+            }
+            let n = diffs.len() as f64;
+            let mean_delta = diffs.iter().sum::<f64>() / n;
+            let var = if diffs.len() > 1 {
+                diffs
+                    .iter()
+                    .map(|&d| (d - mean_delta) * (d - mean_delta))
+                    .sum::<f64>()
+                    / (n - 1.0)
+            } else {
+                0.0
+            };
+            let se = (var / n).sqrt();
+            let improved_cnt = diffs.iter().filter(|&&d| d < 0.0).count();
+            json!({
+                "paired_psu_count": diffs.len(),
+                "mean_delta_usd_per_1k": mean_delta,
+                "se_usd_per_1k": se,
+                "ci95_usd_per_1k": [mean_delta - 1.959_964 * se, mean_delta + 1.959_964 * se],
+                "improved_origin_fraction": (improved_cnt as f64) / n,
+            })
+        };
+        let paired_psu_crn_comparison = json!({
+            "eb_vs_global_athena": compute_paired_psu_delta(
+                "athena_origin_contextual_eb_v1",
+                "athena_adaptive_contextual_v1",
+            ),
+            "eb_vs_static_round_robin": compute_paired_psu_delta(
+                "athena_origin_contextual_eb_v1",
+                "static_round_robin",
+            ),
+        });
         let replay_elapsed_ms = replay_t0.elapsed().as_secs_f64() * 1000.0;
         let mut crn_invariant = true;
         let mut crn_samples_checked = 0usize;
@@ -4515,6 +4791,7 @@ mod v5_suites {
                 "primary_metric_18": "usd_per_1k_usable_pages",
             },
             "bandit_replay": algo_results,
+            "paired_psu_crn_comparison": paired_psu_crn_comparison,
             "empirical_bayes_shrinkage": {
                 "burned_subnet_cold_ip_survival": eb_burned_subnet_new_ip,
                 "clean_subnet_cold_ip_survival": eb_clean_subnet_new_ip,
@@ -4837,6 +5114,24 @@ mod v5_suites {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            if op == "stats" {
+                let st = engine.cache.stats();
+                let resp_val = json!({
+                    "ok": true,
+                    "origin_fetches": engine.origin_fetches.load(Ordering::SeqCst),
+                    "entries": st.entries,
+                    "hits": st.hits,
+                    "misses": st.misses,
+                    "revalidated_304": st.revalidated_304,
+                    "retained_bytes": st.retained_bytes,
+                });
+                let mut out = serde_json::to_vec(&resp_val).unwrap_or_default();
+                out.push(b'\n');
+                if write_tcp_all(&stream, &out).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             if op == "cancel" {
                 if let Ok(mut map) = cancels.lock()
                     && let Some(n) = map.remove(&req_id)

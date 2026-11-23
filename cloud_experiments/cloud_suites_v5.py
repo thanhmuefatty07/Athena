@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from cloud_experiments import lifecycle as _lifecycle  # noqa: F401
 from cloud_experiments import warc_ingest
 from cloud_experiments.mcp_sdk import driver as mcp_driver
 
@@ -851,6 +852,74 @@ def _run_persistent_gateway_benchmark(
                             is_ok = True
                     return status, is_ok, is_sat, elapsed_ns / 1_000_000.0
 
+                disc_msg = mcp_driver._request("server/discover", "c7p-disc-1", {})
+                st_unauth, _, _, _ = mcp_driver._http_exchange(
+                    gw_port, disc_msg, token, auth_token="invalid-token"
+                )
+                st_origin_mcp, _, _, _ = mcp_driver._http_exchange(
+                    gw_port, disc_msg, token, origin="https://attacker.invalid"
+                )
+                diag_bad_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                try:
+                    diag_bad_conn.request(
+                        "GET",
+                        "/mcp/diagnostics",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Host": f"127.0.0.1:{gw_port}",
+                            "Origin": "https://attacker.invalid",
+                        },
+                    )
+                    diag_bad_resp = diag_bad_conn.getresponse()
+                    diag_bad_resp.read()
+                    st_origin_diag = diag_bad_resp.status
+                finally:
+                    diag_bad_conn.close()
+                st_legacy, _, _, _ = mcp_driver._http_exchange(
+                    gw_port,
+                    mcp_driver._legacy_initialize("c7p-leg-1"),
+                    token,
+                    header_version="2025-11-25",
+                )
+                security_boundaries = {
+                    "unauthorized_401": st_unauth == 401,
+                    "bad_origin_mcp_403": st_origin_mcp == 403,
+                    "bad_origin_diagnostics_403": st_origin_diag == 403,
+                    "legacy_protocol_400": st_legacy == 400,
+                }
+
+                t_warm0 = time.perf_counter()
+                validated_tenants = 0
+                expected_short_url = "https://origin.athena.test/g17c/doc/c7_short?links=6&paragraphs=6"
+                for tidx in range(32):
+                    w_msg = mcp_driver._request(
+                        "tools/call",
+                        f"c7p-warm-{tidx}",
+                        {
+                            "name": tool_name,
+                            "arguments": {
+                                "fixture_case": "short",
+                                "tenant_id": f"tenant-{tidx:02d}",
+                            },
+                        },
+                    )
+                    w_st, w_dec, _, _ = mcp_driver._http_exchange(gw_port, w_msg, token)
+                    if w_st == 200 and isinstance(w_dec, dict):
+                        w_content = w_dec.get("result", {}).get("content", [])
+                        w_txt = (
+                            str(w_content[0].get("text", ""))
+                            if (isinstance(w_content, list) and w_content and isinstance(w_content[0], dict))
+                            else ""
+                        )
+                        if w_txt:
+                            mcp_driver.validate_aae(
+                                w_txt.encode("utf-8"),
+                                expected_short_url,
+                                max_bytes=131_072,
+                            )
+                            validated_tenants += 1
+                cold_warmup_ms = (time.perf_counter() - t_warm0) * 1000.0
+
                 sweep_rows: list[dict[str, Any]] = []
                 for conc in concurrency_levels:
                     t0 = time.perf_counter()
@@ -859,7 +928,7 @@ def _run_persistent_gateway_benchmark(
                     admitted = 0
                     saturated = 0
                     errors = 0
-                    with ThreadPoolExecutor(max_workers=min(conc, 64)) as pool:
+                    with ThreadPoolExecutor(max_workers=min(conc, 256)) as pool:
                         futs = [
                             pool.submit(
                                 _one_persistent_call,
@@ -1012,6 +1081,9 @@ def _run_persistent_gateway_benchmark(
                 return {
                     "mode": "persistent_multitenant_streamable_http",
                     "max_concurrency_configured": 512,
+                    "aae_validated_tenants": validated_tenants,
+                    "cold_32_tenant_warmup_ms": cold_warmup_ms,
+                    "security_boundaries": security_boundaries,
                     "concurrency_sweep": sweep_rows,
                     "cancellation": {
                         "notification_cancel_ms": notification_cancel_ms,
@@ -1079,7 +1151,7 @@ def run_suite_c7(
             admitted = 0
             saturated = 0
             errors = 0
-            with ThreadPoolExecutor(max_workers=min(conc, 64)) as pool:
+            with ThreadPoolExecutor(max_workers=min(conc, 256)) as pool:
                 futs = [pool.submit(_one_call, f"c7-{conc}-{i}") for i in range(conc)]
                 for fut in as_completed(futs):
                     st, ok_flag, sat_flag, ms = fut.result()
@@ -1125,12 +1197,15 @@ def run_suite_c7(
     pers_peak = persistent_gw["concurrency_sweep"][-1]
     sub_adm_rps = max(float(sub_peak["admitted_rps"]), 1e-6)
     pers_adm_rps = float(pers_peak["admitted_rps"])
+    max_c = max(int(pers_peak["concurrency"]), 1)
     cliff_comparison = {
         "max_concurrency_tested": int(pers_peak["concurrency"]),
         "subprocess_admitted_at_max_conc": int(sub_peak["admitted_success"]),
         "subprocess_saturated_at_max_conc": int(sub_peak["admission_saturated"]),
+        "subprocess_saturation_rate_at_max_conc": float(sub_peak["admission_saturated"]) / max_c,
         "persistent_admitted_at_max_conc": int(pers_peak["admitted_success"]),
         "persistent_saturated_at_max_conc": int(pers_peak["admission_saturated"]),
+        "persistent_saturation_rate_at_max_conc": float(pers_peak["admission_saturated"]) / max_c,
         "subprocess_admitted_rps": float(sub_peak["admitted_rps"]),
         "persistent_admitted_rps": pers_adm_rps,
         "admitted_throughput_speedup_ratio": pers_adm_rps / sub_adm_rps,
