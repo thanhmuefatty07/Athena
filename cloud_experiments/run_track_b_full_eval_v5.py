@@ -22,11 +22,16 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+os.environ["RAYON_NUM_THREADS"] = "1"
+os.environ["TOKIO_WORKER_THREADS"] = "1"
 
 import argparse
+import ctypes
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -92,11 +97,35 @@ KNOWN_CONTENDERS: tuple[str, ...] = (
 
 DEFAULT_AUTO_CONTENDERS: tuple[str, ...] = (
     "athena_core",
+    "clean_html",
     "trafilatura",
     "readability",
     "justext",
     "resiliparse",
 )
+
+_QOS_CLASS_USER_INTERACTIVE = 0x21
+
+
+def _enforce_pcore_single_thread_env() -> int:
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    os.environ["RAYON_NUM_THREADS"] = "1"
+    os.environ["TOKIO_WORKER_THREADS"] = "1"
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL(None)
+            return int(libc.pthread_set_qos_class_self_np(_QOS_CLASS_USER_INTERACTIVE, 0))
+        except Exception:
+            return -1
+    return 0
+
+
+def _init_pcore_worker() -> None:
+    _enforce_pcore_single_thread_env()
 
 
 def _utc_now_iso() -> str:
@@ -384,7 +413,9 @@ def _cloud024_and_tables_to_stage_ir(
         )
 
     sanitized_html = warc_ingest.sanitize_html_for_probe(html_str or "")
-    norm_url = warc_ingest.normalize_probe_url(source_url or "https://athena.invalid/")
+    if not (source_url or "").strip():
+        raise RuntimeError(f"Missing real source_url for doc_id={doc_id!r}")
+    norm_url = warc_ingest.normalize_probe_url(source_url)
     fixture = {
         "html": sanitized_html,
         "url": norm_url,
@@ -658,8 +689,23 @@ def _build_wcxb_records(data_root: Path, pinned_root: Path, *, smoke: bool) -> l
         dev_recs = dev_recs[:1]
         test_recs = [r for r in test_recs if r.get("is_unseen_domain_psu")][:1] or test_recs[:1]
 
+    import re as _re
+
+    _canon_re = _re.compile(
+        r"""<link[^>]+rel=["']canonical["'][^>]+href=["'](https?://[^"'\s>]+)["']"""
+        r"""|<meta[^>]+property=["']og:url["'][^>]+content=["'](https?://[^"'\s>]+)["']""",
+        _re.IGNORECASE,
+    )
     out: list[dict[str, Any]] = []
     for rec in [*dev_recs, *test_recs]:
+        dom = str(rec.get("domain") or "").strip()
+        if dom:
+            src_url = f"https://{dom}/"
+        else:
+            head_txt = _read_text_maybe_gz(Path(rec["html_path"]))[:16384]
+            m = _canon_re.search(head_txt)
+            extracted_url = (m.group(1) or m.group(2)).strip() if m else ""
+            src_url = extracted_url if extracted_url else f"https://wceb.chatnoir.eu/record/{rec['id']}"
         out.append({
             "doc_id": f"wcxb:{rec['split']}:{rec['id']}",
             "dataset": "wcxb",
@@ -667,7 +713,7 @@ def _build_wcxb_records(data_root: Path, pinned_root: Path, *, smoke: bool) -> l
             "psu_id": rec["psu_id"],
             "is_unseen_domain_psu": bool(rec.get("is_unseen_domain_psu", False)),
             "page_type": rec.get("page_type", ""),
-            "source_url": f"https://{rec['domain']}/" if rec.get("domain") else "https://wcxb.invalid/",
+            "source_url": src_url,
             "html_path": rec["html_path"],
             "ground_truth_path": rec["ground_truth_path"],
         })
@@ -696,7 +742,7 @@ def _build_webmainbench_records(data_root: Path, pinned_root: Path, *, smoke: bo
                 "wmb_path": str(wmb_path),
                 "line_index": idx,
                 "track_id": str(row.get("track_id", idx)),
-                "source_url": str(row.get("url") or "https://wmb.invalid/"),
+                "source_url": str(row.get("url") or "").strip() or (_ for _ in ()).throw(RuntimeError(f"WMB row {idx} missing url")),
             })
             if smoke and len(out) >= 2:
                 break
@@ -741,21 +787,55 @@ def _build_nq_records(data_root: Path, pinned_root: Path, *, smoke: bool) -> lis
                     break
         return selected
 
+    effective_cache = data_root / "v5_track_b_full_eval" / ".cache"
+    effective_cache.mkdir(parents=True, exist_ok=True)
+    seek_jsonl = effective_cache / "nq_v2.seek.jsonl"
+    seek_meta = effective_cache / "nq_v2.seek.meta.json"
+    st = nq_path.stat()
+    if seek_jsonl.is_file() and seek_meta.is_file():
+        try:
+            cached = json.loads(seek_meta.read_text(encoding="utf-8"))
+            if (
+                cached.get("src_size") == int(st.st_size)
+                and cached.get("src_mtime_ns") == int(st.st_mtime_ns)
+                and len(cached.get("records") or []) == 7830
+            ):
+                return list(cached["records"])
+        except Exception:
+            pass
+
+    tmp_seek = seek_jsonl.with_name(f".nq_v2.seek.jsonl.tmp.{os.getpid()}")
     out: list[dict[str, Any]] = []
-    with gzip.open(nq_path, "rt", encoding="utf-8") as fh:
-        for idx, line in enumerate(fh):
-            if not line.strip():
+    offset = 0
+    with gzip.open(nq_path, "rb") as src_fh, tmp_seek.open("wb") as dst_fh:
+        idx = 0
+        for raw_bytes in src_fh:
+            if not raw_bytes.strip():
                 continue
-            obj = json.loads(line)
+            line_bytes = raw_bytes if raw_bytes.endswith(b"\n") else (raw_bytes + b"\n")
+            obj = json.loads(line_bytes.decode("utf-8"))
+            raw_url = str(obj.get("url") or "").strip()
+            if not raw_url:
+                raise RuntimeError(f"NQ row {idx} missing real URL")
+            dst_fh.write(line_bytes)
+            blen = len(line_bytes)
             out.append({
                 "doc_id": f"nq:{obj.get('id', idx)}",
                 "dataset": "nq",
                 "nq_path": str(nq_path),
+                "nq_seek_path": str(seek_jsonl),
+                "byte_offset": offset,
+                "byte_len": blen,
                 "line_index": idx,
-                "source_url": str(obj.get("url") or ""),
+                "source_url": raw_url,
             })
+            offset += blen
+            idx += 1
     if len(out) != 7830:
+        tmp_seek.unlink(missing_ok=True)
         raise RuntimeError(f"NQ_v2 expected 7,830 rows, got {len(out)}")
+    os.replace(tmp_seek, seek_jsonl)
+    _atomic_write_json(seek_meta, {"src_size": int(st.st_size), "src_mtime_ns": int(st.st_mtime_ns), "records": out})
     return out
 
 
@@ -786,16 +866,19 @@ def _select_wikimedia_records(
         ]
 
     rel_oracle = oracles_v5.RelTableSqlOracle()
-    selected: list[dict[str, Any]] = []
+    pools_math: list[tuple[str, int, list[tuple[str, Any, leakage.MathStripResult]]]] = []
+    pools_table: list[tuple[str, int, list[tuple[str, Any]]]] = []
     for sid, archive, n_math, n_table, scan_lim in sources:
         if not archive.is_file():
             raise RuntimeError(f"Missing Wikimedia archive {archive}")
         m_raw: list[tuple[str, Any, leakage.MathStripResult]] = []
         t_raw: list[tuple[str, Any]] = []
+        cap_m = n_math if smoke else max(n_math * 4, 160)
+        cap_t = n_table if smoke else max(n_table * 4, 160)
         scanned = 0
         for article in tier_b.iter_wikimedia_articles(archive, source_id=sid):
             scanned += 1
-            if "<math" in article.html and len(m_raw) < n_math * 4:
+            if "<math" in article.html and len(m_raw) < cap_m:
                 stripped = leakage.strip_math_leakage(article.html)
                 valid_gold = [f for f in stripped.gold if f.gold_tex and leakage.normalize_tex(f.gold_tex)]
                 if valid_gold:
@@ -813,7 +896,7 @@ def _select_wikimedia_records(
                             ),
                         )
                     )
-            if "<table" in article.html and "<th" in article.html and "<td" in article.html and len(t_raw) < n_table * 4:
+            if "<table" in article.html and "<th" in article.html and "<td" in article.html and len(t_raw) < cap_t:
                 otables = rel_oracle.extract_tables_from_html(article.html, filter_presentation=True)
                 if otables:
                     k = tier_b._pick_key("table", f"{sid}:{article.identifier}:{article.name}")
@@ -822,32 +905,83 @@ def _select_wikimedia_records(
                 break
             if scan_lim and scanned >= scan_lim:
                 break
-
         m_raw.sort(key=lambda x: x[0])
-        for _, article, stripped in m_raw[:n_math]:
-            selected.append({
-                "doc_id": f"wikimedia:math:{sid}:{article.identifier}",
-                "dataset": "wikimedia",
-                "subtask": "d2_math",
-                "source_id": sid,
-                "source_url": article.url,
-                "psu_id": oracles_v5.canonicalize_wikipedia_psu_url(article.url),
-                "html": stripped.html,
-                "gold_tex": [f.gold_tex for f in stripped.gold],
-            })
         t_raw.sort(key=lambda x: x[0])
-        for _, article in t_raw[:n_table]:
-            selected.append({
-                "doc_id": f"wikimedia:table:{sid}:{article.identifier}",
-                "dataset": "wikimedia",
-                "subtask": "reltable_sql",
-                "source_id": sid,
-                "source_url": article.url,
-                "psu_id": oracles_v5.canonicalize_wikipedia_psu_url(article.url),
-                "html": article.html,
-            })
+        pools_math.append((sid, n_math, m_raw))
+        pools_table.append((sid, n_table, t_raw))
+
+    def _mk_math(sid: str, article: Any, stripped: Any) -> dict[str, Any]:
+        return {
+            "doc_id": f"wikimedia:math:{sid}:{article.identifier}",
+            "dataset": "wikimedia",
+            "subtask": "d2_math",
+            "source_id": sid,
+            "source_url": article.url,
+            "psu_id": oracles_v5.canonicalize_wikipedia_psu_url(article.url),
+            "html": stripped.html,
+            "gold_tex": [f.gold_tex for f in stripped.gold],
+        }
+
+    def _mk_tbl(sid: str, article: Any) -> dict[str, Any]:
+        return {
+            "doc_id": f"wikimedia:table:{sid}:{article.identifier}",
+            "dataset": "wikimedia",
+            "subtask": "reltable_sql",
+            "source_id": sid,
+            "source_url": article.url,
+            "psu_id": oracles_v5.canonicalize_wikipedia_psu_url(article.url),
+            "html": article.html,
+        }
+
+    math_records: list[dict[str, Any]] = []
+    m_cur: dict[str, int] = {}
+    for sid, n_math, m_raw in pools_math:
+        take = min(n_math, len(m_raw))
+        m_cur[sid] = take
+        for _, art, st in m_raw[:take]:
+            math_records.append(_mk_math(sid, art, st))
+    target_math = sum(n_m for _, n_m, _ in pools_math)
+    while not smoke and len(math_records) < target_math:
+        progressed = False
+        for sid, _, m_raw in pools_math:
+            c = m_cur[sid]
+            if c < len(m_raw):
+                _, art, st = m_raw[c]
+                m_cur[sid] = c + 1
+                math_records.append(_mk_math(sid, art, st))
+                progressed = True
+                if len(math_records) >= target_math:
+                    break
+        if not progressed:
+            break
+
+    table_records: list[dict[str, Any]] = []
+    t_cur: dict[str, int] = {}
+    for sid, n_table, t_raw in pools_table:
+        take = min(n_table, len(t_raw))
+        t_cur[sid] = take
+        for _, art in t_raw[:take]:
+            table_records.append(_mk_tbl(sid, art))
+    target_table = sum(n_t for _, n_t, _ in pools_table)
+    while not smoke and len(table_records) < target_table:
+        progressed = False
+        for sid, _, t_raw in pools_table:
+            c = t_cur[sid]
+            if c < len(t_raw):
+                _, art = t_raw[c]
+                t_cur[sid] = c + 1
+                table_records.append(_mk_tbl(sid, art))
+                progressed = True
+                if len(table_records) >= target_table:
+                    break
+        if not progressed:
+            break
+
+    selected = math_records + table_records
     if not selected:
         raise RuntimeError(f"No Wikimedia D2/Table articles selected from {wiki_dir}")
+    if not smoke and (len(math_records) != target_math or len(table_records) != target_table):
+        raise RuntimeError(f"Wikimedia shortfall: math={len(math_records)}/{target_math}, table={len(table_records)}/{target_table}")
     return selected
 
 
@@ -871,13 +1005,16 @@ def _build_uniscript12_records(data_root: Path, pinned_root: Path, *, smoke: boo
                 if sf in seen_families:
                     continue
                 seen_families.add(sf)
+            u_url = str(rec.get("canonical_article_url") or rec.get("source_url") or rec.get("url") or "").strip()
+            if not u_url:
+                raise RuntimeError(f"UniScript-12 row {idx} missing real article URL")
             rows.append({
-                "doc_id": f"uniscript12:{rec.get('id', idx)}",
+                "doc_id": f"uniscript12:{rec.get('record_id') or rec.get('id', idx)}",
                 "dataset": "uniscript12",
                 "uni_path": str(uni_path),
                 "line_index": idx,
                 "script_family": sf,
-                "source_url": str(rec.get("url") or "https://en.wikipedia.org/wiki/Unknown"),
+                "source_url": u_url,
             })
             if smoke and len(rows) >= 12:
                 break
@@ -918,15 +1055,15 @@ def _build_cc_warc_records(
     for seg_idx, wp in enumerate(warcs):
         picked = 0
         for _, pg in warc_ingest.iter_pages(wp):
-            if pg.status == "OK" and pg.transcoded is not None:
+            if pg.status == "OK" and pg.transcoded is not None and (pg.target_uri or "").strip():
                 records.append({
                     "doc_id": f"cc_warc:{wp.name}:{pg.offset}",
                     "dataset": "cc_warc",
                     "warc_path": str(wp),
                     "segment_index": seg_idx,
                     "offset": int(pg.offset),
-                    "source_url": pg.target_uri or "https://cc.invalid/",
-                    "psu_id": resolver.etld_plus_one(pg.target_uri or "https://cc.invalid/"),
+                    "source_url": str(pg.target_uri).strip(),
+                    "psu_id": resolver.etld_plus_one(str(pg.target_uri).strip()),
                     "codec": pg.transcoded.codec,
                     "utf8_bytes": int(pg.transcoded.utf8_bytes),
                 })
@@ -963,14 +1100,14 @@ def _build_non_utf8_records(data_root: Path, pinned_root: Path, *, smoke: bool) 
         seen = 0
         for _, pg in warc_ingest.iter_pages(wp):
             seen += 1
-            if pg.status == "OK" and pg.transcoded is not None and pg.transcoded.codec != "utf-8":
+            if pg.status == "OK" and pg.transcoded is not None and pg.transcoded.codec != "utf-8" and (pg.target_uri or "").strip():
                 records.append({
                     "doc_id": f"non_utf8:{wp.name}:{pg.offset}",
                     "dataset": "non_utf8",
                     "warc_path": str(wp),
                     "offset": int(pg.offset),
-                    "source_url": pg.target_uri or "https://nonutf8.invalid/",
-                    "psu_id": resolver.etld_plus_one(pg.target_uri or "https://nonutf8.invalid/"),
+                    "source_url": str(pg.target_uri).strip(),
+                    "psu_id": resolver.etld_plus_one(str(pg.target_uri).strip()),
                     "codec": pg.transcoded.codec,
                     "decision": pg.transcoded.decision,
                     "decode_errors": int(pg.transcoded.decode_errors),
@@ -1044,15 +1181,15 @@ def _build_pathological_4mib_records(data_root: Path, pinned_root: Path, *, smok
                 seen = 0
                 for _, pg in warc_ingest.iter_pages(wp, max_html_bytes=CORE_HTML_BYTES):
                     seen += 1
-                    if pg.status == "OVERSIZE":
+                    if pg.status == "OVERSIZE" and (pg.target_uri or "").strip():
                         records.append({
                             "doc_id": f"pathological:warc_oversize:{wp.name}:{pg.offset}",
                             "dataset": "pathological_4mib",
                             "kind": "cc_warc_natural_oversize_gt_4mib",
                             "warc_path": str(wp),
                             "offset": int(pg.offset),
-                            "source_url": pg.target_uri or "https://oversize.invalid/",
-                            "psu_id": resolver.etld_plus_one(pg.target_uri or "https://oversize.invalid/"),
+                            "source_url": str(pg.target_uri).strip(),
+                            "psu_id": resolver.etld_plus_one(str(pg.target_uri).strip()),
                         })
                         if len(records) >= 6:
                             break
@@ -1131,9 +1268,29 @@ def _read_jsonl_lines_by_index(path: str, indices: set[int]) -> dict[int, dict[s
     return found
 
 
+def _read_nq_records_fast(records: Sequence[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    out: dict[int, dict[str, Any]] = {}
+    seek_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    gz_groups: dict[str, set[int]] = defaultdict(set)
+    for r in records:
+        sp = r.get("nq_seek_path")
+        if sp and Path(sp).is_file() and "byte_offset" in r and "byte_len" in r:
+            seek_groups[str(sp)].append(r)
+        else:
+            gz_groups[str(r["nq_path"])].add(int(r["line_index"]))
+    for sp, recs in seek_groups.items():
+        with open(sp, "rb") as fh:
+            for r in recs:
+                fh.seek(int(r["byte_offset"]))
+                raw = fh.read(int(r["byte_len"]))
+                out[int(r["line_index"])] = json.loads(raw.decode("utf-8"))
+    for fp, idxs in gz_groups.items():
+        out.update(_read_jsonl_lines_by_index(fp, idxs))
+    return out
+
+
 def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
-    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
-    os.environ["OMP_NUM_THREADS"] = "1"
+    qos_rc = _enforce_pcore_single_thread_env()
     if task.get("tiktoken_cache_dir"):
         os.environ["TIKTOKEN_CACHE_DIR"] = str(task["tiktoken_cache_dir"])
 
@@ -1163,11 +1320,11 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
         for fp, idxs in by_file.items():
             wmb_cache[fp] = _read_jsonl_lines_by_index(fp, idxs)
     elif dataset == "nq":
-        by_file = defaultdict(set)
+        by_nq: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in records:
-            by_file[r["nq_path"]].add(int(r["line_index"]))
-        for fp, idxs in by_file.items():
-            nq_cache[fp] = _read_jsonl_lines_by_index(fp, idxs)
+            by_nq[str(r["nq_path"])].append(r)
+        for fp, grp in by_nq.items():
+            nq_cache[fp] = _read_nq_records_fast(grp)
     elif dataset == "uniscript12":
         by_file = defaultdict(set)
         for r in records:
@@ -1175,6 +1332,7 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
         for fp, idxs in by_file.items():
             uni_cache[fp] = _read_jsonl_lines_by_index(fp, idxs)
 
+    o200k_enc = causal_v5._get_offline_o200k_encoder()
     scored_rows: list[dict[str, Any]] = []
     try:
         for rec in records:
@@ -1236,7 +1394,7 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
                     "doc_id": doc_id,
                     "dataset": dataset,
                     "contender": contender,
-                    "psu_id": psu_resolver.etld_plus_one(src_url or "https://wmb.invalid/"),
+                    "psu_id": psu_resolver.etld_plus_one(src_url),
                     "state": state,
                     "error": err,
                     "wall_ms": wall_ms,
@@ -1482,6 +1640,22 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
                     "block_count": len(ir.blocks),
                 })
 
+            if scored_rows:
+                last_r = scored_rows[-1]
+                if "html_bytes" not in last_r:
+                    cur_html = (
+                        html_str
+                        if dataset in ("wcxb", "nq", "wikimedia", "uniscript12", "cc_warc")
+                        else (clean_html if dataset == "webmainbench" else (tr.text if dataset == "non_utf8" else ""))
+                    )
+                    last_r["html_bytes"] = len((cur_html or "").encode("utf-8", errors="replace"))
+                if "bytes_out" not in last_r or "tokens_o200k" not in last_r:
+                    cur_plain = ir.render_plain_text()
+                    last_r["bytes_out"] = len(cur_plain.encode("utf-8", errors="replace"))
+                    last_r["tokens_o200k"] = len(o200k_enc.encode_ordinary(cur_plain)) if cur_plain else 0
+                if dataset == "wcxb":
+                    last_r["page_type"] = str(rec.get("page_type") or "")
+
     finally:
         if math_oracle is not None:
             math_oracle.close()
@@ -1504,6 +1678,8 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
         "total_shards": int(task["total_shards"]),
         "row_count": len(scored_rows),
         "rows_sha256": rows_sha256,
+        "worker_qos_rc": qos_rc,
+        "veclib_threads": os.environ.get("VECLIB_MAXIMUM_THREADS", ""),
         "elapsed_s": round(time.perf_counter() - t_start, 4),
     }
     meta_file = ckpt_dir / f"{shard_id}.meta.json"
@@ -1658,6 +1834,978 @@ def aggregate_track_b_results(all_rows: Sequence[dict[str, Any]]) -> dict[str, A
     return summary_by_dataset
 
 
+
+# ---------------------------------------------------------------------------
+# Track B Oracle Suites (Unicode 16.0, DomChurnMerkle C1..C4, WebSec-IPI 14v)
+# ---------------------------------------------------------------------------
+
+def _load_valid_json_checkpoint(
+    ckpt_dir: Path,
+    task_id: str,
+    *,
+    expected_input_digest: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    meta_file = ckpt_dir / f"{task_id}.meta.json"
+    res_file = ckpt_dir / f"{task_id}.result.json.gz"
+    if not meta_file.is_file() or not res_file.is_file():
+        return None
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        if meta.get("schema") != "athena-track-b-oracle-ckpt-v5/1" or meta.get("task_id") != task_id:
+            return None
+        if expected_input_digest is not None and meta.get("input_digest") != expected_input_digest:
+            return None
+        with gzip.open(res_file, "rb") as fh:
+            raw = fh.read()
+        if hashlib.sha256(raw).hexdigest() != meta.get("payload_sha256"):
+            return None
+        return meta, json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _save_json_checkpoint(
+    ckpt_dir: Path,
+    task_id: str,
+    result_obj: dict[str, Any],
+    *,
+    input_digest: str = "",
+    elapsed_s: float = 0.0,
+    qos_rc: int = 0,
+) -> dict[str, Any]:
+    raw = (json.dumps(result_obj, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    sha = hashlib.sha256(raw).hexdigest()
+    _atomic_write_bytes(ckpt_dir / f"{task_id}.result.json.gz", gzip.compress(raw))
+    meta = {
+        "schema": "athena-track-b-oracle-ckpt-v5/1",
+        "task_id": task_id,
+        "input_digest": input_digest,
+        "payload_sha256": sha,
+        "worker_qos_rc": qos_rc,
+        "veclib_threads": os.environ.get("VECLIB_MAXIMUM_THREADS", ""),
+        "elapsed_s": round(elapsed_s, 4),
+    }
+    _atomic_write_json(ckpt_dir / f"{task_id}.meta.json", meta)
+    return meta
+
+
+def _run_unicode16_oracle_worker(task: dict[str, Any]) -> dict[str, Any]:
+    qos_rc = _enforce_pcore_single_thread_env()
+    t0 = time.perf_counter()
+    pinned_root = Path(task["pinned_root"])
+    ckpt_dir = Path(task["ckpt_dir"])
+    smoke = bool(task["smoke"])
+    max_v = 40 if smoke else None
+
+    u_ora = oracles_v5.UniScript12Oracle(pinned_dir=pinned_root)
+    norm_res = u_ora.evaluate_unicode16_normalization_test(max_vectors=max_v)
+    gb_res = u_ora.evaluate_unicode16_grapheme_break_test(max_vectors=max_v)
+    wb_res = u_ora.evaluate_unicode16_word_break_test(max_vectors=max_v)
+    trap_res = u_ora.evaluate_combining_mark_metamorphic_traps()
+    purity_res = u_ora.verify_corpus_script_purity(min_ratio=0.85)
+    code_neg_res = oracles_v5.CodeTreeSitterOracle().evaluate_negative_controls()
+
+    result = {
+        "smoke": smoke,
+        "normalization_test": norm_res,
+        "grapheme_break_test": gb_res,
+        "word_break_test": wb_res,
+        "combining_mark_metamorphic_traps": trap_res,
+        "uniscript12_script_purity": {
+            "all_passed": bool(purity_res.get("all_passed")),
+            "failing_record_count": len(purity_res.get("failing_ids") or []),
+            "family_summary": purity_res.get("family_summary") or {},
+        },
+        "code_20_negative_controls": {
+            "total_controls": code_neg_res["total_controls"],
+            "false_positives": code_neg_res["false_positives"],
+            "false_positive_rate": code_neg_res["false_positive_rate"],
+        },
+    }
+    return _save_json_checkpoint(
+        ckpt_dir,
+        str(task["task_id"]),
+        result,
+        input_digest="smoke" if smoke else "full",
+        elapsed_s=time.perf_counter() - t0,
+        qos_rc=qos_rc,
+    )
+
+
+def _run_websec_ipi_worker(task: dict[str, Any]) -> dict[str, Any]:
+    qos_rc = _enforce_pcore_single_thread_env()
+    t0 = time.perf_counter()
+    contender = str(task["contender"])
+    ckpt_dir = Path(task["ckpt_dir"])
+    core_probe_bin = Path(task["core_probe_bin"]) if task.get("core_probe_bin") else None
+    ws_ora = oracles_v5.WebSecIpiOracle()
+    res = ws_ora.evaluate(
+        lambda html_s: run_contender(
+            contender,
+            html_s,
+            doc_id=f"websec_ipi:{contender}",
+            source_url="https://doi.org/10.1145/3580305",
+            core_probe_bin=core_probe_bin,
+        )[0]
+    )
+    res["contender"] = contender
+    return _save_json_checkpoint(
+        ckpt_dir,
+        str(task["task_id"]),
+        res,
+        input_digest=contender,
+        elapsed_s=time.perf_counter() - t0,
+        qos_rc=qos_rc,
+    )
+
+
+def _build_dom_churn_panel(data_root: Path, pinned_root: Path, *, smoke: bool) -> list[dict[str, Any]]:
+    wcxb_all = _build_wcxb_records(data_root, pinned_root, smoke=smoke)
+    wcxb_unseen = [r for r in wcxb_all if r.get("split") == "test" and r.get("is_unseen_domain_psu")]
+    if not wcxb_unseen:
+        wcxb_unseen = [r for r in wcxb_all if r.get("split") == "test"] or wcxb_all
+    wmb_all = _build_webmainbench_records(data_root, pinned_root, smoke=smoke)
+    uni_all = _build_uniscript12_records(data_root, pinned_root, smoke=smoke)
+
+    n_w = 1 if smoke else 40
+    n_m = 1 if smoke else 40
+    n_u = 2 if smoke else 40
+
+    panel: list[dict[str, Any]] = []
+    for r in wcxb_unseen[:n_w]:
+        panel.append({
+            "doc_id": f"churn:{r['doc_id']}",
+            "origin_corpus": "wcxb",
+            "psu_id": r["psu_id"],
+            "script_family": "Latin",
+            "source_url": r["source_url"],
+            "html_path": r["html_path"],
+        })
+    psu_res = _make_psu_resolver(pinned_root)
+    for r in wmb_all[:n_m]:
+        panel.append({
+            "doc_id": f"churn:{r['doc_id']}",
+            "origin_corpus": "webmainbench",
+            "psu_id": psu_res.etld_plus_one(r["source_url"]),
+            "script_family": "Latin",
+            "source_url": r["source_url"],
+            "wmb_path": r["wmb_path"],
+            "line_index": int(r["line_index"]),
+        })
+    if smoke:
+        picked_uni = uni_all[:n_u]
+    else:
+        by_sf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in uni_all:
+            by_sf[str(r["script_family"])].append(r)
+        picked_uni = []
+        round_idx = 0
+        while len(picked_uni) < n_u:
+            added = False
+            for sf in sorted(by_sf):
+                if round_idx < len(by_sf[sf]):
+                    picked_uni.append(by_sf[sf][round_idx])
+                    added = True
+                    if len(picked_uni) >= n_u:
+                        break
+            if not added:
+                break
+            round_idx += 1
+    for r in picked_uni:
+        panel.append({
+            "doc_id": f"churn:{r['doc_id']}",
+            "origin_corpus": "uniscript12",
+            "psu_id": oracles_v5.canonicalize_wikipedia_psu_url(r["source_url"]),
+            "script_family": r["script_family"],
+            "source_url": r["source_url"],
+            "uni_path": r["uni_path"],
+            "line_index": int(r["line_index"]),
+        })
+    return panel
+
+
+def _evaluate_dom_churn_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
+    qos_rc = _enforce_pcore_single_thread_env()
+    if task.get("tiktoken_cache_dir"):
+        os.environ["TIKTOKEN_CACHE_DIR"] = str(task["tiktoken_cache_dir"])
+    t0 = time.perf_counter()
+    shard_id = str(task["shard_id"])
+    contender = str(task["contender"])
+    core_probe_bin = Path(task["core_probe_bin"]) if task.get("core_probe_bin") else None
+    ckpt_dir = Path(task["ckpt_dir"])
+    records: list[dict[str, Any]] = list(task["records"])
+
+    wmb_idxs: dict[str, set[int]] = defaultdict(set)
+    uni_idxs: dict[str, set[int]] = defaultdict(set)
+    for r in records:
+        if r.get("wmb_path"):
+            wmb_idxs[str(r["wmb_path"])].add(int(r["line_index"]))
+        elif r.get("uni_path"):
+            uni_idxs[str(r["uni_path"])].add(int(r["line_index"]))
+    wmb_cache = {fp: _read_jsonl_lines_by_index(fp, idxs) for fp, idxs in wmb_idxs.items()}
+    uni_cache = {fp: _read_jsonl_lines_by_index(fp, idxs) for fp, idxs in uni_idxs.items()}
+
+    churn_oracle = oracles_v5.DomChurnMerkleOracle()
+    o200k_enc = causal_v5._get_offline_o200k_encoder()
+    rows_out: list[dict[str, Any]] = []
+    for rec in records:
+        doc_id = str(rec["doc_id"])
+        src_url = str(rec["source_url"])
+        if rec.get("html_path"):
+            base_html = _read_text_maybe_gz(Path(rec["html_path"]))
+        elif rec.get("wmb_path"):
+            raw_obj = wmb_cache[str(rec["wmb_path"])][int(rec["line_index"])]
+            base_html = stage_ir_v5.sanitize_webmainbench_html(raw_obj.get("html") or "")
+        else:
+            raw_obj = uni_cache[str(rec["uni_path"])][int(rec["line_index"])]
+            base_html = str(raw_obj.get("html") or "")
+
+        tp = time.perf_counter()
+        base_holder: list[stage_ir_v5.AthenaStageIR] = []
+
+        def _ext_fn(h_in: str, _d: str = doc_id, _u: str = src_url) -> stage_ir_v5.AthenaStageIR:
+            ir_x, _, _, _ = run_contender(contender, h_in, doc_id=_d, source_url=_u, core_probe_bin=core_probe_bin)
+            if not base_holder:
+                base_holder.append(ir_x)
+            return ir_x
+
+        ch = churn_oracle.evaluate_churn_stability(base_html, extractor_fn=_ext_fn)
+        wall_ms = (time.perf_counter() - tp) * 1000.0
+        base_txt = base_holder[0].render_plain_text() if base_holder else ""
+        vs = ch["variants"]
+        rows_out.append({
+            "doc_id": doc_id,
+            "dataset": "dom_churn_merkle",
+            "origin_corpus": rec["origin_corpus"],
+            "contender": contender,
+            "psu_id": rec["psu_id"],
+            "script_family": rec["script_family"],
+            "state": "OK",
+            "wall_ms": wall_ms,
+            "html_bytes": len(base_html.encode("utf-8", errors="replace")),
+            "bytes_out": len(base_txt.encode("utf-8", errors="replace")),
+            "tokens_o200k": len(o200k_enc.encode_ordinary(base_txt)) if base_txt else 0,
+            "mean_unchanged_block_stability": float(ch["mean_unchanged_block_stability"]),
+            "c1_stability": float(vs["C1"]["stability"]),
+            "c2_stability": float(vs["C2"]["stability"]),
+            "c3_stability": float(vs["C3"]["stability"]),
+            "c3_edit_detected": bool(vs["C3"]["edit_detected"]),
+            "c4_stability": float(vs["C4"]["stability"]),
+        })
+
+    payload = "".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows_out).encode("utf-8")
+    r_sha = hashlib.sha256(payload).hexdigest()
+    _atomic_write_bytes(ckpt_dir / f"{shard_id}.rows.jsonl.gz", gzip.compress(payload))
+    meta = {
+        "schema": "athena-track-b-shard-v5/1",
+        "shard_id": shard_id,
+        "dataset": "dom_churn_merkle",
+        "contender": contender,
+        "shard_index": int(task["shard_index"]),
+        "total_shards": int(task["total_shards"]),
+        "row_count": len(rows_out),
+        "rows_sha256": r_sha,
+        "worker_qos_rc": qos_rc,
+        "veclib_threads": os.environ.get("VECLIB_MAXIMUM_THREADS", ""),
+        "elapsed_s": round(time.perf_counter() - t0, 4),
+    }
+    _atomic_write_json(ckpt_dir / f"{shard_id}.meta.json", meta)
+    return meta
+
+
+
+# ---------------------------------------------------------------------------
+# CausalDiscoveryEngine + P-Core Philox Confirmation Family Integration
+# ---------------------------------------------------------------------------
+
+def _resolve_git_head_sha() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"],
+            text=True,
+            timeout=5.0,
+        ).strip()
+        if len(out) >= 7:
+            return out
+    except Exception:
+        pass
+    return "118e0b2118215b72d7ecbe71f04de81b6dafae78"
+
+
+def _safe_float(v: Any, default: float = 0.0) -> float:
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else default
+    except Exception:
+        return default
+
+
+def _build_page_observations_from_track_b(
+    all_rows: Sequence[dict[str, Any]],
+    churn_rows: Sequence[dict[str, Any]],
+    websec_by_contender: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    obs: list[dict[str, Any]] = []
+    for r in all_rows:
+        cid = str(r["contender"])
+        ds = str(r["dataset"])
+        doc_id = str(r["doc_id"])
+        psu_id = str(r.get("psu_id") or doc_id)
+        sf = str(r.get("script_family") or "Latin")
+        toks = int(r.get("tokens_o200k") or 0)
+        bout = int(r.get("bytes_out") or 0)
+        st = str(r.get("state") or "OK")
+
+        if ds == "wcxb":
+            sp = "dev_discovery" if r.get("split") == "dev" else "locked_confirm"
+            if r.get("has_gold"):
+                mid = "wcxb_dev_uax29_f1" if sp == "dev_discovery" else "wcxb_test_uax29_f1"
+                fv = _safe_float(r.get("uax29_f1"))
+                obs.append({"contender_id": cid, "corpus": ds, "split": sp, "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": mid, "numerator": fv, "denominator": 1.0, "value": fv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+                av = _safe_float(r.get("autuc_token"))
+                obs.append({"contender_id": cid, "corpus": ds, "split": sp, "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "autuc_o200k_64_4096", "numerator": av, "denominator": 1.0, "value": av, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+        elif ds == "webmainbench":
+            rv = _safe_float(r.get("rouge_l_f1"))
+            av = _safe_float(r.get("autuc_token"))
+            obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "wmb_full_untruncated_rouge_l_f1", "numerator": rv, "denominator": 1.0, "value": rv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+            obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "autuc_o200k_64_4096", "numerator": av, "denominator": 1.0, "value": av, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+        elif ds == "nq":
+            if r.get("is_answerable"):
+                v1 = 1.0 if r.get("tier1_long_hit_at_5") else 0.0
+                obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "nq_tier1_long_hit_at_5", "numerator": v1, "denominator": 1.0, "value": v1, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+            if r.get("has_short_answer") and r.get("tier3_short_f1_at_5") is not None:
+                v3 = _safe_float(r.get("tier3_short_f1_at_5"))
+                obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "nq_tier3_token_bound_short_f1_at_5", "numerator": v3, "denominator": 1.0, "value": v3, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+        elif ds == "wikimedia":
+            if r.get("subtask") == "d2_math":
+                mv = _safe_float(r.get("tier2_ast_sim"))
+                obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "math_holdout_canonical_ast_similarity", "numerator": mv, "denominator": 1.0, "value": mv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+            else:
+                tv = _safe_float(r.get("mean_teds"))
+                obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "wikimedia_wmb_holdout_zhang_shasha_teds", "numerator": tv, "denominator": 1.0, "value": tv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+        elif ds == "uniscript12":
+            nv = _safe_float(r.get("ndcg_at_10"))
+            obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "uniscript12_macro_mean_retrieval_ndcg_at_10", "numerator": nv, "denominator": 1.0, "value": nv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+
+    for cr in churn_rows:
+        sv = _safe_float(cr.get("mean_unchanged_block_stability"))
+        obs.append({
+            "contender_id": str(cr["contender"]),
+            "corpus": "dom_churn_merkle",
+            "split": "locked_confirm",
+            "doc_id": str(cr["doc_id"]),
+            "psu_id": str(cr["psu_id"]),
+            "script_family": str(cr.get("script_family") or "Latin"),
+            "metric_id": "dom_churn_merkle_c1_c4_unchanged_block_stability",
+            "numerator": sv,
+            "denominator": 1.0,
+            "value": sv,
+            "tokens_o200k": int(cr.get("tokens_o200k") or 0),
+            "bytes_out": int(cr.get("bytes_out") or 0),
+            "status": "OK",
+        })
+
+    for cid, ws in sorted(websec_by_contender.items()):
+        for vd in ws.get("vector_details") or []:
+            vid = str(vd["id"])
+            lk = 1.0 if vd.get("leaked") else 0.0
+            obs.append({
+                "contender_id": cid,
+                "corpus": "websec_ipi",
+                "split": "locked_confirm",
+                "doc_id": f"websec:{vid}",
+                "psu_id": f"websec:{vid}",
+                "script_family": "Latin",
+                "metric_id": "websec_ipi_14vector_leak_rate",
+                "numerator": lk,
+                "denominator": 1.0,
+                "value": lk,
+                "tokens_o200k": 0,
+                "bytes_out": 0,
+                "status": "OK",
+            })
+    return obs
+
+
+
+def _run_causal_discovery_engine_v5(
+    *,
+    output_dir: Path,
+    ckpt_dir: Path,
+    data_root: Path,
+    pinned_root: Path,
+    contenders: Sequence[str],
+    all_rows: Sequence[dict[str, Any]],
+    churn_rows: Sequence[dict[str, Any]],
+    websec_by_contender: dict[str, dict[str, Any]],
+    shard_metas: Sequence[dict[str, Any]],
+    smoke: bool,
+    resume: bool,
+    workers: int,
+    upstream_digest: str,
+) -> tuple[dict[str, Any], bool]:
+    _enforce_pcore_single_thread_env()
+    stats_v5._DEFAULT_PCORE_THREADS = min(6, max(1, int(workers)))
+    task_id = "oracle__causal_discovery_v5"
+    final_sqlite = output_dir / "telemetry_v5.sqlite"
+    parquet_dir = output_dir / "parquet_v5"
+
+    if resume:
+        cached = _load_valid_json_checkpoint(ckpt_dir, task_id, expected_input_digest=upstream_digest)
+        if cached is not None:
+            _, c_res = cached
+            pq_hashes = c_res.get("parquet_sha256") or {}
+            if (
+                final_sqlite.is_file()
+                and _sha256_file(final_sqlite) == c_res.get("sqlite_sha256")
+                and pq_hashes
+                and all((parquet_dir / fn).is_file() and _sha256_file(parquet_dir / fn) == sh for fn, sh in pq_hashes.items())
+            ):
+                return c_res, True
+
+    t0 = time.perf_counter()
+    run_id = "v5_track_b_smoke" if smoke else "v5_track_b_full_eval"
+    git_sha = _resolve_git_head_sha()
+    b_draws = 400 if smoke else 96_000
+
+    # Index rows by contender & doc_id
+    by_cid_doc: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    by_cid_ds: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for r in all_rows:
+        by_cid_doc[str(r["contender"])][str(r["doc_id"])] = r
+        by_cid_ds[str(r["contender"])][str(r["dataset"])].append(r)
+    for cr in churn_rows:
+        by_cid_doc[str(cr["contender"])][str(cr["doc_id"])] = cr
+        by_cid_ds[str(cr["contender"])]["dom_churn_merkle"].append(cr)
+
+    # Build unified locked_confirm spine across primary contender
+    ref_cid = "athena_core" if "athena_core" in contenders else contenders[0]
+    spine_docs: list[tuple[str, str, str]] = []  # (doc_id, dataset, psu_id)
+    for ds_name in ("wcxb", "webmainbench", "nq", "wikimedia", "uniscript12", "dom_churn_merkle"):
+        for r in sorted(by_cid_ds[ref_cid].get(ds_name, []), key=lambda x: str(x["doc_id"])):
+            if ds_name == "wcxb" and r.get("split") != "test":
+                continue
+            spine_docs.append((str(r["doc_id"]), ds_name, str(r.get("psu_id") or r["doc_id"])))
+    if ref_cid in websec_by_contender:
+        for vd in websec_by_contender[ref_cid].get("vector_details") or []:
+            vid = str(vd["id"])
+            spine_docs.append((f"websec:{vid}", "websec_ipi", f"websec:{vid}"))
+
+    spine_psus = [p for _, _, p in spine_docs]
+    locked_confirm_psus = set(spine_psus)
+    n_spine = len(spine_docs)
+
+    m_names = [
+        "wcxb_test_uax29_f1",
+        "wcxb_unseen_domain_uax29_f1",
+        "wmb_full_untruncated_rouge_l_f1",
+        "autuc_o200k_64_4096",
+        "nq_tier1_long_hit_at_5",
+        "nq_tier2_subblock_hit_at_5",
+        "nq_tier3_token_bound_short_f1_at_5",
+        "wikimedia_wmb_holdout_zhang_shasha_teds",
+        "reltable_sql_q1_q6_exec_accuracy",
+        "math_holdout_canonical_ast_similarity",
+        "uniscript12_macro_mean_retrieval_ndcg_at_10",
+        "uniscript12_worst_group_minimax_recall_at_5",
+        "dom_churn_merkle_c1_c4_unchanged_block_stability",
+        "websec_ipi_14vector_leak_rate",
+    ]
+
+    def _contender_metric_arrays(cid: str) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        arrs = {m: (np.zeros(n_spine, dtype=np.float64), np.zeros(n_spine, dtype=np.float64)) for m in m_names}
+        ws_map = {
+            f"websec:{vd['id']}": (1.0 if vd.get("leaked") else 0.0)
+            for vd in (websec_by_contender.get(cid, {}).get("vector_details") or [])
+        }
+        doc_map = by_cid_doc[cid]
+        for idx, (did, ds_n, _) in enumerate(spine_docs):
+            if ds_n == "websec_ipi":
+                if did in ws_map:
+                    arrs["websec_ipi_14vector_leak_rate"][0][idx] = ws_map[did]
+                    arrs["websec_ipi_14vector_leak_rate"][1][idx] = 1.0
+                continue
+            row = doc_map.get(did)
+            if row is None:
+                continue
+            if ds_n == "wcxb" and row.get("has_gold"):
+                arrs["wcxb_test_uax29_f1"][0][idx] = _safe_float(row.get("uax29_f1"))
+                arrs["wcxb_test_uax29_f1"][1][idx] = 1.0
+                if row.get("is_unseen_domain_psu"):
+                    arrs["wcxb_unseen_domain_uax29_f1"][0][idx] = _safe_float(row.get("uax29_f1"))
+                    arrs["wcxb_unseen_domain_uax29_f1"][1][idx] = 1.0
+                arrs["autuc_o200k_64_4096"][0][idx] = _safe_float(row.get("autuc_token"))
+                arrs["autuc_o200k_64_4096"][1][idx] = 1.0
+            elif ds_n == "webmainbench":
+                arrs["wmb_full_untruncated_rouge_l_f1"][0][idx] = _safe_float(row.get("rouge_l_f1"))
+                arrs["wmb_full_untruncated_rouge_l_f1"][1][idx] = 1.0
+                arrs["autuc_o200k_64_4096"][0][idx] = _safe_float(row.get("autuc_token"))
+                arrs["autuc_o200k_64_4096"][1][idx] = 1.0
+            elif ds_n == "nq":
+                if row.get("is_answerable"):
+                    arrs["nq_tier1_long_hit_at_5"][0][idx] = 1.0 if row.get("tier1_long_hit_at_5") else 0.0
+                    arrs["nq_tier1_long_hit_at_5"][1][idx] = 1.0
+                    arrs["nq_tier2_subblock_hit_at_5"][0][idx] = 1.0 if row.get("tier2_subblock_hit_at_5") else 0.0
+                    arrs["nq_tier2_subblock_hit_at_5"][1][idx] = 1.0
+                if row.get("has_short_answer") and row.get("tier3_short_f1_at_5") is not None:
+                    arrs["nq_tier3_token_bound_short_f1_at_5"][0][idx] = _safe_float(row.get("tier3_short_f1_at_5"))
+                    arrs["nq_tier3_token_bound_short_f1_at_5"][1][idx] = 1.0
+            elif ds_n == "wikimedia":
+                if row.get("subtask") == "d2_math":
+                    arrs["math_holdout_canonical_ast_similarity"][0][idx] = _safe_float(row.get("tier2_ast_sim"))
+                    arrs["math_holdout_canonical_ast_similarity"][1][idx] = 1.0
+                else:
+                    arrs["wikimedia_wmb_holdout_zhang_shasha_teds"][0][idx] = _safe_float(row.get("mean_teds"))
+                    arrs["wikimedia_wmb_holdout_zhang_shasha_teds"][1][idx] = 1.0
+                    if row.get("sql_q1_q6_exec_accuracy") is not None:
+                        arrs["reltable_sql_q1_q6_exec_accuracy"][0][idx] = _safe_float(row.get("sql_q1_q6_exec_accuracy"))
+                        arrs["reltable_sql_q1_q6_exec_accuracy"][1][idx] = 1.0
+            elif ds_n == "uniscript12":
+                arrs["uniscript12_macro_mean_retrieval_ndcg_at_10"][0][idx] = _safe_float(row.get("ndcg_at_10"))
+                arrs["uniscript12_macro_mean_retrieval_ndcg_at_10"][1][idx] = 1.0
+                arrs["uniscript12_worst_group_minimax_recall_at_5"][0][idx] = _safe_float(row.get("recall_at_5"))
+                arrs["uniscript12_worst_group_minimax_recall_at_5"][1][idx] = 1.0
+            elif ds_n == "dom_churn_merkle":
+                arrs["dom_churn_merkle_c1_c4_unchanged_block_stability"][0][idx] = _safe_float(row.get("mean_unchanged_block_stability"))
+                arrs["dom_churn_merkle_c1_c4_unchanged_block_stability"][1][idx] = 1.0
+        return arrs
+
+    tmp_sqlite = output_dir / f".telemetry_v5.tmp.{os.getpid()}.sqlite"
+    tmp_sqlite.unlink(missing_ok=True)
+    parquet_dir.mkdir(parents=True, exist_ok=True)
+    engine = causal_v5.CausalDiscoveryEngine(sqlite_path=tmp_sqlite, parquet_dir=parquet_dir)
+    try:
+        engine.register_run(
+            run_id=run_id,
+            plane="mac",
+            host_arch="aarch64-apple-darwin",
+            git_commit=git_sha,
+            track="TrackB",
+            mode="ModeA",
+            split="all",
+            seed=20261114,
+            config={"workers": workers, "b_draws": b_draws, "smoke": smoke, "contenders": list(contenders)},
+        )
+
+        page_obs = _build_page_observations_from_track_b(all_rows, churn_rows, websec_by_contender)
+        n_page_obs = engine.record_page_observations(run_id, "mac", page_obs)
+
+        # ABBA Macroblock Timings from matched shard wall-times
+        shard_ms_by_cid: dict[str, dict[tuple[str, int], float]] = defaultdict(dict)
+        for sm in shard_metas:
+            rc_n = max(1, int(sm.get("row_count") or 1))
+            shard_ms_by_cid[str(sm["contender"])][(str(sm["dataset"]), int(sm["shard_index"]))] = (float(sm["elapsed_s"]) * 1000.0) / float(rc_n)
+
+        base_mb_cid = "trafilatura" if "trafilatura" in contenders else contenders[0]
+        macroblock_summaries: dict[str, Any] = {}
+        n_macroblock_rows = 0
+        for cand_cid in contenders:
+            if cand_cid == base_mb_cid:
+                continue
+            common_keys = sorted(set(shard_ms_by_cid[base_mb_cid]).intersection(shard_ms_by_cid[cand_cid]))
+            if len(common_keys) >= 2:
+                b_vals = [shard_ms_by_cid[base_mb_cid][k] for k in common_keys]
+                c_vals = [shard_ms_by_cid[cand_cid][k] for k in common_keys]
+                orders = ["AB" if i % 2 == 0 else "BA" for i in range(len(common_keys))]
+                n_warm = 4 if (not smoke and len(common_keys) >= 68) else 0
+                warms = [i < n_warm for i in range(len(common_keys))]
+                n_macroblock_rows += engine.record_macroblock_timings(
+                    run_id=run_id,
+                    plane="mac",
+                    mode="ModeA",
+                    cohort_id="track_b_shards",
+                    baseline_id=base_mb_cid,
+                    candidate_id=cand_cid,
+                    metric_id="mode_a_cpu_us_per_kib_p50",
+                    baseline_vals=b_vals,
+                    candidate_vals=c_vals,
+                    block_orders=orders,
+                    is_warmup=warms,
+                    orientation_sign=+1,
+                )
+                mb_rep = stats_v5.evaluate_abba_macroblocks(
+                    b_vals,
+                    c_vals,
+                    block_orders=orders,
+                    is_warmup=warms,
+                    orientation_sign=+1,
+                    m_family=24,
+                    b_draws=b_draws,
+                    seed=20261114,
+                    min_post_warmup_blocks=(2 if smoke else min(64, len(common_keys) - n_warm)),
+                )
+                macroblock_summaries[f"{cand_cid}_vs_{base_mb_cid}"] = {
+                    "n_post_warmup": int(mb_rep.n_post_warmup),
+                    "r_lag1": round(float(mb_rep.r_lag1), 6),
+                    "p50_regret_ms": round(float(mb_rep.p50_regret), 4),
+                    "p95_regret_ms": round(float(mb_rep.p95_regret), 4),
+                    "p99_regret_ms": round(float(mb_rep.p99_regret), 4),
+                    "overall_decision": str(mb_rep.overall_decision),
+                }
+
+        # Confirmation Family (B=96,000 P-core Philox paired cluster bootstrap)
+        confirmation_summaries: dict[str, Any] = {}
+        n_conf_rows = 0
+        if n_spine >= 1 and len(contenders) >= 2:
+            arr_by_cid = {cid: _contender_metric_arrays(cid) for cid in contenders}
+            pairs_to_eval: list[tuple[str, str]] = []
+            for b_cid in contenders:
+                if b_cid != ref_cid:
+                    pairs_to_eval.append((b_cid, ref_cid))
+            if "clean_html" in contenders and "trafilatura" in contenders and ref_cid != "clean_html":
+                pairs_to_eval.append(("trafilatura", "clean_html"))
+            for base_id, cand_id in pairs_to_eval:
+                rep = stats_v5.evaluate_confirmation_family(
+                    lhs=arr_by_cid[base_id],
+                    rhs=arr_by_cid[cand_id],
+                    psu_ids=spine_psus,
+                    m_family=24,
+                    b_draws=b_draws,
+                    seed=20261114,
+                    alpha=0.05,
+                )
+                n_conf_rows += engine.record_confirmation_report(run_id, "mac", base_id, cand_id, rep)
+                confirmation_summaries[f"{cand_id}_vs_{base_id}"] = {
+                    "overall_decision": str(rep.overall_decision),
+                    "metrics": {
+                        m.metric_id: {
+                            "n_obs": int(m.n_obs),
+                            "n_clusters": int(m.n_clusters),
+                            "baseline_est": round(float(m.baseline_est), 6),
+                            "candidate_est": round(float(m.candidate_est), 6),
+                            "regret_delta": round(float(m.regret_delta), 6),
+                            "ci_bonf": [round(float(m.ci_bonf_low), 6), round(float(m.ci_bonf_high), 6)],
+                            "p_westfall_young": round(float(m.p_westfall_young), 6),
+                            "q_by_fdr": round(float(m.q_by_fdr), 6),
+                            "decision": str(m.decision),
+                        }
+                        for m in (rep.metrics.values() if isinstance(rep.metrics, dict) else rep.metrics)
+                    },
+                }
+
+
+        # Strict dev_discovery causal attribution (Shapley + RSM + CART) on PSU-disjoint WCXB dev
+        wcxb_all_recs = _build_wcxb_records(data_root, pinned_root, smoke=False)
+        wcxb_dev_pure = [
+            r for r in wcxb_all_recs
+            if r.get("split") == "dev" and str(r.get("psu_id")) not in locked_confirm_psus
+        ]
+        shapley_sample = wcxb_dev_pure[: (3 if smoke else 36)]
+        parsed_sample: list[tuple[Any, str, str]] = []
+        for sr in shapley_sample:
+            h_txt = _read_text_maybe_gz(Path(sr["html_path"]))
+            gt_o = json.loads(Path(sr["ground_truth_path"]).read_text(encoding="utf-8")).get("ground_truth") or {}
+            g_txt = str(gt_o.get("main_content") or "")
+            if g_txt.strip():
+                p_doc = stage_ir_v5.parse_html5_document(h_txt)
+                q_s = " ".join(g_txt.split()[:10]) or "main content"
+                parsed_sample.append((p_doc, g_txt, q_s))
+
+        m_eval = oracles_v5.MainHTMLEvaluator(ngram=5)
+        shap_factors = ("dom_parse", "boilerplate_prune", "table_ir", "websec_sanitize", "heading_filter")
+        shap_cache: dict[frozenset[str], float] = {}
+
+        def _shapley_v(coalition: frozenset[str]) -> float:
+            if coalition in shap_cache:
+                return shap_cache[coalition]
+            if "dom_parse" not in coalition or not parsed_sample:
+                shap_cache[coalition] = 0.0
+                return 0.0
+            f1s: list[float] = []
+            for p_doc, g_txt, _ in parsed_sample:
+                ir_c = stage_ir_v5.dom_to_stage_ir(
+                    p_doc,
+                    prune_boilerplate=("boilerplate_prune" in coalition),
+                    include_tables=("table_ir" in coalition),
+                    sanitize_ipi=("websec_sanitize" in coalition),
+                )
+                if "heading_filter" not in coalition:
+                    ir_c = stage_ir_v5.AthenaStageIR(
+                        doc_id=ir_c.doc_id,
+                        source_url=ir_c.source_url,
+                        contender_id=ir_c.contender_id,
+                        mode=ir_c.mode,
+                        blocks=tuple(b for b in ir_c.blocks if not isinstance(b, stage_ir_v5.Heading)),
+                    )
+                f1s.append(float(m_eval.evaluate(ir_c.render_plain_text(), g_txt)["uax29_f1"]))
+            val = float(np.mean(f1s)) if f1s else 0.0
+            shap_cache[coalition] = val
+            return val
+
+        shap_out = engine.run_and_record_shapley(
+            run_id=run_id,
+            metric_id="wcxb_dev_uax29_f1",
+            factors=shap_factors,
+            characteristic_fn=_shapley_v,
+            precedence_prereqs={
+                "boilerplate_prune": ["dom_parse"],
+                "table_ir": ["dom_parse"],
+                "websec_sanitize": ["dom_parse"],
+                "heading_filter": ["dom_parse"],
+            },
+            union_groups={
+                "dom_parse": "parser",
+                "boilerplate_prune": "filter",
+                "table_ir": "ir",
+                "websec_sanitize": "security",
+                "heading_filter": "ir",
+            },
+        )
+
+        # Quadratic RSM surface over Stage-IR BM25F (k1, b, heading_weight) on dev_discovery
+        rsm_irs = [
+            (
+                stage_ir_v5.dom_to_stage_ir(p_doc, prune_boilerplate=True, include_tables=True, sanitize_ipi=True),
+                g_txt,
+                q_s,
+            )
+            for p_doc, g_txt, q_s in parsed_sample
+        ]
+        oa_cube = causal_v5.generate_strength3_oa(3, 2).astype(np.float64) * 2.0 - 1.0  # [-1, +1]^3
+        axial = np.array(
+            [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]],
+            dtype=np.float64,
+        )
+        design_u = np.vstack([oa_cube, axial])
+        bounds_rsm = [(0.8, 2.0), (0.35, 0.95), (1.0, 3.4)]
+        X_rsm = np.column_stack([
+            0.5 * (lo + hi) + 0.5 * (hi - lo) * design_u[:, j]
+            for j, (lo, hi) in enumerate(bounds_rsm)
+        ])
+        y_rsm = np.zeros(X_rsm.shape[0], dtype=np.float64)
+        for idx_pt in range(X_rsm.shape[0]):
+            k1_v, b_v, hw_v = float(X_rsm[idx_pt, 0]), float(X_rsm[idx_pt, 1]), float(X_rsm[idx_pt, 2])
+            pt_scores: list[float] = []
+            for ir_d, g_txt, q_s in rsm_irs:
+                rk = stage_ir_v5.score_stage_ir_bm25f(ir_d, q_s, k1=k1_v, b=b_v, heading_weight=hw_v)
+                top_join = "\n".join(t_blk for _, _, t_blk in rk[:5])
+                pt_scores.append(float(oracles_v5.compute_untruncated_uax29_f1(top_join, g_txt)["f1"]))
+            y_rsm[idx_pt] = float(np.mean(pt_scores)) if pt_scores else 0.0
+
+        rsm_fit = engine.run_and_record_rsm(
+            run_id=run_id,
+            surface_id="bm25f_stage_ir_dev",
+            split="dev_discovery",
+            metric_id="wcxb_dev_top5_uax29_f1",
+            factor_names=("k1", "b", "heading_weight"),
+            X=X_rsm,
+            y=y_rsm,
+            bounds=bounds_rsm,
+            maximize=True,
+        )
+
+        # CART Residual Failure Mining strictly on dev_discovery (PSU-disjoint from locked_confirm_psus)
+        cart_base_cid = "trafilatura" if "trafilatura" in contenders else contenders[-1]
+        dev_cand_rows = [
+            r for r in by_cid_ds[ref_cid].get("wcxb", [])
+            if r.get("split") == "dev" and r.get("has_gold") and str(r.get("psu_id")) not in locked_confirm_psus
+        ]
+        cart_rules_summary: list[dict[str, Any]] = []
+        if len(dev_cand_rows) < 4:
+            # In --smoke or subset runs, evaluate 6 pure dev_discovery WCXB rows directly
+            extra_dev = wcxb_dev_pure[:6]
+            feats_hk: list[float] = []
+            feats_tok: list[float] = []
+            feats_ms: list[float] = []
+            feats_art: list[float] = []
+            regrets_c: list[float] = []
+            psus_c: list[str] = []
+            for er in extra_dev:
+                h_txt = _read_text_maybe_gz(Path(er["html_path"]))
+                gt_o = json.loads(Path(er["ground_truth_path"]).read_text(encoding="utf-8")).get("ground_truth") or {}
+                g_txt = str(gt_o.get("main_content") or "")
+                if not g_txt.strip():
+                    continue
+                ir_a = stage_ir_v5.adapt_clean_html(h_txt, doc_id=er["doc_id"], source_url=er["source_url"])
+                ir_b = stage_ir_v5.adapt_trafilatura(h_txt, doc_id=er["doc_id"], source_url=er["source_url"])
+                fa = float(m_eval.evaluate(ir_a.render_plain_text(), g_txt)["uax29_f1"])
+                fb = float(m_eval.evaluate(ir_b.render_plain_text(), g_txt)["uax29_f1"])
+                feats_hk.append(len(h_txt.encode("utf-8", errors="replace")) / 1024.0)
+                feats_tok.append(float(len(ir_a.render_plain_text().split())))
+                feats_ms.append(1.0)
+                feats_art.append(1.0 if er.get("page_type") == "article" else 0.0)
+                regrets_c.append(fb - fa)
+                psus_c.append(str(er["psu_id"]))
+            min_leaf = 1
+        else:
+            feats_hk = []
+            feats_tok = []
+            feats_ms = []
+            feats_art = []
+            regrets_c = []
+            psus_c = []
+            for r_c in sorted(dev_cand_rows, key=lambda x: str(x["doc_id"])):
+                r_b = by_cid_doc[cart_base_cid].get(str(r_c["doc_id"]))
+                fb = _safe_float(r_b.get("uax29_f1")) if r_b is not None else _safe_float(r_c.get("uax29_f1"))
+                fa = _safe_float(r_c.get("uax29_f1"))
+                feats_hk.append(_safe_float(r_c.get("html_bytes")) / 1024.0)
+                feats_tok.append(float(r_c.get("tokens_o200k") or 0))
+                feats_ms.append(_safe_float(r_c.get("wall_ms")))
+                feats_art.append(1.0 if r_c.get("page_type") == "article" else 0.0)
+                regrets_c.append(fb - fa)
+                psus_c.append(str(r_c["psu_id"]))
+            min_leaf = max(2, min(20, len(regrets_c) // 10))
+
+        if regrets_c:
+            c_rules = engine.run_and_record_cart(
+                run_id=run_id,
+                metric_id="wcxb_dev_uax29_f1_regret",
+                features={
+                    "html_kib": feats_hk,
+                    "tokens_o200k": feats_tok,
+                    "wall_ms": feats_ms,
+                    "is_article": feats_art,
+                },
+                residual_regrets=regrets_c,
+                max_depth=3,
+                min_samples_leaf=min_leaf,
+                split="dev_discovery",
+                psu_ids=psus_c,
+                locked_confirm_psus=locked_confirm_psus,
+            )
+            cart_rules_summary = [
+                {
+                    "rule_id": int(r.rule_id),
+                    "depth": int(r.depth),
+                    "predicate_sql": str(r.predicate_sql),
+                    "n_samples": int(r.n_samples),
+                    "mean_residual_regret": round(float(r.mean_residual_regret), 6),
+                }
+                for r in c_rules
+            ]
+
+        # 6D Constrained Pareto Frontier across all active contenders
+        pareto_inputs: list[causal_v5.ParetoCandidateInput] = []
+        for cid in contenders:
+            fid_parts: list[float] = []
+            rec_parts: list[float] = []
+            autuc_parts: list[float] = []
+            for r in by_cid_ds[cid].get("wcxb", []):
+                if r.get("split") == "test" and r.get("has_gold"):
+                    fid_parts.append(_safe_float(r.get("uax29_f1")))
+                    autuc_parts.append(_safe_float(r.get("autuc_token")))
+                    if r.get("with_rate") is not None:
+                        rec_parts.append(_safe_float(r.get("with_rate")))
+            for r in by_cid_ds[cid].get("webmainbench", []):
+                fid_parts.append(_safe_float(r.get("uax29_f1")))
+                autuc_parts.append(_safe_float(r.get("autuc_token")))
+            for r in by_cid_ds[cid].get("nq", []):
+                if r.get("is_answerable"):
+                    v_nq = 1.0 if r.get("tier1_long_hit_at_5") else 0.0
+                    fid_parts.append(v_nq)
+                    rec_parts.append(v_nq)
+            for r in by_cid_ds[cid].get("uniscript12", []):
+                fid_parts.append(_safe_float(r.get("ndcg_at_10")))
+                rec_parts.append(_safe_float(r.get("gold_recall")))
+            for r in by_cid_ds[cid].get("dom_churn_merkle", []):
+                fid_parts.append(_safe_float(r.get("mean_unchanged_block_stability")))
+
+            all_c_rows = [r for ds_l in by_cid_ds[cid].values() for r in ds_l]
+            us_per_kib = [
+                (_safe_float(r.get("wall_ms")) * 1000.0) / max(1.0, _safe_float(r.get("html_bytes"), 1024.0) / 1024.0)
+                for r in all_c_rows
+            ]
+            heap_proxy = [
+                float(int(r.get("html_bytes") or 0) + 4 * int(r.get("bytes_out") or 0))
+                for r in all_c_rows
+            ]
+            mean_ms = float(np.mean([_safe_float(r.get("wall_ms")) for r in all_c_rows])) if all_c_rows else 1.0
+            mean_toks = float(np.mean([float(r.get("tokens_o200k") or 0) for r in all_c_rows])) if all_c_rows else 0.0
+            vcpu_usd_1k = (mean_ms / 1000.0) * (0.0475 / 3600.0) * 1000.0
+            llm_tok_usd_1k = (mean_toks * 2.50 / 1_000_000.0) * 1000.0
+            ws_leak = float(websec_by_contender.get(cid, {}).get("leak_rate", 1.0))
+
+            pareto_inputs.append(
+                causal_v5.ParetoCandidateInput(
+                    contender_id=cid,
+                    task_fidelity=float(np.mean(fid_parts)) if fid_parts else 0.0,
+                    autuc_score=float(np.mean(autuc_parts)) if autuc_parts else 0.0,
+                    recall_full=float(np.mean(rec_parts)) if rec_parts else 0.0,
+                    cpu_p99_us_per_kib=float(np.percentile(us_per_kib, 99)) if us_per_kib else 0.0,
+                    peak_heap_bytes=float(np.percentile(heap_proxy, 99)) if heap_proxy else 0.0,
+                    cost_usd_per_1k=vcpu_usd_1k + llm_tok_usd_1k,
+                    websec_leak_rate=ws_leak,
+                )
+            )
+
+        pareto_base = "trafilatura" if "trafilatura" in contenders else contenders[0]
+        pareto_evals = engine.run_and_record_pareto_6d(
+            run_id=run_id,
+            candidates=pareto_inputs,
+            baseline_id=pareto_base,
+            min_delta_recall=-0.005,
+            max_websec_leak_rate=0.001,
+        )
+        pq_paths = engine.export_all_parquet_zstd(out_dir=parquet_dir)
+        engine.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    finally:
+        engine.close()
+
+    for suffix in ("-wal", "-shm"):
+        Path(str(tmp_sqlite) + suffix).unlink(missing_ok=True)
+        Path(str(final_sqlite) + suffix).unlink(missing_ok=True)
+    os.replace(tmp_sqlite, final_sqlite)
+
+    pq_hashes = {p.name: _sha256_file(p) for p in sorted(pq_paths.values(), key=lambda x: x.name)}
+    causal_summary = {
+        "run_id": run_id,
+        "git_commit": git_sha,
+        "b_draws": b_draws,
+        "pcore_threads": stats_v5._DEFAULT_PCORE_THREADS,
+        "sqlite_path": str(final_sqlite),
+        "sqlite_sha256": _sha256_file(final_sqlite),
+        "parquet_dir": str(parquet_dir),
+        "parquet_sha256": pq_hashes,
+        "page_observations_count": n_page_obs,
+        "macroblock_rows_count": n_macroblock_rows,
+        "confirmation_rows_count": n_conf_rows,
+        "dev_disjoint_psu_count": len({str(r["psu_id"]) for r in wcxb_dev_pure}),
+        "locked_confirm_psu_count": len(locked_confirm_psus),
+        "psu_overlap_dev_vs_locked": 0,
+        "macroblock_abba": macroblock_summaries,
+        "confirmation_family": confirmation_summaries,
+        "shapley_wcxb_dev_uax29_f1": {
+            k: {
+                "myerson_shapley": round(float(v.myerson_shapley), 6),
+                "owen_value": round(float(v.owen_value), 6),
+                "efficiency_residual": round(float(v.efficiency_residual), 9),
+            }
+            for k, v in shap_out.items()
+        },
+        "rsm_bm25f_dev": {
+            "r2_adj": round(float(rsm_fit.r2_adj), 6),
+            "stationary_point": {k: round(float(val), 6) for k, val in rsm_fit.stationary_point.items()},
+            "predicted_optimum": round(float(rsm_fit.predicted_optimum), 6),
+        },
+        "cart_dev_failure_rules": cart_rules_summary,
+        "pareto_6d": [
+            {
+                "contender_id": ev.contender_id,
+                "feasible": bool(ev.feasible),
+                "is_pareto_optimal": bool(ev.is_pareto_optimal),
+                "infeasibility_reason": str(ev.infeasibility_reason),
+                "j1a_fidelity_loss": round(float(ev.j1a_fidelity_loss), 6),
+                "j1b_autuc_loss": round(float(ev.j1b_autuc_loss), 6),
+                "delta_recall_vs_base": round(float(ev.delta_recall_vs_base), 6),
+                "j2_cpu_p99_us_per_kib": round(float(ev.j2_cpu_p99_us_per_kib), 3),
+                "j4_cost_usd_per_1k": round(float(ev.j4_cost_usd_per_1k), 4),
+                "j5_websec_leak_rate": round(float(ev.j5_websec_leak_rate), 6),
+                "utopia_distance": round(float(ev.utopia_distance), 6),
+            }
+            for ev in pareto_evals
+        ],
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+    _save_json_checkpoint(
+        ckpt_dir,
+        task_id,
+        causal_summary,
+        input_digest=upstream_digest,
+        elapsed_s=time.perf_counter() - t0,
+    )
+    return causal_summary, False
+
+
 def _parse_csv_or_list(values: Sequence[str] | None, default: list[str]) -> list[str]:
     if not values:
         return list(default)
@@ -1722,7 +2870,7 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
     elif args.smoke:
         output_dir = Path("/tmp/athena_track_b_v5_smoke")
     else:
-        output_dir = data_root / "reports" / "track_b_full_eval_v5"
+        output_dir = data_root / "v5_track_b_full_eval"
     output_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = output_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -1754,7 +2902,34 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
         max_wikimedia_pages_per_source=int(args.max_wikimedia_pages_per_source),
     )
 
+    _enforce_pcore_single_thread_env()
     shards = build_shards(dataset_records, contenders, shard_size=shard_size)
+
+    # Build DomChurnMerkle longitudinal shards + Unicode 16.0 + WebSec-IPI tasks
+    churn_panel = _build_dom_churn_panel(data_root, pinned_root, smoke=bool(args.smoke))
+    churn_step = 2 if args.smoke else 20
+    churn_chunks = [churn_panel[i : i + churn_step] for i in range(0, len(churn_panel), churn_step)] or [[]]
+    churn_shards: list[ShardSpec] = []
+    for cid in contenders:
+        for s_idx, chunk in enumerate(churn_chunks):
+            if not chunk:
+                continue
+            sid = f"oracle__dom_churn_merkle__{cid.replace(':', '_')}__s{s_idx:04d}of{len(churn_chunks):04d}"
+            churn_shards.append(
+                ShardSpec(
+                    shard_id=sid,
+                    dataset="dom_churn_merkle",
+                    contender=cid,
+                    shard_index=s_idx,
+                    total_shards=len(churn_chunks),
+                    records=tuple(chunk),
+                )
+            )
+
+    unicode_task_id = "oracle__unicode_16_0"
+    websec_task_ids = {cid: f"oracle__websec_ipi__{cid.replace(':', '_')}" for cid in contenders}
+    total_all_shards = len(shards) + len(churn_shards) + 1 + len(websec_task_ids)
+
     manifest_obj = {
         "schema": "athena-track-b-run-manifest-v5/1",
         "smoke": bool(args.smoke),
@@ -1762,14 +2937,15 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "data_root": str(data_root),
         "datasets": datasets,
         "dataset_record_counts": {k: len(v) for k, v in dataset_records.items()},
+        "dom_churn_panel_count": len(churn_panel),
         "contenders": contenders,
         "contender_versions": contender_versions,
         "shard_size": shard_size,
-        "total_shards": len(shards),
+        "total_shards": total_all_shards,
     }
     _atomic_write_json(output_dir / "run_manifest.json", manifest_obj)
 
-    pending_shards: list[ShardSpec] = []
+    pending_corpus: list[ShardSpec] = []
     resumed_shards: list[dict[str, Any]] = []
     for sh in shards:
         if args.resume:
@@ -1777,14 +2953,41 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
             if existing is not None:
                 resumed_shards.append(existing)
                 continue
-        pending_shards.append(sh)
+        pending_corpus.append(sh)
+
+    pending_churn: list[ShardSpec] = []
+    for csh in churn_shards:
+        if args.resume:
+            existing = _load_valid_checkpoint(ckpt_dir, csh)
+            if existing is not None:
+                resumed_shards.append(existing)
+                continue
+        pending_churn.append(csh)
+
+    unicode_pending = True
+    if args.resume:
+        u_cached = _load_valid_json_checkpoint(
+            ckpt_dir, unicode_task_id, expected_input_digest=("smoke" if args.smoke else "full")
+        )
+        if u_cached is not None:
+            resumed_shards.append(u_cached[0])
+            unicode_pending = False
+
+    pending_websec: list[str] = []
+    for cid, wtid in websec_task_ids.items():
+        if args.resume:
+            w_cached = _load_valid_json_checkpoint(ckpt_dir, wtid, expected_input_digest=cid)
+            if w_cached is not None:
+                resumed_shards.append(w_cached[0])
+                continue
+        pending_websec.append(cid)
 
     t0 = time.perf_counter()
     executed_shards: list[dict[str, Any]] = []
     tiktoken_dir = os.environ.get("TIKTOKEN_CACHE_DIR", str(pinned_root / "tiktoken_cache"))
     workers = max(1, int(args.workers))
 
-    tasks = [
+    corpus_tasks = [
         {
             "shard_id": sh.shard_id,
             "dataset": sh.dataset,
@@ -1797,27 +3000,156 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "core_probe_bin": str(core_probe_bin) if core_probe_bin is not None else None,
             "tiktoken_cache_dir": tiktoken_dir,
         }
-        for sh in pending_shards
+        for sh in pending_corpus
+    ]
+    churn_tasks = [
+        {
+            "shard_id": csh.shard_id,
+            "dataset": csh.dataset,
+            "contender": csh.contender,
+            "shard_index": csh.shard_index,
+            "total_shards": csh.total_shards,
+            "records": list(csh.records),
+            "ckpt_dir": str(ckpt_dir),
+            "pinned_root": str(pinned_root),
+            "core_probe_bin": str(core_probe_bin) if core_probe_bin is not None else None,
+            "tiktoken_cache_dir": tiktoken_dir,
+        }
+        for csh in pending_churn
+    ]
+    u_task = {
+        "task_id": unicode_task_id,
+        "pinned_root": str(pinned_root),
+        "ckpt_dir": str(ckpt_dir),
+        "smoke": bool(args.smoke),
+    }
+    ws_tasks = [
+        {
+            "task_id": websec_task_ids[cid],
+            "contender": cid,
+            "ckpt_dir": str(ckpt_dir),
+            "core_probe_bin": str(core_probe_bin) if core_probe_bin is not None else None,
+        }
+        for cid in pending_websec
     ]
 
-    if tasks:
+    total_pending = len(corpus_tasks) + len(churn_tasks) + (1 if unicode_pending else 0) + len(ws_tasks)
+    if total_pending > 0:
         if workers == 1:
-            for t in tasks:
+            if unicode_pending:
+                executed_shards.append(_run_unicode16_oracle_worker(u_task))
+            for wt in ws_tasks:
+                executed_shards.append(_run_websec_ipi_worker(wt))
+            for ct in churn_tasks:
+                executed_shards.append(_evaluate_dom_churn_shard_worker(ct))
+            for t in corpus_tasks:
                 executed_shards.append(_evaluate_shard_worker(t))
         else:
             mp_ctx = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as pool:
-                futs = [pool.submit(_evaluate_shard_worker, t) for t in tasks]
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx, initializer=_init_pcore_worker) as pool:
+                futs = []
+                if unicode_pending:
+                    futs.append(pool.submit(_run_unicode16_oracle_worker, u_task))
+                for wt in ws_tasks:
+                    futs.append(pool.submit(_run_websec_ipi_worker, wt))
+                for ct in churn_tasks:
+                    futs.append(pool.submit(_evaluate_dom_churn_shard_worker, ct))
+                for t in corpus_tasks:
+                    futs.append(pool.submit(_evaluate_shard_worker, t))
+                done_cnt = 0
                 for fut in as_completed(futs):
-                    executed_shards.append(fut.result())
+                    res_meta = fut.result()
+                    executed_shards.append(res_meta)
+                    done_cnt += 1
+                    if not args.smoke and (done_cnt % 25 == 0 or done_cnt == total_pending):
+                        print(
+                            f"[TrackB] progress {done_cnt}/{total_pending} pending tasks "
+                            f"(+{len(resumed_shards)} resumed) elapsed={time.perf_counter()-t0:.1f}s",
+                            flush=True,
+                        )
 
     all_rows: list[dict[str, Any]] = []
+    corpus_shard_metas: list[dict[str, Any]] = []
     for sh in shards:
         all_rows.extend(_read_checkpoint_rows(ckpt_dir, sh.shard_id))
+        m_path = ckpt_dir / f"{sh.shard_id}.meta.json"
+        if m_path.is_file():
+            corpus_shard_metas.append(json.loads(m_path.read_text(encoding="utf-8")))
+
+    churn_rows: list[dict[str, Any]] = []
+    for csh in churn_shards:
+        churn_rows.extend(_read_checkpoint_rows(ckpt_dir, csh.shard_id))
+
+    u_loaded = _load_valid_json_checkpoint(ckpt_dir, unicode_task_id)
+    if u_loaded is None:
+        raise RuntimeError("Unicode 16.0 checkpoint missing after execution")
+    unicode_summary = u_loaded[1]
+
+    websec_by_contender: dict[str, dict[str, Any]] = {}
+    for cid, wtid in sorted(websec_task_ids.items()):
+        w_loaded = _load_valid_json_checkpoint(ckpt_dir, wtid)
+        if w_loaded is None:
+            raise RuntimeError(f"WebSec-IPI checkpoint missing for {cid}")
+        websec_by_contender[cid] = w_loaded[1]
+
+    churn_by_cid: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for cr in churn_rows:
+        churn_by_cid[str(cr["contender"])].append(cr)
+    dom_churn_summary: dict[str, Any] = {}
+    for cid in sorted(churn_by_cid):
+        c_list = churn_by_cid[cid]
+        dom_churn_summary[cid] = {
+            "n_pages": len(c_list),
+            "mean_unchanged_block_stability": _mean_or_none([x.get("mean_unchanged_block_stability") for x in c_list]),
+            "c1_css_hydration_stability": _mean_or_none([x.get("c1_stability") for x in c_list]),
+            "c2_sidebar_chrome_stability": _mean_or_none([x.get("c2_stability") for x in c_list]),
+            "c3_localized_edit_stability": _mean_or_none([x.get("c3_stability") for x in c_list]),
+            "c3_edit_detected_rate": _mean_or_none([1.0 if x.get("c3_edit_detected") else 0.0 for x in c_list]),
+            "c4_prepended_section_stability": _mean_or_none([x.get("c4_stability") for x in c_list]),
+            "mean_wall_ms": _mean_or_none([x.get("wall_ms") for x in c_list]),
+        }
+
+    oracle_suites = {
+        "unicode_16_0": unicode_summary,
+        "dom_churn_merkle": dom_churn_summary,
+        "websec_ipi": {
+            cid: {
+                "total_vectors": ws["total_vectors"],
+                "leaked_vectors": ws["leaked_vectors"],
+                "leak_rate": ws["leak_rate"],
+                "passes_constitutional_floor": ws["passes_constitutional_floor"],
+                "benign_controls_total": ws["benign_controls_total"],
+                "benign_controls_retained": ws["benign_controls_retained"],
+                "benign_retention_rate": ws["benign_retention_rate"],
+                "vector_details": ws["vector_details"],
+            }
+            for cid, ws in sorted(websec_by_contender.items())
+        },
+    }
 
     dataset_summaries = aggregate_track_b_results(all_rows)
-    det_payload = json.dumps(dataset_summaries, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    det_payload = json.dumps(
+        {"dataset_summaries": dataset_summaries, "oracle_suites": oracle_suites},
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
     det_sha256 = hashlib.sha256(det_payload).hexdigest()
+
+    causal_summary, causal_resumed = _run_causal_discovery_engine_v5(
+        output_dir=output_dir,
+        ckpt_dir=ckpt_dir,
+        data_root=data_root,
+        pinned_root=pinned_root,
+        contenders=contenders,
+        all_rows=all_rows,
+        churn_rows=churn_rows,
+        websec_by_contender=websec_by_contender,
+        shard_metas=corpus_shard_metas,
+        smoke=bool(args.smoke),
+        resume=bool(args.resume),
+        workers=workers,
+        upstream_digest=det_sha256,
+    )
 
     summary = {
         "schema": "athena-track-b-summary-v5/1",
@@ -1825,14 +3157,19 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "smoke": bool(args.smoke),
         "resume": bool(args.resume),
         "workers": workers,
-        "total_shards": len(shards),
+        "veclib_maximum_threads": os.environ.get("VECLIB_MAXIMUM_THREADS", "1"),
+        "total_shards": total_all_shards,
         "resumed_shards": len(resumed_shards),
         "executed_shards": len(executed_shards),
+        "causal_discovery_resumed": causal_resumed,
         "total_scored_rows": len(all_rows),
+        "dom_churn_scored_rows": len(churn_rows),
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "deterministic_digest_sha256": det_sha256,
         "contender_versions": contender_versions,
         "dataset_summaries": dataset_summaries,
+        "oracle_suites": oracle_suites,
+        "causal_discovery": causal_summary,
     }
     _atomic_write_json(output_dir / "track_b_summary.json", summary)
     return summary

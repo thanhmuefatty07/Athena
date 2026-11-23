@@ -1152,6 +1152,25 @@ class TestWorker2OraclesAndTrackBV5(unittest.TestCase):
             self.assertEqual(s2["resumed_shards"], s1["total_shards"])
             self.assertEqual(s2["total_scored_rows"], s1["total_scored_rows"])
             self.assertEqual(s2["deterministic_digest_sha256"], s1["deterministic_digest_sha256"])
+            self.assertIn("unicode_16_0", s1["oracle_suites"])
+            self.assertIn("dom_churn_merkle", s1["oracle_suites"])
+            self.assertIn("websec_ipi", s1["oracle_suites"])
+            self.assertEqual(s1["causal_discovery"]["psu_overlap_dev_vs_locked"], 0)
+            self.assertEqual(len(s1["causal_discovery"]["parquet_sha256"]), 8)
+            self.assertTrue(Path(s1["causal_discovery"]["sqlite_path"]).is_file())
+            self.assertTrue(s2["causal_discovery_resumed"])
+
+            # Verify SHA-256 tamper rejection re-executes ONLY tampered shards and restores digest
+            import gzip as _gz
+            ckpt_p = Path(td) / "checkpoints"
+            tampered_row = sorted(ckpt_p.glob("wcxb__athena_core__*.rows.jsonl.gz"))[0]
+            tampered_row.write_bytes(_gz.compress(b'{"tampered": true}\n'))
+            tampered_ws = ckpt_p / "oracle__websec_ipi__athena_core.result.json.gz"
+            tampered_ws.write_bytes(_gz.compress(b'{"tampered": true}\n'))
+            s3 = tb_eval.run_track_b_evaluation(["--smoke", "--resume", "--workers", "2", "--output-dir", td])
+            self.assertEqual(s3["executed_shards"], 2)
+            self.assertEqual(s3["resumed_shards"], s1["total_shards"] - 2)
+            self.assertEqual(s3["deterministic_digest_sha256"], s1["deterministic_digest_sha256"])
 
 
 if __name__ == "__main__":
