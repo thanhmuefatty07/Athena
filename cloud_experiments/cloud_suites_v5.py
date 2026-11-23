@@ -822,7 +822,11 @@ def _run_persistent_gateway_benchmark(
             try:
                 mcp_driver._wait_for_http(gw_proc, gw_port, stderr_buf, stderr_thread)
 
-                def _one_persistent_call(req_id: str, tenant_id: str) -> tuple[int, bool, bool, float]:
+                def _one_persistent_call(
+                    req_id: str,
+                    tenant_id: str,
+                    barrier: threading.Barrier | None = None,
+                ) -> tuple[int, bool, bool, float]:
                     msg = mcp_driver._request(
                         "tools/call",
                         req_id,
@@ -834,6 +838,8 @@ def _run_persistent_gateway_benchmark(
                             },
                         },
                     )
+                    if barrier is not None:
+                        barrier.wait(timeout=15.0)
                     status, decoded, _, elapsed_ns = mcp_driver._http_exchange(gw_port, msg, token)
                     is_sat = False
                     is_ok = False
@@ -881,11 +887,32 @@ def _run_persistent_gateway_benchmark(
                     token,
                     header_version="2025-11-25",
                 )
+                bogus_cancel_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                try:
+                    bogus_cancel_conn.request(
+                        "POST",
+                        "/mcp/bogus",
+                        body=b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"x"}}',
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json",
+                            "Mcp-Method": "notifications/cancelled",
+                            "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
+                            "Host": f"127.0.0.1:{gw_port}",
+                            "Origin": f"http://127.0.0.1:{gw_port}",
+                        },
+                    )
+                    bogus_resp = bogus_cancel_conn.getresponse()
+                    bogus_resp.read()
+                    st_bogus_cancel = bogus_resp.status
+                finally:
+                    bogus_cancel_conn.close()
                 security_boundaries = {
                     "unauthorized_401": st_unauth == 401,
                     "bad_origin_mcp_403": st_origin_mcp == 403,
                     "bad_origin_diagnostics_403": st_origin_diag == 403,
                     "legacy_protocol_400": st_legacy == 400,
+                    "bogus_cancel_path_404": st_bogus_cancel == 404,
                 }
 
                 t_warm0 = time.perf_counter()
@@ -920,9 +947,53 @@ def _run_persistent_gateway_benchmark(
                             validated_tenants += 1
                 cold_warmup_ms = (time.perf_counter() - t_warm0) * 1000.0
 
+                keepalive_reused_ok = 0
+                ka_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                try:
+                    for kidx in range(8):
+                        ka_body = json.dumps(
+                            mcp_driver._request(
+                                "tools/call",
+                                f"c7p-ka-{kidx}",
+                                {
+                                    "name": tool_name,
+                                    "arguments": {
+                                        "fixture_case": "short",
+                                        "tenant_id": f"tenant-{kidx:02d}",
+                                    },
+                                },
+                            ),
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        ka_conn.request(
+                            "POST",
+                            "/mcp",
+                            body=ka_body,
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Accept": "application/json, text/event-stream",
+                                "Content-Type": "application/json",
+                                "Connection": "keep-alive",
+                                "Mcp-Method": "tools/call",
+                                "Mcp-Name": tool_name,
+                                "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
+                                "Host": f"127.0.0.1:{gw_port}",
+                                "Origin": f"http://127.0.0.1:{gw_port}",
+                            },
+                        )
+                        ka_resp = ka_conn.getresponse()
+                        ka_raw = ka_resp.read(131_072)
+                        if ka_resp.status == 200 and b'"type":' in ka_raw:
+                            keepalive_reused_ok += 1
+                finally:
+                    ka_conn.close()
+
                 sweep_rows: list[dict[str, Any]] = []
                 for conc in concurrency_levels:
-                    t0 = time.perf_counter()
+                    wave_t0 = [time.perf_counter()]
+                    wave_barrier = threading.Barrier(
+                        conc, action=lambda: wave_t0.__setitem__(0, time.perf_counter())
+                    )
                     lats: list[float] = []
                     http_200 = 0
                     admitted = 0
@@ -934,6 +1005,7 @@ def _run_persistent_gateway_benchmark(
                                 _one_persistent_call,
                                 f"c7p-{conc}-{i}",
                                 f"tenant-{i % 32:02d}",
+                                wave_barrier,
                             )
                             for i in range(conc)
                         ]
@@ -948,7 +1020,7 @@ def _run_persistent_gateway_benchmark(
                                 saturated += 1
                             else:
                                 errors += 1
-                    wall_s = max(time.perf_counter() - t0, 1e-6)
+                    wall_s = max(time.perf_counter() - wave_t0[0], 1e-6)
                     lats.sort()
                     sweep_rows.append({
                         "concurrency": conc,
@@ -1004,6 +1076,7 @@ def _run_persistent_gateway_benchmark(
                                 "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
                                 "Host": f"127.0.0.1:{gw_port}",
                                 "Origin": f"http://127.0.0.1:{gw_port}",
+                                "X-Athena-Tenant": "tenant-00",
                             },
                         )
                         c_resp = c_conn.getresponse()
@@ -1077,18 +1150,198 @@ def _run_persistent_gateway_benchmark(
                         break
                     time.sleep(0.001)
                 disconnect_cancel_ms = (time.perf_counter() - t_disc0) * 1000.0
+                # Vector C: Cross-tenant cancellation isolation + colliding JSON-RPC requestId survival
+                victim_msg = mcp_driver._request(
+                    "tools/call",
+                    "c7p-shared-id",
+                    {
+                        "name": tool_name,
+                        "arguments": {
+                            "fixture_case": "short",
+                            "tenant_id": "tenant-00",
+                            "hold_ms": 1500,
+                        },
+                    },
+                )
+                with ThreadPoolExecutor(max_workers=1) as ipool:
+                    v_fut = ipool.submit(mcp_driver._http_exchange, gw_port, victim_msg, token)
+                    deadline_c = time.perf_counter() + 2.0
+                    while time.perf_counter() < deadline_c:
+                        if int(_fetch_gateway_diagnostics(gw_port, token).get("active_handlers", 0)) >= 1:
+                            break
+                        time.sleep(0.002)
+                    collide_msg = mcp_driver._request(
+                        "tools/call",
+                        "c7p-shared-id",
+                        {
+                            "name": tool_name,
+                            "arguments": {
+                                "fixture_case": "short",
+                                "tenant_id": "tenant-01",
+                                "hold_ms": 0,
+                            },
+                        },
+                    )
+                    mcp_driver._http_exchange(gw_port, collide_msg, token)
+                    atk_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                    try:
+                        atk_conn.request(
+                            "POST",
+                            "/mcp",
+                            body=b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"c7p-shared-id"}}',
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Content-Type": "application/json",
+                                "Mcp-Method": "notifications/cancelled",
+                                "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
+                                "Host": f"127.0.0.1:{gw_port}",
+                                "Origin": f"http://127.0.0.1:{gw_port}",
+                                "X-Athena-Tenant": "tenant-attacker",
+                            },
+                        )
+                        atk_r = atk_conn.getresponse()
+                        atk_r.read()
+                    finally:
+                        atk_conn.close()
+                    time.sleep(0.015)
+                    survived_cross_tenant_attack = (
+                        not v_fut.done()
+                        and int(_fetch_gateway_diagnostics(gw_port, token).get("active_handlers", 0)) >= 1
+                    )
+                    t_own0 = time.perf_counter()
+                    own_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                    try:
+                        own_conn.request(
+                            "POST",
+                            "/mcp",
+                            body=b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"c7p-shared-id"}}',
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Content-Type": "application/json",
+                                "Mcp-Method": "notifications/cancelled",
+                                "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
+                                "Host": f"127.0.0.1:{gw_port}",
+                                "Origin": f"http://127.0.0.1:{gw_port}",
+                                "X-Athena-Tenant": "tenant-00",
+                            },
+                        )
+                        own_r = own_conn.getresponse()
+                        own_r.read()
+                    finally:
+                        own_conn.close()
+                    v_st, v_dec, _, _ = v_fut.result(timeout=3.0)
+                    while _fetch_gateway_diagnostics(gw_port, token).get("active_handlers", 1) != 0:
+                        if time.perf_counter() - t_own0 > 1.0:
+                            break
+                        time.sleep(0.001)
+                    colliding_id_cancel_ms = (time.perf_counter() - t_own0) * 1000.0
+                    colliding_id_cancelled_cleanly = (
+                        v_st == 200
+                        and isinstance(v_dec, dict)
+                        and "CORE_PROBE_CANCELLED" in json.dumps(v_dec)
+                    )
+
+                # Vector D: ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY=8 saturation boundary gate
+                cap_port = mcp_driver._reserve_port()
+                cap_env = dict(env)
+                cap_env["ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY"] = "8"
+                cap_proc = subprocess.Popen(
+                    [str(rust_bin), "http-persistent", str(cap_port)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    env=cap_env,
+                    bufsize=0,
+                )
+                cap_sbuf = bytearray()
+
+                def _drain_cap_stderr() -> None:
+                    assert cap_proc.stderr is not None
+                    while True:
+                        ck = cap_proc.stderr.read(4096)
+                        if not ck:
+                            return
+                        if len(cap_sbuf) < 65_536:
+                            cap_sbuf.extend(ck[: 65_536 - len(cap_sbuf)])
+
+                cap_sthread = threading.Thread(target=_drain_cap_stderr, daemon=True)
+                cap_sthread.start()
+                cap_admitted = 0
+                cap_saturated = 0
+                cap_post_active = -1
+                try:
+                    mcp_driver._wait_for_http(cap_proc, cap_port, cap_sbuf, cap_sthread)
+                    cap_bar = threading.Barrier(24)
+
+                    def _one_cap_call(cid: int) -> tuple[bool, bool]:
+                        cmsg = mcp_driver._request(
+                            "tools/call",
+                            f"c7p-cap-{cid}",
+                            {
+                                "name": tool_name,
+                                "arguments": {
+                                    "fixture_case": "short",
+                                    "tenant_id": f"tenant-{cid % 8:02d}",
+                                    "hold_ms": 80,
+                                },
+                            },
+                        )
+                        cap_bar.wait(timeout=10.0)
+                        cst, cdec, _, _ = mcp_driver._http_exchange(cap_port, cmsg, token)
+                        if cst == 200 and isinstance(cdec, dict):
+                            ctxt = json.dumps(cdec.get("result", {}))
+                            if "CORE_PROBE_ADMISSION_SATURATED" in ctxt:
+                                return False, True
+                            if '"type"' in ctxt and not bool(cdec.get("result", {}).get("isError")):
+                                return True, False
+                        return False, False
+
+                    with ThreadPoolExecutor(max_workers=24) as cap_pool:
+                        for ok_f, sat_f in [
+                            fut.result()
+                            for fut in [cap_pool.submit(_one_cap_call, idx) for idx in range(24)]
+                        ]:
+                            if ok_f:
+                                cap_admitted += 1
+                            elif sat_f:
+                                cap_saturated += 1
+                    cap_post_active = int(
+                        _fetch_gateway_diagnostics(cap_port, token).get("active_handlers", -1)
+                    )
+                finally:
+                    if cap_proc.poll() is None:
+                        cap_proc.terminate()
+                        try:
+                            cap_proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            cap_proc.kill()
+                            cap_proc.wait(timeout=2.0)
+                    cap_sthread.join(timeout=1.0)
+                    _close_proc_pipes(cap_proc)
+
                 final_diag = _fetch_gateway_diagnostics(gw_port, token)
                 return {
                     "mode": "persistent_multitenant_streamable_http",
                     "max_concurrency_configured": 512,
                     "aae_validated_tenants": validated_tenants,
                     "cold_32_tenant_warmup_ms": cold_warmup_ms,
+                    "keepalive_reused_rpcs": keepalive_reused_ok,
                     "security_boundaries": security_boundaries,
                     "concurrency_sweep": sweep_rows,
+                    "max_concurrency_cap_gate": {
+                        "configured_cap": 8,
+                        "burst_callers": 24,
+                        "admitted_success": cap_admitted,
+                        "admission_saturated": cap_saturated,
+                        "post_burst_active_handlers": cap_post_active,
+                    },
                     "cancellation": {
                         "notification_cancel_ms": notification_cancel_ms,
                         "notification_cancelled_cleanly": hold_cancelled_cleanly,
                         "disconnect_cancel_ms": disconnect_cancel_ms,
+                        "cross_tenant_cancel_isolated": survived_cross_tenant_attack,
+                        "colliding_id_cancel_ms": colliding_id_cancel_ms,
+                        "colliding_id_cancelled_cleanly": colliding_id_cancelled_cleanly,
                         "post_cancel_active_handlers": int(final_diag.get("active_handlers", -1)),
                     },
                     "diagnostics": final_diag,
@@ -1125,12 +1378,17 @@ def run_suite_c7(
         mcp_driver._wait_for_http(proc, port, stderr_buf, stderr_thread)
         tool_name = mcp_driver.CONTRACT["tool_name"]
 
-        def _one_call(req_id: str) -> tuple[int, bool, bool, float]:
+        def _one_call(
+            req_id: str,
+            barrier: threading.Barrier | None = None,
+        ) -> tuple[int, bool, bool, float]:
             msg = mcp_driver._request(
                 "tools/call",
                 req_id,
                 {"name": tool_name, "arguments": {"fixture_case": "short"}},
             )
+            if barrier is not None:
+                barrier.wait(timeout=15.0)
             status, decoded, _, elapsed_ns = mcp_driver._http_exchange(port, msg, token)
             is_sat = False
             is_ok = False
@@ -1145,14 +1403,17 @@ def run_suite_c7(
             return status, is_ok, is_sat, elapsed_ns / 1_000_000.0
 
         for conc in concurrency_levels:
-            t0 = time.perf_counter()
+            sub_t0 = [time.perf_counter()]
+            sub_barrier = threading.Barrier(
+                conc, action=lambda: sub_t0.__setitem__(0, time.perf_counter())
+            )
             lats: list[float] = []
             http_200 = 0
             admitted = 0
             saturated = 0
             errors = 0
             with ThreadPoolExecutor(max_workers=min(conc, 256)) as pool:
-                futs = [pool.submit(_one_call, f"c7-{conc}-{i}") for i in range(conc)]
+                futs = [pool.submit(_one_call, f"c7-{conc}-{i}", sub_barrier) for i in range(conc)]
                 for fut in as_completed(futs):
                     st, ok_flag, sat_flag, ms = fut.result()
                     lats.append(ms)
@@ -1164,7 +1425,7 @@ def run_suite_c7(
                         saturated += 1
                     else:
                         errors += 1
-            wall_s = max(time.perf_counter() - t0, 1e-6)
+            wall_s = max(time.perf_counter() - sub_t0[0], 1e-6)
             lats.sort()
             sweep_rows.append({
                 "concurrency": conc,

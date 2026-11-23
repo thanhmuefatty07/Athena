@@ -8,7 +8,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -574,6 +574,13 @@ async fn run_http(port: u16, limiter: Arc<InflightLimiter>) -> Result<(), Box<dy
     Ok(())
 }
 
+#[derive(Clone)]
+struct InflightCallEntry {
+    call_seq: u64,
+    ct: tokio_util::sync::CancellationToken,
+    daemon_req_id: String,
+}
+
 struct PersistentGatewayState {
     limiter: Arc<InflightLimiter>,
     allowed_origin: String,
@@ -582,18 +589,23 @@ struct PersistentGatewayState {
     warm_short: String,
     warm_long: String,
     inflight_cancellations:
-        std::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
+        std::sync::Mutex<std::collections::HashMap<(String, String), InflightCallEntry>>,
+    next_call_seq: AtomicU64,
     distinct_tenants: std::sync::Mutex<std::collections::HashSet<String>>,
     active_handlers: AtomicUsize,
     peak_active_handlers: AtomicUsize,
     total_admitted_rpcs: AtomicUsize,
     cancelled_rpcs: AtomicUsize,
     cancelled_notifications_received: AtomicUsize,
+    cross_tenant_cancel_rejections: AtomicUsize,
 }
 
 struct ActiveCallGuard {
     state: Arc<PersistentGatewayState>,
+    tenant: String,
     req_id: String,
+    daemon_req_id: String,
+    call_seq: u64,
     hold_ms: u64,
     completed: bool,
 }
@@ -601,21 +613,38 @@ struct ActiveCallGuard {
 impl ActiveCallGuard {
     fn register(
         state: &Arc<PersistentGatewayState>,
+        tenant: String,
         req_id: String,
         hold_ms: u64,
         ct: tokio_util::sync::CancellationToken,
     ) -> Self {
         let cur = state.active_handlers.fetch_add(1, Ordering::AcqRel) + 1;
         state.peak_active_handlers.fetch_max(cur, Ordering::AcqRel);
+        let call_seq = state.next_call_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let daemon_req_id = format!("{tenant}:{call_seq}:{req_id}");
         if let Ok(mut map) = state.inflight_cancellations.lock() {
-            map.insert(req_id.clone(), ct);
+            map.insert(
+                (tenant.clone(), req_id.clone()),
+                InflightCallEntry {
+                    call_seq,
+                    ct,
+                    daemon_req_id: daemon_req_id.clone(),
+                },
+            );
         }
         Self {
             state: Arc::clone(state),
+            tenant,
             req_id,
+            daemon_req_id,
+            call_seq,
             hold_ms,
             completed: false,
         }
+    }
+
+    fn daemon_request_id(&self) -> &str {
+        &self.daemon_req_id
     }
 
     fn mark_completed(&mut self) {
@@ -626,7 +655,10 @@ impl ActiveCallGuard {
 impl Drop for ActiveCallGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.state.inflight_cancellations.lock() {
-            map.remove(&self.req_id);
+            let key = (self.tenant.clone(), self.req_id.clone());
+            if map.get(&key).is_some_and(|e| e.call_seq == self.call_seq) {
+                map.remove(&key);
+            }
         }
         if !self.completed {
             self.state.cancelled_rpcs.fetch_add(1, Ordering::AcqRel);
@@ -634,9 +666,9 @@ impl Drop for ActiveCallGuard {
                 && self.hold_ms > 0
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                let req_id = self.req_id.clone();
+                let daemon_req_id = self.daemon_req_id.clone();
                 handle.spawn(async move {
-                    send_engine_cancel(addr, &req_id).await;
+                    send_engine_cancel(addr, &daemon_req_id).await;
                 });
             }
         }
@@ -698,18 +730,6 @@ async fn query_persistent_backend(
         };
     };
 
-    let pooled = state.conn_pool.lock().ok().and_then(|mut pool| pool.pop());
-    let mut stream = match pooled {
-        Some(s) => s,
-        None => {
-            let s = tokio::net::TcpStream::connect(addr)
-                .await
-                .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_CONNECT_FAILED", None))?;
-            let _ = s.set_nodelay(true);
-            s
-        }
-    };
-
     let req_json = serde_json::json!({
         "op": "retrieve",
         "request_id": req_id,
@@ -722,38 +742,83 @@ async fn query_persistent_backend(
         .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_ENCODE_FAILED", None))?;
     req_bytes.push(b'\n');
 
-    if stream.write_all(&req_bytes).await.is_err() {
-        stream = tokio::net::TcpStream::connect(addr)
-            .await
-            .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_RECONNECT_FAILED", None))?;
-        let _ = stream.set_nodelay(true);
-        stream
-            .write_all(&req_bytes)
-            .await
-            .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_WRITE_FAILED", None))?;
-    }
+    let pooled = state.conn_pool.lock().ok().and_then(|mut pool| pool.pop());
+    let mut from_pool = pooled.is_some();
+    let mut stream = match pooled {
+        Some(s) => s,
+        None => {
+            let s = tokio::net::TcpStream::connect(addr)
+                .await
+                .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_CONNECT_FAILED", None))?;
+            let _ = s.set_nodelay(true);
+            s
+        }
+    };
 
     let mut resp_buf = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     loop {
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_READ_FAILED", None))?;
-        if n == 0 {
-            return Err(McpError::internal_error("PERSISTENT_ENGINE_EOF", None));
+        if stream.write_all(&req_bytes).await.is_err() {
+            if !from_pool {
+                return Err(McpError::internal_error(
+                    "PERSISTENT_ENGINE_WRITE_FAILED",
+                    None,
+                ));
+            }
+            from_pool = false;
+            stream = tokio::net::TcpStream::connect(addr).await.map_err(|_| {
+                McpError::internal_error("PERSISTENT_ENGINE_RECONNECT_FAILED", None)
+            })?;
+            let _ = stream.set_nodelay(true);
+            continue;
         }
-        if resp_buf.len() + n > 262_144 {
-            return Err(McpError::internal_error(
-                "PERSISTENT_ENGINE_TOO_LARGE",
-                None,
-            ));
+        resp_buf.clear();
+        let mut first_read = true;
+        let mut need_reconnect = false;
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) if first_read && from_pool => {
+                    need_reconnect = true;
+                    break;
+                }
+                Err(_) if first_read && from_pool => {
+                    need_reconnect = true;
+                    break;
+                }
+                Ok(0) => {
+                    return Err(McpError::internal_error("PERSISTENT_ENGINE_EOF", None));
+                }
+                Err(_) => {
+                    return Err(McpError::internal_error(
+                        "PERSISTENT_ENGINE_READ_FAILED",
+                        None,
+                    ));
+                }
+                Ok(n) => {
+                    first_read = false;
+                    if resp_buf.len() + n > 262_144 {
+                        return Err(McpError::internal_error(
+                            "PERSISTENT_ENGINE_TOO_LARGE",
+                            None,
+                        ));
+                    }
+                    if let Some(nl_pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+                        resp_buf.extend_from_slice(&chunk[..nl_pos]);
+                        break;
+                    }
+                    resp_buf.extend_from_slice(&chunk[..n]);
+                }
+            }
         }
-        if let Some(nl_pos) = chunk[..n].iter().position(|&b| b == b'\n') {
-            resp_buf.extend_from_slice(&chunk[..nl_pos]);
-            break;
+        if need_reconnect {
+            from_pool = false;
+            stream = tokio::net::TcpStream::connect(addr).await.map_err(|_| {
+                McpError::internal_error("PERSISTENT_ENGINE_RECONNECT_FAILED", None)
+            })?;
+            let _ = stream.set_nodelay(true);
+            continue;
         }
-        resp_buf.extend_from_slice(&chunk[..n]);
+        break;
     }
 
     if let Ok(mut pool) = state.conn_pool.lock()
@@ -818,8 +883,14 @@ impl PersistentGatewayServer {
             rmcp::model::NumberOrString::String(s) => s.to_string(),
         };
         let hold_ms = args.hold_ms.unwrap_or(0);
-        let mut guard =
-            ActiveCallGuard::register(&self.state, req_id.clone(), hold_ms, context.ct.clone());
+        let mut guard = ActiveCallGuard::register(
+            &self.state,
+            tenant.clone(),
+            req_id,
+            hold_ms,
+            context.ct.clone(),
+        );
+        let daemon_req_id = guard.daemon_request_id().to_owned();
         let fixture_case = match args.fixture_case {
             FixtureCase::Long => "long",
             FixtureCase::Short => "short",
@@ -829,7 +900,7 @@ impl PersistentGatewayServer {
             tokio::select! {
                 res = query_persistent_backend(
                     &self.state,
-                    &req_id,
+                    &daemon_req_id,
                     &tenant,
                     fixture_case,
                     args.query.as_deref(),
@@ -844,7 +915,7 @@ impl PersistentGatewayServer {
                     if let Some(addr) = self.state.engine_addr
                         && hold_ms > 0
                     {
-                        send_engine_cancel(addr, &req_id).await;
+                        send_engine_cancel(addr, &daemon_req_id).await;
                     }
                     Err(McpError::internal_error("CORE_PROBE_CANCELLED", None))
                 }
@@ -919,6 +990,11 @@ async fn persistent_gateway_middleware(
         }
     }
 
+    let req_path = request.uri().path();
+    if req_path != "/mcp" && req_path != "/mcp/diagnostics" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     if request.method() == axum::http::Method::GET && request.uri().path() == "/mcp/diagnostics" {
         let tenants = state.distinct_tenants.lock().map(|s| s.len()).unwrap_or(0);
         let engine_stats = match state.engine_addr {
@@ -933,6 +1009,7 @@ async fn persistent_gateway_middleware(
             "distinct_tenants": tenants,
             "cancelled_rpcs": state.cancelled_rpcs.load(Ordering::Acquire),
             "cancelled_notifications_received": state.cancelled_notifications_received.load(Ordering::Acquire),
+            "cross_tenant_cancel_rejections": state.cross_tenant_cancel_rejections.load(Ordering::Acquire),
             "subprocess_spawns": 0,
             "engine_cache_stats": engine_stats,
         }))
@@ -945,6 +1022,7 @@ async fn persistent_gateway_middleware(
     }
 
     let is_cancel_method = request.method() == axum::http::Method::POST
+        && request.uri().path() == "/mcp"
         && request
             .headers()
             .get("mcp-method")
@@ -956,6 +1034,14 @@ async fn persistent_gateway_middleware(
             .and_then(|v| v.to_str().ok())
             == Some("2026-07-28");
     if is_cancel_method {
+        let cancel_tenant = request
+            .headers()
+            .get("x-athena-tenant")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tenant-default")
+            .to_owned();
         let (_, body) = request.into_parts();
         let Ok(bytes) = to_bytes(body, 65_536).await else {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -976,16 +1062,25 @@ async fn persistent_gateway_middleware(
                     _ => None,
                 });
             if let Some(req_id) = target_id {
-                let ct = state
-                    .inflight_cancellations
-                    .lock()
-                    .ok()
-                    .and_then(|map| map.get(&req_id).cloned());
-                if let Some(token) = ct {
-                    token.cancel();
+                let mut matched_entry: Option<InflightCallEntry> = None;
+                let mut cross_tenant_hit = false;
+                if let Ok(map) = state.inflight_cancellations.lock() {
+                    if let Some(entry) = map.get(&(cancel_tenant.clone(), req_id.clone())) {
+                        matched_entry = Some(entry.clone());
+                    } else if map.keys().any(|(_, id)| id == &req_id) {
+                        cross_tenant_hit = true;
+                    }
                 }
-                if let Some(addr) = state.engine_addr {
-                    send_engine_cancel(addr, &req_id).await;
+                if cross_tenant_hit {
+                    state
+                        .cross_tenant_cancel_rejections
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                if let Some(entry) = matched_entry {
+                    entry.ct.cancel();
+                    if let Some(addr) = state.engine_addr {
+                        send_engine_cancel(addr, &entry.daemon_req_id).await;
+                    }
                 }
             }
             return StatusCode::ACCEPTED.into_response();
@@ -1049,12 +1144,14 @@ async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
         warm_short,
         warm_long,
         inflight_cancellations: std::sync::Mutex::new(std::collections::HashMap::new()),
+        next_call_seq: AtomicU64::new(0),
         distinct_tenants: std::sync::Mutex::new(std::collections::HashSet::new()),
         active_handlers: AtomicUsize::new(0),
         peak_active_handlers: AtomicUsize::new(0),
         total_admitted_rpcs: AtomicUsize::new(0),
         cancelled_rpcs: AtomicUsize::new(0),
         cancelled_notifications_received: AtomicUsize::new(0),
+        cross_tenant_cancel_rejections: AtomicUsize::new(0),
     });
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
@@ -1144,16 +1241,19 @@ mod tests {
             warm_short: String::new(),
             warm_long: String::new(),
             inflight_cancellations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_call_seq: AtomicU64::new(0),
             distinct_tenants: std::sync::Mutex::new(std::collections::HashSet::new()),
             active_handlers: AtomicUsize::new(0),
             peak_active_handlers: AtomicUsize::new(0),
             total_admitted_rpcs: AtomicUsize::new(0),
             cancelled_rpcs: AtomicUsize::new(0),
             cancelled_notifications_received: AtomicUsize::new(0),
+            cross_tenant_cancel_rejections: AtomicUsize::new(0),
         });
         {
             let _dropped = ActiveCallGuard::register(
                 &state,
+                "tenant-a".to_string(),
                 "r-drop".to_string(),
                 0,
                 tokio_util::sync::CancellationToken::new(),
@@ -1165,13 +1265,32 @@ mod tests {
         assert_eq!(state.cancelled_rpcs.load(Ordering::Acquire), 1);
 
         {
-            let mut ok_guard = ActiveCallGuard::register(
+            let ct_slow = tokio_util::sync::CancellationToken::new();
+            let mut slow_guard = ActiveCallGuard::register(
                 &state,
-                "r-ok".to_string(),
-                0,
-                tokio_util::sync::CancellationToken::new(),
+                "tenant-00".to_string(),
+                "shared-1".to_string(),
+                1000,
+                ct_slow.clone(),
             );
-            ok_guard.mark_completed();
+            {
+                let mut fast_other_tenant = ActiveCallGuard::register(
+                    &state,
+                    "tenant-01".to_string(),
+                    "shared-1".to_string(),
+                    0,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                assert_eq!(state.peak_active_handlers.load(Ordering::Acquire), 2);
+                fast_other_tenant.mark_completed();
+            }
+            let still_registered = state
+                .inflight_cancellations
+                .lock()
+                .expect("lock")
+                .contains_key(&("tenant-00".to_string(), "shared-1".to_string()));
+            assert!(still_registered);
+            slow_guard.mark_completed();
         }
         assert_eq!(state.cancelled_rpcs.load(Ordering::Acquire), 1);
         assert!(constant_time_eq(b"Bearer tok1", b"Bearer tok1"));

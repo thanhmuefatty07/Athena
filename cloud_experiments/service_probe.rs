@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 //! Research-only HTTP/1.1 loopback TLS adapter using the locked reqwest and core
 //! SingleFlight. This executable does not weaken or replace production networking.
 
@@ -1468,6 +1469,7 @@ mod v5_suites {
         rank::{self, PreparedRank},
         singleflight::{FlightError, SingleFlight},
     };
+    use rand_distr::{Beta, Distribution};
     use reqwest::{Certificate, Client};
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -1952,6 +1954,8 @@ mod v5_suites {
         cache: Arc<MirrorSourceCache>,
         cpu_permits: Arc<Semaphore>,
         parse_boilerplate: BoilerplatePolicy,
+        max_words_per_chunk: usize,
+        max_html_nodes: usize,
         origin_fetches: AtomicUsize,
         upgraded_fetches: AtomicUsize,
     }
@@ -1959,6 +1963,25 @@ mod v5_suites {
     impl MirrorEngine {
         fn new(client: Client, cache_cfg: CacheConfig) -> Self {
             Self::with_cpu_workers(client, cache_cfg, 8, BoilerplatePolicy::FullDom)
+        }
+
+        fn matching_real_engine(
+            client: Client,
+            cache_cfg: CacheConfig,
+            max_html_nodes: usize,
+        ) -> Self {
+            Self {
+                client,
+                source_flights: SingleFlight::new(),
+                upgraded_source_flights: SingleFlight::new(),
+                cache: Arc::new(MirrorSourceCache::new(cache_cfg)),
+                cpu_permits: Arc::new(Semaphore::new(8)),
+                parse_boilerplate: BoilerplatePolicy::FullDom,
+                max_words_per_chunk: 1000,
+                max_html_nodes: max_html_nodes.max(1),
+                origin_fetches: AtomicUsize::new(0),
+                upgraded_fetches: AtomicUsize::new(0),
+            }
         }
 
         fn with_cpu_workers(
@@ -1974,6 +1997,8 @@ mod v5_suites {
                 cache: Arc::new(MirrorSourceCache::new(cache_cfg)),
                 cpu_permits: Arc::new(Semaphore::new(max_cpu_workers.max(1))),
                 parse_boilerplate,
+                max_words_per_chunk: 1200,
+                max_html_nodes: 250_000,
                 origin_fetches: AtomicUsize::new(0),
                 upgraded_fetches: AtomicUsize::new(0),
             }
@@ -1996,6 +2021,8 @@ mod v5_suites {
             let cache = Arc::clone(&self.cache);
             let cpu_permits = Arc::clone(&self.cpu_permits);
             let boilerplate = self.parse_boilerplate;
+            let max_words_per_chunk = self.max_words_per_chunk;
+            let max_html_nodes = self.max_html_nodes;
             flights
                 .call(source_key.clone(), || async move {
                     let (fresh_hit, stale_cand) = cache.lookup(&source_key, need_links);
@@ -2042,6 +2069,9 @@ mod v5_suites {
                             ParseLimits {
                                 include_links: need_links,
                                 boilerplate,
+                                max_words_per_chunk,
+                                max_nodes: max_html_nodes,
+                                max_parser_nodes: max_html_nodes,
                                 ..ParseLimits::default()
                             },
                         )
@@ -2080,6 +2110,17 @@ mod v5_suites {
             query: &str,
             link_mode: LinkMode,
         ) -> Result<(String, Arc<MirrorSourceContent>), String> {
+            self.retrieve_aae_with_limit(source_key, query, link_mode, 6)
+                .await
+        }
+
+        async fn retrieve_aae_with_limit(
+            &self,
+            source_key: MirrorSourceKey,
+            query: &str,
+            link_mode: LinkMode,
+            highlight_limit: usize,
+        ) -> Result<(String, Arc<MirrorSourceContent>), String> {
             let fetch_url =
                 Url::parse(&source_key.url).map_err(|e| format!("invalid source_key.url: {e}"))?;
             let need_links = link_mode != LinkMode::None;
@@ -2104,7 +2145,7 @@ mod v5_suites {
                 &fetch_url,
                 source.observed_at_ms,
                 Some(query),
-                6,
+                highlight_limit,
                 16 * 1024 * 1024,
                 link_mode,
                 prepared_ref,
@@ -2533,11 +2574,58 @@ mod v5_suites {
         out
     }
 
-    async fn probe_live_https_q1_vs_q2_plus(url_str: &str) -> Result<Value, String> {
-        let live_parsed = Url::parse(url_str).map_err(|e| e.to_string())?;
+    fn canonical_aae_blake3_without_observed_ts(aae_jsonl: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for (idx, line) in aae_jsonl.lines().enumerate() {
+            if idx == 0
+                && let Ok(mut meta) = serde_json::from_str::<Value>(line)
+                && meta.get("type").and_then(Value::as_str) == Some("meta")
+            {
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert("fetched_at_unix_ms".to_owned(), json!(0));
+                }
+                if let Ok(canon) = serde_json::to_string(&meta) {
+                    hasher.update(canon.as_bytes());
+                    hasher.update(b"\n");
+                    continue;
+                }
+            }
+            hasher.update(line.as_bytes());
+            hasher.update(b"\n");
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    enum LiveProbeError {
+        PolicyGate(String),
+        Transient(String),
+    }
+
+    fn classify_engine_flight_error(err: &FlightError<PipelineError>) -> LiveProbeError {
+        match err {
+            FlightError::Fetch(pe) => match pe.as_ref() {
+                PipelineError::BadUrl => LiveProbeError::PolicyGate(format!("{err:?}")),
+                PipelineError::Transport(
+                    FetchError::InvalidUrl
+                    | FetchError::DeniedHost
+                    | FetchError::DeniedAddress
+                    | FetchError::InvalidPolicy
+                    | FetchError::InvalidValidator,
+                ) => LiveProbeError::PolicyGate(format!("{err:?}")),
+                _ => LiveProbeError::Transient(format!("{err:?}")),
+            },
+            FlightError::Cancelled => LiveProbeError::Transient("Cancelled".to_owned()),
+        }
+    }
+
+    async fn probe_live_https_q1_vs_q2_plus(url_str: &str) -> Result<Value, LiveProbeError> {
+        let live_parsed =
+            Url::parse(url_str).map_err(|e| LiveProbeError::PolicyGate(e.to_string()))?;
         let live_host = live_parsed
             .host_str()
-            .ok_or("real_engine_live_url missing host")?
+            .ok_or_else(|| {
+                LiveProbeError::PolicyGate("real_engine_live_url missing host".to_owned())
+            })?
             .to_owned();
         let mut live_pol = FetchPolicy::for_host(&live_host);
         live_pol.connect_timeout = Duration::from_secs(4);
@@ -2596,7 +2684,7 @@ mod v5_suites {
         let out_q1 = real_live_eng
             .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
             .await
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(|e| classify_engine_flight_error(&e))?;
         let stats_q1 = real_live_eng.cache_stats();
         let q1_chunk_count = out_q1
             .aae_jsonl
@@ -2613,7 +2701,7 @@ mod v5_suites {
         let out_q2 = real_live_eng
             .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
             .await
-            .map_err(|e| format!("real Engine Q2 failed: {e:?}"))?;
+            .map_err(|e| LiveProbeError::Transient(format!("real Engine Q2 failed: {e:?}")))?;
         let stats_q2 = real_live_eng.cache_stats();
         let q2_blake3 = blake3::hash(out_q2.aae_jsonl.as_bytes())
             .to_hex()
@@ -2623,7 +2711,7 @@ mod v5_suites {
         let out_q2_plus = real_live_eng
             .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
             .await
-            .map_err(|e| format!("real Engine Q2+ failed: {e:?}"))?;
+            .map_err(|e| LiveProbeError::Transient(format!("real Engine Q2+ failed: {e:?}")))?;
         let stats_q2_plus = real_live_eng.cache_stats();
         let q2_plus_blake3 = blake3::hash(out_q2_plus.aae_jsonl.as_bytes())
             .to_hex()
@@ -2631,20 +2719,46 @@ mod v5_suites {
         let q2_plus_hl = extract_highlighted_block_indices(&out_q2_plus.aae_jsonl);
 
         let out_q3_diff = real_live_eng
-            .retrieve_with_options(rkey_diff_query, live_pol.clone(), opts_nolinks)
+            .retrieve_with_options(rkey_diff_query.clone(), live_pol.clone(), opts_nolinks)
             .await
-            .map_err(|e| format!("real Engine Q3 diff query failed: {e:?}"))?;
+            .map_err(|e| {
+                LiveProbeError::Transient(format!("real Engine Q3 diff query failed: {e:?}"))
+            })?;
         let stats_q3 = real_live_eng.cache_stats();
         let q3_diff_blake3 = blake3::hash(out_q3_diff.aae_jsonl.as_bytes())
             .to_hex()
             .to_string();
         let q3_diff_hl = extract_highlighted_block_indices(&out_q3_diff.aae_jsonl);
 
+        let real_cold_diff_eng = Engine::with_config(EngineConfig {
+            max_origin_inflight: 4,
+            max_cpu_workers: 4,
+            max_html_nodes: 8192,
+            max_pending: 32,
+            cache: CacheConfig {
+                max_entries: 16,
+                max_bytes: 8 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+        });
+        let out_cold_diff_q1 = real_cold_diff_eng
+            .retrieve_with_options(rkey_diff_query, live_pol.clone(), opts_nolinks)
+            .await
+            .map_err(|e| {
+                LiveProbeError::Transient(format!("real Engine cold diff Q1 failed: {e:?}"))
+            })?;
+        let cold_diff_q1_hl = extract_highlighted_block_indices(&out_cold_diff_q1.aae_jsonl);
+        let q3_diff_warm_eq_cold_q1_canon =
+            canonical_aae_blake3_without_observed_ts(&out_q3_diff.aae_jsonl)
+                == canonical_aae_blake3_without_observed_ts(&out_cold_diff_q1.aae_jsonl);
+
         tokio::time::sleep(Duration::from_millis(3)).await;
         let out_q4_upgrade = real_live_eng
             .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_links_hl)
             .await
-            .map_err(|e| format!("real Engine Q4 link upgrade failed: {e:?}"))?;
+            .map_err(|e| {
+                LiveProbeError::Transient(format!("real Engine Q4 link upgrade failed: {e:?}"))
+            })?;
         let stats_q4 = real_live_eng.cache_stats();
         let q4_upgrade_blake3 = blake3::hash(out_q4_upgrade.aae_jsonl.as_bytes())
             .to_hex()
@@ -2652,11 +2766,76 @@ mod v5_suites {
         let out_q5_repeat_q1 = real_live_eng
             .retrieve_with_options(rkey_same.clone(), live_pol.clone(), opts_nolinks)
             .await
-            .map_err(|e| format!("real Engine Q5 repeat Q1 failed: {e:?}"))?;
+            .map_err(|e| {
+                LiveProbeError::Transient(format!("real Engine Q5 repeat Q1 failed: {e:?}"))
+            })?;
         let stats_q5 = real_live_eng.cache_stats();
         let q5_repeat_q1_blake3 = blake3::hash(out_q5_repeat_q1.aae_jsonl.as_bytes())
             .to_hex()
             .to_string();
+
+        let _ = athena_core_v2::network::initialize_tls_provider();
+        let mirror_live_client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(6))
+            .build()
+            .map_err(|e| LiveProbeError::Transient(format!("mirror live client: {e}")))?;
+        let mirror_live_eng = MirrorEngine::matching_real_engine(
+            mirror_live_client,
+            CacheConfig {
+                max_entries: 64,
+                max_bytes: 8 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            },
+            8192,
+        );
+        let mirror_pkey = Arc::new(MirrorPolicyKey::from(&live_pol));
+        let mirror_skey = MirrorSourceKey {
+            url: live_parsed.as_str().to_owned(),
+            tenant_partition: "t-real-live".to_owned(),
+            policy: mirror_pkey,
+        };
+        let (m_q1_jsonl, m_src_q1) = mirror_live_eng
+            .retrieve_aae_with_limit(mirror_skey.clone(), same_query, LinkMode::None, 3)
+            .await
+            .map_err(LiveProbeError::Transient)?;
+        let m_prepared_after_q1 = m_src_q1.prepared_rank.get().is_some();
+        let (m_q2_jsonl, m_src_q2) = mirror_live_eng
+            .retrieve_aae_with_limit(mirror_skey.clone(), same_query, LinkMode::None, 3)
+            .await
+            .map_err(LiveProbeError::Transient)?;
+        let m_prepared_after_q2 = m_src_q2.prepared_rank.get().is_some();
+        let (m_q2_plus_jsonl, _) = mirror_live_eng
+            .retrieve_aae_with_limit(mirror_skey.clone(), same_query, LinkMode::None, 3)
+            .await
+            .map_err(LiveProbeError::Transient)?;
+        let (m_q3_diff_jsonl, _) = mirror_live_eng
+            .retrieve_aae_with_limit(mirror_skey.clone(), diff_query, LinkMode::None, 3)
+            .await
+            .map_err(LiveProbeError::Transient)?;
+        let (m_q4_upgrade_jsonl, _) = mirror_live_eng
+            .retrieve_aae_with_limit(mirror_skey, same_query, LinkMode::HighlightedOnly, 3)
+            .await
+            .map_err(LiveProbeError::Transient)?;
+
+        let m_chunk_count = m_src_q1.page.chunks.len() as u64;
+        let m_q1_hl = extract_highlighted_block_indices(&m_q1_jsonl);
+        let m_q2_plus_hl = extract_highlighted_block_indices(&m_q2_plus_jsonl);
+        let m_q3_diff_hl = extract_highlighted_block_indices(&m_q3_diff_jsonl);
+        let canon_q1_eq = canonical_aae_blake3_without_observed_ts(&out_q1.aae_jsonl)
+            == canonical_aae_blake3_without_observed_ts(&m_q1_jsonl);
+        let canon_q2_eq = canonical_aae_blake3_without_observed_ts(&out_q2.aae_jsonl)
+            == canonical_aae_blake3_without_observed_ts(&m_q2_jsonl);
+        let canon_q2_plus_eq = canonical_aae_blake3_without_observed_ts(&out_q2_plus.aae_jsonl)
+            == canonical_aae_blake3_without_observed_ts(&m_q2_plus_jsonl);
+        let canon_q3_diff_eq = canonical_aae_blake3_without_observed_ts(&out_q3_diff.aae_jsonl)
+            == canonical_aae_blake3_without_observed_ts(&m_q3_diff_jsonl);
+        let canon_q4_upgrade_eq =
+            canonical_aae_blake3_without_observed_ts(&out_q4_upgrade.aae_jsonl)
+                == canonical_aae_blake3_without_observed_ts(&m_q4_upgrade_jsonl);
 
         let real_ttl_eng = Engine::with_config(EngineConfig {
             max_origin_inflight: 4,
@@ -2672,12 +2851,12 @@ mod v5_suites {
         let ttl_out_1 = real_ttl_eng
             .retrieve(rkey_same.clone(), live_pol.clone())
             .await
-            .map_err(|e| format!("real TTL Engine Q1 failed: {e:?}"))?;
+            .map_err(|e| LiveProbeError::Transient(format!("real TTL Engine Q1 failed: {e:?}")))?;
         tokio::time::sleep(Duration::from_millis(40)).await;
         let ttl_out_2 = real_ttl_eng
             .retrieve(rkey_same, live_pol)
             .await
-            .map_err(|e| format!("real TTL Engine Q2 failed: {e:?}"))?;
+            .map_err(|e| LiveProbeError::Transient(format!("real TTL Engine Q2 failed: {e:?}")))?;
         let ttl_stats = real_ttl_eng.cache_stats();
         let ttl_q1_blake3 = blake3::hash(ttl_out_1.aae_jsonl.as_bytes())
             .to_hex()
@@ -2686,8 +2865,31 @@ mod v5_suites {
             .to_hex()
             .to_string();
 
-        let prepared_changed_hl = q1_hl != q2_hl || q2_hl != q2_plus_hl;
+        let prepared_changed_hl =
+            q1_hl != q2_hl || q2_hl != q2_plus_hl || q3_diff_hl != cold_diff_q1_hl;
 
+        let same_url_mirror_cmp = json!({
+            "mirror_chunk_count": m_chunk_count,
+            "chunk_count_equal": m_chunk_count == q1_chunk_count,
+            "mirror_prepared_after_q1": m_prepared_after_q1,
+            "mirror_prepared_after_q2": m_prepared_after_q2,
+            "mirror_q1_highlighted_blocks_equal": m_q1_hl == q1_hl,
+            "mirror_q2_plus_highlighted_blocks_equal": m_q2_plus_hl == q2_plus_hl,
+            "mirror_q3_diff_highlighted_blocks_equal": m_q3_diff_hl == q3_diff_hl,
+            "canonical_q1_blake3_equal": canon_q1_eq,
+            "canonical_q2_blake3_equal": canon_q2_eq,
+            "canonical_q2_plus_blake3_equal": canon_q2_plus_eq,
+            "canonical_q3_diff_blake3_equal": canon_q3_diff_eq,
+            "canonical_q4_link_upgrade_blake3_equal": canon_q4_upgrade_eq,
+            "all_canonical_frames_equal": m_chunk_count == q1_chunk_count
+                && !m_prepared_after_q1
+                && m_prepared_after_q2
+                && canon_q1_eq
+                && canon_q2_eq
+                && canon_q2_plus_eq
+                && canon_q3_diff_eq
+                && canon_q4_upgrade_eq,
+        });
         Ok(json!({
             "status": "EXECUTED_LIVE_HTTPS",
             "url": url_str,
@@ -2713,6 +2915,8 @@ mod v5_suites {
             "q2_highlighted_blocks": q2_hl,
             "q2_plus_highlighted_blocks": q2_plus_hl,
             "q3_diff_highlighted_blocks": q3_diff_hl,
+            "cold_diff_q1_highlighted_blocks": cold_diff_q1_hl,
+            "q3_diff_warm_eq_cold_q1_canonical_blake3": q3_diff_warm_eq_cold_q1_canon,
             "prepared_rank_changed_highlights": prepared_changed_hl,
             "same_cached_entry_q1_eq_q2_blake3": q1_blake3 == q2_blake3,
             "same_cached_entry_q1_eq_q2_plus_blake3": q1_blake3 == q2_plus_blake3,
@@ -2723,6 +2927,7 @@ mod v5_suites {
             } else {
                 "unchanged"
             },
+            "same_url_mirror_engine_comparison": same_url_mirror_cmp,
             "cache_progression": {
                 "after_q1": { "hits": stats_q1.hits, "misses": stats_q1.misses, "entries": stats_q1.entries },
                 "after_q2": { "hits": stats_q2.hits, "misses": stats_q2.misses, "entries": stats_q2.entries },
@@ -2883,6 +3088,7 @@ mod v5_suites {
             projection::parse_html_with_limits(split_html, &split_url, ParseLimits::default())
                 .map_err(|e| e.to_string())?;
         let split_query = "architecture consensus retention ranking";
+        let split_once_pr: OnceLock<PreparedRank> = OnceLock::new();
         let q1_engine_jsonl = aae::export_jsonl_with_link_mode_and_prepared(
             &split_proj,
             &split_url,
@@ -2891,10 +3097,10 @@ mod v5_suites {
             3,
             262_144,
             LinkMode::None,
-            None,
+            split_once_pr.get(),
         )
         .map_err(|e| e.to_string())?;
-        let prepared_rank = PreparedRank::new(&split_proj.chunks);
+        let pr_init_ref = split_once_pr.get_or_init(|| PreparedRank::new(&split_proj.chunks));
         let q2_engine_jsonl = aae::export_jsonl_with_link_mode_and_prepared(
             &split_proj,
             &split_url,
@@ -2903,11 +3109,22 @@ mod v5_suites {
             3,
             262_144,
             LinkMode::None,
-            Some(&prepared_rank),
+            Some(pr_init_ref),
+        )
+        .map_err(|e| e.to_string())?;
+        let q2_plus_engine_jsonl = aae::export_jsonl_with_link_mode_and_prepared(
+            &split_proj,
+            &split_url,
+            1_700_000_000_000,
+            Some(split_query),
+            3,
+            262_144,
+            LinkMode::None,
+            split_once_pr.get(),
         )
         .map_err(|e| e.to_string())?;
         let engine_bm25_hl = rank::highlight_indices(&split_proj.chunks, split_query, 3);
-        let prepared_bm25_hl = prepared_rank.top_indices(split_query, 3);
+        let prepared_bm25_hl = pr_init_ref.top_indices(split_query, 3);
         let bm25f_hl = rank::bm25f_guarded_dual_channel_highlight_indices(
             &split_proj.chunks,
             split_query,
@@ -2923,6 +3140,9 @@ mod v5_suites {
         let q2_engine_split_blake3 = blake3::hash(q2_engine_jsonl.as_bytes())
             .to_hex()
             .to_string();
+        let q2_plus_engine_split_blake3 = blake3::hash(q2_plus_engine_jsonl.as_bytes())
+            .to_hex()
+            .to_string();
         let split_query_diff = "calibration stemming token density";
         let q_diff_engine_jsonl = aae::export_jsonl_with_link_mode_and_prepared(
             &split_proj,
@@ -2932,7 +3152,7 @@ mod v5_suites {
             3,
             262_144,
             LinkMode::None,
-            Some(&prepared_rank),
+            split_once_pr.get(),
         )
         .map_err(|e| e.to_string())?;
         let q_diff_engine_split_blake3 = blake3::hash(q_diff_engine_jsonl.as_bytes())
@@ -2940,38 +3160,23 @@ mod v5_suites {
             .to_string();
         let q_diff_engine_bm25_hl =
             rank::highlight_indices(&split_proj.chunks, split_query_diff, 3);
-        let q_diff_prepared_bm25_hl = prepared_rank.top_indices(split_query_diff, 3);
+        let q_diff_prepared_bm25_hl = pr_init_ref.top_indices(split_query_diff, 3);
 
-        let q2_plus_engine_jsonl = aae::export_jsonl_with_link_mode_and_prepared(
-            &split_proj,
-            &split_url,
-            1_700_000_000_000,
-            Some(split_query),
-            3,
-            262_144,
-            LinkMode::None,
-            Some(&prepared_rank),
-        )
-        .map_err(|e| e.to_string())?;
-        let q2_plus_engine_split_blake3 = blake3::hash(q2_plus_engine_jsonl.as_bytes())
-            .to_hex()
-            .to_string();
-
-        let candidate_urls: Vec<&str> =
-            match params.get("real_engine_live_url").and_then(Value::as_str) {
-                Some(explicit) => {
-                    let parsed = Url::parse(explicit).map_err(|e| e.to_string())?;
-                    if parsed.host_str().is_none() {
-                        return Err("real_engine_live_url missing host".to_owned());
-                    }
-                    vec![explicit]
+        let explicit_live_url = params.get("real_engine_live_url").and_then(Value::as_str);
+        let candidate_urls: Vec<&str> = match explicit_live_url {
+            Some(explicit) => {
+                let parsed = Url::parse(explicit).map_err(|e| e.to_string())?;
+                if parsed.host_str().is_none() {
+                    return Err("real_engine_live_url missing host".to_owned());
                 }
-                None => vec![
-                    "https://www.iana.org/domains/reserved",
-                    "https://www.rfc-editor.org/rfc/rfc2606.html",
-                    "https://example.com/",
-                ],
-            };
+                vec![explicit]
+            }
+            None => vec![
+                "https://www.iana.org/domains/reserved",
+                "https://www.rfc-editor.org/rfc/rfc2606.html",
+                "https://example.com/",
+            ],
+        };
         let mut live_probe = Value::Null;
         let mut last_err = String::new();
         for cand in &candidate_urls {
@@ -2980,8 +3185,16 @@ mod v5_suites {
                     live_probe = val;
                     break;
                 }
-                Err(err) => {
-                    last_err = err;
+                Err(LiveProbeError::PolicyGate(msg)) => {
+                    if explicit_live_url.is_some() {
+                        return Err(format!(
+                            "real_engine_live_url rejected by Engine policy gate: {msg}"
+                        ));
+                    }
+                    last_err = msg;
+                }
+                Err(LiveProbeError::Transient(msg)) => {
+                    last_err = msg;
                 }
             }
         }
@@ -3516,18 +3729,27 @@ mod v5_suites {
             && direct_offline_sb["q_diff_diverged_from_q1"]
                 .as_bool()
                 .unwrap_or(false);
-        let direct_live_ok = if direct_live["status"].as_str() == Some("EXECUTED_LIVE_HTTPS") {
-            direct_live["same_cached_entry_q1_eq_q2_blake3"]
-                .as_bool()
-                .unwrap_or(false)
-                && direct_live["same_cached_entry_q1_eq_q2_plus_blake3"]
+        let live_executed = direct_live["status"].as_str() == Some("EXECUTED_LIVE_HTTPS");
+        let live_same_url_cross_engine_ok = if live_executed {
+            Some(
+                direct_live["same_cached_entry_q1_eq_q2_blake3"]
                     .as_bool()
                     .unwrap_or(false)
-                && !direct_live["prepared_rank_changed_highlights"]
-                    .as_bool()
-                    .unwrap_or(true)
+                    && direct_live["same_cached_entry_q1_eq_q2_plus_blake3"]
+                        .as_bool()
+                        .unwrap_or(false)
+                    && direct_live["q3_diff_warm_eq_cold_q1_canonical_blake3"]
+                        .as_bool()
+                        .unwrap_or(false)
+                    && !direct_live["prepared_rank_changed_highlights"]
+                        .as_bool()
+                        .unwrap_or(true)
+                    && direct_live["same_url_mirror_engine_comparison"]["all_canonical_frames_equal"]
+                        .as_bool()
+                        .unwrap_or(false),
+            )
         } else {
-            true
+            None
         };
         let direct_vs_mirror_parity = json!({
             "direct_engine": "athena_core_v2::orchestrator::Engine",
@@ -3536,8 +3758,13 @@ mod v5_suites {
             "mirror_prepared_rank_preserved_highlights": mirror_no_hl_drift,
             "direct_offline_q1_eq_q2_eq_q2_plus": direct_offline_ok,
             "direct_live_status": direct_live["status"],
-            "direct_live_q1_eq_q2_eq_q2_plus": direct_live_ok,
-            "parity_verified": mirror_q1_eq_q2_plus && mirror_no_hl_drift && direct_offline_ok && direct_live_ok,
+            "direct_live_q1_eq_q2_eq_q2_plus": live_same_url_cross_engine_ok,
+            "live_same_url_cross_engine_parity_verified": live_same_url_cross_engine_ok,
+            "offline_and_loopback_parity_verified": mirror_q1_eq_q2_plus && mirror_no_hl_drift && direct_offline_ok,
+            "parity_verified": mirror_q1_eq_q2_plus
+                && mirror_no_hl_drift
+                && direct_offline_ok
+                && live_same_url_cross_engine_ok.unwrap_or(true),
         });
 
         Ok(json!({
@@ -4380,6 +4607,35 @@ mod v5_suites {
             ("AS7018", "198.18.0.0/24", "198.18.0.51"),
         ];
 
+        const ARM_SUBNET_GROUP: [usize; 8] = [0, 0, 1, 1, 2, 2, 3, 4];
+
+        struct OriginEbContext {
+            eb: EmpiricalBayesProxyPool,
+            subnet_cusum: [CusumDetector; 5],
+            ewma_bytes: [f64; 8],
+            ewma_lat_ms: [f64; 8],
+        }
+
+        impl OriginEbContext {
+            fn new(configs: &[ProxyEndpointConfig]) -> Self {
+                let mut ewma_lat_ms = [50.0; 8];
+                for (i, cfg) in configs.iter().enumerate().take(8) {
+                    ewma_lat_ms[i] = cfg.prior_latency_ms;
+                }
+                Self {
+                    eb: EmpiricalBayesProxyPool::new(1.2, 1.8),
+                    subnet_cusum: std::array::from_fn(|_| CusumDetector::new(0.28, 3.8)),
+                    ewma_bytes: [16_384.0; 8],
+                    ewma_lat_ms,
+                }
+            }
+        }
+
+        let fallback_completion_usd = configs
+            .last()
+            .map(|c| c.cost_usd_per_attempt + c.egress_usd_per_mib * (24_576.0 / (1024.0 * 1024.0)))
+            .unwrap_or(0.01);
+
         type PolicyEvalOut = (String, Value, Vec<f64>, Vec<u32>);
         let eval_one_policy = |spec: PolicySpec| -> Result<PolicyEvalOut, String> {
             let mut global_router = match spec {
@@ -4391,29 +4647,11 @@ mod v5_suites {
                 )),
                 PolicySpec::OriginContextualAthenaEb => None,
             };
-            let mut cluster_routers: Vec<ProxyPoolRouter> = match spec {
-                PolicySpec::OriginContextualAthenaEb => (0..8)
-                    .map(|_| {
-                        ProxyPoolRouter::new(
-                            base_now,
-                            configs.clone(),
-                            RoutingAlgorithm::AthenaAdaptiveContextualV1,
-                            0.000_01,
-                        )
-                    })
+            let mut fleet_eb = EmpiricalBayesProxyPool::new(2.0, 3.0);
+            let mut origin_contexts: Vec<OriginEbContext> = match spec {
+                PolicySpec::OriginContextualAthenaEb => (0..num_origins)
+                    .map(|_| OriginEbContext::new(&configs))
                     .collect(),
-                PolicySpec::GlobalAlgo(_) => Vec::new(),
-            };
-            let mut eb_clusters: Vec<EmpiricalBayesProxyPool> = match spec {
-                PolicySpec::OriginContextualAthenaEb => {
-                    (0..8).map(|_| EmpiricalBayesProxyPool::default()).collect()
-                }
-                PolicySpec::GlobalAlgo(_) => Vec::new(),
-            };
-            let mut eb_cusum: Vec<CusumDetector> = match spec {
-                PolicySpec::OriginContextualAthenaEb => {
-                    (0..8).map(|_| CusumDetector::default()).collect()
-                }
                 PolicySpec::GlobalAlgo(_) => Vec::new(),
             };
             let mut rng = PhiloxRng::new(crn_seed, spec.rng_salt());
@@ -4421,6 +4659,8 @@ mod v5_suites {
             let mut cusum_lag: Option<usize> = None;
             let mut usable_ok = 0usize;
             let mut soft_blocks = 0usize;
+            let mut strict_waf_steps = 0usize;
+            let mut strict_waf_usable = 0usize;
             let mut total_cost = 0.0f64;
             let mut origin_visits = vec![0u32; num_origins];
             let mut origin_usable = vec![0u32; num_origins];
@@ -4430,36 +4670,65 @@ mod v5_suites {
             for step in 0..steps {
                 let now = base_now + Duration::from_millis((step as u64) * 25);
                 let (origin_id, _) = crn_env_draw(step, 0);
-                let waf_regime = origin_id & 7;
+                // Policy dispatch observes ONLY `origin_id` (0..num_origins) and historical
+                // outcomes; latent `waf_regime` is strictly hidden until environment evaluation.
                 let nid = if let Some(ref mut r) = global_router {
                     r.select_route(&mut rng, now)
                         .ok_or("no eligible route")?
                         .primary_id
                 } else {
-                    let cand = cluster_routers[waf_regime]
-                        .select_route(&mut rng, now)
-                        .ok_or("no eligible cluster route")?
-                        .primary_id;
-                    let eb_pool = &eb_clusters[waf_regime];
-                    let est_wire_mib = 24_576.0 / (1024.0 * 1024.0);
-                    let mut best_arm = cand;
-                    let mut best_obj = f64::INFINITY;
+                    let octx = &origin_contexts[origin_id];
+                    let local_visits = origin_visits[origin_id];
+                    let mut best_arm = 0usize;
+                    let mut best_loss = f64::INFINITY;
                     for (idx, &(asn, sub, ip)) in ARM_TOPOLOGY.iter().enumerate() {
-                        let eb_surv = eb_pool.posterior_survival(asn, sub, ip);
-                        if eb_surv >= 0.42 || idx >= 6 {
-                            let step_usd = configs[idx].cost_usd_per_attempt
-                                + configs[idx].egress_usd_per_mib * est_wire_mib
-                                + 0.000_001 * configs[idx].prior_latency_ms;
-                            let cand_bonus = if idx == cand { 0.99 } else { 1.0 };
-                            let obj = (step_usd / eb_surv.max(0.05)) * cand_bonus;
-                            if obj < best_obj {
-                                best_obj = obj;
-                                best_arm = idx;
-                            }
+                        if !configs[idx].eligible {
+                            continue;
+                        }
+                        let (mut asn_s, mut asn_f) =
+                            octx.eb.asn_counts.get(asn).copied().unwrap_or((1.0, 1.0));
+                        if local_visits < 6 {
+                            let fleet_surv = fleet_eb.posterior_survival(asn, sub, ip);
+                            let blend_w = f64::from(6 - local_visits) * 0.25;
+                            asn_s += blend_w * fleet_surv;
+                            asn_f += blend_w * (1.0 - fleet_surv);
+                        }
+                        let (sub_s, sub_f) = octx
+                            .eb
+                            .subnet_counts
+                            .get(sub)
+                            .copied()
+                            .unwrap_or((0.0, 0.0));
+                        let (ip_s, ip_f) = octx.eb.ip_counts.get(ip).copied().unwrap_or((0.0, 0.0));
+                        let (alpha_eb, beta_eb) = octx
+                            .eb
+                            .shrink_posterior(asn_s, asn_f, sub_s, sub_f, ip_s, ip_f);
+                        let post_mean =
+                            (alpha_eb / (alpha_eb + beta_eb).max(1e-6)).clamp(0.01, 0.99);
+                        let sampled_p = Beta::new(alpha_eb, beta_eb)
+                            .map(|dist| dist.sample(&mut rng))
+                            .unwrap_or(post_mean);
+                        let confidence = ((ip_s + ip_f) / 16.0).clamp(0.0, 0.98);
+                        let effective_p = (confidence * post_mean + (1.0 - confidence) * sampled_p)
+                            .clamp(0.01, 0.999);
+                        let egress_usd = (octx.ewma_bytes[idx] / (1024.0 * 1024.0))
+                            * configs[idx].egress_usd_per_mib;
+                        let lat_usd = 0.000_01 * octx.ewma_lat_ms[idx];
+                        let block_risk_usd = 0.0012 * (1.0 - effective_p);
+                        let expected_loss = (configs[idx].cost_usd_per_attempt
+                            + egress_usd
+                            + lat_usd
+                            + block_risk_usd)
+                            / effective_p.max(0.02);
+                        if expected_loss < best_loss {
+                            best_loss = expected_loss;
+                            best_arm = idx;
                         }
                     }
                     best_arm
                 };
+
+                let waf_regime = origin_id & 7;
                 let (_, u) = crn_env_draw(step, nid);
                 let p_ok = if step < shift_step {
                     match waf_regime {
@@ -4526,6 +4795,8 @@ mod v5_suites {
                         }
                     }
                 };
+                let is_strict_waf = (step < shift_step && waf_regime >= 6)
+                    || (step >= shift_step && waf_regime >= 5);
                 let outcome = if u < p_ok {
                     FetchOutcomeKind::Success
                 } else if waf_regime >= 6 && nid <= 3 {
@@ -4540,9 +4811,15 @@ mod v5_suites {
                 total_cost += step_cost;
                 origin_visits[origin_id] += 1;
                 origin_cost[origin_id] += step_cost;
+                if is_strict_waf {
+                    strict_waf_steps += 1;
+                }
                 if outcome.is_usable() {
                     usable_ok += 1;
                     origin_usable[origin_id] += 1;
+                    if is_strict_waf {
+                        strict_waf_usable += 1;
+                    }
                 } else {
                     soft_blocks += 1;
                 }
@@ -4561,32 +4838,59 @@ mod v5_suites {
                         first_exp3_floor_collapse_step = Some(step + 1);
                     }
                 } else {
-                    cluster_routers[waf_regime].observe(nid, now, outcome, lat_ms, wire_bytes);
-                    let eb_pool = &mut eb_clusters[waf_regime];
-                    if eb_cusum[waf_regime].observe(!outcome.is_usable()) {
-                        for (s, f) in eb_pool.asn_counts.values_mut() {
-                            *s = 1.0 + 0.15 * (*s - 1.0);
-                            *f = 1.0 + 0.15 * (*f - 1.0);
+                    let octx = &mut origin_contexts[origin_id];
+                    octx.ewma_bytes[nid] = 0.85 * octx.ewma_bytes[nid] + 0.15 * (wire_bytes as f64);
+                    octx.ewma_lat_ms[nid] = 0.85 * octx.ewma_lat_ms[nid] + 0.15 * lat_ms;
+                    let (asn, sub, ip) = ARM_TOPOLOGY[nid];
+                    let sub_grp = ARM_SUBNET_GROUP[nid];
+                    if octx.subnet_cusum[sub_grp].observe(!outcome.is_usable()) {
+                        if let Some((s, f)) = octx.eb.asn_counts.get_mut(asn) {
+                            *s = 1.0 + (*s - 1.0).min(4.0) * 0.25;
+                            *f = 1.0 + (*f - 1.0).min(4.0) * 0.25 + 1.5;
                         }
-                        for (s, f) in eb_pool.subnet_counts.values_mut() {
-                            *s *= 0.15;
-                            *f *= 0.15;
+                        if let Some((s, f)) = octx.eb.subnet_counts.get_mut(sub) {
+                            *s = (*s).min(2.0) * 0.20;
+                            *f = (*f).min(2.0) * 0.20 + 2.5;
                         }
-                        for (s, f) in eb_pool.ip_counts.values_mut() {
-                            *s *= 0.15;
-                            *f *= 0.15;
+                        for &(p_asn, p_sub, p_ip) in &ARM_TOPOLOGY {
+                            if p_asn == asn
+                                && p_sub == sub
+                                && let Some((s, f)) = octx.eb.ip_counts.get_mut(p_ip)
+                            {
+                                *s = (*s).min(2.0) * 0.20;
+                                *f = (*f).min(2.0) * 0.20 + 2.0;
+                            }
+                        }
+                        for (s, f) in fleet_eb.subnet_counts.values_mut() {
+                            *s *= 0.85;
+                            *f *= 0.85;
+                        }
+                        for (s, f) in fleet_eb.ip_counts.values_mut() {
+                            *s *= 0.85;
+                            *f *= 0.85;
                         }
                     }
-                    let (asn, sub, ip) = ARM_TOPOLOGY[nid];
-                    eb_pool.observe(asn, sub, ip, outcome.is_usable());
+                    octx.eb.observe(asn, sub, ip, outcome.is_usable());
+                    fleet_eb.observe(asn, sub, ip, outcome.is_usable());
                 }
             }
 
             let cost_per_1k_usable = 1000.0 * total_cost / (usable_ok.max(1) as f64);
+            let mut zero_usable_visited_psu_count = 0usize;
             let raw_origin_psu_costs: Vec<f64> = origin_cost
                 .iter()
                 .zip(origin_usable.iter())
-                .map(|(&c, &u_cnt)| 1000.0 * c / f64::from(u_cnt.max(1)))
+                .zip(origin_visits.iter())
+                .map(|((&c, &u_cnt), &vis)| {
+                    if u_cnt > 0 {
+                        1000.0 * c / f64::from(u_cnt)
+                    } else if vis > 0 {
+                        zero_usable_visited_psu_count += 1;
+                        1000.0 * (c + fallback_completion_usd)
+                    } else {
+                        0.0
+                    }
+                })
                 .collect();
             let mut psu_costs: Vec<f64> = raw_origin_psu_costs
                 .iter()
@@ -4619,6 +4923,10 @@ mod v5_suites {
                 json!(usable_ok as f64 / steps.max(1) as f64),
             );
             entry.insert(
+                "strict_waf_origin_yield".into(),
+                json!(strict_waf_usable as f64 / strict_waf_steps.max(1) as f64),
+            );
+            entry.insert(
                 "soft_block_waste_rate".into(),
                 json!(soft_blocks as f64 / steps.max(1) as f64),
             );
@@ -4634,6 +4942,7 @@ mod v5_suites {
                 json!({
                     "psu_count": num_origins,
                     "visited_psu_count": visited_psu_count,
+                    "zero_usable_visited_psu_count": zero_usable_visited_psu_count,
                     "mean": psu_mean,
                     "std": psu_var.sqrt(),
                     "p50": psu_costs[psu_costs.len() / 2],
@@ -4731,6 +5040,18 @@ mod v5_suites {
             "eb_vs_static_round_robin": compute_paired_psu_delta(
                 "athena_origin_contextual_eb_v1",
                 "static_round_robin",
+            ),
+            "eb_vs_exp3_adversarial": compute_paired_psu_delta(
+                "athena_origin_contextual_eb_v1",
+                "exp3_adversarial",
+            ),
+            "eb_vs_discounted_thompson": compute_paired_psu_delta(
+                "athena_origin_contextual_eb_v1",
+                "discounted_thompson",
+            ),
+            "eb_vs_sliding_window_ucb1_tuned": compute_paired_psu_delta(
+                "athena_origin_contextual_eb_v1",
+                "sliding_window_ucb1_tuned",
             ),
         });
         let replay_elapsed_ms = replay_t0.elapsed().as_secs_f64() * 1000.0;

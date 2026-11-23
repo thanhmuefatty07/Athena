@@ -162,16 +162,19 @@ class CloudSuitesV5Tests(unittest.TestCase):
         parity = c2["direct_vs_mirror_q1_q2_parity"]
         self.assertEqual(parity["direct_engine"], "athena_core_v2::orchestrator::Engine")
         self.assertEqual(parity["mirror_engine"], "service_probe::MirrorEngine")
+        self.assertTrue(parity["offline_and_loopback_parity_verified"])
         self.assertTrue(parity["parity_verified"])
         live_audit = red["live_https_q1_vs_q2_audit"]
         self.assertIn(live_audit["status"], {"EXECUTED_LIVE_HTTPS", "SKIPPED_OFFLINE"})
         if live_audit["status"] == "EXECUTED_LIVE_HTTPS":
+            self.assertIs(parity["live_same_url_cross_engine_parity_verified"], True)
             self.assertGreaterEqual(live_audit["chunk_count"], 1)
             self.assertEqual(live_audit["q2_bytes_downloaded"], 0)
             self.assertEqual(live_audit["q2_plus_bytes_downloaded"], 0)
             self.assertEqual(live_audit["q3_diff_query_bytes_downloaded"], 0)
             self.assertTrue(live_audit["same_cached_entry_q1_eq_q2_blake3"])
             self.assertTrue(live_audit["same_cached_entry_q1_eq_q2_plus_blake3"])
+            self.assertTrue(live_audit["q3_diff_warm_eq_cold_q1_canonical_blake3"])
             self.assertFalse(live_audit["prepared_rank_changed_highlights"])
             self.assertEqual(
                 live_audit["q1_highlighted_blocks"], live_audit["q2_highlighted_blocks"]
@@ -179,12 +182,28 @@ class CloudSuitesV5Tests(unittest.TestCase):
             self.assertEqual(
                 live_audit["q2_highlighted_blocks"], live_audit["q2_plus_highlighted_blocks"]
             )
+            self.assertEqual(
+                live_audit["q3_diff_highlighted_blocks"],
+                live_audit["cold_diff_q1_highlighted_blocks"],
+            )
+            same_url_cmp = live_audit["same_url_mirror_engine_comparison"]
+            self.assertTrue(same_url_cmp["chunk_count_equal"])
+            self.assertFalse(same_url_cmp["mirror_prepared_after_q1"])
+            self.assertTrue(same_url_cmp["mirror_prepared_after_q2"])
+            self.assertTrue(same_url_cmp["canonical_q1_blake3_equal"])
+            self.assertTrue(same_url_cmp["canonical_q2_blake3_equal"])
+            self.assertTrue(same_url_cmp["canonical_q2_plus_blake3_equal"])
+            self.assertTrue(same_url_cmp["canonical_q3_diff_blake3_equal"])
+            self.assertTrue(same_url_cmp["canonical_q4_link_upgrade_blake3_equal"])
+            self.assertTrue(same_url_cmp["all_canonical_frames_equal"])
             if live_audit["chunk_count"] > 3:
                 self.assertTrue(live_audit["q3_diff_diverged_from_q1"])
                 self.assertNotEqual(
                     live_audit["q1_highlighted_blocks"], live_audit["q3_diff_highlighted_blocks"]
                 )
             self.assertTrue(bool(live_audit["q5_change_reason"]))
+        else:
+            self.assertIsNone(parity["live_same_url_cross_engine_parity_verified"])
 
         frag = c2["heterogeneous_timeout_fragmentation"]
         self.assertEqual(frag["concurrent_callers"], 128)
@@ -373,8 +392,16 @@ class CloudSuitesV5Tests(unittest.TestCase):
             replay["athena_origin_contextual_eb_v1"]["soft_block_waste_rate"],
             replay["static_round_robin"]["soft_block_waste_rate"],
         )
+        self.assertGreater(replay["athena_origin_contextual_eb_v1"]["strict_waf_origin_yield"], 0.88)
+        self.assertLess(replay["discounted_thompson"]["strict_waf_origin_yield"], 0.15)
         paired_crn = c6["paired_psu_crn_comparison"]
-        for cmp_key in ("eb_vs_global_athena", "eb_vs_static_round_robin"):
+        for cmp_key in (
+            "eb_vs_global_athena",
+            "eb_vs_static_round_robin",
+            "eb_vs_exp3_adversarial",
+            "eb_vs_discounted_thompson",
+            "eb_vs_sliding_window_ucb1_tuned",
+        ):
             cmp_row = paired_crn[cmp_key]
             self.assertEqual(cmp_row["paired_psu_count"], 500, msg=cmp_key)
             self.assertLess(cmp_row["mean_delta_usd_per_1k"], 0.0, msg=cmp_key)
@@ -424,7 +451,7 @@ class CloudSuitesV5Tests(unittest.TestCase):
             self.assertEqual(psu_s["psu_count"], 500, msg=pname)
             self.assertLessEqual(psu_s["visited_psu_count"], 32, msg=pname)
             self.assertGreater(psu_s["visited_psu_count"], 0, msg=pname)
-            self.assertGreater(psu_s["min"], 0.0, msg=pname)
+            self.assertGreaterEqual(psu_s["min"], 0.334, msg=pname)
 
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
             v5.main(["--suite", "C6", "--c6-steps", "0"])
@@ -458,26 +485,39 @@ class CloudSuitesV5Tests(unittest.TestCase):
                 row["admitted_success"] + row["admission_saturated"], row["concurrency"]
             )
         self.assertEqual(gw["aae_validated_tenants"], 32)
+        self.assertEqual(gw["keepalive_reused_rpcs"], 8)
         sec = gw["security_boundaries"]
         self.assertTrue(sec["unauthorized_401"])
         self.assertTrue(sec["bad_origin_mcp_403"])
         self.assertTrue(sec["bad_origin_diagnostics_403"])
         self.assertTrue(sec["legacy_protocol_400"])
+        self.assertTrue(sec["bogus_cancel_path_404"])
+
+        cap = gw["max_concurrency_cap_gate"]
+        self.assertEqual(cap["configured_cap"], 8)
+        self.assertEqual(cap["burst_callers"], 24)
+        self.assertEqual(cap["admitted_success"], 8)
+        self.assertEqual(cap["admission_saturated"], 16)
+        self.assertEqual(cap["post_burst_active_handlers"], 0)
 
         diag = gw["diagnostics"]
         self.assertEqual(diag["subprocess_spawns"], 0)
         self.assertEqual(diag["distinct_tenants"], 32)
         self.assertGreater(diag["peak_active_handlers"], 1)
+        self.assertGreaterEqual(diag["cross_tenant_cancel_rejections"], 1)
         eng_st = diag["engine_cache_stats"]
         self.assertIsNotNone(eng_st)
         self.assertEqual(eng_st["entries"], 32)
         self.assertEqual(eng_st["origin_fetches"], 32)
-        self.assertGreaterEqual(eng_st["hits"], 489)
+        self.assertGreaterEqual(eng_st["hits"], 497)
 
         gw_cancel = gw["cancellation"]
         self.assertTrue(gw_cancel["notification_cancelled_cleanly"])
         self.assertLess(gw_cancel["notification_cancel_ms"], 50.0)
         self.assertLess(gw_cancel["disconnect_cancel_ms"], 50.0)
+        self.assertTrue(gw_cancel["cross_tenant_cancel_isolated"])
+        self.assertTrue(gw_cancel["colliding_id_cancelled_cleanly"])
+        self.assertLess(gw_cancel["colliding_id_cancel_ms"], 50.0)
         self.assertEqual(gw_cancel["post_cancel_active_handlers"], 0)
 
         cliff = c7["cliff_comparison"]
@@ -576,15 +616,20 @@ class CloudSuitesV5Tests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             v5.invoke_service_probe_v5({"suite": "UNKNOWN"})
         with v5.running_h2_torture_origin() as b_bad:
-            with self.assertRaises(RuntimeError):
-                v5.invoke_service_probe_v5(
-                    {
-                        "suite": "C1",
-                        "origin_addr": b_bad["listening_addr"],
-                        "ca_pem_path": b_bad["ca_pem_path"],
-                        "params": {"real_engine_live_url": "not-a-valid-url"},
-                    }
-                )
+            for rejected_url in (
+                "not-a-valid-url",
+                "http://example.com/",
+                "https://127.0.0.1:8443/doc",
+            ):
+                with self.assertRaises(RuntimeError, msg=rejected_url):
+                    v5.invoke_service_probe_v5(
+                        {
+                            "suite": "C1",
+                            "origin_addr": b_bad["listening_addr"],
+                            "ca_pem_path": b_bad["ca_pem_path"],
+                            "params": {"real_engine_live_url": rejected_url},
+                        }
+                    )
         with tempfile.TemporaryDirectory(prefix="athena-tamper-") as tmp:
             tdir = Path(tmp)
             shutil.copytree(v5.POISON_PILLS_DIR, tdir, dirs_exist_ok=True)
