@@ -1340,6 +1340,61 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
             with mock.patch.dict(os.environ, {"ATHENA_PINNED_CORPORA_ROOT": env_dir}):
                 self.assertEqual(stats_v5.resolve_default_pinned_root().resolve(), Path(env_dir).resolve())
 
+    def test_11_grouped_minimax_and_ece15bin_c99_numpy_bit_identity(self) -> None:
+        from cloud_experiments import oracles_v5
+
+        rng = np.random.default_rng(20261124)
+        cg = rng.uniform(0.1, 1.0, size=(240, 12, 4))
+        for mode in ("group_minimax", "ece_15bin"):
+            dc = stats_v5.paired_cluster_bootstrap_grouped_draws(
+                cg, -1, mode, b_draws=2048, seed=20261114, backend="c_pcore"
+            )
+            dn = stats_v5.paired_cluster_bootstrap_grouped_draws(
+                cg, -1, mode, b_draws=2048, seed=20261114, backend="numpy"
+            )
+            np.testing.assert_allclose(dc, dn, rtol=1e-12, atol=1e-12)
+
+        # Verify group_minimax computes min_g (not micro-mean) and ece_15bin matches _compute_binary_roc_pr_ece
+        n = 240
+        grps = np.array([f"script_{i // 20:02d}" for i in range(n)], dtype=object)
+        b_rec = np.ones(n, dtype=np.float64)
+        b_rec[:20] = 0.60  # worst group = 0.60, micro-mean = 0.9667
+        c_rec = np.ones(n, dtype=np.float64)
+        c_rec[20:40] = 0.35  # worst group = 0.35, micro-mean = 0.9458
+
+        y = rng.integers(0, 2, size=n)
+        pb = np.clip(rng.uniform(0.05, 0.95, size=n), 1e-12, 1.0 - 1e-12)
+        pc = np.clip(rng.uniform(0.05, 0.95, size=n), 1e-12, 1.0 - 1e-12)
+        edges = np.linspace(0.0, 1.0, 16)
+        bb = np.clip(np.searchsorted(edges[1:-1], pb, side="right"), 0, 14)
+        bc = np.clip(np.searchsorted(edges[1:-1], pc, side="right"), 0, 14)
+
+        rep = stats_v5.evaluate_confirmation_family(
+            lhs={
+                "uniscript12_worst_group_minimax_recall_at_5": {"num": b_rec, "den": np.ones(n), "groups": grps},
+                "nq_2331_unanswerable_5fold_oof_ece": {"num": y - pb, "den": np.ones(n), "bins": bb, "n_bins": 15},
+            },
+            rhs={
+                "uniscript12_worst_group_minimax_recall_at_5": {"num": c_rec, "den": np.ones(n), "groups": grps},
+                "nq_2331_unanswerable_5fold_oof_ece": {"num": y - pc, "den": np.ones(n), "bins": bc, "n_bins": 15},
+            },
+            psu_ids=[f"psu_{i}" for i in range(n)],
+            metric_kinds={
+                "uniscript12_worst_group_minimax_recall_at_5": "group_minimax",
+                "nq_2331_unanswerable_5fold_oof_ece": "ece_15bin",
+            },
+            b_draws=1024,
+            seed=20261114,
+        )
+        mm = rep.metrics["uniscript12_worst_group_minimax_recall_at_5"]
+        self.assertAlmostEqual(mm.baseline_est, 0.60, places=12)
+        self.assertAlmostEqual(mm.candidate_est, 0.35, places=12)
+        self.assertAlmostEqual(mm.regret_delta, 0.25, places=12)
+
+        ec = rep.metrics["nq_2331_unanswerable_5fold_oof_ece"]
+        self.assertAlmostEqual(ec.baseline_est, oracles_v5._compute_binary_roc_pr_ece(y, pb)["oof_ece"], places=12)
+        self.assertAlmostEqual(ec.candidate_est, oracles_v5._compute_binary_roc_pr_ece(y, pc)["oof_ece"], places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

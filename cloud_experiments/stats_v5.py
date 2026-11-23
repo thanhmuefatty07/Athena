@@ -366,6 +366,7 @@ def philox_4x32_10_u32_vec(
 _C99_PHILOX_KERNEL_SRC = r"""
 #include <stdint.h>
 #include <stdlib.h>
+#include <math.h>
 #include <pthread.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
@@ -600,6 +601,147 @@ void athena_run_cluster_bootstrap_uniform_den(
     free(ths);
     free(tasks);
 }
+
+typedef struct {
+    const double *cg_quads;
+    double sign;
+    uint32_t G;
+    uint32_t K;
+    uint32_t b_start;
+    uint32_t b_end;
+    uint64_t seed;
+    uint32_t substream;
+    int reduce_mode; /* 1 = group_minimax, 2 = ece_abs_bins */
+    double *out_deltas;
+} grouped_worker_task_t;
+
+static void *bootstrap_grouped_pcore_worker(void *arg) {
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    grouped_worker_task_t *t = (grouped_worker_task_t *)arg;
+    const uint32_t G = t->G;
+    const uint64_t G64 = (uint64_t)G;
+    const uint32_t K = t->K;
+    const uint32_t stride = K * 4U;
+    const uint32_t total_quads = (G + 3U) >> 2;
+    const uint32_t full_quads = G >> 2;
+    const uint32_t q_main = full_quads & ~3U;
+    const uint32_t k0 = (uint32_t)(t->seed & 0xFFFFFFFFULL);
+    const uint32_t k1 = (uint32_t)((t->seed >> 32) & 0xFFFFFFFFULL);
+    const uint32_t sub = t->substream;
+    const double sign = t->sign;
+    const double *cg = t->cg_quads;
+    uint32_t r16[16];
+    uint32_t r4[4];
+    double sbn[32];
+    double sbd[32];
+    double scn[32];
+    double scd[32];
+
+    for (uint32_t b = t->b_start; b < t->b_end; ++b) {
+        for (uint32_t g = 0; g < K; ++g) {
+            sbn[g] = 0.0; sbd[g] = 0.0; scn[g] = 0.0; scd[g] = 0.0;
+        }
+        uint32_t q = 0;
+        for (; q < q_main; q += 4) {
+            philox_4x32_10_x4(k0, k1, q, sub, b, r16);
+            for (int j = 0; j < 16; ++j) {
+                uint32_t idx = (uint32_t)(((uint64_t)r16[j] * G64) >> 32);
+                const double *row = cg + ((size_t)idx * (size_t)stride);
+                for (uint32_t g = 0; g < K; ++g) {
+                    sbn[g] += row[4U * g];
+                    sbd[g] += row[4U * g + 1U];
+                    scn[g] += row[4U * g + 2U];
+                    scd[g] += row[4U * g + 3U];
+                }
+            }
+        }
+        for (; q < total_quads; ++q) {
+            philox_4x32_10_one(t->seed, (uint64_t)q, sub, b, r4);
+            uint32_t base_slot = q << 2;
+            for (uint32_t j = 0; j < 4 && (base_slot + j) < G; ++j) {
+                uint32_t idx = (uint32_t)(((uint64_t)r4[j] * G64) >> 32);
+                const double *row = cg + ((size_t)idx * (size_t)stride);
+                for (uint32_t g = 0; g < K; ++g) {
+                    sbn[g] += row[4U * g];
+                    sbd[g] += row[4U * g + 1U];
+                    scn[g] += row[4U * g + 2U];
+                    scd[g] += row[4U * g + 3U];
+                }
+            }
+        }
+        double est_b = 0.0;
+        double est_c = 0.0;
+        if (t->reduce_mode == 1) {
+            int has_b = 0, has_c = 0;
+            for (uint32_t g = 0; g < K; ++g) {
+                if (sbd[g] > 0.0) {
+                    double v = sbn[g] / sbd[g];
+                    if (!has_b || v < est_b) { est_b = v; has_b = 1; }
+                }
+                if (scd[g] > 0.0) {
+                    double v = scn[g] / scd[g];
+                    if (!has_c || v < est_c) { est_c = v; has_c = 1; }
+                }
+            }
+        } else {
+            double tot_bd = 0.0, tot_cd = 0.0, abs_bn = 0.0, abs_cn = 0.0;
+            for (uint32_t g = 0; g < K; ++g) {
+                tot_bd += sbd[g];
+                tot_cd += scd[g];
+                abs_bn += fabs(sbn[g]);
+                abs_cn += fabs(scn[g]);
+            }
+            est_b = (tot_bd > 0.0) ? (abs_bn / tot_bd) : 0.0;
+            est_c = (tot_cd > 0.0) ? (abs_cn / tot_cd) : 0.0;
+        }
+        t->out_deltas[b] = sign * (est_c - est_b);
+    }
+    return NULL;
+}
+
+void athena_run_cluster_bootstrap_grouped(
+    const double *cg_quads,
+    uint32_t G,
+    uint32_t K,
+    uint32_t B,
+    double sign,
+    uint64_t seed,
+    uint32_t substream,
+    int reduce_mode,
+    int n_threads,
+    double *out_deltas
+) {
+    if (G == 0 || K == 0 || K > 32 || B == 0) return;
+    if (n_threads < 1) n_threads = 1;
+    if ((uint32_t)n_threads > B) n_threads = (int)B;
+    pthread_t *ths = (pthread_t *)malloc((size_t)n_threads * sizeof(pthread_t));
+    grouped_worker_task_t *tasks = (grouped_worker_task_t *)malloc((size_t)n_threads * sizeof(grouped_worker_task_t));
+    uint32_t chunk = (B + (uint32_t)n_threads - 1U) / (uint32_t)n_threads;
+    int spawned = 0;
+    for (int i = 0; i < n_threads; ++i) {
+        uint32_t s = (uint32_t)i * chunk;
+        uint32_t e = s + chunk;
+        if (s >= B) break;
+        if (e > B) e = B;
+        tasks[spawned].cg_quads = cg_quads;
+        tasks[spawned].sign = sign;
+        tasks[spawned].G = G;
+        tasks[spawned].K = K;
+        tasks[spawned].b_start = s;
+        tasks[spawned].b_end = e;
+        tasks[spawned].seed = seed;
+        tasks[spawned].substream = substream;
+        tasks[spawned].reduce_mode = reduce_mode;
+        tasks[spawned].out_deltas = out_deltas;
+        pthread_create(&ths[spawned], NULL, bootstrap_grouped_pcore_worker, &tasks[spawned]);
+        spawned++;
+    }
+    for (int i = 0; i < spawned; ++i) pthread_join(ths[i], NULL);
+    free(ths);
+    free(tasks);
+}
 """
 
 _NATIVE_LIB_HANDLE: ctypes.CDLL | None = None
@@ -645,7 +787,7 @@ def _get_native_philox_lib() -> ctypes.CDLL | None:
             if platform.system() == "Darwin":
                 cmd.append("-dynamiclib")
             else:
-                cmd.extend(["-shared", "-pthread"])
+                cmd.extend(["-shared", "-pthread", "-lm"])
             cmd.extend([str(c_path), "-o", str(tmp_so)])
             subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20.0)
             tmp_so.replace(so_path)
@@ -675,6 +817,20 @@ def _get_native_philox_lib() -> ctypes.CDLL | None:
             ctypes.POINTER(ctypes.c_double),
         ]
         lib.athena_run_cluster_bootstrap_uniform_den.restype = None
+
+        lib.athena_run_cluster_bootstrap_grouped.argtypes = [
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_double,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_double),
+        ]
+        lib.athena_run_cluster_bootstrap_grouped.restype = None
         _NATIVE_LIB_HANDLE = lib
     except Exception:
         _NATIVE_LIB_HANDLE = None
@@ -855,6 +1011,134 @@ def _compute_icc_and_kish_deff(
     return icc_rho, kish_deff, n_eff
 
 
+def paired_cluster_bootstrap_grouped_draws(
+    cg_quads: np.ndarray,
+    orientation_sign: int,
+    reduce_mode: str,
+    b_draws: int = 96_000,
+    seed: int = 20261111,
+    substream: int = 0,
+    backend: str = "auto",
+    n_threads: int | None = None,
+) -> np.ndarray:
+    """Compute `B` paired-cluster bootstrap draws for `group_minimax` or `ece_15bin` functionals."""
+    if orientation_sign not in (-1, +1):
+        raise ValueError(f"orientation_sign must be -1 or +1, got {orientation_sign}")
+    if reduce_mode not in ("group_minimax", "ece_15bin"):
+        raise ValueError(f"Unsupported reduce_mode: {reduce_mode!r}")
+    cg = np.ascontiguousarray(cg_quads, dtype=np.float64)
+    if cg.ndim != 3 or cg.shape[2] != 4 or cg.shape[0] < 1 or cg.shape[1] < 1:
+        raise ValueError(f"Expected cg_quads shape (G, K, 4), got {cg.shape}")
+    n_clusters, n_groups, _ = cg.shape
+    mode_int = 1 if reduce_mode == "group_minimax" else 2
+
+    use_c = backend in ("auto", "c_pcore") and n_groups <= 32
+    lib = _get_native_philox_lib() if use_c else None
+    if backend == "c_pcore" and lib is None:
+        raise RuntimeError("Native C99 Philox P-core library failed to compile/load")
+
+    if lib is not None and use_c:
+        out = np.empty(b_draws, dtype=np.float64)
+        threads = int(n_threads) if n_threads is not None else _DEFAULT_PCORE_THREADS
+        lib.athena_run_cluster_bootstrap_grouped(
+            cg.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_uint32(n_clusters),
+            ctypes.c_uint32(n_groups),
+            ctypes.c_uint32(b_draws),
+            ctypes.c_double(float(orientation_sign)),
+            ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+            ctypes.c_uint32(int(substream) & 0xFFFFFFFF),
+            ctypes.c_int(mode_int),
+            ctypes.c_int(threads),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+        return out
+
+    out = np.empty(b_draws, dtype=np.float64)
+    n_quads = (n_clusters + 3) // 4
+    steps = np.arange(n_quads, dtype=np.uint64)[:, None]
+    chunk_b = max(1, min(b_draws, max(32, (1_000_000 // max(1, n_quads * n_groups)))))
+    g_u64 = np.uint64(n_clusters)
+    sign_f = float(orientation_sign)
+
+    for b0 in range(0, b_draws, chunk_b):
+        b1 = min(b_draws, b0 + chunk_b)
+        draws_vec = np.arange(b0, b1, dtype=np.uint64)[None, :]
+        r0, r1, r2, r3 = philox_4x32_10_u32_vec(seed, steps, substream, draws_vec)
+        stacked = np.empty((n_quads * 4, b1 - b0), dtype=np.uint32)
+        stacked[0::4, :] = r0
+        stacked[1::4, :] = r1
+        stacked[2::4, :] = r2
+        stacked[3::4, :] = r3
+        words = stacked[:n_clusters, :]
+        idx = ((words.astype(np.uint64) * g_u64) >> np.uint64(32)).astype(np.intp)
+        sampled = cg[idx].sum(axis=0)  # (chunk, K, 4)
+        sbn = sampled[:, :, 0]
+        sbd = sampled[:, :, 1]
+        scn = sampled[:, :, 2]
+        scd = sampled[:, :, 3]
+        if reduce_mode == "group_minimax":
+            rb = np.where(sbd > 0.0, np.divide(sbn, sbd, out=np.zeros_like(sbn), where=(sbd > 0.0)), np.inf)
+            rc = np.where(scd > 0.0, np.divide(scn, scd, out=np.zeros_like(scn), where=(scd > 0.0)), np.inf)
+            est_b = np.min(rb, axis=1)
+            est_c = np.min(rc, axis=1)
+            est_b = np.where(np.isfinite(est_b), est_b, 0.0)
+            est_c = np.where(np.isfinite(est_c), est_c, 0.0)
+        else:
+            tot_bd = sbd.sum(axis=1)
+            tot_cd = scd.sum(axis=1)
+            abs_bn = np.abs(sbn).sum(axis=1)
+            abs_cn = np.abs(scn).sum(axis=1)
+            est_b = np.divide(abs_bn, tot_bd, out=np.zeros_like(tot_bd), where=(tot_bd > 0.0))
+            est_c = np.divide(abs_cn, tot_cd, out=np.zeros_like(tot_cd), where=(tot_cd > 0.0))
+        out[b0:b1] = sign_f * (est_c - est_b)
+    return out
+
+
+def _compute_grouped_point_and_jackknife(
+    cg_quads: np.ndarray,
+    orientation_sign: int,
+    reduce_mode: str,
+) -> tuple[float, float, float]:
+    """Return `(base_est, cand_est, jk_var)` for `group_minimax` or `ece_15bin` over `(G, K, 4)` cluster quads."""
+    g = int(cg_quads.shape[0])
+    tot = cg_quads.sum(axis=0)  # (K, 4)
+    tbn, tbd, tcn, tcd = tot[:, 0], tot[:, 1], tot[:, 2], tot[:, 3]
+    if reduce_mode == "group_minimax":
+        vb = tbd > 0.0
+        vc = tcd > 0.0
+        base_est = float(np.min(tbn[vb] / tbd[vb])) if np.any(vb) else 0.0
+        cand_est = float(np.min(tcn[vc] / tcd[vc])) if np.any(vc) else 0.0
+        if g <= 1:
+            return base_est, cand_est, 0.0
+        rem = tot[None, :, :] - cg_quads  # (G, K, 4)
+        rbd = rem[:, :, 1]
+        rcd = rem[:, :, 3]
+        if not np.all(np.any(rbd > 0.0, axis=1)) or not np.all(np.any(rcd > 0.0, axis=1)):
+            return base_est, cand_est, 0.0
+        loo_b = np.min(np.where(rbd > 0.0, np.divide(rem[:, :, 0], rbd, out=np.zeros_like(rbd), where=(rbd > 0.0)), np.inf), axis=1)
+        loo_c = np.min(np.where(rcd > 0.0, np.divide(rem[:, :, 2], rcd, out=np.zeros_like(rcd), where=(rcd > 0.0)), np.inf), axis=1)
+    else:
+        sbd_tot = float(tbd.sum())
+        scd_tot = float(tcd.sum())
+        base_est = (float(np.abs(tbn).sum()) / sbd_tot) if sbd_tot > 0.0 else 0.0
+        cand_est = (float(np.abs(tcn).sum()) / scd_tot) if scd_tot > 0.0 else 0.0
+        if g <= 1:
+            return base_est, cand_est, 0.0
+        rem = tot[None, :, :] - cg_quads
+        rem_bd_sum = rem[:, :, 1].sum(axis=1)
+        rem_cd_sum = rem[:, :, 3].sum(axis=1)
+        if np.any(rem_bd_sum <= 0.0) or np.any(rem_cd_sum <= 0.0):
+            return base_est, cand_est, 0.0
+        loo_b = np.abs(rem[:, :, 0]).sum(axis=1) / rem_bd_sum
+        loo_c = np.abs(rem[:, :, 2]).sum(axis=1) / rem_cd_sum
+
+    loo_delta = float(orientation_sign) * (loo_c - loo_b)
+    diff = loo_delta - float(loo_delta.mean())
+    jk_var = float(((g - 1.0) / float(g)) * np.dot(diff, diff))
+    return base_est, cand_est, jk_var
+
+
 def _compute_delete1_jackknife_var(
     c_bn: np.ndarray,
     c_bd: np.ndarray,
@@ -1026,7 +1310,7 @@ def evaluate_confirmation_family(
     metric_kinds: Mapping[str, str] | None = None,
 ) -> ConfirmationReport:
     """Evaluate a family of paired metrics under the Athena v5 Constitutional Statistical Contract."""
-    _ = metric_kinds
+    kinds_map = dict(metric_kinds) if metric_kinds is not None else {}
     metric_ids = list(lhs.keys())
     if not metric_ids:
         raise ValueError("lhs must contain at least one metric")
@@ -1056,10 +1340,14 @@ def evaluate_confirmation_family(
             raise ValueError(f"Invalid orientation_sign={sign} for {mid!r}")
 
         metric_index = spec.metric_index if spec is not None else (idx_pos + 1)
+        m_kind = str(kinds_map.get(mid, "ratio"))
+        if m_kind not in ("ratio", "group_minimax", "ece_15bin"):
+            raise ValueError(f"Unsupported metric_kind={m_kind!r} for {mid!r}")
+
         b_num_raw, b_den_raw = _extract_num_den(lhs[mid], n_obs_full)
         c_num_raw, c_den_raw = _extract_num_den(rhs[mid], n_obs_full)
 
-        # Filter ratio metrics to active rows (b_den > 0) | (c_den > 0) BEFORE ICC, Kish DEFF, n_eff, and jackknife!
+        # Filter metrics to active rows (b_den > 0) | (c_den > 0) BEFORE ICC, Kish DEFF, n_eff, and jackknife!
         active_mask = (b_den_raw > 0.0) | (c_den_raw > 0.0)
         if bool(np.all(active_mask)):
             b_num, b_den = b_num_raw, b_den_raw
@@ -1103,22 +1391,67 @@ def evaluate_confirmation_family(
             )
             continue
 
-        tot_bd = float(b_den.sum())
-        tot_cd = float(c_den.sum())
-        base_est = float(b_num.sum() / tot_bd) if tot_bd > 0.0 else 0.0
-        cand_est = float(c_num.sum() / tot_cd) if tot_cd > 0.0 else 0.0
-        regret_delta = float(sign) * (cand_est - base_est)
+        cg_quads: np.ndarray | None = None
+        if m_kind == "group_minimax":
+            if not isinstance(lhs[mid], Mapping) or "groups" not in lhs[mid]:
+                raise ValueError(f"group_minimax metric {mid!r} requires Mapping with 'groups'")
+            raw_grps_b = np.asarray(lhs[mid]["groups"])
+            raw_grps_c = np.asarray(rhs[mid]["groups"]) if (isinstance(rhs[mid], Mapping) and "groups" in rhs[mid]) else raw_grps_b
+            if raw_grps_b.shape != (n_obs_full,) or raw_grps_c.shape != (n_obs_full,):
+                raise ValueError(f"groups shape mismatch for {mid!r}")
+            act_gb = raw_grps_b[active_mask] if not bool(np.all(active_mask)) else raw_grps_b
+            act_gc = raw_grps_c[active_mask] if not bool(np.all(active_mask)) else raw_grps_c
+            all_g, all_inv = _encode_psu_ids(np.concatenate([act_gb, act_gc]))
+            n_grps = all_inv
+            gb_inv = all_g[:m_n_obs]
+            gc_inv = all_g[m_n_obs:]
+            cg_quads = np.zeros((m_n_clusters, n_grps, 4), dtype=np.float64)
+            np.add.at(cg_quads[:, :, 0], (m_cluster_inv, gb_inv), b_num)
+            np.add.at(cg_quads[:, :, 1], (m_cluster_inv, gb_inv), b_den)
+            np.add.at(cg_quads[:, :, 2], (m_cluster_inv, gc_inv), c_num)
+            np.add.at(cg_quads[:, :, 3], (m_cluster_inv, gc_inv), c_den)
+            base_est, cand_est, jk_var = _compute_grouped_point_and_jackknife(cg_quads, sign, "group_minimax")
+            regret_delta = float(sign) * (cand_est - base_est)
+            obs_b = np.divide(b_num, b_den, out=np.zeros_like(b_num), where=(b_den > 0.0))
+            obs_c = np.divide(c_num, c_den, out=np.zeros_like(c_num), where=(c_den > 0.0))
+            obs_regret = float(sign) * (obs_c - obs_b)
+            icc_rho, kish_deff, n_eff = _compute_icc_and_kish_deff(obs_regret, m_cluster_inv, m_n_clusters)
+        elif m_kind == "ece_15bin":
+            if not isinstance(lhs[mid], Mapping) or "bins" not in lhs[mid] or not isinstance(rhs[mid], Mapping) or "bins" not in rhs[mid]:
+                raise ValueError(f"ece_15bin metric {mid!r} requires Mapping with 'bins' on both lhs and rhs")
+            raw_bb = np.asarray(lhs[mid]["bins"], dtype=np.int32)
+            raw_bc = np.asarray(rhs[mid]["bins"], dtype=np.int32)
+            n_bins_ece = int(lhs[mid].get("n_bins", 15))
+            act_bb = np.clip(raw_bb[active_mask] if not bool(np.all(active_mask)) else raw_bb, 0, n_bins_ece - 1)
+            act_bc = np.clip(raw_bc[active_mask] if not bool(np.all(active_mask)) else raw_bc, 0, n_bins_ece - 1)
+            cg_quads = np.zeros((m_n_clusters, n_bins_ece, 4), dtype=np.float64)
+            np.add.at(cg_quads[:, :, 0], (m_cluster_inv, act_bb), b_num)
+            np.add.at(cg_quads[:, 0, 1], m_cluster_inv, b_den)
+            np.add.at(cg_quads[:, :, 2], (m_cluster_inv, act_bc), c_num)
+            np.add.at(cg_quads[:, 0, 3], m_cluster_inv, c_den)
+            base_est, cand_est, jk_var = _compute_grouped_point_and_jackknife(cg_quads, sign, "ece_15bin")
+            regret_delta = float(sign) * (cand_est - base_est)
+            obs_b = np.divide(np.abs(b_num), b_den, out=np.zeros_like(b_num), where=(b_den > 0.0))
+            obs_c = np.divide(np.abs(c_num), c_den, out=np.zeros_like(c_num), where=(c_den > 0.0))
+            obs_regret = float(sign) * (obs_c - obs_b)
+            icc_rho, kish_deff, n_eff = _compute_icc_and_kish_deff(obs_regret, m_cluster_inv, m_n_clusters)
+        else:
+            tot_bd = float(b_den.sum())
+            tot_cd = float(c_den.sum())
+            base_est = float(b_num.sum() / tot_bd) if tot_bd > 0.0 else 0.0
+            cand_est = float(c_num.sum() / tot_cd) if tot_cd > 0.0 else 0.0
+            regret_delta = float(sign) * (cand_est - base_est)
 
-        obs_b = np.divide(b_num, b_den, out=np.zeros_like(b_num), where=(b_den > 0.0))
-        obs_c = np.divide(c_num, c_den, out=np.zeros_like(c_num), where=(c_den > 0.0))
-        obs_regret = float(sign) * (obs_c - obs_b)
-        icc_rho, kish_deff, n_eff = _compute_icc_and_kish_deff(obs_regret, m_cluster_inv, m_n_clusters)
+            obs_b = np.divide(b_num, b_den, out=np.zeros_like(b_num), where=(b_den > 0.0))
+            obs_c = np.divide(c_num, c_den, out=np.zeros_like(c_num), where=(c_den > 0.0))
+            obs_regret = float(sign) * (obs_c - obs_b)
+            icc_rho, kish_deff, n_eff = _compute_icc_and_kish_deff(obs_regret, m_cluster_inv, m_n_clusters)
 
-        c_bn = np.bincount(m_cluster_inv, weights=b_num, minlength=m_n_clusters)
-        c_bd = np.bincount(m_cluster_inv, weights=b_den, minlength=m_n_clusters)
-        c_cn = np.bincount(m_cluster_inv, weights=c_num, minlength=m_n_clusters)
-        c_cd = np.bincount(m_cluster_inv, weights=c_den, minlength=m_n_clusters)
-        jk_var = _compute_delete1_jackknife_var(c_bn, c_bd, c_cn, c_cd, sign)
+            c_bn = np.bincount(m_cluster_inv, weights=b_num, minlength=m_n_clusters)
+            c_bd = np.bincount(m_cluster_inv, weights=b_den, minlength=m_n_clusters)
+            c_cn = np.bincount(m_cluster_inv, weights=c_num, minlength=m_n_clusters)
+            c_cd = np.bincount(m_cluster_inv, weights=c_den, minlength=m_n_clusters)
+            jk_var = _compute_delete1_jackknife_var(c_bn, c_bd, c_cn, c_cd, sign)
 
         if jk_var < 1e-18:
             n_star = max(1.0, min(n_eff, m_design_cap))
@@ -1174,19 +1507,30 @@ def evaluate_confirmation_family(
                 t_obs = float(sp_stats.norm.isf(max(1e-300, 0.5 * p_exact)))
                 p_raw = float(p_exact)
         else:
-            draws = paired_cluster_bootstrap_draws(
-                base_num=b_num,
-                base_den=b_den,
-                cand_num=c_num,
-                cand_den=c_den,
-                cluster_inv=m_cluster_inv,
-                n_clusters=m_n_clusters,
-                orientation_sign=sign,
-                b_draws=b_draws,
-                seed=seed,
-                substream=0,
-                backend="auto",
-            )
+            if cg_quads is not None:
+                draws = paired_cluster_bootstrap_grouped_draws(
+                    cg_quads=cg_quads,
+                    orientation_sign=sign,
+                    reduce_mode=m_kind,
+                    b_draws=b_draws,
+                    seed=seed,
+                    substream=0,
+                    backend="auto",
+                )
+            else:
+                draws = paired_cluster_bootstrap_draws(
+                    base_num=b_num,
+                    base_den=b_den,
+                    cand_num=c_num,
+                    cand_den=c_den,
+                    cluster_inv=m_cluster_inv,
+                    n_clusters=m_n_clusters,
+                    orientation_sign=sign,
+                    b_draws=b_draws,
+                    seed=seed,
+                    substream=0,
+                    backend="auto",
+                )
             q_pair = np.quantile(draws, [alpha_tail, 1.0 - alpha_tail])
             ci_low = float(q_pair[0])
             ci_high = float(q_pair[1])

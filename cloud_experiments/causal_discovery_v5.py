@@ -1516,7 +1516,9 @@ class CausalDiscoveryEngine:
 
         pa_tbl = pa.Table.from_arrays(col_arrays, schema=schema)
         out_path = target_dir / f"{table_name}.parquet"
-        pq.write_table(pa_tbl, out_path, compression="zstd", compression_level=9)
+        tmp_path = target_dir / f".{table_name}.tmp.{os.getpid()}.parquet"
+        pq.write_table(pa_tbl, tmp_path, compression="zstd", compression_level=9)
+        os.replace(tmp_path, out_path)
         return out_path
 
     def export_all_parquet_zstd(self, out_dir: Path | None = None) -> dict[str, Path]:

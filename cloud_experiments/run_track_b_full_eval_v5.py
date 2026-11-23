@@ -751,7 +751,13 @@ def _build_webmainbench_records(data_root: Path, pinned_root: Path, *, smoke: bo
     return out
 
 
-def _build_nq_records(data_root: Path, pinned_root: Path, *, smoke: bool) -> list[dict[str, Any]]:
+def _build_nq_records(
+    data_root: Path,
+    pinned_root: Path,
+    *,
+    smoke: bool,
+    cache_dir: Path | None = None,
+) -> list[dict[str, Any]]:
     nq_path = _locate_first([
         pinned_root / "nq" / "nq_v2.jsonl.gz",
         data_root / "nq" / "nq_v2.jsonl.gz",
@@ -787,22 +793,30 @@ def _build_nq_records(data_root: Path, pinned_root: Path, *, smoke: bool) -> lis
                     break
         return selected
 
-    effective_cache = data_root / "v5_track_b_full_eval" / ".cache"
+    default_full_cache = data_root / "v5_track_b_full_eval" / ".cache"
+    cand_caches = [c for c in [cache_dir, default_full_cache] if c is not None]
+    st = nq_path.stat()
+    for c_dir in cand_caches:
+        s_jsonl = c_dir / "nq_v2.seek.jsonl"
+        s_meta = c_dir / "nq_v2.seek.meta.json"
+        if s_jsonl.is_file() and s_meta.is_file():
+            try:
+                cached = json.loads(s_meta.read_text(encoding="utf-8"))
+                recs_c = cached.get("records") or []
+                exp_seek_bytes = cached.get("seek_bytes")
+                if (
+                    cached.get("src_size") == int(st.st_size)
+                    and cached.get("src_mtime_ns") == int(st.st_mtime_ns)
+                    and len(recs_c) == 7830
+                    and (exp_seek_bytes is None or int(s_jsonl.stat().st_size) == int(exp_seek_bytes))
+                ):
+                    return list(recs_c)
+            except Exception:
+                pass
+    effective_cache = cache_dir if cache_dir is not None else default_full_cache
     effective_cache.mkdir(parents=True, exist_ok=True)
     seek_jsonl = effective_cache / "nq_v2.seek.jsonl"
     seek_meta = effective_cache / "nq_v2.seek.meta.json"
-    st = nq_path.stat()
-    if seek_jsonl.is_file() and seek_meta.is_file():
-        try:
-            cached = json.loads(seek_meta.read_text(encoding="utf-8"))
-            if (
-                cached.get("src_size") == int(st.st_size)
-                and cached.get("src_mtime_ns") == int(st.st_mtime_ns)
-                and len(cached.get("records") or []) == 7830
-            ):
-                return list(cached["records"])
-        except Exception:
-            pass
 
     tmp_seek = seek_jsonl.with_name(f".nq_v2.seek.jsonl.tmp.{os.getpid()}")
     out: list[dict[str, Any]] = []
@@ -835,7 +849,16 @@ def _build_nq_records(data_root: Path, pinned_root: Path, *, smoke: bool) -> lis
         tmp_seek.unlink(missing_ok=True)
         raise RuntimeError(f"NQ_v2 expected 7,830 rows, got {len(out)}")
     os.replace(tmp_seek, seek_jsonl)
-    _atomic_write_json(seek_meta, {"src_size": int(st.st_size), "src_mtime_ns": int(st.st_mtime_ns), "records": out})
+    _atomic_write_json(
+        seek_meta,
+        {
+            "src_size": int(st.st_size),
+            "src_mtime_ns": int(st.st_mtime_ns),
+            "src_sha256": _sha256_file(nq_path),
+            "seek_bytes": offset,
+            "records": out,
+        },
+    )
     return out
 
 
@@ -873,15 +896,19 @@ def _select_wikimedia_records(
             raise RuntimeError(f"Missing Wikimedia archive {archive}")
         m_raw: list[tuple[str, Any, leakage.MathStripResult]] = []
         t_raw: list[tuple[str, Any]] = []
+        seen_m_ids: set[str] = set()
+        seen_t_ids: set[str] = set()
         cap_m = n_math if smoke else max(n_math * 4, 160)
         cap_t = n_table if smoke else max(n_table * 4, 160)
         scanned = 0
         for article in tier_b.iter_wikimedia_articles(archive, source_id=sid):
             scanned += 1
-            if "<math" in article.html and len(m_raw) < cap_m:
+            art_uid = f"{sid}:{article.identifier}"
+            if "<math" in article.html and len(m_raw) < cap_m and art_uid not in seen_m_ids:
                 stripped = leakage.strip_math_leakage(article.html)
                 valid_gold = [f for f in stripped.gold if f.gold_tex and leakage.normalize_tex(f.gold_tex)]
                 if valid_gold:
+                    seen_m_ids.add(art_uid)
                     k = tier_b._pick_key("math", f"{sid}:{article.identifier}:{article.name}")
                     m_raw.append(
                         (
@@ -896,9 +923,10 @@ def _select_wikimedia_records(
                             ),
                         )
                     )
-            if "<table" in article.html and "<th" in article.html and "<td" in article.html and len(t_raw) < cap_t:
+            if "<table" in article.html and "<th" in article.html and "<td" in article.html and len(t_raw) < cap_t and art_uid not in seen_t_ids:
                 otables = rel_oracle.extract_tables_from_html(article.html, filter_presentation=True)
                 if otables:
+                    seen_t_ids.add(art_uid)
                     k = tier_b._pick_key("table", f"{sid}:{article.identifier}:{article.name}")
                     t_raw.append((k, article))
             if smoke and len(m_raw) >= n_math and len(t_raw) >= n_table:
@@ -919,6 +947,7 @@ def _select_wikimedia_records(
             "source_url": article.url,
             "psu_id": oracles_v5.canonicalize_wikipedia_psu_url(article.url),
             "html": stripped.html,
+            "raw_html": article.html,
             "gold_tex": [f.gold_tex for f in stripped.gold],
         }
 
@@ -1208,6 +1237,7 @@ def build_all_dataset_records(
     smoke: bool,
     max_cc_pages_per_warc: int,
     max_wikimedia_pages_per_source: int,
+    cache_dir: Path | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     out: dict[str, list[dict[str, Any]]] = {}
     for ds in datasets:
@@ -1216,7 +1246,7 @@ def build_all_dataset_records(
         elif ds == "webmainbench":
             out[ds] = _build_webmainbench_records(data_root, pinned_root, smoke=smoke)
         elif ds == "nq":
-            out[ds] = _build_nq_records(data_root, pinned_root, smoke=smoke)
+            out[ds] = _build_nq_records(data_root, pinned_root, smoke=smoke, cache_dir=cache_dir)
         elif ds == "wikimedia":
             out[ds] = _select_wikimedia_records(
                 data_root,
@@ -1289,6 +1319,140 @@ def _read_nq_records_fast(records: Sequence[dict[str, Any]]) -> dict[int, dict[s
     return out
 
 
+def _extract_stage_ir_formulas(ir: stage_ir_v5.AthenaStageIR) -> list[str]:
+    fms = [b.tex_or_mathml for b in ir.blocks if isinstance(b, stage_ir_v5.Formula)]
+    if not fms:
+        for b in ir.blocks:
+            for fm in stage_ir_v5._extract_inline_formulas_from_text(getattr(b, "text", ""), ()):
+                fms.append(fm.tex_or_mathml)
+    return fms
+
+
+def _score_d2_math_formulas_1to1(
+    math_oracle: oracles_v5.MathThreeTierOracle,
+    cand_formulas: Sequence[str],
+    gold_tex_list: Sequence[str],
+    *,
+    compute_tier3: bool = True,
+    sympy_memo: dict[tuple[str, str], bool] | None = None,
+) -> dict[str, float]:
+    n_g = len(gold_tex_list)
+    if n_g == 0:
+        return {"tier1_valid_rate": 1.0, "tier2_ast_sim": 1.0, "tier3_equiv_rate": 1.0}
+    if not cand_formulas:
+        return {"tier1_valid_rate": 0.0, "tier2_ast_sim": 0.0, "tier3_equiv_rate": 0.0}
+    if sympy_memo is None:
+        sympy_memo = {}
+
+    parse_cache: dict[str, tuple[Any, str, bool]] = {}
+
+    def _parse(f_str: str) -> tuple[Any, str, bool]:
+        if f_str not in parse_cache:
+            t1_v = bool(math_oracle.evaluate_tier1_syntax(f_str).get("tier1_valid"))
+            node = oracles_v5.parse_formula_to_canonical_ast(f_str)
+            key = oracles_v5._ast_sort_key(node)
+            parse_cache[f_str] = (node, key, t1_v)
+        return parse_cache[f_str]
+
+    g_parsed = [_parse(g) for g in gold_tex_list]
+    c_parsed = [_parse(c) for c in cand_formulas]
+    n_c = len(cand_formulas)
+
+    matched_j: list[int | None] = [None] * n_g
+    matched_sim: list[float] = [0.0] * n_g
+    used_c: list[bool] = [False] * n_c
+
+    g_by_key: dict[str, list[int]] = defaultdict(list)
+    c_by_key: dict[str, list[int]] = defaultdict(list)
+    for i, (_, k, _) in enumerate(g_parsed):
+        if k and k != "EMPTY":
+            g_by_key[k].append(i)
+    for j, (_, k, _) in enumerate(c_parsed):
+        if k and k != "EMPTY":
+            c_by_key[k].append(j)
+
+    for k, g_idxs in g_by_key.items():
+        c_idxs = c_by_key.get(k)
+        if not c_idxs:
+            continue
+        pos_pairs: list[tuple[float, int, int]] = []
+        for i in g_idxs:
+            pg = i / float(max(1, n_g - 1))
+            for j in c_idxs:
+                pc = j / float(max(1, n_c - 1))
+                pos_pairs.append((abs(pg - pc), i, j))
+        pos_pairs.sort()
+        for _, i, j in pos_pairs:
+            if matched_j[i] is None and not used_c[j]:
+                matched_j[i] = j
+                matched_sim[i] = 1.0
+                used_c[j] = True
+
+    rem_g = [i for i in range(n_g) if matched_j[i] is None]
+    rem_c = [j for j in range(n_c) if not used_c[j]]
+    sim_memo: dict[tuple[str, str], float] = {}
+    runner_up: list[int | None] = [None] * n_g
+    if rem_g and rem_c:
+        cand_edges: list[tuple[float, float, int, int, float]] = []
+        use_window = (len(rem_g) * len(rem_c)) > 4096
+        for i in rem_g:
+            pg = i / float(max(1, n_g - 1))
+            if use_window:
+                center = pg * float(max(1, n_c - 1))
+                c_sub = sorted(rem_c, key=lambda j: abs(j - center))[:96]
+            else:
+                c_sub = rem_c
+            ga, gk, _ = g_parsed[i]
+            best2: tuple[float, int | None] = (-1.0, None)
+            for j in c_sub:
+                ca, ck, _ = c_parsed[j]
+                mk = (ck, gk)
+                if mk not in sim_memo:
+                    sim_memo[mk] = float(oracles_v5.zhang_shasha_similarity(ca, ga))
+                s = sim_memo[mk]
+                pc = j / float(max(1, n_c - 1))
+                cand_edges.append((-s, abs(pg - pc), i, j, s))
+                if s > best2[0]:
+                    best2 = (s, j)
+            runner_up[i] = best2[1]
+        cand_edges.sort()
+        for _, _, i, j, s in cand_edges:
+            if matched_j[i] is None and not used_c[j]:
+                matched_j[i] = j
+                matched_sim[i] = s
+                used_c[j] = True
+
+    t1_hits = 0
+    t3_hits = 0
+    for i in range(n_g):
+        j = matched_j[i]
+        if j is None:
+            continue
+        is_t1_ok = c_parsed[j][2]
+        if is_t1_ok:
+            t1_hits += 1
+        if compute_tier3:
+            def _sym_eq(cf_s: str, gt_s: str) -> bool:
+                pk = (cf_s, gt_s)
+                if pk not in sympy_memo:
+                    r3 = math_oracle.evaluate_tier3_sympy_halton(cf_s, gt_s)
+                    sympy_memo[pk] = bool(r3.get("equivalent") or r3.get("tier3_equivalent"))
+                return sympy_memo[pk]
+
+            eq = _sym_eq(cand_formulas[j], gold_tex_list[i]) if is_t1_ok else False
+            ru_j = runner_up[i]
+            if (not eq) and ru_j is not None and ru_j != j and c_parsed[ru_j][2]:
+                eq = _sym_eq(cand_formulas[ru_j], gold_tex_list[i])
+            if eq:
+                t3_hits += 1
+
+    return {
+        "tier1_valid_rate": t1_hits / float(n_g),
+        "tier2_ast_sim": sum(matched_sim) / float(n_g),
+        "tier3_equiv_rate": (t3_hits / float(n_g)) if compute_tier3 else 0.0,
+    }
+
+
 def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
     qos_rc = _enforce_pcore_single_thread_env()
     if task.get("tiktoken_cache_dir"):
@@ -1308,6 +1472,7 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
     rel_oracle = oracles_v5.RelTableSqlOracle()
     nq_oracle = oracles_v5.NqThreeTierCalibratedOracle()
     math_oracle: oracles_v5.MathThreeTierOracle | None = None
+    sympy_memo: dict[tuple[str, str], bool] = {}
 
     wmb_cache: dict[str, dict[int, dict[str, Any]]] = {}
     nq_cache: dict[str, dict[int, dict[str, Any]]] = {}
@@ -1454,40 +1619,38 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
                     if math_oracle is None:
                         math_oracle = oracles_v5.MathThreeTierOracle(sympy_timeout_ms=250.0)
                     gold_tex_list = list(rec.get("gold_tex") or [])
-                    cand_formulas = [b.tex_or_mathml for b in ir.blocks if isinstance(b, stage_ir_v5.Formula)]
-                    if not cand_formulas:
-                        for b in ir.blocks:
-                            for fm in stage_ir_v5._extract_inline_formulas_from_text(getattr(b, "text", ""), ()):
-                                cand_formulas.append(fm.tex_or_mathml)
-                    t1_hits = 0
-                    t2_sims: list[float] = []
-                    t3_hits = 0
-                    for gtex in gold_tex_list:
-                        best_t1 = False
-                        best_t2 = 0.0
-                        best_t3 = False
-                        for cf in cand_formulas[:32]:
-                            t1 = math_oracle.evaluate_tier1_syntax(cf)
-                            if t1.get("tier1_valid"):
-                                best_t1 = True
-                            t2 = math_oracle.evaluate_tier2_canonical_ast(cf, gtex)
-                            best_t2 = max(best_t2, float(t2.get("tier2_ast_similarity") or 0.0))
-                            t3 = math_oracle.evaluate_tier3_sympy_halton(cf, gtex)
-                            if t3.get("equivalent") or t3.get("tier3_equivalent"):
-                                best_t3 = True
-                                break
-                        if best_t1:
-                            t1_hits += 1
-                        t2_sims.append(best_t2)
-                        if best_t3:
-                            t3_hits += 1
-                    n_g = max(1, len(gold_tex_list))
+                    cand_formulas = _extract_stage_ir_formulas(ir)
+                    d2_scores = _score_d2_math_formulas_1to1(
+                        math_oracle,
+                        cand_formulas,
+                        gold_tex_list,
+                        compute_tier3=True,
+                        sympy_memo=sympy_memo,
+                    )
+                    copy_ast_sim = d2_scores["tier2_ast_sim"]
+                    if rec.get("raw_html"):
+                        ir_copy, _, _, _ = run_contender(
+                            contender,
+                            str(rec["raw_html"]),
+                            doc_id=f"{doc_id}:t1_copy",
+                            source_url=src_url,
+                            core_probe_bin=core_probe_bin,
+                            extract_tables=False,
+                        )
+                        copy_scores = _score_d2_math_formulas_1to1(
+                            math_oracle,
+                            _extract_stage_ir_formulas(ir_copy),
+                            gold_tex_list,
+                            compute_tier3=False,
+                        )
+                        copy_ast_sim = copy_scores["tier2_ast_sim"]
                     row_out.update({
                         "gold_formulas": len(gold_tex_list),
                         "cand_formulas": len(cand_formulas),
-                        "tier1_valid_rate": t1_hits / float(n_g),
-                        "tier2_ast_sim": float(np.mean(t2_sims)) if t2_sims else 0.0,
-                        "tier3_equiv_rate": t3_hits / float(n_g),
+                        "tier1_valid_rate": d2_scores["tier1_valid_rate"],
+                        "tier2_ast_sim": d2_scores["tier2_ast_sim"],
+                        "tier3_equiv_rate": d2_scores["tier3_equiv_rate"],
+                        "tier1_annotation_copy_ast_sim": copy_ast_sim,
                     })
                 else:
                     ref_tables = rel_oracle.extract_tables_from_html(html_str, filter_presentation=True)
@@ -1678,6 +1841,8 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
         "total_shards": int(task["total_shards"]),
         "row_count": len(scored_rows),
         "rows_sha256": rows_sha256,
+        "input_digest": str(task.get("input_digest") or ""),
+        "contender_version_sig": str(task.get("contender_version_sig") or ""),
         "worker_qos_rc": qos_rc,
         "veclib_threads": os.environ.get("VECLIB_MAXIMUM_THREADS", ""),
         "elapsed_s": round(time.perf_counter() - t_start, 4),
@@ -1687,7 +1852,51 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
     return meta_obj
 
 
-def _load_valid_checkpoint(ckpt_dir: Path, shard: ShardSpec) -> dict[str, Any] | None:
+def _shard_eval_rev(dataset: str) -> int:
+    return 2 if dataset == "wikimedia" else 1
+
+
+def _contender_version_sig(contender: str, contender_versions: dict[str, dict[str, Any]]) -> str:
+    v_meta = contender_versions.get(contender) or {}
+    raw = json.dumps(v_meta, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _compute_shard_input_digest(shard: ShardSpec, contender_ver_sig: str) -> str:
+    rec_items = [
+        (
+            str(r.get("doc_id") or ""),
+            str(r.get("source_url") or ""),
+            str(r.get("psu_id") or ""),
+            r.get("line_index"),
+            r.get("offset"),
+            str(r.get("subtask") or ""),
+            str(r.get("kind") or ""),
+        )
+        for r in shard.records
+    ]
+    payload = json.dumps(
+        {
+            "dataset": shard.dataset,
+            "contender": shard.contender,
+            "eval_rev": _shard_eval_rev(shard.dataset),
+            "contender_ver_sig": contender_ver_sig,
+            "records": rec_items,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _load_valid_checkpoint(
+    ckpt_dir: Path,
+    shard: ShardSpec,
+    *,
+    expected_input_digest: str | None = None,
+    contender_ver_meta: dict[str, Any] | None = None,
+    prev_contender_ver_meta: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     meta_file = ckpt_dir / f"{shard.shard_id}.meta.json"
     rows_file = ckpt_dir / f"{shard.shard_id}.rows.jsonl.gz"
     if not meta_file.is_file() or not rows_file.is_file():
@@ -1698,10 +1907,29 @@ def _load_valid_checkpoint(ckpt_dir: Path, shard: ShardSpec) -> dict[str, Any] |
             return None
         if meta.get("shard_id") != shard.shard_id or meta.get("dataset") != shard.dataset or meta.get("contender") != shard.contender:
             return None
+        if int(meta.get("row_count", -1)) != len(shard.records):
+            return None
         with gzip.open(rows_file, "rb") as fh:
             raw = fh.read()
         if hashlib.sha256(raw).hexdigest() != meta.get("rows_sha256"):
             return None
+        stored_digest = meta.get("input_digest")
+        if stored_digest:
+            if expected_input_digest is not None and stored_digest != expected_input_digest:
+                return None
+        else:
+            if _shard_eval_rev(shard.dataset) != 1:
+                return None
+            if prev_contender_ver_meta is not None and contender_ver_meta is not None and prev_contender_ver_meta != contender_ver_meta:
+                return None
+            parsed_rows = [json.loads(ln) for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+            if len(parsed_rows) != len(shard.records):
+                return None
+            for pr, sr in zip(parsed_rows, shard.records):
+                if str(pr.get("doc_id") or "") != str(sr.get("doc_id") or ""):
+                    return None
+                if "psu_id" in sr and str(pr.get("psu_id") or "") != str(sr.get("psu_id") or ""):
+                    return None
         return meta
     except Exception:
         return None
@@ -1787,6 +2015,10 @@ def aggregate_track_b_results(all_rows: Sequence[dict[str, Any]]) -> dict[str, A
                 entry["d2_tier1_valid_rate"] = _mean_or_none([r.get("tier1_valid_rate") for r in m_rows])
                 entry["d2_tier2_ast_sim"] = _mean_or_none([r.get("tier2_ast_sim") for r in m_rows])
                 entry["d2_tier3_equiv_rate"] = _mean_or_none([r.get("tier3_equiv_rate") for r in m_rows])
+                copy_vals = [r.get("tier1_annotation_copy_ast_sim") for r in m_rows if r.get("tier1_annotation_copy_ast_sim") is not None]
+                if copy_vals:
+                    entry["d2_tier1_annotation_copy_ast_sim"] = _mean_or_none(copy_vals)
+                    entry["d2_annotation_circularity_gap"] = (entry["d2_tier1_annotation_copy_ast_sim"] or 0.0) - (entry["d2_tier2_ast_sim"] or 0.0)
                 entry["table_pages"] = len(t_rows)
                 entry["table_mean_grits_top"] = _mean_or_none([r.get("mean_grits_top") for r in t_rows])
                 entry["table_mean_grits_con"] = _mean_or_none([r.get("mean_grits_con") for r in t_rows])
@@ -1913,8 +2145,11 @@ def _run_unicode16_oracle_worker(task: dict[str, Any]) -> dict[str, Any]:
         "combining_mark_metamorphic_traps": trap_res,
         "uniscript12_script_purity": {
             "all_passed": bool(purity_res.get("all_passed")),
-            "failing_record_count": len(purity_res.get("failing_ids") or []),
-            "family_summary": purity_res.get("family_summary") or {},
+            "min_threshold": float(purity_res.get("min_threshold", 0.85)),
+            "total_records": int(purity_res.get("total_records", 0)),
+            "failing_record_count": len(purity_res.get("failing_record_ids") or []),
+            "failing_record_ids": list(purity_res.get("failing_record_ids") or []),
+            "family_summary": purity_res.get("per_script") or {},
         },
         "code_20_negative_controls": {
             "total_controls": code_neg_res["total_controls"],
@@ -1926,7 +2161,7 @@ def _run_unicode16_oracle_worker(task: dict[str, Any]) -> dict[str, Any]:
         ckpt_dir,
         str(task["task_id"]),
         result,
-        input_digest="smoke" if smoke else "full",
+        input_digest="smoke_v3" if smoke else "full_v3",
         elapsed_s=time.perf_counter() - t0,
         qos_rc=qos_rc,
     )
@@ -1953,7 +2188,7 @@ def _run_websec_ipi_worker(task: dict[str, Any]) -> dict[str, Any]:
         ckpt_dir,
         str(task["task_id"]),
         res,
-        input_digest=contender,
+        input_digest=str(task.get("input_digest") or contender),
         elapsed_s=time.perf_counter() - t0,
         qos_rc=qos_rc,
     )
@@ -2061,17 +2296,18 @@ def _evaluate_dom_churn_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
             base_html = str(raw_obj.get("html") or "")
 
         tp = time.perf_counter()
-        base_holder: list[stage_ir_v5.AthenaStageIR] = []
+        base_holder: list[tuple[stage_ir_v5.AthenaStageIR, str]] = []
 
         def _ext_fn(h_in: str, _d: str = doc_id, _u: str = src_url) -> stage_ir_v5.AthenaStageIR:
-            ir_x, _, _, _ = run_contender(contender, h_in, doc_id=_d, source_url=_u, core_probe_bin=core_probe_bin)
+            ir_x, st_x, _, _ = run_contender(contender, h_in, doc_id=_d, source_url=_u, core_probe_bin=core_probe_bin)
             if not base_holder:
-                base_holder.append(ir_x)
+                base_holder.append((ir_x, st_x))
             return ir_x
 
         ch = churn_oracle.evaluate_churn_stability(base_html, extractor_fn=_ext_fn)
         wall_ms = (time.perf_counter() - tp) * 1000.0
-        base_txt = base_holder[0].render_plain_text() if base_holder else ""
+        base_txt = base_holder[0][0].render_plain_text() if base_holder else ""
+        base_state = base_holder[0][1] if base_holder else "OK"
         vs = ch["variants"]
         rows_out.append({
             "doc_id": doc_id,
@@ -2080,7 +2316,7 @@ def _evaluate_dom_churn_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
             "contender": contender,
             "psu_id": rec["psu_id"],
             "script_family": rec["script_family"],
-            "state": "OK",
+            "state": base_state,
             "wall_ms": wall_ms,
             "html_bytes": len(base_html.encode("utf-8", errors="replace")),
             "bytes_out": len(base_txt.encode("utf-8", errors="replace")),
@@ -2105,6 +2341,8 @@ def _evaluate_dom_churn_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
         "total_shards": int(task["total_shards"]),
         "row_count": len(rows_out),
         "rows_sha256": r_sha,
+        "input_digest": str(task.get("input_digest") or ""),
+        "contender_version_sig": str(task.get("contender_version_sig") or ""),
         "worker_qos_rc": qos_rc,
         "veclib_threads": os.environ.get("VECLIB_MAXIMUM_THREADS", ""),
         "elapsed_s": round(time.perf_counter() - t0, 4),
@@ -2162,6 +2400,8 @@ def _build_page_observations_from_track_b(
                 mid = "wcxb_dev_uax29_f1" if sp == "dev_discovery" else "wcxb_test_uax29_f1"
                 fv = _safe_float(r.get("uax29_f1"))
                 obs.append({"contender_id": cid, "corpus": ds, "split": sp, "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": mid, "numerator": fv, "denominator": 1.0, "value": fv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+                if sp == "locked_confirm" and r.get("is_unseen_domain_psu"):
+                    obs.append({"contender_id": cid, "corpus": ds, "split": sp, "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "wcxb_unseen_domain_uax29_f1", "numerator": fv, "denominator": 1.0, "value": fv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
                 av = _safe_float(r.get("autuc_token"))
                 obs.append({"contender_id": cid, "corpus": ds, "split": sp, "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "autuc_o200k_64_4096", "numerator": av, "denominator": 1.0, "value": av, "tokens_o200k": toks, "bytes_out": bout, "status": st})
         elif ds == "webmainbench":
@@ -2172,20 +2412,30 @@ def _build_page_observations_from_track_b(
         elif ds == "nq":
             if r.get("is_answerable"):
                 v1 = 1.0 if r.get("tier1_long_hit_at_5") else 0.0
+                v2 = 1.0 if r.get("tier2_subblock_hit_at_5") else 0.0
                 obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "nq_tier1_long_hit_at_5", "numerator": v1, "denominator": 1.0, "value": v1, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+                obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "nq_tier2_subblock_hit_at_5", "numerator": v2, "denominator": 1.0, "value": v2, "tokens_o200k": toks, "bytes_out": bout, "status": st})
             if r.get("has_short_answer") and r.get("tier3_short_f1_at_5") is not None:
                 v3 = _safe_float(r.get("tier3_short_f1_at_5"))
                 obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "nq_tier3_token_bound_short_f1_at_5", "numerator": v3, "denominator": 1.0, "value": v3, "tokens_o200k": toks, "bytes_out": bout, "status": st})
         elif ds == "wikimedia":
             if r.get("subtask") == "d2_math":
                 mv = _safe_float(r.get("tier2_ast_sim"))
+                cv = _safe_float(r.get("tier1_annotation_copy_ast_sim"), mv)
                 obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "math_holdout_canonical_ast_similarity", "numerator": mv, "denominator": 1.0, "value": mv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+                obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "math_d2_mathml_recursive", "numerator": mv, "denominator": 1.0, "value": mv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+                obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "math_tier1_annotation_copy", "numerator": cv, "denominator": 1.0, "value": cv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
             else:
                 tv = _safe_float(r.get("mean_teds"))
                 obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "wikimedia_wmb_holdout_zhang_shasha_teds", "numerator": tv, "denominator": 1.0, "value": tv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+                if r.get("sql_q1_q6_exec_accuracy") is not None:
+                    qv = _safe_float(r.get("sql_q1_q6_exec_accuracy"))
+                    obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "reltable_sql_q1_q6_exec_accuracy", "numerator": qv, "denominator": 1.0, "value": qv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
         elif ds == "uniscript12":
             nv = _safe_float(r.get("ndcg_at_10"))
+            rv5 = _safe_float(r.get("recall_at_5"))
             obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "uniscript12_macro_mean_retrieval_ndcg_at_10", "numerator": nv, "denominator": 1.0, "value": nv, "tokens_o200k": toks, "bytes_out": bout, "status": st})
+            obs.append({"contender_id": cid, "corpus": ds, "split": "locked_confirm", "doc_id": doc_id, "psu_id": psu_id, "script_family": sf, "metric_id": "uniscript12_worst_group_minimax_recall_at_5", "numerator": rv5, "denominator": 1.0, "value": rv5, "tokens_o200k": toks, "bytes_out": bout, "status": st})
 
     for cr in churn_rows:
         sv = _safe_float(cr.get("mean_unchanged_block_stability"))
@@ -2239,6 +2489,7 @@ def _run_causal_discovery_engine_v5(
     churn_rows: Sequence[dict[str, Any]],
     websec_by_contender: dict[str, dict[str, Any]],
     shard_metas: Sequence[dict[str, Any]],
+    shard_us_per_kib_p50: dict[str, dict[tuple[str, int], float]],
     smoke: bool,
     resume: bool,
     workers: int,
@@ -2295,7 +2546,7 @@ def _run_causal_discovery_engine_v5(
     locked_confirm_psus = set(spine_psus)
     n_spine = len(spine_docs)
 
-    m_names = [
+    ratio_m_names = [
         "wcxb_test_uax29_f1",
         "wcxb_unseen_domain_uax29_f1",
         "wmb_full_untruncated_rouge_l_f1",
@@ -2307,18 +2558,56 @@ def _run_causal_discovery_engine_v5(
         "reltable_sql_q1_q6_exec_accuracy",
         "math_holdout_canonical_ast_similarity",
         "uniscript12_macro_mean_retrieval_ndcg_at_10",
-        "uniscript12_worst_group_minimax_recall_at_5",
         "dom_churn_merkle_c1_c4_unchanged_block_stability",
         "websec_ipi_14vector_leak_rate",
     ]
+    nq_cal_oracle = oracles_v5.NqThreeTierCalibratedOracle()
+    ece_bin_edges = np.linspace(0.0, 1.0, 16)
 
-    def _contender_metric_arrays(cid: str) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-        arrs = {m: (np.zeros(n_spine, dtype=np.float64), np.zeros(n_spine, dtype=np.float64)) for m in m_names}
+    def _contender_metric_arrays(cid: str) -> tuple[dict[str, Any], dict[str, str]]:
+        arrs: dict[str, Any] = {
+            m: (np.zeros(n_spine, dtype=np.float64), np.zeros(n_spine, dtype=np.float64))
+            for m in ratio_m_names
+        }
+        kinds: dict[str, str] = {}
         ws_map = {
             f"websec:{vd['id']}": (1.0 if vd.get("leaked") else 0.0)
             for vd in (websec_by_contender.get(cid, {}).get("vector_details") or [])
         }
         doc_map = by_cid_doc[cid]
+
+        uni_sf_counts: Counter[str] = Counter()
+        for did, ds_n, _ in spine_docs:
+            if ds_n == "uniscript12" and did in doc_map:
+                uni_sf_counts[str(doc_map[did].get("script_family") or "Latin")] += 1
+        uni_mm_num = np.zeros(n_spine, dtype=np.float64)
+        uni_mm_den = np.zeros(n_spine, dtype=np.float64)
+        uni_mm_grp = np.full(n_spine, "", dtype=object)
+
+        nq_sorted_rows = sorted(by_cid_ds[cid].get("nq", []), key=lambda x: str(x["doc_id"]))
+        nq_oof_map: dict[str, tuple[float, int]] = {}
+        has_nq_pos = any(r.get("is_answerable") for r in nq_sorted_rows)
+        has_nq_neg = any(not r.get("is_answerable") for r in nq_sorted_rows)
+        if len(nq_sorted_rows) >= 5 and has_nq_pos and has_nq_neg and len({r["psu_id"] for r in nq_sorted_rows}) >= 2:
+            cal_in = [
+                {
+                    "psu_id": r["psu_id"],
+                    "is_answerable": r["is_answerable"],
+                    "calibration_features": r["calibration_features"],
+                }
+                for r in nq_sorted_rows
+            ]
+            cal_res = nq_cal_oracle.evaluate_oof_unanswerable_calibration(cal_in)
+            oof_probs = np.clip(np.asarray(cal_res["oof_probabilities"], dtype=np.float64), 1e-12, 1.0 - 1e-12)
+            oof_bins = np.clip(np.searchsorted(ece_bin_edges[1:-1], oof_probs, side="right"), 0, 14)
+            for r_nq, p_val, b_idx in zip(nq_sorted_rows, oof_probs.tolist(), oof_bins.tolist()):
+                y_val = 1.0 if r_nq.get("is_answerable") else 0.0
+                nq_oof_map[str(r_nq["doc_id"])] = (y_val - float(p_val), int(b_idx))
+
+        ece_num = np.zeros(n_spine, dtype=np.float64)
+        ece_den = np.zeros(n_spine, dtype=np.float64)
+        ece_bins = np.zeros(n_spine, dtype=np.int32)
+
         for idx, (did, ds_n, _) in enumerate(spine_docs):
             if ds_n == "websec_ipi":
                 if did in ws_map:
@@ -2350,6 +2639,11 @@ def _run_causal_discovery_engine_v5(
                 if row.get("has_short_answer") and row.get("tier3_short_f1_at_5") is not None:
                     arrs["nq_tier3_token_bound_short_f1_at_5"][0][idx] = _safe_float(row.get("tier3_short_f1_at_5"))
                     arrs["nq_tier3_token_bound_short_f1_at_5"][1][idx] = 1.0
+                if did in nq_oof_map:
+                    res_v, bin_v = nq_oof_map[did]
+                    ece_num[idx] = res_v
+                    ece_den[idx] = 1.0
+                    ece_bins[idx] = bin_v
             elif ds_n == "wikimedia":
                 if row.get("subtask") == "d2_math":
                     arrs["math_holdout_canonical_ast_similarity"][0][idx] = _safe_float(row.get("tier2_ast_sim"))
@@ -2361,14 +2655,52 @@ def _run_causal_discovery_engine_v5(
                         arrs["reltable_sql_q1_q6_exec_accuracy"][0][idx] = _safe_float(row.get("sql_q1_q6_exec_accuracy"))
                         arrs["reltable_sql_q1_q6_exec_accuracy"][1][idx] = 1.0
             elif ds_n == "uniscript12":
-                arrs["uniscript12_macro_mean_retrieval_ndcg_at_10"][0][idx] = _safe_float(row.get("ndcg_at_10"))
-                arrs["uniscript12_macro_mean_retrieval_ndcg_at_10"][1][idx] = 1.0
-                arrs["uniscript12_worst_group_minimax_recall_at_5"][0][idx] = _safe_float(row.get("recall_at_5"))
-                arrs["uniscript12_worst_group_minimax_recall_at_5"][1][idx] = 1.0
+                sf_u = str(row.get("script_family") or "Latin")
+                w_u = 1.0 / float(max(1, uni_sf_counts[sf_u]))
+                arrs["uniscript12_macro_mean_retrieval_ndcg_at_10"][0][idx] = _safe_float(row.get("ndcg_at_10")) * w_u
+                arrs["uniscript12_macro_mean_retrieval_ndcg_at_10"][1][idx] = w_u
+                uni_mm_num[idx] = _safe_float(row.get("recall_at_5"))
+                uni_mm_den[idx] = 1.0
+                uni_mm_grp[idx] = sf_u
             elif ds_n == "dom_churn_merkle":
                 arrs["dom_churn_merkle_c1_c4_unchanged_block_stability"][0][idx] = _safe_float(row.get("mean_unchanged_block_stability"))
                 arrs["dom_churn_merkle_c1_c4_unchanged_block_stability"][1][idx] = 1.0
-        return arrs
+
+        ordered_out: dict[str, Any] = {}
+        for k_m in (
+            "wcxb_test_uax29_f1",
+            "wcxb_unseen_domain_uax29_f1",
+            "wmb_full_untruncated_rouge_l_f1",
+            "autuc_o200k_64_4096",
+            "nq_tier1_long_hit_at_5",
+            "nq_tier2_subblock_hit_at_5",
+            "nq_tier3_token_bound_short_f1_at_5",
+        ):
+            ordered_out[k_m] = arrs[k_m]
+        if np.any(ece_den > 0.0):
+            ordered_out["nq_2331_unanswerable_5fold_oof_ece"] = {
+                "num": ece_num,
+                "den": ece_den,
+                "bins": ece_bins,
+                "n_bins": 15,
+            }
+            kinds["nq_2331_unanswerable_5fold_oof_ece"] = "ece_15bin"
+        for k_m in (
+            "wikimedia_wmb_holdout_zhang_shasha_teds",
+            "reltable_sql_q1_q6_exec_accuracy",
+            "math_holdout_canonical_ast_similarity",
+            "uniscript12_macro_mean_retrieval_ndcg_at_10",
+        ):
+            ordered_out[k_m] = arrs[k_m]
+        ordered_out["uniscript12_worst_group_minimax_recall_at_5"] = {
+            "num": uni_mm_num,
+            "den": uni_mm_den,
+            "groups": uni_mm_grp,
+        }
+        kinds["uniscript12_worst_group_minimax_recall_at_5"] = "group_minimax"
+        ordered_out["dom_churn_merkle_c1_c4_unchanged_block_stability"] = arrs["dom_churn_merkle_c1_c4_unchanged_block_stability"]
+        ordered_out["websec_ipi_14vector_leak_rate"] = arrs["websec_ipi_14vector_leak_rate"]
+        return ordered_out, kinds
 
     tmp_sqlite = output_dir / f".telemetry_v5.tmp.{os.getpid()}.sqlite"
     tmp_sqlite.unlink(missing_ok=True)
@@ -2390,23 +2722,30 @@ def _run_causal_discovery_engine_v5(
         page_obs = _build_page_observations_from_track_b(all_rows, churn_rows, websec_by_contender)
         n_page_obs = engine.record_page_observations(run_id, "mac", page_obs)
 
-        # ABBA Macroblock Timings from matched shard wall-times
-        shard_ms_by_cid: dict[str, dict[tuple[str, int], float]] = defaultdict(dict)
-        for sm in shard_metas:
-            rc_n = max(1, int(sm.get("row_count") or 1))
-            shard_ms_by_cid[str(sm["contender"])][(str(sm["dataset"]), int(sm["shard_index"]))] = (float(sm["elapsed_s"]) * 1000.0) / float(rc_n)
-
+        _ = shard_metas
         base_mb_cid = "trafilatura" if "trafilatura" in contenders else contenders[0]
         macroblock_summaries: dict[str, Any] = {}
         n_macroblock_rows = 0
         for cand_cid in contenders:
             if cand_cid == base_mb_cid:
                 continue
-            common_keys = sorted(set(shard_ms_by_cid[base_mb_cid]).intersection(shard_ms_by_cid[cand_cid]))
-            if len(common_keys) >= 2:
-                b_vals = [shard_ms_by_cid[base_mb_cid][k] for k in common_keys]
-                c_vals = [shard_ms_by_cid[cand_cid][k] for k in common_keys]
-                orders = ["AB" if i % 2 == 0 else "BA" for i in range(len(common_keys))]
+            sorted_keys = sorted(set(shard_us_per_kib_p50.get(base_mb_cid, {})).intersection(shard_us_per_kib_p50.get(cand_cid, {})))
+            if len(sorted_keys) >= 2:
+                n_k = len(sorted_keys)
+                q_k = (n_k + 3) // 4
+                pr0, pr1, pr2, pr3 = stats_v5.philox_4x32_10_u32_vec(
+                    20261114, np.arange(q_k, dtype=np.uint64), 0x4D42_4142, 0
+                )
+                pw = np.empty(q_k * 4, dtype=np.uint32)
+                pw[0::4] = pr0
+                pw[1::4] = pr1
+                pw[2::4] = pr2
+                pw[3::4] = pr3
+                perm_idx = sorted(range(n_k), key=lambda idx_k: (int(pw[idx_k]), idx_k))
+                common_keys = [sorted_keys[idx_k] for idx_k in perm_idx]
+                b_vals = [shard_us_per_kib_p50[base_mb_cid][k] for k in common_keys]
+                c_vals = [shard_us_per_kib_p50[cand_cid][k] for k in common_keys]
+                orders = ["AB" if i % 2 == 0 else "BA" for i in range(n_k)]
                 n_warm = 4 if (not smoke and len(common_keys) >= 68) else 0
                 warms = [i < n_warm for i in range(len(common_keys))]
                 n_macroblock_rows += engine.record_macroblock_timings(
@@ -2437,17 +2776,18 @@ def _run_causal_discovery_engine_v5(
                 macroblock_summaries[f"{cand_cid}_vs_{base_mb_cid}"] = {
                     "n_post_warmup": int(mb_rep.n_post_warmup),
                     "r_lag1": round(float(mb_rep.r_lag1), 6),
-                    "p50_regret_ms": round(float(mb_rep.p50_regret), 4),
-                    "p95_regret_ms": round(float(mb_rep.p95_regret), 4),
-                    "p99_regret_ms": round(float(mb_rep.p99_regret), 4),
+                    "p50_regret_us_per_kib": round(float(mb_rep.p50_regret), 4),
+                    "p95_regret_us_per_kib": round(float(mb_rep.p95_regret), 4),
+                    "p99_regret_us_per_kib": round(float(mb_rep.p99_regret), 4),
                     "overall_decision": str(mb_rep.overall_decision),
                 }
 
-        # Confirmation Family (B=96,000 P-core Philox paired cluster bootstrap)
         confirmation_summaries: dict[str, Any] = {}
         n_conf_rows = 0
         if n_spine >= 1 and len(contenders) >= 2:
-            arr_by_cid = {cid: _contender_metric_arrays(cid) for cid in contenders}
+            built_by_cid = {cid: _contender_metric_arrays(cid) for cid in contenders}
+            arr_by_cid = {cid: built_by_cid[cid][0] for cid in contenders}
+            kinds_by_cid = {cid: built_by_cid[cid][1] for cid in contenders}
             pairs_to_eval: list[tuple[str, str]] = []
             for b_cid in contenders:
                 if b_cid != ref_cid:
@@ -2455,10 +2795,15 @@ def _run_causal_discovery_engine_v5(
             if "clean_html" in contenders and "trafilatura" in contenders and ref_cid != "clean_html":
                 pairs_to_eval.append(("trafilatura", "clean_html"))
             for base_id, cand_id in pairs_to_eval:
+                common_m_keys = [k for k in arr_by_cid[base_id] if k in arr_by_cid[cand_id]]
+                lhs_pair = {k: arr_by_cid[base_id][k] for k in common_m_keys}
+                rhs_pair = {k: arr_by_cid[cand_id][k] for k in common_m_keys}
+                pair_kinds = {k: kinds_by_cid[base_id][k] for k in common_m_keys if k in kinds_by_cid[base_id]}
                 rep = stats_v5.evaluate_confirmation_family(
-                    lhs=arr_by_cid[base_id],
-                    rhs=arr_by_cid[cand_id],
+                    lhs=lhs_pair,
+                    rhs=rhs_pair,
                     psu_ids=spine_psus,
+                    metric_kinds=pair_kinds,
                     m_family=24,
                     b_draws=b_draws,
                     seed=20261114,
@@ -2900,12 +3245,12 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
         smoke=bool(args.smoke),
         max_cc_pages_per_warc=max_cc_pages,
         max_wikimedia_pages_per_source=int(args.max_wikimedia_pages_per_source),
+        cache_dir=(output_dir / ".cache"),
     )
 
     _enforce_pcore_single_thread_env()
     shards = build_shards(dataset_records, contenders, shard_size=shard_size)
 
-    # Build DomChurnMerkle longitudinal shards + Unicode 16.0 + WebSec-IPI tasks
     churn_panel = _build_dom_churn_panel(data_root, pinned_root, smoke=bool(args.smoke))
     churn_step = 2 if args.smoke else 20
     churn_chunks = [churn_panel[i : i + churn_step] for i in range(0, len(churn_panel), churn_step)] or [[]]
@@ -2930,6 +3275,16 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
     websec_task_ids = {cid: f"oracle__websec_ipi__{cid.replace(':', '_')}" for cid in contenders}
     total_all_shards = len(shards) + len(churn_shards) + 1 + len(websec_task_ids)
 
+    prev_contender_versions: dict[str, dict[str, Any]] = {}
+    manifest_path = output_dir / "run_manifest.json"
+    if manifest_path.is_file():
+        try:
+            prev_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(prev_m.get("contender_versions"), dict):
+                prev_contender_versions = prev_m["contender_versions"]
+        except Exception:
+            prev_contender_versions = {}
+
     manifest_obj = {
         "schema": "athena-track-b-run-manifest-v5/1",
         "smoke": bool(args.smoke),
@@ -2943,13 +3298,23 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "shard_size": shard_size,
         "total_shards": total_all_shards,
     }
-    _atomic_write_json(output_dir / "run_manifest.json", manifest_obj)
+    _atomic_write_json(manifest_path, manifest_obj)
+
+    ver_sigs = {cid: _contender_version_sig(cid, contender_versions) for cid in contenders}
+    shard_digests = {sh.shard_id: _compute_shard_input_digest(sh, ver_sigs[sh.contender]) for sh in shards}
+    churn_digests = {csh.shard_id: _compute_shard_input_digest(csh, ver_sigs[csh.contender]) for csh in churn_shards}
 
     pending_corpus: list[ShardSpec] = []
     resumed_shards: list[dict[str, Any]] = []
     for sh in shards:
         if args.resume:
-            existing = _load_valid_checkpoint(ckpt_dir, sh)
+            existing = _load_valid_checkpoint(
+                ckpt_dir,
+                sh,
+                expected_input_digest=shard_digests[sh.shard_id],
+                contender_ver_meta=contender_versions.get(sh.contender),
+                prev_contender_ver_meta=prev_contender_versions.get(sh.contender),
+            )
             if existing is not None:
                 resumed_shards.append(existing)
                 continue
@@ -2958,7 +3323,13 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
     pending_churn: list[ShardSpec] = []
     for csh in churn_shards:
         if args.resume:
-            existing = _load_valid_checkpoint(ckpt_dir, csh)
+            existing = _load_valid_checkpoint(
+                ckpt_dir,
+                csh,
+                expected_input_digest=churn_digests[csh.shard_id],
+                contender_ver_meta=contender_versions.get(csh.contender),
+                prev_contender_ver_meta=prev_contender_versions.get(csh.contender),
+            )
             if existing is not None:
                 resumed_shards.append(existing)
                 continue
@@ -2967,16 +3338,19 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
     unicode_pending = True
     if args.resume:
         u_cached = _load_valid_json_checkpoint(
-            ckpt_dir, unicode_task_id, expected_input_digest=("smoke" if args.smoke else "full")
+            ckpt_dir, unicode_task_id, expected_input_digest=("smoke_v3" if args.smoke else "full_v3")
         )
         if u_cached is not None:
             resumed_shards.append(u_cached[0])
             unicode_pending = False
 
     pending_websec: list[str] = []
+    websec_digests = {cid: f"{cid}:{ver_sigs[cid]}" for cid in contenders}
     for cid, wtid in websec_task_ids.items():
         if args.resume:
-            w_cached = _load_valid_json_checkpoint(ckpt_dir, wtid, expected_input_digest=cid)
+            w_cached = _load_valid_json_checkpoint(ckpt_dir, wtid, expected_input_digest=websec_digests[cid])
+            if w_cached is None and prev_contender_versions.get(cid) == contender_versions.get(cid):
+                w_cached = _load_valid_json_checkpoint(ckpt_dir, wtid, expected_input_digest=cid)
             if w_cached is not None:
                 resumed_shards.append(w_cached[0])
                 continue
@@ -2986,6 +3360,23 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
     executed_shards: list[dict[str, Any]] = []
     tiktoken_dir = os.environ.get("TIKTOKEN_CACHE_DIR", str(pinned_root / "tiktoken_cache"))
     workers = max(1, int(args.workers))
+
+    cid_pos = {cid: idx for idx, cid in enumerate(contenders)}
+    pending_corpus_abba = sorted(
+        pending_corpus,
+        key=lambda sh: (
+            sh.dataset,
+            sh.shard_index,
+            cid_pos[sh.contender] if (sh.shard_index % 2 == 0) else -cid_pos[sh.contender],
+        ),
+    )
+    pending_churn_abba = sorted(
+        pending_churn,
+        key=lambda sh: (
+            sh.shard_index,
+            cid_pos[sh.contender] if (sh.shard_index % 2 == 0) else -cid_pos[sh.contender],
+        ),
+    )
 
     corpus_tasks = [
         {
@@ -2999,8 +3390,10 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "pinned_root": str(pinned_root),
             "core_probe_bin": str(core_probe_bin) if core_probe_bin is not None else None,
             "tiktoken_cache_dir": tiktoken_dir,
+            "input_digest": shard_digests[sh.shard_id],
+            "contender_version_sig": ver_sigs[sh.contender],
         }
-        for sh in pending_corpus
+        for sh in pending_corpus_abba
     ]
     churn_tasks = [
         {
@@ -3014,8 +3407,10 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "pinned_root": str(pinned_root),
             "core_probe_bin": str(core_probe_bin) if core_probe_bin is not None else None,
             "tiktoken_cache_dir": tiktoken_dir,
+            "input_digest": churn_digests[csh.shard_id],
+            "contender_version_sig": ver_sigs[csh.contender],
         }
-        for csh in pending_churn
+        for csh in pending_churn_abba
     ]
     u_task = {
         "task_id": unicode_task_id,
@@ -3029,6 +3424,7 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "contender": cid,
             "ckpt_dir": str(ckpt_dir),
             "core_probe_bin": str(core_probe_bin) if core_probe_bin is not None else None,
+            "input_digest": websec_digests[cid],
         }
         for cid in pending_websec
     ]
@@ -3070,8 +3466,16 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
     all_rows: list[dict[str, Any]] = []
     corpus_shard_metas: list[dict[str, Any]] = []
+    shard_us_per_kib_p50: dict[str, dict[tuple[str, int], float]] = defaultdict(dict)
     for sh in shards:
-        all_rows.extend(_read_checkpoint_rows(ckpt_dir, sh.shard_id))
+        sh_rows = _read_checkpoint_rows(ckpt_dir, sh.shard_id)
+        all_rows.extend(sh_rows)
+        if sh_rows:
+            sh_us_kib = [
+                (_safe_float(r.get("wall_ms")) * 1000.0) / max(1e-3, _safe_float(r.get("html_bytes"), 1024.0) / 1024.0)
+                for r in sh_rows
+            ]
+            shard_us_per_kib_p50[sh.contender][(sh.dataset, sh.shard_index)] = float(np.median(sh_us_kib))
         m_path = ckpt_dir / f"{sh.shard_id}.meta.json"
         if m_path.is_file():
             corpus_shard_metas.append(json.loads(m_path.read_text(encoding="utf-8")))
@@ -3145,6 +3549,7 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
         churn_rows=churn_rows,
         websec_by_contender=websec_by_contender,
         shard_metas=corpus_shard_metas,
+        shard_us_per_kib_p50=shard_us_per_kib_p50,
         smoke=bool(args.smoke),
         resume=bool(args.resume),
         workers=workers,

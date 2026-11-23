@@ -1172,6 +1172,59 @@ class TestWorker2OraclesAndTrackBV5(unittest.TestCase):
             self.assertEqual(s3["resumed_shards"], s1["total_shards"] - 2)
             self.assertEqual(s3["deterministic_digest_sha256"], s1["deterministic_digest_sha256"])
 
+            # Verify script purity family_summary has all 12 script families, SQLite D2 view populated, and minimax confirmation matches worst-group recall@5
+            self.assertEqual(
+                len(s3["oracle_suites"]["unicode_16_0"]["uniscript12_script_purity"]["family_summary"]),
+                12,
+            )
+            import sqlite3 as _sq3
+            conn_v = _sq3.connect(s3["causal_discovery"]["sqlite_path"])
+            try:
+                d2_view_cnt = conn_v.execute("SELECT COUNT(*) FROM v_math_d2_strata_comparison_v5").fetchone()[0]
+                self.assertGreater(d2_view_cnt, 0)
+            finally:
+                conn_v.close()
+            cf_pair = s3["causal_discovery"]["confirmation_family"].get("athena_core_vs_trafilatura")
+            if cf_pair is not None:
+                mm_conf = cf_pair["metrics"]["uniscript12_worst_group_minimax_recall_at_5"]
+                self.assertAlmostEqual(
+                    mm_conf["candidate_est"],
+                    s3["dataset_summaries"]["uniscript12"]["athena_core"]["minimax_worst_script_recall_at_5"],
+                    places=5,
+                )
+
+        # Verify same-shard-ID record expansion + --shard-size / --contenders topology changes never silently reuse stale shards
+        with tempfile.TemporaryDirectory() as td_top:
+            smk = tb_eval.run_track_b_evaluation(
+                ["--smoke", "--workers", "2", "--shard-size", "8", "--max-cc-pages-per-warc", "1", "--datasets", "cc_warc", "--contenders", "clean_html,justext", "--output-dir", td_top]
+            )
+            self.assertEqual(smk["total_scored_rows"], 2)
+            exp = tb_eval.run_track_b_evaluation(
+                ["--smoke", "--resume", "--workers", "2", "--shard-size", "8", "--max-cc-pages-per-warc", "2", "--datasets", "cc_warc", "--contenders", "clean_html,justext", "--output-dir", td_top]
+            )
+            self.assertEqual(exp["total_scored_rows"], 4)
+            self.assertEqual(exp["dataset_summaries"]["cc_warc"]["clean_html"]["pages"], 2)
+            re_top = tb_eval.run_track_b_evaluation(
+                ["--smoke", "--resume", "--workers", "2", "--shard-size", "1", "--max-cc-pages-per-warc", "2", "--datasets", "cc_warc", "--contenders", "clean_html,justext,trafilatura", "--output-dir", td_top]
+            )
+            self.assertEqual(re_top["total_scored_rows"], 6)
+            self.assertFalse(re_top["causal_discovery_resumed"])
+
+        # Verify 1-to-1 d2_math formula scorer rejects cand<gold tier1 inflation and >32 formula truncation
+        m_ora = MathThreeTierOracle(sympy_timeout_ms=250.0)
+        try:
+            under = tb_eval._score_d2_math_formulas_1to1(
+                m_ora, ["x^2 + 1"], ["x^2 + 1", "y^2", "z^3", "a + b", "c - d"], compute_tier3=False
+            )
+            self.assertAlmostEqual(under["tier1_valid_rate"], 0.20, places=6)
+            f40 = [f"x_{{{k}}} + {k}" for k in range(40)]
+            full40 = tb_eval._score_d2_math_formulas_1to1(m_ora, f40, f40, compute_tier3=True)
+            self.assertAlmostEqual(full40["tier1_valid_rate"], 1.0, places=6)
+            self.assertAlmostEqual(full40["tier2_ast_sim"], 1.0, places=6)
+            self.assertAlmostEqual(full40["tier3_equiv_rate"], 1.0, places=6)
+        finally:
+            m_ora.close()
+
 
 if __name__ == "__main__":
     unittest.main()
