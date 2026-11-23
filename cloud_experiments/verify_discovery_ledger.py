@@ -1,0 +1,1005 @@
+#!/usr/bin/env python3
+"""Athena-CloudBench (v5) Fail-Closed Cryptographic, Anti-Fabrication & Discovery Ledger Verifier.
+
+Audits under `--strict`:
+(a) Canonical 8-table schema & Phase A immutability: `git diff --exit-code src/` == 0, 14/14 `src/*`
+    and 5/5 `athena_bench_v2_*.json` match `61a9cad`, exact 8 `STRICT` SQLite tables + view
+    `v_math_d2_strata_comparison_v5` + exact 8 Zstd Parquet exports match `telemetry_schema_v5.sql`.
+(b) `[CRITICAL S0-1]` Fail-closed anti-fabrication: ZERO `example.org`/`bench.invalid`/`*.invalid`
+    URLs or synthetic PRNG markers anywhere; disk-verified `binary_provenance`, `corpus_provenance`,
+    `runner_state_v5.json`, and `Track-B` shard `rows_sha256` digests.
+(c) Zero prose-vs-DB & UI-bundle drift: `CORE_RESEARCH_PLAN.md` (`§19.175` & `§19.176`),
+    `research-decision.json`, `CHECKPOINT.md`, and optional `ui_bundle_v5.json` match SQLite truth.
+(d) Epistemic tagging & constitutional invariants: 5-tier tags, `M == 24`, `B >= 96,000`,
+    `blocks >= 64` post-warmup, `|r_lag1| < 0.5`, `0` cross-ISA/plane pooling, `G > 1` PSUs,
+    equal `1/12` `uniscript12` weights, `REJECT -> HOLD`, and `0` `locked_confirm` leakage.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+from pathlib import Path
+import os
+import re
+import sqlite3
+import sys
+from typing import Any, Mapping, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from cloud_experiments.athena_cloudbench_runner import (
+    AntiFabricationError,
+    CANONICAL_8_TABLES,
+    CANONICAL_12_SCRIPTS,
+    CONFIRMATION_B_DRAWS,
+    CONFIRMATION_M_FAMILY,
+    FORBIDDEN_SYNTHETIC_URL_RE,
+    FROZEN_61A9CAD_BENCH_V2_SHA256,
+    FROZEN_61A9CAD_SRC_SHA256,
+    MAX_ABS_R_LAG1,
+    MIN_POST_WARMUP_MACROBLOCKS,
+    REQUIRED_CORPUS_ARTIFACTS,
+    SourceImmutabilityError,
+    compute_lag1_autocorr,
+    sha256_bytes,
+    sha256_file,
+    validate_no_cross_isa_pooling,
+    verify_corpus_provenance_entry,
+    verify_source_immutability,
+)
+from cloud_experiments.render_plan_section import (
+    CHECKPOINT_BEGIN_MARKER,
+    CHECKPOINT_END_MARKER,
+    UI_CONTRACT_PATH,
+    UiContractValidationError,
+    VALID_EPISTEMIC_TAGS,
+    build_research_decision_payload,
+    build_ui_bundle_payload,
+    render_checkpoint_block,
+    render_sections_19_175_and_19_176,
+    validate_ui_bundle_against_contract,
+)
+
+REQUIRED_BINARIES: tuple[str, ...] = (
+    "core_probe",
+    "micro_defects_g19",
+    "mode_a_cpu",
+    "mode_a_mem",
+    "mode_b_pool",
+)
+
+
+class DiscoveryLedgerVerificationError(RuntimeError):
+    """Raised when `--strict` discovery ledger verification detects any violation."""
+
+    def __init__(self, violations: Sequence[str]) -> None:
+        self.violations = list(violations)
+        joined = "\n  - ".join(self.violations)
+        super().__init__(
+            f"Discovery ledger verification FAILED ({len(self.violations)} violations):\n  - {joined}"
+        )
+
+
+def _extract_plan_tail(plan_text: str) -> tuple[str, str, str]:
+    m175 = plan_text.find("### 19.175")
+    if m175 < 0:
+        raise ValueError("Missing '### 19.175' section in CORE_RESEARCH_PLAN.md")
+    tail = plan_text[m175:]
+    m176 = tail.find("### 19.176")
+    if m176 < 0:
+        raise ValueError("Missing '### 19.176' section in CORE_RESEARCH_PLAN.md")
+    sec_175 = tail[:m176]
+    sec_176 = tail[m176:]
+    return tail, sec_175, sec_176
+
+
+def _parse_markdown_tables_by_anchor(markdown_text: str) -> dict[str, list[list[str]]]:
+    tables: dict[str, list[list[str]]] = {}
+    lines = markdown_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx].strip()
+        m = re.match(r"^<!--\s*TABLE:([a-zA-Z0-9_]+)\s*-->$", line)
+        if m:
+            t_name = m.group(1)
+            idx += 1
+            while idx < len(lines) and not lines[idx].strip():
+                idx += 1
+            if idx + 1 >= len(lines) or not lines[idx].strip().startswith("|"):
+                tables[t_name] = []
+                continue
+            idx += 2
+            data_rows: list[list[str]] = []
+            while idx < len(lines) and lines[idx].strip().startswith("|"):
+                raw_row = lines[idx].strip()
+                cells = [c.strip() for c in raw_row.strip("|").split("|")]
+                data_rows.append(cells)
+                idx += 1
+            tables[t_name] = data_rows
+            continue
+        idx += 1
+    return tables
+
+
+def _strip_ticks(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s.startswith("`") and s.endswith("`"):
+        return s[1:-1].strip()
+    return s
+
+
+def _extract_bracket_tags(line: str) -> list[str]:
+    return re.findall(r"\[[A-Z][A-Z0-9_ —\-():.,/']*\]", line)
+
+
+def _extract_prose_numbers(line: str) -> list[str]:
+    masked = re.sub(r"\b[0-9a-f]{40,64}\b", "<HEX>", line)
+    for tag in VALID_EPISTEMIC_TAGS:
+        masked = masked.replace(tag, "<TAG>")
+    masked = re.sub(r"\[NOT_RUN\s*—[^\]]*\]", "<NOT_RUN>", masked)
+    tokens: list[str] = []
+    for kv_match in re.finditer(r"`?([a-zA-Z_][a-zA-Z0-9_]*)=([^`\s,;]+)`?", masked):
+        rhs = kv_match.group(2).rstrip(".")
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", rhs):
+            tokens.append(rhs)
+    outside_ticks = re.sub(r"`[^`]*`", " ", masked)
+    for num_m in re.finditer(r"(?<![A-Za-z0-9_./:-])-?\d+(?:\.\d+)?(?![A-Za-z0-9_./:-])", outside_ticks):
+        tokens.append(num_m.group(0))
+    return tokens
+
+
+def _check_epistemic_tags_on_markdown(markdown_text: str, label: str, violations: list[str]) -> None:
+    for line_no, raw in enumerate(markdown_text.splitlines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith("#") or s.startswith("<!--"):
+            continue
+        if s.startswith("|") and re.fullmatch(r"\|[\s:\-|]+\|", s):
+            continue
+        bracket_tokens = _extract_bracket_tags(s)
+        for bt in bracket_tokens:
+            if bt.startswith("[NOT_RUN — ") and bt.endswith("]"):
+                continue
+            if bt not in VALID_EPISTEMIC_TAGS:
+                violations.append(f"{label}:L{line_no}: invalid/forged epistemic bracket tag '{bt}' in '{s[:100]}'")
+
+        if s.startswith("|"):
+            cells = [_strip_ticks(c) for c in s.strip("|").split("|")]
+            if cells and cells[-1] == "Tag":
+                continue
+            last_cell = cells[-1] if cells else ""
+            if last_cell not in VALID_EPISTEMIC_TAGS:
+                violations.append(
+                    f"{label}:L{line_no}: table row missing valid 5-tier epistemic tag in Tag column (got '{last_cell}')"
+                )
+        else:
+            if not any(tag in s for tag in VALID_EPISTEMIC_TAGS):
+                violations.append(
+                    f"{label}:L{line_no}: prose claim missing valid 5-tier epistemic tag: '{s[:120]}'"
+                )
+
+
+def _audit_canonical_schema_and_immutability(
+    repo_root: Path,
+    results_dir: Path,
+    manifest: Mapping[str, Any],
+    conn: sqlite3.Connection,
+    violations: list[str],
+) -> None:
+    try:
+        verify_source_immutability(repo_root, check_git_diff=True, require_bench_v2=True)
+    except SourceImmutabilityError as exc:
+        violations.append(f"IMMU_SRC_OR_V2: {exc}")
+
+    sha_path = repo_root / "SHA256SUMS.txt"
+    if not sha_path.is_file():
+        violations.append(f"SHA256SUMS_MISSING: Missing {sha_path}")
+    else:
+        entries: dict[str, str] = {}
+        for line_no, raw in enumerate(sha_path.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            parts = stripped.split("  ", 1) if "  " in stripped else stripped.split(None, 1)
+            if len(parts) != 2:
+                violations.append(f"SHA256SUMS_FORMAT:L{line_no}: malformed entry '{raw}'")
+                continue
+            digest, rel = parts[0].strip(), parts[1].strip()
+            entries[rel] = digest
+            fp = repo_root / rel
+            if fp.is_file():
+                actual = sha256_file(fp)
+                if actual != digest:
+                    violations.append(
+                        f"SHA256SUMS_DISK_MISMATCH: {rel} recorded={digest} vs disk={actual}"
+                    )
+
+        for rel, exp in FROZEN_61A9CAD_SRC_SHA256.items():
+            if entries.get(rel) != exp:
+                violations.append(f"SHA256SUMS_SRC_DRIFT: {rel} expected={exp}, got={entries.get(rel)}")
+        for rel, exp in FROZEN_61A9CAD_BENCH_V2_SHA256.items():
+            if entries.get(rel) != exp:
+                violations.append(f"SHA256SUMS_BENCH_V2_DRIFT: {rel} expected={exp}, got={entries.get(rel)}")
+
+    db_path = results_dir / "telemetry_v5.sqlite"
+    if manifest.get("sqlite_sha256") and db_path.is_file():
+        disk_db_sha = sha256_file(db_path)
+        if disk_db_sha != str(manifest["sqlite_sha256"]):
+            violations.append(
+                f"MANIFEST_SQLITE_SHA_DRIFT: manifest={manifest['sqlite_sha256']} vs disk={disk_db_sha}"
+            )
+
+    # Canonical 8-table STRICT SQLite schema check
+    tbl_rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    got_tables = {str(r[0]) for r in tbl_rows}
+    expected_tables = set(CANONICAL_8_TABLES)
+    if got_tables != expected_tables:
+        violations.append(
+            f"NON_CANONICAL_SQLITE_TABLES: expected={sorted(expected_tables)} vs got={sorted(got_tables)}"
+        )
+    for r in tbl_rows:
+        tname, tsql = str(r[0]), str(r[1] or "")
+        if tname in expected_tables and "STRICT" not in tsql.upper():
+            violations.append(f"SQLITE_TABLE_NOT_STRICT: table '{tname}' missing STRICT keyword")
+
+    views = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'view'").fetchall()
+    }
+    if "v_math_d2_strata_comparison_v5" not in views:
+        violations.append("SQLITE_VIEW_MISSING: missing view 'v_math_d2_strata_comparison_v5'")
+
+    pq_exports = manifest.get("parquet_exports", {})
+    if set(pq_exports.keys()) != expected_tables:
+        violations.append(
+            f"PARQUET_TABLE_SET_DRIFT: manifest keys={sorted(pq_exports.keys())} != {sorted(expected_tables)}"
+        )
+    pq_dir = results_dir / "parquet"
+    if pq_dir.is_dir():
+        disk_pq = {p.stem for p in pq_dir.glob("*.parquet")}
+        if disk_pq != expected_tables:
+            violations.append(
+                f"PARQUET_DISK_SET_DRIFT: disk parquet stems={sorted(disk_pq)} != {sorted(expected_tables)}"
+            )
+
+    for tbl_name, meta in pq_exports.items():
+        if tbl_name not in expected_tables:
+            continue
+        pq_path = results_dir / str(meta["path"])
+        if not pq_path.is_file():
+            violations.append(f"PARQUET_MISSING: {pq_path}")
+            continue
+        got_sha = sha256_file(pq_path)
+        if got_sha != str(meta["sha256"]):
+            violations.append(
+                f"PARQUET_SHA_DRIFT: {tbl_name} expected={meta['sha256']} vs disk={got_sha}"
+            )
+        sql_cnt = int(conn.execute(f"SELECT COUNT(*) FROM {tbl_name}").fetchone()[0])
+        if sql_cnt != int(meta["rows"]):
+            violations.append(
+                f"PARQUET_ROW_COUNT_DRIFT: {tbl_name} manifest_rows={meta['rows']} vs sqlite_rows={sql_cnt}"
+            )
+
+
+def _audit_anti_fabrication_provenance(
+    results_dir: Path,
+    manifest: Mapping[str, Any],
+    runner_state: Mapping[str, Any],
+    conn: sqlite3.Connection,
+    run_id: str,
+    violations: list[str],
+) -> None:
+    # 1. Scan SQLite, manifest, and runner_state for forbidden synthetic URLs / synthetic PRNG flags
+    for label, text_blob in (
+        ("manifest_v5.json", json.dumps(manifest, sort_keys=True)),
+        ("runner_state_v5.json", json.dumps(runner_state, sort_keys=True)),
+    ):
+        m = FORBIDDEN_SYNTHETIC_URL_RE.search(text_blob)
+        if m is not None:
+            violations.append(f"ANTI_FAB_SYNTHETIC_URL:{label}: found '{m.group(0).strip()}'")
+
+    for row in conn.execute(
+        "SELECT doc_id, psu_id, contender_id FROM page_observations_v5 WHERE run_id = ?",
+        (run_id,),
+    ).fetchall():
+        for col_name, val in (("doc_id", str(row[0])), ("psu_id", str(row[1])), ("contender_id", str(row[2]))):
+            m = FORBIDDEN_SYNTHETIC_URL_RE.search(val)
+            if m is not None:
+                violations.append(f"ANTI_FAB_SYNTHETIC_URL:page_observations_v5.{col_name}: '{val}'")
+
+    run_cfg_row = conn.execute("SELECT config_json FROM runs_v5 WHERE run_id = ?", (run_id,)).fetchone()
+    run_cfg: dict[str, Any] = {}
+    if run_cfg_row is not None:
+        raw_cfg = str(run_cfg_row[0])
+        m_cfg = FORBIDDEN_SYNTHETIC_URL_RE.search(raw_cfg)
+        if m_cfg is not None:
+            violations.append(f"ANTI_FAB_SYNTHETIC_URL:runs_v5.config_json: '{m_cfg.group(0).strip()}'")
+        run_cfg = json.loads(raw_cfg)
+        for bad_flag in ("synthetic_prng", "mock_telemetry", "use_synthetic"):
+            if run_cfg.get(bad_flag):
+                violations.append(f"ANTI_FAB_SYNTHETIC_FLAG:runs_v5.config_json.{bad_flag}=True")
+
+    # 2. Verify real binary provenance on disk
+    bin_prov = manifest.get("binary_provenance") or {}
+    state_bin_prov = runner_state.get("binary_provenance") or {}
+    if bin_prov != state_bin_prov:
+        violations.append("BINARY_PROVENANCE_STATE_MISMATCH: manifest vs runner_state binary_provenance drift")
+    for req_bin in REQUIRED_BINARIES:
+        entry = bin_prov.get(req_bin)
+        if not isinstance(entry, Mapping):
+            violations.append(f"BINARY_PROVENANCE_MISSING: missing required binary '{req_bin}'")
+            continue
+        bpath = Path(str(entry.get("path") or ""))
+        bsha = str(entry.get("sha256") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", bsha):
+            violations.append(f"BINARY_PROVENANCE_INVALID_HASH: {req_bin} sha256={bsha!r}")
+            continue
+        if not bpath.is_file() or not os.access(bpath, os.X_OK):
+            violations.append(f"BINARY_PROVENANCE_MISSING_ON_DISK: {req_bin} at {bpath}")
+            continue
+        disk_bsha = sha256_file(bpath)
+        if disk_bsha != bsha:
+            violations.append(
+                f"BINARY_PROVENANCE_DISK_MISMATCH: {req_bin} recorded={bsha} vs disk={disk_bsha}"
+            )
+
+    # 3. Verify real corpus provenance on disk
+    corp_prov = manifest.get("corpus_provenance") or {}
+    state_corp_prov = runner_state.get("corpus_provenance") or {}
+    if corp_prov != state_corp_prov:
+        violations.append("CORPUS_PROVENANCE_STATE_MISMATCH: manifest vs runner_state corpus_provenance drift")
+    for req_key, _ in REQUIRED_CORPUS_ARTIFACTS:
+        centry = corp_prov.get(req_key)
+        if not isinstance(centry, Mapping):
+            violations.append(f"CORPUS_PROVENANCE_MISSING: missing required corpus '{req_key}'")
+            continue
+        try:
+            verify_corpus_provenance_entry(req_key, centry)
+        except AntiFabricationError as exc:
+            violations.append(f"CORPUS_PROVENANCE_DISK_MISMATCH: {exc}")
+
+    # 4. Verify Track-B shard ingestion provenance
+    tb_ing = manifest.get("track_b_ingestion") or runner_state.get("track_b_ingestion") or {}
+    shards_n = int(tb_ing.get("shards_ingested", 0))
+    rows_n = int(tb_ing.get("rows_ingested", 0))
+    db_tb_rows = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM page_observations_v5 WHERE run_id = ? AND contender_id LIKE 'track_b:%'",
+            (run_id,),
+        ).fetchone()[0]
+    )
+    if db_tb_rows != rows_n:
+        violations.append(
+            f"TRACK_B_ROW_COUNT_DRIFT: manifest rows_ingested={rows_n} vs SQLite track_b:* rows={db_tb_rows}"
+        )
+    if shards_n > 0:
+        digests = tb_ing.get("shard_digests") or []
+        if len(digests) != shards_n:
+            violations.append(
+                f"TRACK_B_SHARD_COUNT_DRIFT: shards_ingested={shards_n} vs shard_digests={len(digests)}"
+            )
+        for sd in digests:
+            rsha = str(sd.get("rows_sha256") or "")
+            if not re.fullmatch(r"[0-9a-f]{64}", rsha) or int(sd.get("row_count", 0)) <= 0:
+                violations.append(f"TRACK_B_SHARD_INVALID_DIGEST: {sd}")
+                continue
+            rf = Path(str(sd.get("rows_file") or ""))
+            if rf.is_file():
+                with gzip.open(rf, "rb") as gzf:
+                    actual_rsha = sha256_bytes(gzf.read())
+                if actual_rsha != rsha:
+                    violations.append(
+                        f"TRACK_B_SHARD_DISK_MISMATCH: {sd.get('shard_id')} expected={rsha} vs disk={actual_rsha}"
+                    )
+
+
+def _audit_statistical_and_leakage_invariants(
+    conn: sqlite3.Connection,
+    manifest: Mapping[str, Any],
+    runner_state: Mapping[str, Any],
+    run_id: str,
+    violations: list[str],
+) -> None:
+    run_rows = [
+        {"plane": str(r["plane"]), "host_arch": str(r["host_arch"])}
+        for r in conn.execute("SELECT plane, host_arch FROM runs_v5").fetchall()
+    ]
+    if not run_rows:
+        violations.append("EMPTY_RUNS_V5: runs_v5 has 0 rows")
+        return
+    try:
+        expected_plane, expected_arch = validate_no_cross_isa_pooling(run_rows)
+    except Exception as exc:
+        violations.append(f"CROSS_ISA_POOLING_RUNS: {exc}")
+        expected_plane, expected_arch = run_rows[0]["plane"], run_rows[0]["host_arch"]
+
+    for tbl in ("page_observations_v5", "macroblock_timings_v5", "confirmation_family_v5"):
+        planes = [str(r[0]) for r in conn.execute(f"SELECT DISTINCT plane FROM {tbl}").fetchall()]
+        if len(planes) > 1 or (planes and planes[0] != expected_plane):
+            violations.append(
+                f"CROSS_PLANE_POOLING_{tbl.upper()}: distinct planes={planes} vs run plane={expected_plane}"
+            )
+
+    ckpt_pairs = [
+        {"plane": str(v.get("plane")), "host_arch": str(v.get("host_arch"))}
+        for v in (runner_state.get("shard_checkpoints") or {}).values()
+        if isinstance(v, Mapping) and v.get("plane") and v.get("host_arch")
+    ]
+    if ckpt_pairs:
+        try:
+            validate_no_cross_isa_pooling([*run_rows, *ckpt_pairs])
+        except Exception as exc:
+            violations.append(f"CROSS_ISA_POOLING_SHARDS: {exc}")
+
+    conf_rows = conn.execute(
+        """
+        SELECT metric_index, metric_id, orientation_sign, n_obs, n_clusters,
+               baseline_est, candidate_est, regret_delta, b_draws, r_lag1, decision
+        FROM confirmation_family_v5
+        WHERE run_id = ?
+        ORDER BY metric_index ASC
+        """,
+        (run_id,),
+    ).fetchall()
+    if len(conf_rows) != CONFIRMATION_M_FAMILY:
+        violations.append(
+            f"M_FAMILY_VIOLATION: expected M={CONFIRMATION_M_FAMILY} rows in confirmation_family_v5, got {len(conf_rows)}"
+        )
+    indices = [int(r["metric_index"]) for r in conf_rows]
+    if indices != list(range(1, len(conf_rows) + 1)):
+        violations.append(f"M_FAMILY_INDEX_GAP: metric_index sequence {indices} != 1..{len(conf_rows)}")
+    for r in conf_rows:
+        if int(r["b_draws"]) < CONFIRMATION_B_DRAWS:
+            violations.append(
+                f"B_DRAWS_VIOLATION: {r['metric_id']} has b_draws={r['b_draws']} < {CONFIRMATION_B_DRAWS}"
+            )
+
+    mb_groups = conn.execute(
+        """
+        SELECT mode, metric_id,
+               SUM(CASE WHEN is_warmup = 1 THEN 1 ELSE 0 END) AS n_warm,
+               SUM(CASE WHEN is_warmup = 0 THEN 1 ELSE 0 END) AS n_post
+        FROM macroblock_timings_v5
+        WHERE run_id = ?
+        GROUP BY mode, metric_id
+        """,
+        (run_id,),
+    ).fetchall()
+    observed_modes = {str(g["mode"]) for g in mb_groups}
+    for req_mode in ("mode_a", "mode_a_mem", "mode_b"):
+        if req_mode not in observed_modes:
+            violations.append(f"MISSING_SOLO_MODE: macroblock_timings_v5 missing mode='{req_mode}'")
+
+    recomputed_rlag1: dict[str, float] = {}
+    for g in mb_groups:
+        mode_s, m_id = str(g["mode"]), str(g["metric_id"])
+        n_warm, n_post = int(g["n_warm"]), int(g["n_post"])
+        if n_warm < 1:
+            violations.append(f"WARMUP_MISSING: {mode_s}:{m_id} has warmup_blocks={n_warm} < 1")
+        if n_post < MIN_POST_WARMUP_MACROBLOCKS:
+            violations.append(
+                f"MACROBLOCKS_TOO_FEW: {mode_s}:{m_id} has post_warmup_blocks={n_post} < {MIN_POST_WARMUP_MACROBLOCKS}"
+            )
+        post_rows = conn.execute(
+            """
+            SELECT block_order, regret_delta FROM macroblock_timings_v5
+            WHERE run_id = ? AND mode = ? AND metric_id = ? AND is_warmup = 0
+            ORDER BY block_idx ASC
+            """,
+            (run_id, mode_s, m_id),
+        ).fetchall()
+        orders = {str(pr[0]) for pr in post_rows}
+        if not ({"AB", "BA"}.issubset(orders) or {"ABBA", "BAAB"}.issubset(orders)):
+            violations.append(
+                f"ABBA_ORDER_VIOLATION: {mode_s}:{m_id} missing paired alternating orders (got {sorted(orders)})"
+            )
+        rl1 = compute_lag1_autocorr([float(pr[1]) for pr in post_rows])
+        recomputed_rlag1[m_id] = rl1
+        if abs(rl1) >= MAX_ABS_R_LAG1:
+            violations.append(
+                f"R_LAG1_AUTOCORR_VIOLATION: {mode_s}:{m_id} |r_lag1|={abs(rl1):.6f} >= {MAX_ABS_R_LAG1}"
+            )
+
+    for r in conf_rows:
+        m_id = str(r["metric_id"])
+        if r["decision"] != "NOT_RUN" and m_id in recomputed_rlag1:
+            if r["r_lag1"] is None or abs(float(r["r_lag1"]) - recomputed_rlag1[m_id]) > 1e-6:
+                violations.append(
+                    f"CONFIRM_RLAG1_DRIFT: {m_id} confirmation r_lag1={r['r_lag1']} vs macroblock={recomputed_rlag1[m_id]:.6f}"
+                )
+        if r["r_lag1"] is not None and abs(float(r["r_lag1"])) >= MAX_ABS_R_LAG1:
+            violations.append(
+                f"CONFIRM_RLAG1_BOUND: {m_id} |r_lag1|={abs(float(r['r_lag1'])):.6f} >= {MAX_ABS_R_LAG1}"
+            )
+
+    corpus_splits = conn.execute(
+        """
+        SELECT corpus, split, COUNT(DISTINCT psu_id) AS g_psus
+        FROM page_observations_v5
+        WHERE run_id = ?
+        GROUP BY corpus, split
+        """,
+        (run_id,),
+    ).fetchall()
+    if not corpus_splits:
+        violations.append("EMPTY_PAGE_OBS: page_observations_v5 has 0 rows")
+    for cs in corpus_splits:
+        if int(cs["g_psus"]) <= 1:
+            violations.append(
+                f"G1_COLLAPSE_CORPUS: corpus='{cs['corpus']}' split='{cs['split']}' has G={cs['g_psus']} <= 1"
+            )
+
+    for r in conf_rows:
+        if str(r["decision"]) == "NOT_RUN":
+            continue
+        m_id = str(r["metric_id"])
+        n_cl = int(r["n_clusters"])
+        if n_cl <= 1:
+            violations.append(f"G1_COLLAPSE_CONFIRM: {m_id} has n_clusters={n_cl} <= 1")
+        obs_g = int(
+            conn.execute(
+                """
+                SELECT COUNT(DISTINCT a.psu_id)
+                FROM page_observations_v5 AS a
+                INNER JOIN page_observations_v5 AS b
+                  ON a.run_id = b.run_id AND a.doc_id = b.doc_id AND a.metric_id = b.metric_id
+                WHERE a.run_id = ? AND a.split = 'locked_confirm' AND a.metric_id = ?
+                  AND a.contender_id = 'athena_legacy' AND b.contender_id = 'athena_breakthrough'
+                """,
+                (run_id, m_id),
+            ).fetchone()[0]
+        )
+        if obs_g <= 1 or obs_g != n_cl:
+            violations.append(
+                f"G1_CLUSTER_MISMATCH: {m_id} confirmation n_clusters={n_cl} vs page_observations_v5 G={obs_g}"
+            )
+
+    for split_name in ("dev_discovery", "locked_confirm"):
+        for contender_id in ("athena_legacy", "athena_breakthrough"):
+            s_rows = conn.execute(
+                """
+                SELECT script_family, COUNT(*) AS cnt, SUM(denominator) AS w_sum, AVG(value) AS mean_v
+                FROM page_observations_v5
+                WHERE run_id = ? AND corpus = 'uniscript12' AND split = ?
+                  AND contender_id = ? AND metric_id = 'uniscript12_macro_mean_retrieval_ndcg_at_10'
+                GROUP BY script_family
+                """,
+                (run_id, split_name, contender_id),
+            ).fetchall()
+            got_scripts = {str(sr["script_family"]) for sr in s_rows}
+            if got_scripts != set(CANONICAL_12_SCRIPTS):
+                violations.append(
+                    f"SCRIPT_12_MISSING: split={split_name} contender={contender_id} scripts={sorted(got_scripts)}"
+                )
+                continue
+            cnt_set = {int(sr["cnt"]) for sr in s_rows}
+            if len(cnt_set) != 1:
+                violations.append(
+                    f"SCRIPT_WEIGHT_SKEW_COUNT: split={split_name} contender={contender_id} unequal script doc counts={ {str(sr['script_family']): int(sr['cnt']) for sr in s_rows} }"
+                )
+            total_w = sum(float(sr["w_sum"]) for sr in s_rows)
+            for sr in s_rows:
+                frac = float(sr["w_sum"]) / max(total_w, 1e-12)
+                if abs(frac - (1.0 / 12.0)) > 1e-6:
+                    violations.append(
+                        f"SCRIPT_WEIGHT_NOT_EQUAL_1_12: {sr['script_family']} weight={frac:.6f} != 1/12"
+                    )
+            if split_name == "locked_confirm":
+                macro_12 = sum(float(sr["mean_v"]) for sr in s_rows) / 12.0
+                m13_conf = next(
+                    (x for x in conf_rows if str(x["metric_id"]) == "uniscript12_macro_mean_retrieval_ndcg_at_10"),
+                    None,
+                )
+                if m13_conf is not None and str(m13_conf["decision"]) != "NOT_RUN":
+                    col = "baseline_est" if contender_id == "athena_legacy" else "candidate_est"
+                    if abs(float(m13_conf[col]) - macro_12) > 1e-6:
+                        violations.append(
+                            f"SCRIPT_M13_EST_DRIFT: {contender_id} confirmation {col}={m13_conf[col]:.6f} != equal-1/12 macro={macro_12:.6f}"
+                        )
+
+    psu_overlap = conn.execute(
+        """
+        SELECT psu_id FROM page_observations_v5 WHERE run_id = ? AND split = 'dev_discovery'
+        INTERSECT
+        SELECT psu_id FROM page_observations_v5 WHERE run_id = ? AND split = 'locked_confirm'
+        """,
+        (run_id, run_id),
+    ).fetchall()
+    if psu_overlap:
+        violations.append(
+            f"LOCKED_CONFIRM_PSU_LEAKAGE: {len(psu_overlap)} PSUs shared between dev_discovery and locked_confirm (e.g. {psu_overlap[0][0]})"
+        )
+
+    bad_splits = conn.execute(
+        """
+        SELECT DISTINCT split FROM page_observations_v5
+        WHERE run_id = ? AND split NOT IN ('dev_discovery', 'locked_confirm')
+        """,
+        (run_id,),
+    ).fetchall()
+    if bad_splits:
+        violations.append(f"UNKNOWN_OBSERVATION_SPLIT: {[r[0] for r in bad_splits]}")
+
+    rsm_leaks = conn.execute(
+        "SELECT surface_id, split FROM rsm_surfaces_v5 WHERE run_id = ? AND split != 'dev_discovery'",
+        (run_id,),
+    ).fetchall()
+    if rsm_leaks:
+        violations.append(
+            f"LOCKED_CONFIRM_RSM_LEAKAGE: non-dev_discovery rows in rsm_surfaces_v5: {[(r[0], r[1]) for r in rsm_leaks]}"
+        )
+
+    cart_rows = conn.execute(
+        "SELECT metric_id, rule_id, split, depth, predicate_sql FROM cart_failure_rules_v5 WHERE run_id = ?",
+        (run_id,),
+    ).fetchall()
+    for cr in cart_rows:
+        if str(cr["split"]) != "dev_discovery":
+            violations.append(f"LOCKED_CONFIRM_CART_SPLIT: {cr['metric_id']} rule {cr['rule_id']} split={cr['split']}")
+        if int(cr["depth"]) > 4 or int(cr["depth"]) < 0:
+            violations.append(f"CART_DEPTH_VIOLATION: {cr['metric_id']} rule {cr['rule_id']} depth={cr['depth']} > 4")
+        if "locked_confirm" in str(cr["predicate_sql"]).lower():
+            violations.append(
+                f"LOCKED_CONFIRM_CART_LEAKAGE: {cr['metric_id']} rule {cr['rule_id']} references locked_confirm"
+            )
+
+    bandit_meta = runner_state.get("bandit_dev_fit") or (
+        manifest.get("shard_summaries", {}).get("shard_06_causal_rsm_cart_pareto_confirm", {}).get("bandit_dev_fit")
+        or {}
+    )
+    if bandit_meta.get("split") != "dev_discovery" or int(bandit_meta.get("locked_confirm_overlap", 1)) != 0:
+        violations.append(
+            f"LOCKED_CONFIRM_BANDIT_LEAKAGE: invalid bandit_dev_fit provenance={bandit_meta}"
+        )
+
+    for state_key in ("errata_ledger", "suite_diagnostics"):
+        bad_tags = [
+            str(item.get("epistemic_tag"))
+            for item in (runner_state.get(state_key) or ())
+            if isinstance(item, Mapping) and str(item.get("epistemic_tag")) not in VALID_EPISTEMIC_TAGS
+        ]
+        if bad_tags:
+            violations.append(f"DB_EPISTEMIC_TAG_INVALID: runner_state.{state_key} contains invalid tags {bad_tags}")
+
+
+def _compare_numeric_or_exact_cell(
+    actual_cell: str,
+    expected_cell: str,
+    context: str,
+    violations: list[str],
+) -> None:
+    a_clean = _strip_ticks(actual_cell)
+    e_clean = _strip_ticks(expected_cell)
+    if e_clean.startswith("[NOT_RUN —"):
+        if a_clean != e_clean:
+            violations.append(
+                f"NOT_RUN_PRESERVATION_DRIFT: {context} expected '{e_clean}' vs actual '{a_clean}'"
+            )
+        return
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", e_clean):
+        if not re.fullmatch(r"-?\d+(?:\.\d+)?", a_clean):
+            violations.append(
+                f"NUMERIC_CELL_TYPE_DRIFT: {context} expected numeric '{e_clean}' vs actual '{a_clean}'"
+            )
+            return
+        if "." in e_clean or "." in a_clean:
+            if abs(float(a_clean) - float(e_clean)) > 1e-9 or a_clean != e_clean:
+                violations.append(
+                    f"NUMERIC_CELL_DRIFT: {context} DB-expected={e_clean} vs prose={a_clean}"
+                )
+        else:
+            if int(a_clean) != int(e_clean):
+                violations.append(
+                    f"INTEGER_CELL_DRIFT: {context} DB-expected={e_clean} vs prose={a_clean}"
+                )
+        return
+    if a_clean != e_clean:
+        violations.append(f"CELL_TEXT_DRIFT: {context} expected='{e_clean}' vs actual='{a_clean}'")
+
+
+def _audit_prose_decision_and_ui_bundle_zero_drift(
+    conn: sqlite3.Connection,
+    manifest: Mapping[str, Any],
+    runner_state: Mapping[str, Any],
+    repo_root: Path,
+    results_dir: Path,
+    run_id: str,
+    ui_bundle_path: Path | None,
+    violations: list[str],
+) -> None:
+    expected_decision = build_research_decision_payload(conn, manifest, run_id)
+
+    decision_path = results_dir / "research-decision.json"
+    if not decision_path.is_file():
+        violations.append(f"DECISION_JSON_MISSING: Missing {decision_path}")
+    else:
+        raw_dec_txt = decision_path.read_text(encoding="utf-8")
+        m_syn = FORBIDDEN_SYNTHETIC_URL_RE.search(raw_dec_txt)
+        if m_syn is not None:
+            violations.append(f"ANTI_FAB_SYNTHETIC_URL:research-decision.json: '{m_syn.group(0).strip()}'")
+        actual_decision = json.loads(raw_dec_txt)
+        db_has_reject = int(expected_decision["decision_counts"]["reject_count"]) > 0
+        json_has_reject = (
+            int(actual_decision.get("decision_counts", {}).get("reject_count", 0)) > 0
+            or any(
+                isinstance(v, Mapping) and v.get("status") == "REJECT"
+                for v in actual_decision.get("decisions", {}).values()
+            )
+            or any(
+                isinstance(v, Mapping) and v.get("decision") == "REJECT"
+                for v in actual_decision.get("metrics_summary", {}).values()
+            )
+        )
+        if (db_has_reject or json_has_reject) and actual_decision.get("overall_decision") != "HOLD":
+            violations.append(
+                f"REJECT_TO_HOLD_VIOLATION: REJECT present (db={db_has_reject}, json={json_has_reject}) "
+                f"but overall_decision='{actual_decision.get('overall_decision')}' != 'HOLD'"
+            )
+        if actual_decision.get("production_adoption") != "NOT_AUTHORIZED":
+            violations.append(
+                f"PRODUCTION_ADOPTION_VIOLATION: expected 'NOT_AUTHORIZED', got '{actual_decision.get('production_adoption')}'"
+            )
+
+        for top_key in ("run_id", "plane", "host_arch", "git_commit", "seed", "m_family", "b_draws", "overall_decision"):
+            if actual_decision.get(top_key) != expected_decision.get(top_key):
+                violations.append(
+                    f"DECISION_JSON_TOP_DRIFT:{top_key}: expected={expected_decision.get(top_key)} vs actual={actual_decision.get(top_key)}"
+                )
+        if actual_decision.get("decision_counts") != expected_decision.get("decision_counts"):
+            violations.append(
+                f"DECISION_JSON_COUNTS_DRIFT: expected={expected_decision.get('decision_counts')} vs actual={actual_decision.get('decision_counts')}"
+            )
+
+        act_ms = actual_decision.get("metrics_summary", {})
+        exp_ms = expected_decision.get("metrics_summary", {})
+        if set(act_ms.keys()) != set(exp_ms.keys()):
+            violations.append(
+                f"DECISION_JSON_METRICS_SET_DRIFT: expected_keys={sorted(exp_ms.keys())} vs actual_keys={sorted(act_ms.keys())}"
+            )
+        for m_id, exp_row in exp_ms.items():
+            act_row = act_ms.get(m_id)
+            if not isinstance(act_row, Mapping):
+                continue
+            for col_k, exp_v in exp_row.items():
+                act_v = act_row.get(col_k)
+                if isinstance(exp_v, float):
+                    if not isinstance(act_v, (int, float)) or abs(float(act_v) - exp_v) > 1e-6:
+                        violations.append(
+                            f"DECISION_JSON_METRIC_DRIFT:{m_id}.{col_k}: expected={exp_v:.6f} vs actual={act_v}"
+                        )
+                elif act_v != exp_v:
+                    violations.append(
+                        f"DECISION_JSON_METRIC_DRIFT:{m_id}.{col_k}: expected={exp_v} vs actual={act_v}"
+                    )
+
+    plan_path = repo_root / "CORE_RESEARCH_PLAN.md"
+    if not plan_path.is_file():
+        violations.append(f"PLAN_MD_MISSING: Missing {plan_path}")
+    else:
+        plan_text = plan_path.read_text(encoding="utf-8")
+        try:
+            actual_tail, _, _ = _extract_plan_tail(plan_text)
+        except ValueError as exc:
+            violations.append(f"PLAN_SECTION_MISSING: {exc}")
+            actual_tail = ""
+
+        if actual_tail:
+            m_psyn = FORBIDDEN_SYNTHETIC_URL_RE.search(actual_tail)
+            if m_psyn is not None:
+                violations.append(f"ANTI_FAB_SYNTHETIC_URL:CORE_RESEARCH_PLAN.md: '{m_psyn.group(0).strip()}'")
+            _check_epistemic_tags_on_markdown(actual_tail, "CORE_RESEARCH_PLAN.md(§19.175-19.176)", violations)
+            expected_tail = render_sections_19_175_and_19_176(
+                conn=conn,
+                manifest=manifest,
+                repo_root=repo_root,
+                run_id=run_id,
+                decision_payload=expected_decision,
+                runner_state=runner_state,
+            )
+
+            act_tables = _parse_markdown_tables_by_anchor(actual_tail)
+            exp_tables = _parse_markdown_tables_by_anchor(expected_tail)
+            if set(act_tables.keys()) != set(exp_tables.keys()):
+                violations.append(
+                    f"PLAN_TABLES_SET_DRIFT: expected={sorted(exp_tables.keys())} vs actual={sorted(act_tables.keys())}"
+                )
+            for t_name, exp_rows in exp_tables.items():
+                act_rows = act_tables.get(t_name, [])
+                if len(act_rows) != len(exp_rows):
+                    violations.append(
+                        f"PLAN_TABLE_ROW_COUNT_DRIFT:{t_name}: expected={len(exp_rows)} rows vs actual={len(act_rows)} rows"
+                    )
+                    continue
+                for r_idx, (a_row, e_row) in enumerate(zip(act_rows, exp_rows)):
+                    if len(a_row) != len(e_row):
+                        violations.append(
+                            f"PLAN_TABLE_COL_COUNT_DRIFT:{t_name}[{r_idx}]: expected={len(e_row)} cols vs actual={len(a_row)} cols"
+                        )
+                        continue
+                    row_key = _strip_ticks(e_row[0]) if e_row else str(r_idx)
+                    for c_idx, (a_cell, e_cell) in enumerate(zip(a_row, e_row)):
+                        _compare_numeric_or_exact_cell(
+                            a_cell,
+                            e_cell,
+                            f"TABLE:{t_name}[{row_key}:col{c_idx}]",
+                            violations,
+                        )
+
+            def _non_table_prose(md: str) -> list[str]:
+                return [
+                    ln.strip()
+                    for ln in md.splitlines()
+                    if ln.strip()
+                    and not ln.strip().startswith("#")
+                    and not ln.strip().startswith("<!--")
+                    and not ln.strip().startswith("|")
+                ]
+
+            act_prose = _non_table_prose(actual_tail)
+            exp_prose = _non_table_prose(expected_tail)
+            if len(act_prose) != len(exp_prose):
+                violations.append(
+                    f"PROSE_CLAIM_COUNT_DRIFT: expected {len(exp_prose)} prose lines vs actual {len(act_prose)}"
+                )
+            for p_idx, (ap, ep) in enumerate(zip(act_prose, exp_prose)):
+                a_nums = _extract_prose_numbers(ap)
+                e_nums = _extract_prose_numbers(ep)
+                if a_nums != e_nums:
+                    violations.append(
+                        f"PROSE_NUMERIC_DRIFT[line {p_idx + 1}]: expected numbers {e_nums} vs actual {a_nums} in '{ap[:120]}'"
+                    )
+                if ap != ep:
+                    violations.append(
+                        f"PROSE_TEXT_DRIFT[line {p_idx + 1}]: expected '{ep[:100]}' vs actual '{ap[:100]}'"
+                    )
+
+    ckpt_path = repo_root / "CHECKPOINT.md"
+    if not ckpt_path.is_file():
+        violations.append(f"CHECKPOINT_MD_MISSING: Missing {ckpt_path}")
+    else:
+        ckpt_text = ckpt_path.read_text(encoding="utf-8")
+        if CHECKPOINT_BEGIN_MARKER not in ckpt_text or CHECKPOINT_END_MARKER not in ckpt_text:
+            violations.append("CHECKPOINT_BLOCK_MISSING: Missing Athena-CloudBench v5 checkpoint markers in CHECKPOINT.md")
+        else:
+            inner = ckpt_text.split(CHECKPOINT_BEGIN_MARKER, 1)[1].split(CHECKPOINT_END_MARKER, 1)[0]
+            actual_block = f"{CHECKPOINT_BEGIN_MARKER}{inner}{CHECKPOINT_END_MARKER}"
+            _check_epistemic_tags_on_markdown(actual_block, "CHECKPOINT.md(v5_block)", violations)
+            expected_block = render_checkpoint_block(expected_decision, manifest)
+            if actual_block.strip() != expected_block.strip():
+                violations.append("CHECKPOINT_DRIFT: CHECKPOINT.md v5 block drifted from SQLite/manifest truth")
+
+    # Optional / explicit UI bundle contract & zero-drift verification
+    resolved_ui = ui_bundle_path or (results_dir / "ui_bundle_v5.json")
+    if ui_bundle_path is not None and not resolved_ui.is_file():
+        violations.append(f"UI_BUNDLE_MISSING: Missing requested UI bundle {resolved_ui}")
+    elif resolved_ui.is_file():
+        contract_p = (
+            repo_root / "cloud_experiments" / "ui_contract_v5.json"
+            if (repo_root / "cloud_experiments" / "ui_contract_v5.json").is_file()
+            else UI_CONTRACT_PATH
+        )
+        try:
+            actual_ui = json.loads(resolved_ui.read_text(encoding="utf-8"))
+            validate_ui_bundle_against_contract(actual_ui, contract_path=contract_p)
+            expected_ui = build_ui_bundle_payload(
+                conn=conn,
+                manifest=manifest,
+                runner_state=runner_state,
+                decision_payload=expected_decision,
+                run_id=run_id,
+                contract_path=contract_p,
+            )
+            if actual_ui != expected_ui:
+                violations.append("UI_BUNDLE_DATA_DRIFT: ui_bundle_v5.json drifted from SQLite/manifest truth")
+        except (UiContractValidationError, ValueError, KeyError) as exc:
+            violations.append(f"UI_BUNDLE_CONTRACT_VIOLATION: {exc}")
+
+
+def verify_discovery_ledger(
+    *,
+    results_dir: Path,
+    repo_root: Path = _REPO_ROOT,
+    run_id: str | None = None,
+    strict: bool = True,
+    ui_bundle_path: Path | None = None,
+) -> dict[str, Any]:
+    """Execute all cryptographic, anti-fabrication, epistemic, statistical, and zero-drift audits."""
+    results_dir = Path(results_dir).resolve()
+    repo_root = Path(repo_root).resolve()
+    violations: list[str] = []
+
+    db_path = results_dir / "telemetry_v5.sqlite"
+    manifest_path = results_dir / "manifest_v5.json"
+    if not db_path.is_file():
+        violations.append(f"SQLITE_MISSING: Missing {db_path}")
+    if not manifest_path.is_file():
+        violations.append(f"MANIFEST_MISSING: Missing {manifest_path}")
+
+    if violations:
+        if strict:
+            raise DiscoveryLedgerVerificationError(violations)
+        return {"passed": False, "violations": violations}
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    state_rel = str(manifest.get("runner_state_path") or "runner_state_v5.json")
+    state_path = results_dir / state_rel
+    runner_state: dict[str, Any] = {}
+    if not state_path.is_file():
+        violations.append(f"RUNNER_STATE_MISSING: Missing {state_path}")
+    else:
+        disk_state_sha = sha256_file(state_path)
+        exp_state_sha = str(manifest.get("runner_state_sha256") or "")
+        if not exp_state_sha or disk_state_sha != exp_state_sha:
+            violations.append(
+                f"RUNNER_STATE_SHA_DRIFT: manifest={exp_state_sha} vs disk={disk_state_sha}"
+            )
+        runner_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+    target_run_id = run_id or str(manifest["run_id"])
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        _audit_canonical_schema_and_immutability(repo_root, results_dir, manifest, conn, violations)
+        _audit_anti_fabrication_provenance(results_dir, manifest, runner_state, conn, target_run_id, violations)
+        _audit_statistical_and_leakage_invariants(conn, manifest, runner_state, target_run_id, violations)
+        _audit_prose_decision_and_ui_bundle_zero_drift(
+            conn, manifest, runner_state, repo_root, results_dir, target_run_id, ui_bundle_path, violations
+        )
+    finally:
+        conn.close()
+
+    passed = len(violations) == 0
+    if strict and not passed:
+        raise DiscoveryLedgerVerificationError(violations)
+    return {
+        "passed": passed,
+        "run_id": target_run_id,
+        "violation_count": len(violations),
+        "violations": violations,
+    }
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Fail-Closed Cryptographic, Anti-Fabrication & Discovery Ledger Verifier"
+    )
+    parser.add_argument("--results", type=Path, required=True, help="Path to results/athena-cloudbench-v5 directory")
+    parser.add_argument("--repo-root", type=Path, default=_REPO_ROOT)
+    parser.add_argument("--run-id", type=str, default=None)
+    parser.add_argument("--ui-bundle", type=Path, default=None, help="Optional path to ui_bundle_v5.json to audit")
+    parser.add_argument("--strict", action="store_true", default=True, help="Fail closed (exit 1) on any violation")
+    parser.add_argument("--no-strict", dest="strict", action="store_false", help="Return JSON report without raising")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        report = verify_discovery_ledger(
+            results_dir=args.results,
+            repo_root=args.repo_root,
+            run_id=args.run_id,
+            strict=args.strict,
+            ui_bundle_path=args.ui_bundle,
+        )
+    except DiscoveryLedgerVerificationError as exc:
+        print(
+            json.dumps(
+                {"passed": False, "violation_count": len(exc.violations), "violations": exc.violations},
+                indent=2,
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

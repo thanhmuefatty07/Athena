@@ -1,0 +1,479 @@
+{
+  "$id": "https://athena-cloudbench.local/schemas/ui_contract_v5.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "anti_fabrication_rules": {
+    "forbid_synthetic_urls": [
+      "example.org",
+      "example.com",
+      "example.net",
+      "bench.invalid",
+      "*.invalid"
+    ],
+    "preserve_not_run_banners": true,
+    "reject_forces_overall_hold": true,
+    "require_binary_provenance": true,
+    "require_canonical_8_tables": true,
+    "require_corpus_provenance": true
+  },
+  "canonical_tables": [
+    "runs_v5",
+    "page_observations_v5",
+    "macroblock_timings_v5",
+    "confirmation_family_v5",
+    "causal_shapley_v5",
+    "rsm_surfaces_v5",
+    "cart_failure_rules_v5",
+    "pareto_6d_v5"
+  ],
+  "contract_version": "5.0.0",
+  "properties": {
+    "bundle_digest_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "contract_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "contract_version": {
+      "const": "5.0.0",
+      "type": "string"
+    },
+    "generated_at": {
+      "minLength": 10,
+      "type": "string"
+    },
+    "governance_decision": {
+      "additionalProperties": false,
+      "properties": {
+        "any_reject": {
+          "type": "boolean"
+        },
+        "decision_counts": {
+          "additionalProperties": false,
+          "properties": {
+            "inconclusive_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "not_run_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pass_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reject_count": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pass_count",
+            "reject_count",
+            "inconclusive_count",
+            "not_run_count"
+          ],
+          "type": "object"
+        },
+        "epistemic_tag": {
+          "enum": [
+            "[STD]",
+            "[DERIVED]",
+            "[IMPLEMENTED]",
+            "[MEASURE]",
+            "[PROPOSED]"
+          ],
+          "type": "string"
+        },
+        "optimality": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "overall_decision": {
+          "enum": [
+            "HOLD",
+            "DECIDED_WITHIN_SCOPE",
+            "PASS_PERFORMANCE"
+          ],
+          "type": "string"
+        },
+        "production_adoption": {
+          "const": "NOT_AUTHORIZED",
+          "type": "string"
+        },
+        "result_authenticity": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "thresholds": {
+          "additionalProperties": false,
+          "properties": {
+            "alpha_fwer": {
+              "type": "number"
+            },
+            "max_abs_r_lag1": {
+              "type": "number"
+            },
+            "min_post_warmup_blocks": {
+              "minimum": 64,
+              "type": "integer"
+            },
+            "recall_floor_delta": {
+              "type": "number"
+            },
+            "websec_ipi_ceiling": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "alpha_fwer",
+            "min_post_warmup_blocks",
+            "max_abs_r_lag1",
+            "recall_floor_delta",
+            "websec_ipi_ceiling"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "overall_decision",
+        "production_adoption",
+        "optimality",
+        "result_authenticity",
+        "any_reject",
+        "decision_counts",
+        "thresholds",
+        "epistemic_tag"
+      ],
+      "type": "object"
+    },
+    "planes_matrix": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "epistemic_tag": {
+            "enum": [
+              "[STD]",
+              "[DERIVED]",
+              "[IMPLEMENTED]",
+              "[MEASURE]",
+              "[PROPOSED]"
+            ],
+            "type": "string"
+          },
+          "host_arch": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "plane": {
+            "enum": [
+              "mac",
+              "gha",
+              "gcp"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "EXECUTED",
+              "NOT_RUN"
+            ],
+            "type": "string"
+          },
+          "status_banner": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "plane",
+          "host_arch",
+          "status",
+          "status_banner",
+          "detail",
+          "epistemic_tag"
+        ],
+        "type": "object"
+      },
+      "maxItems": 3,
+      "minItems": 3,
+      "type": "array"
+    },
+    "provenance": {
+      "additionalProperties": false,
+      "properties": {
+        "bench_v2_file_count": {
+          "const": 5,
+          "type": "integer"
+        },
+        "binary_provenance": {
+          "type": "object"
+        },
+        "canonical_tables": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 8,
+          "type": "array"
+        },
+        "corpus_provenance": {
+          "type": "object"
+        },
+        "parquet_exports": {
+          "type": "object"
+        },
+        "src_file_count": {
+          "const": 14,
+          "type": "integer"
+        },
+        "track_b_ingestion": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "canonical_tables",
+        "src_file_count",
+        "bench_v2_file_count",
+        "binary_provenance",
+        "corpus_provenance",
+        "track_b_ingestion",
+        "parquet_exports"
+      ],
+      "type": "object"
+    },
+    "run_envelope": {
+      "additionalProperties": false,
+      "properties": {
+        "b_draws": {
+          "minimum": 96000,
+          "type": "integer"
+        },
+        "epistemic_tag": {
+          "enum": [
+            "[STD]",
+            "[DERIVED]",
+            "[IMPLEMENTED]",
+            "[MEASURE]",
+            "[PROPOSED]"
+          ],
+          "type": "string"
+        },
+        "executed_metrics": {
+          "maximum": 24,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "git_commit": {
+          "minLength": 7,
+          "type": "string"
+        },
+        "host_arch": {
+          "minLength": 3,
+          "type": "string"
+        },
+        "m_family": {
+          "const": 24,
+          "type": "integer"
+        },
+        "plane": {
+          "enum": [
+            "mac",
+            "gha",
+            "gcp"
+          ],
+          "type": "string"
+        },
+        "recorded_at": {
+          "minLength": 10,
+          "type": "string"
+        },
+        "run_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "runner_state_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "scale": {
+          "enum": [
+            "smoke",
+            "full"
+          ],
+          "type": "string"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "sqlite_blake3": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "sqlite_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "recorded_at",
+        "plane",
+        "host_arch",
+        "git_commit",
+        "scale",
+        "seed",
+        "m_family",
+        "b_draws",
+        "executed_metrics",
+        "sqlite_sha256",
+        "sqlite_blake3",
+        "runner_state_sha256",
+        "epistemic_tag"
+      ],
+      "type": "object"
+    },
+    "schema_version": {
+      "const": "athena-cloudbench-ui-v5/1",
+      "type": "string"
+    },
+    "tables": {
+      "additionalProperties": false,
+      "properties": {
+        "cart_failure_rules_v5": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "causal_shapley_v5": {
+          "items": {
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "confirmation_family_v5": {
+          "items": {
+            "type": "object"
+          },
+          "maxItems": 24,
+          "minItems": 24,
+          "type": "array"
+        },
+        "corpus_psu_equity_v5": {
+          "items": {
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "errata_ledger_v5": {
+          "items": {
+            "type": "object"
+          },
+          "minItems": 19,
+          "type": "array"
+        },
+        "g19_micro_defects_v5": {
+          "items": {
+            "type": "object"
+          },
+          "maxItems": 11,
+          "minItems": 11,
+          "type": "array"
+        },
+        "macroblock_summary_v5": {
+          "items": {
+            "type": "object"
+          },
+          "minItems": 3,
+          "type": "array"
+        },
+        "math_d2_strata_comparison_v5": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "pareto_6d_v5": {
+          "items": {
+            "type": "object"
+          },
+          "minItems": 2,
+          "type": "array"
+        },
+        "rsm_surfaces_v5": {
+          "items": {
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "suites_c1_c8_v5": {
+          "items": {
+            "type": "object"
+          },
+          "maxItems": 8,
+          "minItems": 8,
+          "type": "array"
+        },
+        "uniscript12_equity_v5": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "confirmation_family_v5",
+        "macroblock_summary_v5",
+        "corpus_psu_equity_v5",
+        "uniscript12_equity_v5",
+        "causal_shapley_v5",
+        "rsm_surfaces_v5",
+        "cart_failure_rules_v5",
+        "pareto_6d_v5",
+        "math_d2_strata_comparison_v5",
+        "errata_ledger_v5",
+        "suites_c1_c8_v5",
+        "g19_micro_defects_v5"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "contract_version",
+    "contract_sha256",
+    "generated_at",
+    "run_envelope",
+    "governance_decision",
+    "planes_matrix",
+    "provenance",
+    "tables",
+    "bundle_digest_sha256"
+  ],
+  "schema_version": "athena-cloudbench-ui-v5/1",
+  "title": "Athena-CloudBench (v5) Versioned Parallel-UI Telemetry & Governance Bundle Contract",
+  "type": "object",
+  "valid_decisions": [
+    "PASS",
+    "PASS_PERFORMANCE",
+    "REJECT",
+    "HOLD",
+    "INCONCLUSIVE",
+    "NOT_RUN"
+  ],
+  "valid_epistemic_tags": [
+    "[STD]",
+    "[DERIVED]",
+    "[IMPLEMENTED]",
+    "[MEASURE]",
+    "[PROPOSED]"
+  ]
+}

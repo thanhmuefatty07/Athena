@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""Adversarial Unit Tests for Athena-CloudBench (v5) Orchestrator, Compiler, UI Contract & Ledger Auditor.
+
+Tests (under `python3 -W error -X dev`):
+01. Clean end-to-end real-execution campaign -> canonical 8-table STRICT SQLite & 8 Zstd Parquet -> `--strict` PASS + idempotency + rogue-table fail-closed.
+02. `--resume` shard checkpointing after mid-campaign interruption (0 lost shards, 0 duplicate runs).
+03. Solo-hardware exclusivity across `Mode A`, `Mode A-Mem`, and `Mode B`.
+04. Tampered numbers in `§19.175`/`§19.176` tables, prose, `research-decision.json`, and `[NOT_RUN — ...]`.
+05. Missing or forged epistemic tags across prose, tables, `CHECKPOINT.md`, and `runner_state_v5.json`.
+06. `G = 1` pseudo-replication collapse (both runtime and ledger auditor).
+07. `locked_confirm` split/PSU leakage into `RSM`, `CART`, and `Bandit` fitting.
+08. Cross-ISA and cross-plane timing pooling (`G4`, `Veto 6`).
+09. `src/` and `athena_bench_v2_*.json` hash/git-diff drift and Zstd Parquet tamper detection.
+10. `REJECT -> HOLD` decision closure propagation (even with 23 PASS_PERFORMANCE + 1 REJECT) and tamper detection.
+11. `M = 24`, `B >= 96,000`, `blocks >= 64`, `|r_lag1| < 0.5`, Korn-Graubard zero-var bound, and `1/12` script equity.
+12. GCP `admit_resources` project/budget gates (`athena-core-research-261017`, `<= $10 USD`) and `bq` label rules.
+13. `[CRITICAL S0-1]` Anti-fabrication fail-closed gates (`example.org`/`bench.invalid`/`*.invalid`, `binary_provenance`, `corpus_provenance`, `runner_state_v5.json`).
+14. Real Track-B shard ingestion (`athena-track-b-shard-v5/1`) + SHA-256/schema/URL tamper rejection.
+15. Versioned Parallel-UI Contract (`ui_contract_v5.json`) + `render_plan_section.py --ui-bundle` exporter determinism & tamper rejection.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from cloud_experiments.athena_cloudbench_runner import (
+    AUTHORIZED_GCP_PROJECT,
+    AntiFabricationError,
+    AthenaCloudBenchRunner,
+    CANONICAL_8_TABLES,
+    CANONICAL_12_SCRIPTS,
+    CONFIRMATION_B_DRAWS,
+    CONFIRMATION_M_FAMILY,
+    CrossIsaPoolingError,
+    FROZEN_61A9CAD_BENCH_V2_SHA256,
+    GcpResourceAdmissionError,
+    HardwareExclusivityError,
+    LockedConfirmLeakageError,
+    OfflinePsuResolver,
+    PRE_REGISTERED_M24_SPECS,
+    PseudoReplicationG1Error,
+    ScriptEquityViolationError,
+    SoloHardwareLock,
+    SourceImmutabilityError,
+    assert_no_fabricated_urls,
+    build_bigquery_commands,
+    evaluate_12script_equal_macro,
+    evaluate_m24_confirmation_family,
+    fit_bandit_policy_dev_only,
+    fit_cart_failure_rules_dev_only,
+    fit_rsm_surfaces_dev_only,
+    ingest_track_b_shards,
+    preflight_gcp_admission,
+    sha256_file,
+    validate_no_cross_isa_pooling,
+)
+from cloud_experiments.render_plan_section import (
+    UI_CONTRACT_PATH,
+    UI_SCHEMA_VERSION,
+    UiContractValidationError,
+    compile_ledger,
+    compute_ui_bundle_digest,
+    export_ui_bundle,
+    load_ui_contract,
+    main as render_cli_main,
+    refresh_sha256sums,
+    validate_ui_bundle_against_contract,
+)
+from cloud_experiments.verify_discovery_ledger import (
+    DiscoveryLedgerVerificationError,
+    main as verify_cli_main,
+    verify_discovery_ledger,
+)
+
+
+def _refresh_manifest_digests(out_dir: Path) -> None:
+    manifest_path = out_dir / "manifest_v5.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if (out_dir / "telemetry_v5.sqlite").is_file():
+        manifest["sqlite_sha256"] = sha256_file(out_dir / "telemetry_v5.sqlite")
+    state_file = out_dir / str(manifest.get("runner_state_path") or "runner_state_v5.json")
+    if state_file.is_file():
+        manifest["runner_state_sha256"] = sha256_file(state_file)
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+class TestRunnerLedgerV5(unittest.TestCase):
+    """Comprehensive adversarial test suite for v5 Runner, UI Contract, Compiler, and Ledger Verifier."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._base_tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._base_tmp.cleanup)
+        cls.base_dir = Path(cls._base_tmp.name).resolve()
+        cls.clean_repo = cls.base_dir / "clean_repo"
+        cls._populate_repo_skeleton(cls.clean_repo)
+
+        cls.clean_out = cls.clean_repo / "results" / "athena-cloudbench-v5"
+        runner = AthenaCloudBenchRunner(
+            plane="mac",
+            scale="smoke",
+            p_cores=8,
+            out_dir=cls.clean_out,
+            repo_root=cls.clean_repo,
+        )
+        cls.clean_manifest = runner.run()
+        cls.shared_track_b_dir = cls.clean_out / "track_b_shards"
+        cls.clean_compiled = compile_ledger(
+            results_dir=cls.clean_out,
+            repo_root=cls.clean_repo,
+            write=True,
+            ui_bundle_out=True,
+        )
+
+
+    @staticmethod
+    def _populate_repo_skeleton(target_repo: Path) -> None:
+        target_repo.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(_REPO_ROOT / "src", target_repo / "src")
+        v2_dir = target_repo / "results" / "core-research-cloud-024"
+        v2_dir.mkdir(parents=True, exist_ok=True)
+        for rel in FROZEN_61A9CAD_BENCH_V2_SHA256:
+            shutil.copy2(_REPO_ROOT / rel, target_repo / rel)
+        for fname in ("SHA256SUMS.txt", "CHECKPOINT.md", "CORE_RESEARCH_PLAN.md"):
+            shutil.copy2(_REPO_ROOT / fname, target_repo / fname)
+        ce_dir = target_repo / "cloud_experiments"
+        ce_dir.mkdir(parents=True, exist_ok=True)
+        for ce_file in ("telemetry_schema_v5.sql", "ui_contract_v5.json"):
+            src_ce = _REPO_ROOT / "cloud_experiments" / ce_file
+            if src_ce.is_file():
+                shutil.copy2(src_ce, ce_dir / ce_file)
+
+    def _clone_clean_sandbox(self) -> tuple[Path, Path]:
+        td = Path(tempfile.mkdtemp(dir=self.base_dir)).resolve()
+        repo = td / "repo"
+        shutil.copytree(self.clean_repo, repo)
+        return repo, repo / "results" / "athena-cloudbench-v5"
+
+    def test_01_clean_pipeline_end_to_end_canonical_8_tables_and_idempotency(self) -> None:
+        repo, out_dir = self._clone_clean_sandbox()
+        report = verify_discovery_ledger(results_dir=out_dir, repo_root=repo, strict=True)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["violation_count"], 0)
+        self.assertEqual(
+            verify_cli_main(["--results", str(out_dir), "--repo-root", str(repo), "--strict"]),
+            0,
+        )
+
+        # Verify canonical telemetry_schema_v5.sql SHA-256 and exact 8 Zstd Parquet exports
+        schema_sql = _REPO_ROOT / "cloud_experiments" / "telemetry_schema_v5.sql"
+        self.assertEqual(
+            sha256_file(schema_sql),
+            "0c0b770104405b342b498492a1eb32e8a181b0f455ccba88acc26c96dccf2a0b",
+        )
+        parquet_files = sorted(p.stem for p in (out_dir / "parquet").glob("*.parquet"))
+        self.assertEqual(parquet_files, sorted(CANONICAL_8_TABLES))
+
+        # Verify byte-for-byte idempotency across repeated compilations + --ui-bundle
+        plan_before = (repo / "CORE_RESEARCH_PLAN.md").read_bytes()
+        ckpt_before = (repo / "CHECKPOINT.md").read_bytes()
+        dec_before = (out_dir / "research-decision.json").read_bytes()
+        ui_before = (out_dir / "ui_bundle_v5.json").read_bytes()
+        sha_before = (repo / "SHA256SUMS.txt").read_bytes()
+
+        rc = render_cli_main(["--results", str(out_dir), "--repo-root", str(repo), "--write", "--ui-bundle"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(plan_before, (repo / "CORE_RESEARCH_PLAN.md").read_bytes())
+        self.assertEqual(ckpt_before, (repo / "CHECKPOINT.md").read_bytes())
+        self.assertEqual(dec_before, (out_dir / "research-decision.json").read_bytes())
+        self.assertEqual(ui_before, (out_dir / "ui_bundle_v5.json").read_bytes())
+        self.assertEqual(sha_before, (repo / "SHA256SUMS.txt").read_bytes())
+
+        orig_plan = (_REPO_ROOT / "CORE_RESEARCH_PLAN.md").read_text(encoding="utf-8")
+        orig_prefix = orig_plan[: orig_plan.index("### 19.175")].rstrip("\n")
+        new_plan = (repo / "CORE_RESEARCH_PLAN.md").read_text(encoding="utf-8")
+        new_prefix = new_plan[: new_plan.index("### 19.175")].rstrip("\n")
+        self.assertEqual(orig_prefix, new_prefix)
+
+        orig_sha_lines = (_REPO_ROOT / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+        new_sha_lines = (repo / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(orig_sha_lines[120:134], new_sha_lines[120:134])
+        self.assertEqual(orig_sha_lines[196:201], new_sha_lines[196:201])
+
+        # Injecting a non-canonical 9th SQLite table must fail closed
+        conn = sqlite3.connect(str(out_dir / "telemetry_v5.sqlite"))
+        with conn:
+            conn.execute("CREATE TABLE rogue_non_canonical_v5 (x INTEGER NOT NULL) STRICT")
+        conn.close()
+        _refresh_manifest_digests(out_dir)
+        refresh_sha256sums(repo)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx:
+            verify_discovery_ledger(results_dir=out_dir, repo_root=repo, strict=True)
+        self.assertTrue(any("NON_CANONICAL_SQLITE_TABLES" in v for v in ctx.exception.violations))
+
+    def test_02_resume_checkpoint_idempotency_after_interruption(self) -> None:
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td:
+            repo = Path(td) / "repo"
+            self._populate_repo_skeleton(repo)
+            out_dir = repo / "results" / "athena-cloudbench-v5"
+
+            partial = AthenaCloudBenchRunner(
+                plane="mac",
+                scale="smoke",
+                p_cores=8,
+                out_dir=out_dir,
+                repo_root=repo,
+                stop_after_shard="shard_03_mode_a_mem_profiler",
+                track_b_dir=self.shared_track_b_dir,
+            ).run()
+            self.assertEqual(partial["status"], "INTERRUPTED_AFTER_SHARD")
+            self.assertEqual(
+                partial["executed_shards"],
+                [
+                    "shard_01_errata_and_suites",
+                    "shard_02_mode_a_paired_abba",
+                    "shard_03_mode_a_mem_profiler",
+                ],
+            )
+
+            resumed = AthenaCloudBenchRunner(
+                plane="mac",
+                scale="smoke",
+                p_cores=8,
+                out_dir=out_dir,
+                repo_root=repo,
+                resume=True,
+                track_b_dir=self.shared_track_b_dir,
+            ).run()
+            self.assertEqual(
+                resumed["skipped_resumed_shards"],
+                [
+                    "shard_01_errata_and_suites",
+                    "shard_02_mode_a_paired_abba",
+                    "shard_03_mode_a_mem_profiler",
+                ],
+            )
+            self.assertEqual(
+                resumed["executed_shards"],
+                [
+                    "shard_04_mode_b_streaming_ipc",
+                    "shard_05_track_ab_page_oracles",
+                    "shard_06_causal_rsm_cart_pareto_confirm",
+                ],
+            )
+            compile_ledger(results_dir=out_dir, repo_root=repo, write=True, ui_bundle_out=True)
+            report = verify_discovery_ledger(results_dir=out_dir, repo_root=repo, strict=True)
+            self.assertTrue(report["passed"])
+
+    def test_03_solo_hardware_exclusivity_blocks_concurrent_modes(self) -> None:
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td:
+            lock_path = Path(td) / ".solo_hardware.lock"
+            with SoloHardwareLock(lock_path, "mode_a"):
+                with self.assertRaises(HardwareExclusivityError):
+                    with SoloHardwareLock(lock_path, "mode_a_mem"):
+                        pass
+                with self.assertRaises(HardwareExclusivityError):
+                    with SoloHardwareLock(lock_path, "mode_b"):
+                        pass
+            with SoloHardwareLock(lock_path, "mode_a_mem"):
+                pass
+            with SoloHardwareLock(lock_path, "mode_b"):
+                pass
+
+    def test_04_tampered_table_and_prose_numbers_fail_closed(self) -> None:
+        # Case A: Tamper 1e-6 in a §19.175 errata table cell
+        repo, out_dir = self._clone_clean_sandbox()
+        plan_path = repo / "CORE_RESEARCH_PLAN.md"
+        orig_plan = plan_path.read_text(encoding="utf-8")
+        self.assertIn("1200.000000", orig_plan)
+        plan_path.write_text(orig_plan.replace("1200.000000", "1200.000001", 1), encoding="utf-8")
+        refresh_sha256sums(repo)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_a:
+            verify_discovery_ledger(results_dir=out_dir, repo_root=repo, strict=True)
+        self.assertTrue(any("NUMERIC_CELL_DRIFT" in v for v in ctx_a.exception.violations))
+
+        # Case B: Tamper a prose numeric claim (`b_draws=96000` -> `b_draws=96001`)
+        repo_b, out_b = self._clone_clean_sandbox()
+        p_b = repo_b / "CORE_RESEARCH_PLAN.md"
+        txt_b = p_b.read_text(encoding="utf-8")
+        self.assertIn("b_draws=96000", txt_b)
+        p_b.write_text(txt_b.replace("b_draws=96000", "b_draws=96001", 1), encoding="utf-8")
+        refresh_sha256sums(repo_b)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_b:
+            verify_discovery_ledger(results_dir=out_b, repo_root=repo_b, strict=True)
+        self.assertTrue(any("PROSE_NUMERIC_DRIFT" in v for v in ctx_b.exception.violations))
+
+        # Case C: Smuggle an unanchored number into prose outside backticks
+        repo_c, out_c = self._clone_clean_sandbox()
+        p_c = repo_c / "CORE_RESEARCH_PLAN.md"
+        txt_c = p_c.read_text(encoding="utf-8")
+        p_c.write_text(
+            txt_c.replace("Ledger audit scope:", "Ledger audit scope (inflated 99.9 speedup):", 1),
+            encoding="utf-8",
+        )
+        refresh_sha256sums(repo_c)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_c:
+            verify_discovery_ledger(results_dir=out_c, repo_root=repo_c, strict=True)
+        self.assertTrue(any("PROSE_NUMERIC_DRIFT" in v for v in ctx_c.exception.violations))
+
+        # Case D: Tamper a metric regret_delta inside research-decision.json
+        repo_d, out_d = self._clone_clean_sandbox()
+        dec_path = out_d / "research-decision.json"
+        dec_obj = json.loads(dec_path.read_text(encoding="utf-8"))
+        dec_obj["metrics_summary"]["wcxb_test_uax29_f1"]["regret_delta"] += 0.005
+        dec_path.write_text(json.dumps(dec_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo_d)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_d:
+            verify_discovery_ledger(results_dir=out_d, repo_root=repo_d, strict=True)
+        self.assertTrue(any("DECISION_JSON_METRIC_DRIFT" in v for v in ctx_d.exception.violations))
+
+        # Case E: Overclaim / erase `[NOT_RUN — ...]` on unexecuted plane `gha` or `m22`
+        repo_e, out_e = self._clone_clean_sandbox()
+        p_e = repo_e / "CORE_RESEARCH_PLAN.md"
+        txt_e = p_e.read_text(encoding="utf-8")
+        self.assertIn("[NOT_RUN —", txt_e)
+        p_e.write_text(txt_e.replace("[NOT_RUN —", "EXECUTED (", 1), encoding="utf-8")
+        refresh_sha256sums(repo_e)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_e:
+            verify_discovery_ledger(results_dir=out_e, repo_root=repo_e, strict=True)
+        self.assertTrue(any("NOT_RUN_PRESERVATION_DRIFT" in v for v in ctx_e.exception.violations))
+
+    def test_05_missing_and_forged_epistemic_tags_fail_closed(self) -> None:
+        repo_a, out_a = self._clone_clean_sandbox()
+        p_a = repo_a / "CORE_RESEARCH_PLAN.md"
+        txt_a = p_a.read_text(encoding="utf-8")
+        p_a.write_text(txt_a.replace("- `[IMPLEMENTED]` Ledger audit scope:", "- Ledger audit scope:", 1), encoding="utf-8")
+        refresh_sha256sums(repo_a)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_a:
+            verify_discovery_ledger(results_dir=out_a, repo_root=repo_a, strict=True)
+        self.assertTrue(any("missing valid 5-tier epistemic tag" in v for v in ctx_a.exception.violations))
+
+        repo_b, out_b = self._clone_clean_sandbox()
+        p_b = repo_b / "CORE_RESEARCH_PLAN.md"
+        txt_b = p_b.read_text(encoding="utf-8")
+        p_b.write_text(txt_b.replace("`[DERIVED]`", "`[ESTIMATED]`", 1), encoding="utf-8")
+        refresh_sha256sums(repo_b)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_b:
+            verify_discovery_ledger(results_dir=out_b, repo_root=repo_b, strict=True)
+        self.assertTrue(any("invalid/forged epistemic bracket tag" in v for v in ctx_b.exception.violations))
+
+        repo_c, out_c = self._clone_clean_sandbox()
+        st_path = out_c / "runner_state_v5.json"
+        st_obj = json.loads(st_path.read_text(encoding="utf-8"))
+        st_obj["errata_ledger"][0]["epistemic_tag"] = "[GUESS]"
+        st_path.write_text(json.dumps(st_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _refresh_manifest_digests(out_c)
+        refresh_sha256sums(repo_c)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_c:
+            verify_discovery_ledger(results_dir=out_c, repo_root=repo_c, strict=True)
+        self.assertTrue(any("DB_EPISTEMIC_TAG_INVALID" in v for v in ctx_c.exception.violations))
+
+    def test_06_g1_pseudo_replication_collapse_fails_closed(self) -> None:
+        resolver = OfflinePsuResolver()
+        nq_psus = {
+            resolver.resolve_psu("nq", f"https://en.wikipedia.org/wiki/Topic_{i}?oldid={i}#sec")
+            for i in range(10)
+        }
+        self.assertEqual(len(nq_psus), 10)
+
+        g1_paired = {
+            PRE_REGISTERED_M24_SPECS[0].metric_id: {
+                "psu_ids": ["single-domain.org"] * 16,
+                "base_num": [0.8] * 16,
+                "base_den": [1.0] * 16,
+                "cand_num": [0.7] * 16,
+                "cand_den": [1.0] * 16,
+            }
+        }
+        with self.assertRaises(PseudoReplicationG1Error):
+            evaluate_m24_confirmation_family(
+                run_id="test-g1",
+                recorded_at="2026-11-11T00:00:00Z",
+                plane="mac",
+                baseline_id="base",
+                candidate_id="cand",
+                paired_by_metric=g1_paired,
+                r_lag1_by_metric={},
+            )
+
+        repo, out_dir = self._clone_clean_sandbox()
+        conn = sqlite3.connect(str(out_dir / "telemetry_v5.sqlite"))
+        with conn:
+            conn.execute(
+                "UPDATE page_observations_v5 SET psu_id = 'collapsed-single.org' "
+                "WHERE corpus = 'wcxb' AND split = 'locked_confirm'"
+            )
+        conn.close()
+        _refresh_manifest_digests(out_dir)
+        refresh_sha256sums(repo)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx:
+            verify_discovery_ledger(results_dir=out_dir, repo_root=repo, strict=True)
+        v_str = "\n".join(ctx.exception.violations)
+        self.assertIn("G1_COLLAPSE_CORPUS", v_str)
+        self.assertIn("G1_CLUSTER_MISMATCH", v_str)
+
+    def test_07_locked_confirm_leakage_into_rsm_cart_and_bandit_fails_closed(self) -> None:
+        locked_psus = {"https://en.wikipedia.org/wiki/lck_doc_0001"}
+
+        with self.assertRaises(LockedConfirmLeakageError):
+            fit_rsm_surfaces_dev_only(
+                run_id="r1",
+                recorded_at="2026-11-11T00:00:00Z",
+                dev_design_rows=[
+                    {
+                        "surface_id": "RSM_1",
+                        "metric_id": "m01",
+                        "split": "locked_confirm",
+                        "psu_id": "dev-ok.org",
+                        "factors": {"x1": 0.0},
+                        "response": 0.8,
+                    }
+                ],
+                locked_confirm_psus=locked_psus,
+            )
+
+        with self.assertRaises(LockedConfirmLeakageError):
+            fit_cart_failure_rules_dev_only(
+                run_id="r1",
+                recorded_at="2026-11-11T00:00:00Z",
+                dev_residual_rows=[
+                    {
+                        "metric_id": "m01",
+                        "split": "dev_discovery",
+                        "psu_id": "https://en.wikipedia.org/wiki/lck_doc_0001",
+                        "features": {"f1": 1.0},
+                        "residual_regret": 0.2,
+                    }
+                ],
+                locked_confirm_psus=locked_psus,
+            )
+
+        with self.assertRaises(LockedConfirmLeakageError):
+            fit_bandit_policy_dev_only(
+                dev_bandit_rows=[
+                    {
+                        "split": "dev_discovery",
+                        "psu_id": "https://en.wikipedia.org/wiki/lck_doc_0001",
+                        "k_arms": 5,
+                        "reward": 0.9,
+                    }
+                ],
+                locked_confirm_psus=locked_psus,
+            )
+
+        with self.assertRaises(ValueError):
+            fit_cart_failure_rules_dev_only(
+                run_id="r1",
+                recorded_at="2026-11-11T00:00:00Z",
+                dev_residual_rows=[],
+                locked_confirm_psus=set(),
+                max_depth=5,
+            )
+
+        repo, out_dir = self._clone_clean_sandbox()
+        conn = sqlite3.connect(str(out_dir / "telemetry_v5.sqlite"))
+        with conn:
+            leaked_psu = conn.execute(
+                "SELECT psu_id FROM page_observations_v5 WHERE split = 'locked_confirm' LIMIT 1"
+            ).fetchone()[0]
+            dev_row_doc = conn.execute(
+                "SELECT doc_id, corpus, metric_id FROM page_observations_v5 WHERE split = 'dev_discovery' LIMIT 1"
+            ).fetchone()
+            conn.execute(
+                "UPDATE page_observations_v5 SET psu_id = ? WHERE doc_id = ? AND corpus = ? AND metric_id = ?",
+                (leaked_psu, dev_row_doc[0], dev_row_doc[1], dev_row_doc[2]),
+            )
+            conn.execute("UPDATE rsm_surfaces_v5 SET split = 'locked_confirm' WHERE surface_id = 'RSM_1'")
+        conn.close()
+        st_path = out_dir / "runner_state_v5.json"
+        st_obj = json.loads(st_path.read_text(encoding="utf-8"))
+        st_obj["bandit_dev_fit"]["locked_confirm_overlap"] = 2
+        st_path.write_text(json.dumps(st_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _refresh_manifest_digests(out_dir)
+        refresh_sha256sums(repo)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx:
+            verify_discovery_ledger(results_dir=out_dir, repo_root=repo, strict=True)
+        v_str = "\n".join(ctx.exception.violations)
+        self.assertIn("LOCKED_CONFIRM_PSU_LEAKAGE", v_str)
+        self.assertIn("LOCKED_CONFIRM_RSM_LEAKAGE", v_str)
+        self.assertIn("LOCKED_CONFIRM_BANDIT_LEAKAGE", v_str)
+
+    def test_08_cross_isa_and_cross_plane_timing_pooling_fails_closed(self) -> None:
+        with self.assertRaises(CrossIsaPoolingError):
+            validate_no_cross_isa_pooling(
+                [
+                    {"plane": "mac", "host_arch": "aarch64-apple-darwin"},
+                    {"plane": "gha", "host_arch": "x86_64-unknown-linux-gnu"},
+                ]
+            )
+
+        repo, out_dir = self._clone_clean_sandbox()
+        with self.assertRaises(CrossIsaPoolingError):
+            AthenaCloudBenchRunner(
+                plane="gha",
+                scale="smoke",
+                p_cores=8,
+                out_dir=out_dir,
+                repo_root=repo,
+                resume=True,
+                run_track_b_smoke=False,
+            ).run()
+
+        conn = sqlite3.connect(str(out_dir / "telemetry_v5.sqlite"))
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO runs_v5 (
+                    run_id, recorded_at, plane, host_arch, git_commit, track, mode, split, seed, config_json
+                ) VALUES ('pooled-x86', '2026-11-11T00:00:00Z', 'gha', 'x86_64-unknown-linux-gnu', '61a9cad', 'track_a', 'mode_a', 'locked_confirm', 1, '{}')
+                """
+            )
+        conn.close()
+        _refresh_manifest_digests(out_dir)
+        refresh_sha256sums(repo)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx:
+            verify_discovery_ledger(results_dir=out_dir, repo_root=repo, strict=True)
+        self.assertTrue(any("CROSS_ISA_POOLING_RUNS" in v for v in ctx.exception.violations))
+
+    def test_09_src_and_bench_v2_hash_drift_and_parquet_tamper_fail_closed(self) -> None:
+        repo_a, out_a = self._clone_clean_sandbox()
+        subprocess.run(["git", "-C", str(repo_a), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "config", "user.email", "test@athena.local"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "add", "src/"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "commit", "-q", "-m", "baseline src"], check=True)
+
+        proj_rs = repo_a / "src" / "projection.rs"
+        proj_rs.write_bytes(proj_rs.read_bytes() + b"\n")
+
+        with self.assertRaises(SourceImmutabilityError):
+            AthenaCloudBenchRunner(plane="mac", scale="smoke", out_dir=out_a, repo_root=repo_a).run()
+        with self.assertRaises(SourceImmutabilityError):
+            compile_ledger(results_dir=out_a, repo_root=repo_a, write=True)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_a:
+            verify_discovery_ledger(results_dir=out_a, repo_root=repo_a, strict=True)
+        self.assertTrue(any("IMMU_SRC_OR_V2" in v for v in ctx_a.exception.violations))
+
+        repo_b, out_b = self._clone_clean_sandbox()
+        v2_file = repo_b / "results" / "core-research-cloud-024" / "athena_bench_v2_l1_micro.json"
+        v2_file.write_bytes(v2_file.read_bytes() + b" ")
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_b:
+            verify_discovery_ledger(results_dir=out_b, repo_root=repo_b, strict=True)
+        self.assertTrue(any("IMMU_SRC_OR_V2" in v for v in ctx_b.exception.violations))
+
+        repo_c, out_c = self._clone_clean_sandbox()
+        pq_file = out_c / "parquet" / "confirmation_family_v5.parquet"
+        pq_bytes = bytearray(pq_file.read_bytes())
+        pq_bytes[-1] ^= 0xFF
+        pq_file.write_bytes(bytes(pq_bytes))
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_c:
+            verify_discovery_ledger(results_dir=out_c, repo_root=repo_c, strict=True)
+        self.assertTrue(any("PARQUET_SHA_DRIFT" in v for v in ctx_c.exception.violations))
+
+    def test_10_reject_to_hold_propagation_and_tamper_detection(self) -> None:
+        repo, out_dir = self._clone_clean_sandbox()
+        conn = sqlite3.connect(str(out_dir / "telemetry_v5.sqlite"))
+        with conn:
+            conn.execute(
+                "UPDATE confirmation_family_v5 SET decision = 'PASS_PERFORMANCE' WHERE metric_index <= 23"
+            )
+            conn.execute(
+                "UPDATE confirmation_family_v5 SET decision = 'REJECT' WHERE metric_index = 24"
+            )
+        conn.close()
+        _refresh_manifest_digests(out_dir)
+        compiled = compile_ledger(results_dir=out_dir, repo_root=repo, write=True, ui_bundle_out=True)
+        self.assertEqual(compiled["decision_payload"]["overall_decision"], "HOLD")
+        self.assertEqual(compiled["decision_payload"]["production_adoption"], "NOT_AUTHORIZED")
+        self.assertTrue(compiled["decision_payload"]["any_reject"])
+        self.assertEqual(compiled["decision_payload"]["decision_counts"]["pass_count"], 23)
+        self.assertEqual(compiled["decision_payload"]["decision_counts"]["reject_count"], 1)
+
+        dec_path = out_dir / "research-decision.json"
+        dec_obj = json.loads(dec_path.read_text(encoding="utf-8"))
+        dec_obj["overall_decision"] = "DECIDED_WITHIN_SCOPE"
+        dec_path.write_text(json.dumps(dec_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx:
+            verify_discovery_ledger(results_dir=out_dir, repo_root=repo, strict=True)
+        self.assertTrue(any("REJECT_TO_HOLD_VIOLATION" in v for v in ctx.exception.violations))
+
+    def test_11_macroblocks_rlag1_b_draws_zero_var_and_12script_equity_gates(self) -> None:
+        with self.assertRaises(ValueError):
+            evaluate_m24_confirmation_family(
+                run_id="r",
+                recorded_at="2026-11-11T00:00:00Z",
+                plane="mac",
+                baseline_id="b",
+                candidate_id="c",
+                paired_by_metric={},
+                r_lag1_by_metric={},
+                b_draws=50_000,
+            )
+
+        zero_var_paired = {
+            PRE_REGISTERED_M24_SPECS[0].metric_id: {
+                "psu_ids": [f"psu-{i}.org" for i in range(16)],
+                "base_num": [1.0] * 16,
+                "base_den": [1.0] * 16,
+                "cand_num": [1.0] * 16,
+                "cand_den": [1.0] * 16,
+            }
+        }
+        zv_rows = evaluate_m24_confirmation_family(
+            run_id="zv",
+            recorded_at="2026-11-11T00:00:00Z",
+            plane="mac",
+            baseline_id="b",
+            candidate_id="c",
+            paired_by_metric=zero_var_paired,
+            r_lag1_by_metric={},
+            b_draws=CONFIRMATION_B_DRAWS,
+        )
+        m01_row = zv_rows[0]
+        self.assertIn("korn_graubard", m01_row["boundary_method"])
+        self.assertGreater(m01_row["ci_bonf_high"], 0.0)
+        self.assertLess(m01_row["ci_bonf_low"], 0.0)
+
+        valid_scores = {s: [0.8, 0.85] for s in CANONICAL_12_SCRIPTS}
+        skewed_weights = {s: (0.45 if s == "Latin" else 0.55 / 11.0) for s in CANONICAL_12_SCRIPTS}
+        with self.assertRaises(ScriptEquityViolationError):
+            evaluate_12script_equal_macro(valid_scores, weights=skewed_weights)
+
+        repo, out_dir = self._clone_clean_sandbox()
+        conn = sqlite3.connect(str(out_dir / "telemetry_v5.sqlite"))
+        with conn:
+            conn.execute(
+                "DELETE FROM macroblock_timings_v5 WHERE mode = 'mode_a_mem' AND is_warmup = 0 AND block_idx >= 63"
+            )
+            conn.execute(
+                "UPDATE macroblock_timings_v5 SET regret_delta = CAST(block_idx AS REAL) "
+                "WHERE mode = 'mode_b' AND is_warmup = 0"
+            )
+            conn.execute(
+                "UPDATE confirmation_family_v5 SET b_draws = 30000 WHERE metric_index = 1"
+            )
+            del_doc = conn.execute(
+                "SELECT doc_id FROM page_observations_v5 WHERE corpus = 'uniscript12' "
+                "AND contender_id = 'athena_legacy' AND split = 'locked_confirm' AND script_family = 'Arabic' LIMIT 1"
+            ).fetchone()[0]
+            conn.execute(
+                "DELETE FROM page_observations_v5 WHERE corpus = 'uniscript12' AND doc_id = ?",
+                (del_doc,),
+            )
+        conn.close()
+        _refresh_manifest_digests(out_dir)
+        refresh_sha256sums(repo)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx:
+            verify_discovery_ledger(results_dir=out_dir, repo_root=repo, strict=True)
+        v_str = "\n".join(ctx.exception.violations)
+        self.assertIn("MACROBLOCKS_TOO_FEW", v_str)
+        self.assertIn("R_LAG1_AUTOCORR_VIOLATION", v_str)
+        self.assertIn("B_DRAWS_VIOLATION", v_str)
+        self.assertIn("SCRIPT_WEIGHT_SKEW_COUNT", v_str)
+
+    def test_12_gcp_admit_resources_project_budget_and_bq_labels(self) -> None:
+        with self.assertRaises(GcpResourceAdmissionError):
+            preflight_gcp_admission(gcp_project="aegis-verification-2026", ceiling_usd=Decimal("5.00"))
+        with self.assertRaises(GcpResourceAdmissionError):
+            preflight_gcp_admission(gcp_project=AUTHORIZED_GCP_PROJECT, ceiling_usd=Decimal("10.01"))
+        with self.assertRaises(GcpResourceAdmissionError):
+            preflight_gcp_admission(
+                gcp_project=AUTHORIZED_GCP_PROJECT,
+                ceiling_usd=Decimal("2.00"),
+                wall_seconds=3600,
+                hourly_usd=Decimal("4.00"),
+                deadline_seconds=7200,
+            )
+
+        ok = preflight_gcp_admission(gcp_project=AUTHORIZED_GCP_PROJECT, ceiling_usd=Decimal("10.00"))
+        self.assertEqual(ok["project"], AUTHORIZED_GCP_PROJECT)
+        self.assertTrue(ok["admission"]["admitted"])
+
+        cmds = build_bigquery_commands(
+            gcp_project=AUTHORIZED_GCP_PROJECT,
+            parquet_dir=Path("/tmp/pq"),
+            tables=("runs_v5", "confirmation_family_v5"),
+        )
+        for ro_cmd in cmds["read_only"]:
+            self.assertNotIn("--label", ro_cmd)
+            self.assertNotIn("datacloud:antigravity", ro_cmd)
+        for wr_cmd in [*cmds["mk"], *cmds["load"], *cmds["verify_query"]]:
+            self.assertIn("--label", wr_cmd)
+            self.assertIn("datacloud:antigravity", wr_cmd)
+
+    def test_13_s01_anti_fabrication_synthetic_urls_and_provenance_tamper_fail_closed(self) -> None:
+        for bad_url in ("https://example.org/doc", "https://sub.bench.invalid/p", "host.invalid"):
+            with self.assertRaises(AntiFabricationError):
+                assert_no_fabricated_urls(bad_url, "unit_test")
+
+        # Case A: Inject forbidden synthetic URL into SQLite page_observations_v5
+        repo_a, out_a = self._clone_clean_sandbox()
+        conn = sqlite3.connect(str(out_a / "telemetry_v5.sqlite"))
+        with conn:
+            conn.execute(
+                "UPDATE page_observations_v5 SET psu_id = 'bench.invalid' "
+                "WHERE rowid = (SELECT rowid FROM page_observations_v5 LIMIT 1)"
+            )
+        conn.close()
+        _refresh_manifest_digests(out_a)
+        refresh_sha256sums(repo_a)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_a:
+            verify_discovery_ledger(results_dir=out_a, repo_root=repo_a, strict=True)
+        self.assertTrue(any("ANTI_FAB_SYNTHETIC_URL" in v for v in ctx_a.exception.violations))
+
+        # Case B: Tamper binary_provenance SHA-256
+        repo_b, out_b = self._clone_clean_sandbox()
+        mf_path = out_b / "manifest_v5.json"
+        st_path = out_b / "runner_state_v5.json"
+        mf_obj = json.loads(mf_path.read_text(encoding="utf-8"))
+        st_obj = json.loads(st_path.read_text(encoding="utf-8"))
+        forged_sha = "0" * 64
+        mf_obj["binary_provenance"]["core_probe"]["sha256"] = forged_sha
+        st_obj["binary_provenance"]["core_probe"]["sha256"] = forged_sha
+        st_path.write_text(json.dumps(st_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mf_obj["runner_state_sha256"] = sha256_file(st_path)
+        mf_path.write_text(json.dumps(mf_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo_b)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_b:
+            verify_discovery_ledger(results_dir=out_b, repo_root=repo_b, strict=True)
+        self.assertTrue(any("BINARY_PROVENANCE_DISK_MISMATCH" in v for v in ctx_b.exception.violations))
+
+        # Case C: Tamper corpus_provenance SHA-256
+        repo_c, out_c = self._clone_clean_sandbox()
+        mf_c = out_c / "manifest_v5.json"
+        st_c = out_c / "runner_state_v5.json"
+        mf_c_obj = json.loads(mf_c.read_text(encoding="utf-8"))
+        st_c_obj = json.loads(st_c.read_text(encoding="utf-8"))
+        mf_c_obj["corpus_provenance"]["dataset_manifest_v5"]["sha256"] = "f" * 64
+        st_c_obj["corpus_provenance"]["dataset_manifest_v5"]["sha256"] = "f" * 64
+        st_c.write_text(json.dumps(st_c_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mf_c_obj["runner_state_sha256"] = sha256_file(st_c)
+        mf_c.write_text(json.dumps(mf_c_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo_c)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_c:
+            verify_discovery_ledger(results_dir=out_c, repo_root=repo_c, strict=True)
+        self.assertTrue(any("CORPUS_PROVENANCE_DISK_MISMATCH" in v for v in ctx_c.exception.violations))
+
+        # Case D: Mutate runner_state_v5.json without updating manifest runner_state_sha256
+        repo_d, out_d = self._clone_clean_sandbox()
+        st_d = out_d / "runner_state_v5.json"
+        st_d.write_text(st_d.read_text(encoding="utf-8") + " ", encoding="utf-8")
+        refresh_sha256sums(repo_d)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_d:
+            verify_discovery_ledger(results_dir=out_d, repo_root=repo_d, strict=True)
+        self.assertTrue(any("RUNNER_STATE_SHA_DRIFT" in v for v in ctx_d.exception.violations))
+
+    def test_14_track_b_shard_ingestion_and_tamper_rejection(self) -> None:
+        tb_ing = self.clean_manifest["track_b_ingestion"]
+        self.assertGreater(tb_ing["shards_ingested"], 0)
+        self.assertGreater(tb_ing["rows_ingested"], 0)
+        self.assertIn("trafilatura", tb_ing["contenders"])
+
+        conn = sqlite3.connect(str(self.clean_out / "telemetry_v5.sqlite"))
+        tb_cnt = int(
+            conn.execute("SELECT COUNT(*) FROM page_observations_v5 WHERE contender_id LIKE 'track_b:%'").fetchone()[0]
+        )
+        conn.close()
+        self.assertEqual(tb_cnt, tb_ing["rows_ingested"])
+
+        # Case A: Corrupt uncompressed payload in a Track-B shard .rows.jsonl.gz (breaking rows_sha256)
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td:
+            tb_copy = Path(td) / "tb_tampered"
+            shutil.copytree(self.shared_track_b_dir, tb_copy)
+            first_gz = [p for p in sorted((tb_copy / "checkpoints").glob("*.rows.jsonl.gz")) if not p.name.startswith("oracle__")][0]
+            with gzip.open(first_gz, "rb") as gzf:
+                raw = gzf.read()
+            first_gz.write_bytes(gzip.compress(raw + b" "))
+            with self.assertRaises(AntiFabricationError):
+                ingest_track_b_shards(
+                    tb_copy,
+                    run_id="r-tb",
+                    plane="mac",
+                    recorded_at="2026-11-24T00:00:00Z",
+                )
+
+        # Case B: Inject synthetic bench.invalid PSU with matching rows_sha256 -> still fails closed!
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td:
+            tb_syn = Path(td) / "tb_syn"
+            shutil.copytree(self.shared_track_b_dir, tb_syn)
+            meta_p = [p for p in sorted((tb_syn / "checkpoints").glob("*.meta.json")) if not p.name.startswith("oracle__")][0]
+            meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+            gz_p = tb_syn / "checkpoints" / f"{meta_obj['shard_id']}.rows.jsonl.gz"
+            with gzip.open(gz_p, "rt", encoding="utf-8") as gzf:
+                rows = [json.loads(line) for line in gzf if line.strip()]
+            rows[0]["psu_id"] = "https://bench.invalid/synthetic"
+            new_raw = "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows).encode("utf-8")
+            gz_p.write_bytes(gzip.compress(new_raw))
+            meta_obj["rows_sha256"] = hashlib.sha256(new_raw).hexdigest()
+            meta_p.write_text(json.dumps(meta_obj, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(AntiFabricationError):
+                ingest_track_b_shards(
+                    tb_syn,
+                    run_id="r-tb-syn",
+                    plane="mac",
+                    recorded_at="2026-11-24T00:00:00Z",
+                )
+
+        # Case C: Forge invalid shard schema in .meta.json -> fails closed!
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td:
+            tb_schema = Path(td) / "tb_schema"
+            shutil.copytree(self.shared_track_b_dir, tb_schema)
+            meta_p = sorted((tb_schema / "checkpoints").glob("*.meta.json"))[0]
+            meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+            meta_obj["schema"] = "synthetic-mock-v0"
+            meta_p.write_text(json.dumps(meta_obj, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(AntiFabricationError):
+                ingest_track_b_shards(
+                    tb_schema,
+                    run_id="r-tb-schema",
+                    plane="mac",
+                    recorded_at="2026-11-24T00:00:00Z",
+                )
+
+    def test_15_ui_contract_v5_and_ui_bundle_exporter_validation(self) -> None:
+        contract = load_ui_contract(UI_CONTRACT_PATH)
+        self.assertEqual(contract["schema_version"], UI_SCHEMA_VERSION)
+        self.assertEqual(contract["canonical_tables"], list(CANONICAL_8_TABLES))
+
+        repo, out_dir = self._clone_clean_sandbox()
+        custom_ui = Path(tempfile.mkdtemp(dir=self.base_dir)) / "custom_ui_bundle.json"
+        rc = render_cli_main(
+            ["--results", str(out_dir), "--repo-root", str(repo), "--ui-bundle", str(custom_ui)]
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(custom_ui.is_file())
+        self.assertEqual(custom_ui.read_bytes(), (out_dir / "ui_bundle_v5.json").read_bytes())
+
+        exported_path = export_ui_bundle(results_dir=out_dir, ui_bundle_out=custom_ui, repo_root=repo)
+        self.assertEqual(exported_path, custom_ui.resolve())
+        ui_obj = json.loads(custom_ui.read_text(encoding="utf-8"))
+        self.assertEqual(validate_ui_bundle_against_contract(ui_obj), [])
+        self.assertEqual(
+            verify_cli_main(
+                ["--results", str(out_dir), "--repo-root", str(repo), "--ui-bundle", str(custom_ui), "--strict"]
+            ),
+            0,
+        )
+
+        # Case A: Undeclared extra property rejected by additionalProperties: false
+        bad_extra = dict(ui_obj)
+        bad_extra["rogue_extra_field"] = True
+        bad_extra["bundle_digest_sha256"] = compute_ui_bundle_digest(bad_extra)
+        with self.assertRaises(UiContractValidationError):
+            validate_ui_bundle_against_contract(bad_extra)
+
+        # Case B: Mutated metric without recomputing bundle_digest_sha256 rejected
+        bad_digest = json.loads(json.dumps(ui_obj))
+        bad_digest["tables"]["confirmation_family_v5"][0]["regret_delta"] = 0.999999
+        with self.assertRaises(UiContractValidationError):
+            validate_ui_bundle_against_contract(bad_digest)
+
+        # Case C: Mutated metric WITH recomputed bundle_digest_sha256 caught by verify_discovery_ledger --strict
+        bad_drift = json.loads(json.dumps(ui_obj))
+        bad_drift["tables"]["confirmation_family_v5"][0]["regret_delta"] = 0.999999
+        bad_drift["bundle_digest_sha256"] = compute_ui_bundle_digest(bad_drift)
+        custom_ui.write_text(json.dumps(bad_drift, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_c:
+            verify_discovery_ledger(results_dir=out_dir, repo_root=repo, ui_bundle_path=custom_ui, strict=True)
+        self.assertTrue(any("UI_BUNDLE_DATA_DRIFT" in v for v in ctx_c.exception.violations))
+
+        # Case D: Synthetic example.org URL smuggled into UI bundle rejected
+        bad_url_ui = json.loads(json.dumps(ui_obj))
+        bad_url_ui["planes_matrix"][0]["detail"] = "Fetched from https://example.org/fake"
+        bad_url_ui["bundle_digest_sha256"] = compute_ui_bundle_digest(bad_url_ui)
+        with self.assertRaises(UiContractValidationError):
+            validate_ui_bundle_against_contract(bad_url_ui)
+
+
+if __name__ == "__main__":
+    unittest.main()
