@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -778,12 +779,44 @@ def compute_ui_bundle_digest(bundle_obj: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_bytes).hexdigest()
 
 
+def _matches_json_type(val: Any, tname: str) -> bool:
+    if tname == "null":
+        return val is None
+    if tname == "boolean":
+        return type(val) is bool
+    if tname == "integer":
+        return type(val) is int
+    if tname == "number":
+        return type(val) in (int, float) and not isinstance(val, bool) and math.isfinite(float(val))
+    if tname == "string":
+        return isinstance(val, str)
+    if tname == "array":
+        return isinstance(val, (list, tuple))
+    if tname == "object":
+        return isinstance(val, Mapping)
+    return False
+
+
 def _validate_schema_node(val: Any, schema: Mapping[str, Any], path: str, errors: list[str]) -> None:
     expected_type = schema.get("type")
-    if expected_type == "object":
-        if not isinstance(val, Mapping):
-            errors.append(f"{path}: expected object, got {type(val).__name__}")
+    if isinstance(expected_type, (list, tuple)):
+        if not any(_matches_json_type(val, str(t)) for t in expected_type):
+            errors.append(f"{path}: expected one of {list(expected_type)}, got {type(val).__name__}")
             return
+        if val is None:
+            return
+        active_type = next(str(t) for t in expected_type if _matches_json_type(val, str(t)))
+    elif isinstance(expected_type, str):
+        if not _matches_json_type(val, expected_type):
+            errors.append(f"{path}: expected {expected_type}, got {type(val).__name__}")
+            return
+        if val is None:
+            return
+        active_type = expected_type
+    else:
+        active_type = ""
+
+    if active_type == "object":
         for req_k in schema.get("required") or ():
             if req_k not in val:
                 errors.append(f"{path}: missing required property '{req_k}'")
@@ -795,10 +828,7 @@ def _validate_schema_node(val: Any, schema: Mapping[str, Any], path: str, errors
         for k, sub_s in props.items():
             if k in val and isinstance(sub_s, Mapping):
                 _validate_schema_node(val[k], sub_s, f"{path}.{k}", errors)
-    elif expected_type == "array":
-        if not isinstance(val, (list, tuple)):
-            errors.append(f"{path}: expected array, got {type(val).__name__}")
-            return
+    elif active_type == "array":
         if "minItems" in schema and len(val) < int(schema["minItems"]):
             errors.append(f"{path}: len={len(val)} < minItems={schema['minItems']}")
         if "maxItems" in schema and len(val) > int(schema["maxItems"]):
@@ -807,30 +837,16 @@ def _validate_schema_node(val: Any, schema: Mapping[str, Any], path: str, errors
         if isinstance(item_s, Mapping):
             for idx, elem in enumerate(val):
                 _validate_schema_node(elem, item_s, f"{path}[{idx}]", errors)
-    elif expected_type == "string":
-        if not isinstance(val, str):
-            errors.append(f"{path}: expected string, got {type(val).__name__}")
-            return
+    elif active_type == "string":
         if "minLength" in schema and len(val) < int(schema["minLength"]):
             errors.append(f"{path}: string length {len(val)} < minLength={schema['minLength']}")
         if "pattern" in schema and not re.search(str(schema["pattern"]), val):
             errors.append(f"{path}: string {val!r} does not match pattern {schema['pattern']!r}")
-    elif expected_type == "integer":
-        if type(val) is not int:
-            errors.append(f"{path}: expected integer, got {type(val).__name__}")
-            return
-        if "minimum" in schema and val < int(schema["minimum"]):
+    elif active_type in ("integer", "number"):
+        if "minimum" in schema and float(val) < float(schema["minimum"]):
             errors.append(f"{path}: {val} < minimum={schema['minimum']}")
-        if "maximum" in schema and val > int(schema["maximum"]):
+        if "maximum" in schema and float(val) > float(schema["maximum"]):
             errors.append(f"{path}: {val} > maximum={schema['maximum']}")
-    elif expected_type == "number":
-        if type(val) not in (int, float) or isinstance(val, bool):
-            errors.append(f"{path}: expected number, got {type(val).__name__}")
-            return
-    elif expected_type == "boolean":
-        if type(val) is not bool:
-            errors.append(f"{path}: expected boolean, got {type(val).__name__}")
-            return
 
     if "const" in schema and val != schema["const"]:
         errors.append(f"{path}: value {val!r} != const {schema['const']!r}")
@@ -1197,6 +1213,113 @@ def build_ui_bundle_payload(
         ).fetchall()
     ]
 
+    ui_runs = [
+        {
+            "run_id": str(r["run_id"]),
+            "recorded_at": str(r["recorded_at"]),
+            "plane": str(r["plane"]),
+            "host_arch": str(r["host_arch"]),
+            "git_commit": str(r["git_commit"]),
+            "track": str(r["track"]),
+            "mode": str(r["mode"]),
+            "split": str(r["split"]),
+            "seed": int(r["seed"]),
+            "config": json.loads(str(r["config_json"])),
+            "epistemic_tag": "[IMPLEMENTED]",
+        }
+        for r in conn.execute(
+            """
+            SELECT run_id, recorded_at, plane, host_arch, git_commit, track, mode, split, seed, config_json
+            FROM runs_v5 WHERE run_id = ? ORDER BY run_id ASC
+            """,
+            (run_id,),
+        ).fetchall()
+    ]
+
+    ui_page_obs = [
+        {
+            "contender_id": str(r["contender_id"]),
+            "corpus": str(r["corpus"]),
+            "split": str(r["split"]),
+            "doc_id": str(r["doc_id"]),
+            "psu_id": str(r["psu_id"]),
+            "script_family": str(r["script_family"]),
+            "metric_id": str(r["metric_id"]),
+            "numerator": round(float(r["numerator"]), 6),
+            "denominator": round(float(r["denominator"]), 6),
+            "value": round(float(r["value"]), 6),
+            "tokens_o200k": int(r["tokens_o200k"]),
+            "bytes_out": int(r["bytes_out"]),
+            "status": str(r["status"]),
+            "epistemic_tag": "[MEASURE]",
+        }
+        for r in conn.execute(
+            """
+            SELECT contender_id, corpus, split, doc_id, psu_id, script_family,
+                   metric_id, numerator, denominator, value, tokens_o200k, bytes_out, status
+            FROM page_observations_v5
+            WHERE run_id = ?
+            ORDER BY contender_id ASC, corpus ASC, doc_id ASC, metric_id ASC
+            """,
+            (run_id,),
+        ).fetchall()
+    ]
+
+    ui_mb_timings = [
+        {
+            "mode": str(r["mode"]),
+            "cohort_id": str(r["cohort_id"]),
+            "block_idx": int(r["block_idx"]),
+            "block_order": str(r["block_order"]),
+            "is_warmup": bool(int(r["is_warmup"])),
+            "baseline_id": str(r["baseline_id"]),
+            "candidate_id": str(r["candidate_id"]),
+            "metric_id": str(r["metric_id"]),
+            "baseline_val": round(float(r["baseline_val"]), 6),
+            "candidate_val": round(float(r["candidate_val"]), 6),
+            "regret_delta": round(float(r["regret_delta"]), 6),
+            "epistemic_tag": "[MEASURE]",
+        }
+        for r in conn.execute(
+            """
+            SELECT mode, cohort_id, block_idx, block_order, is_warmup,
+                   baseline_id, candidate_id, metric_id, baseline_val, candidate_val, regret_delta
+            FROM macroblock_timings_v5
+            WHERE run_id = ?
+            ORDER BY mode ASC, cohort_id ASC, metric_id ASC, block_idx ASC
+            """,
+            (run_id,),
+        ).fetchall()
+    ]
+
+    ui_v_math_d2_rows = [
+        {
+            "contender_id": str(r["contender_id"]),
+            "corpus": str(r["corpus"]),
+            "split": str(r["split"]),
+            "doc_id": str(r["doc_id"]),
+            "psu_id": str(r["psu_id"]),
+            "tier1_annotation_copy_score": round(float(r["tier1_annotation_copy_score"]), 6),
+            "d2_mathml_recursive_score": (
+                None if r["d2_mathml_recursive_score"] is None else round(float(r["d2_mathml_recursive_score"]), 6)
+            ),
+            "annotation_circularity_gap": (
+                None if r["annotation_circularity_gap"] is None else round(float(r["annotation_circularity_gap"]), 6)
+            ),
+            "epistemic_tag": "[DERIVED]",
+        }
+        for r in conn.execute(
+            """
+            SELECT contender_id, corpus, split, doc_id, psu_id,
+                   tier1_annotation_copy_score, d2_mathml_recursive_score, annotation_circularity_gap
+            FROM v_math_d2_strata_comparison_v5
+            WHERE run_id = ?
+            ORDER BY contender_id ASC, corpus ASC, doc_id ASC
+            """,
+            (run_id,),
+        ).fetchall()
+    ]
+
     ui_d2_view = [
         {
             "contender_id": str(r["contender_id"]),
@@ -1352,6 +1475,9 @@ def build_ui_bundle_payload(
             "parquet_exports": dict(manifest.get("parquet_exports") or {}),
         },
         "tables": {
+            "runs_v5": ui_runs,
+            "page_observations_v5": ui_page_obs,
+            "macroblock_timings_v5": ui_mb_timings,
             "confirmation_family_v5": ui_conf,
             "macroblock_summary_v5": ui_mb,
             "corpus_psu_equity_v5": ui_corpora,
@@ -1360,6 +1486,7 @@ def build_ui_bundle_payload(
             "rsm_surfaces_v5": ui_rsm,
             "cart_failure_rules_v5": ui_cart,
             "pareto_6d_v5": ui_pareto,
+            "v_math_d2_strata_comparison_v5": ui_v_math_d2_rows,
             "math_d2_strata_comparison_v5": ui_d2_view,
             "errata_ledger_v5": ui_errata,
             "suites_c1_c8_v5": ui_c_suites,
@@ -1483,6 +1610,7 @@ def compile_ledger(
             manifest_path,
             state_path,
             db_path,
+            repo_root / "cloud_experiments" / "campaign.py",
             repo_root / "cloud_experiments" / "telemetry_schema_v5.sql",
             repo_root / "cloud_experiments" / "ui_contract_v5.json",
             repo_root / "cloud_experiments" / "athena_cloudbench_runner.py",

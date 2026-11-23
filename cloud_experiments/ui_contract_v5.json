@@ -349,12 +349,122 @@
       "properties": {
         "cart_failure_rules_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "depth": {
+                "maximum": 4,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "impurity_gain": {
+                "type": "number"
+              },
+              "mean_residual_regret": {
+                "type": "number"
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "n_samples": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "predicate_sql": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "rule_id": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "split": {
+                "const": "dev_discovery",
+                "type": "string"
+              },
+              "std_residual_regret": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "metric_id",
+              "rule_id",
+              "split",
+              "depth",
+              "predicate_sql",
+              "n_samples",
+              "mean_residual_regret",
+              "std_residual_regret",
+              "impurity_gain",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "type": "array"
         },
         "causal_shapley_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "efficiency_residual": {
+                "type": "number"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "factor_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "marginal_max": {
+                "type": "number"
+              },
+              "marginal_min": {
+                "type": "number"
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "myerson_shapley": {
+                "type": "number"
+              },
+              "owen_value": {
+                "type": "number"
+              },
+              "union_group": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "metric_id",
+              "factor_id",
+              "union_group",
+              "myerson_shapley",
+              "owen_value",
+              "marginal_min",
+              "marginal_max",
+              "efficiency_residual",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "minItems": 1,
@@ -362,6 +472,157 @@
         },
         "confirmation_family_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "b_draws": {
+                "minimum": 96000,
+                "type": "integer"
+              },
+              "baseline_est": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "candidate_est": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "ci_bonf_high": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "ci_bonf_low": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "decision": {
+                "enum": [
+                  "PASS",
+                  "PASS_PERFORMANCE",
+                  "REJECT",
+                  "HOLD",
+                  "INCONCLUSIVE",
+                  "NOT_RUN"
+                ],
+                "type": "string"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "icc_rho": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "kish_deff": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "metric_index": {
+                "maximum": 24,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "n_clusters": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "n_eff": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "n_obs": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "orientation_sign": {
+                "enum": [
+                  -1,
+                  1
+                ],
+                "type": "integer"
+              },
+              "p_raw": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "p_westfall_young": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "q_by_fdr": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "r_lag1": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "regret_delta": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "status_banner": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "metric_index",
+              "metric_id",
+              "orientation_sign",
+              "n_obs",
+              "n_clusters",
+              "icc_rho",
+              "kish_deff",
+              "n_eff",
+              "baseline_est",
+              "candidate_est",
+              "regret_delta",
+              "ci_bonf_low",
+              "ci_bonf_high",
+              "p_raw",
+              "p_westfall_young",
+              "q_by_fdr",
+              "b_draws",
+              "r_lag1",
+              "decision",
+              "status_banner",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "maxItems": 24,
@@ -370,6 +631,57 @@
         },
         "corpus_psu_equity_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "confirm_obs": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "confirm_psus": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "corpus": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "dev_obs": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "dev_psus": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "distinct_scripts": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "psu_overlap": {
+                "const": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "corpus",
+              "dev_obs",
+              "dev_psus",
+              "confirm_obs",
+              "confirm_psus",
+              "psu_overlap",
+              "distinct_scripts",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "minItems": 1,
@@ -377,6 +689,67 @@
         },
         "errata_ledger_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "category": {
+                "enum": [
+                  "engine_erratum",
+                  "benchmark_bug"
+                ],
+                "type": "string"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "impact_delta": {
+                "type": "number"
+              },
+              "item_id": {
+                "minLength": 2,
+                "type": "string"
+              },
+              "measured_true": {
+                "type": "number"
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "prior_reported": {
+                "type": "number"
+              },
+              "source_citation": {
+                "minLength": 3,
+                "type": "string"
+              },
+              "status": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "summary": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "item_id",
+              "category",
+              "source_citation",
+              "metric_id",
+              "prior_reported",
+              "measured_true",
+              "impact_delta",
+              "status",
+              "summary",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "minItems": 19,
@@ -384,6 +757,55 @@
         },
         "g19_micro_defects_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "diag_id": {
+                "minLength": 4,
+                "type": "string"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "measured_val": {
+                "type": "number"
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_citation": {
+                "minLength": 3,
+                "type": "string"
+              },
+              "status": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "summary": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "threshold_val": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "diag_id",
+              "source_citation",
+              "metric_id",
+              "measured_val",
+              "threshold_val",
+              "status",
+              "summary",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "maxItems": 11,
@@ -392,19 +814,348 @@
         },
         "macroblock_summary_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "mean_baseline": {
+                "type": "number"
+              },
+              "mean_candidate": {
+                "type": "number"
+              },
+              "mean_regret_delta": {
+                "type": "number"
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "mode": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "post_warmup_blocks": {
+                "minimum": 64,
+                "type": "integer"
+              },
+              "r_lag1": {
+                "type": "number"
+              },
+              "stationarity_pass": {
+                "type": "boolean"
+              },
+              "warmup_blocks": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "mode",
+              "metric_id",
+              "warmup_blocks",
+              "post_warmup_blocks",
+              "mean_baseline",
+              "mean_candidate",
+              "mean_regret_delta",
+              "r_lag1",
+              "stationarity_pass",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "minItems": 3,
           "type": "array"
         },
+        "macroblock_timings_v5": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "baseline_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "baseline_val": {
+                "type": "number"
+              },
+              "block_idx": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "block_order": {
+                "minLength": 2,
+                "type": "string"
+              },
+              "candidate_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "candidate_val": {
+                "type": "number"
+              },
+              "cohort_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "is_warmup": {
+                "type": "boolean"
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "mode": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "regret_delta": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "mode",
+              "cohort_id",
+              "block_idx",
+              "block_order",
+              "is_warmup",
+              "baseline_id",
+              "candidate_id",
+              "metric_id",
+              "baseline_val",
+              "candidate_val",
+              "regret_delta",
+              "epistemic_tag"
+            ],
+            "type": "object"
+          },
+          "minItems": 192,
+          "type": "array"
+        },
         "math_d2_strata_comparison_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "contender_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "mean_circularity_gap": {
+                "type": "number"
+              },
+              "mean_d2_mathml_recursive": {
+                "type": "number"
+              },
+              "mean_tier1_annotation_copy": {
+                "type": "number"
+              },
+              "n_docs": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "split": {
+                "enum": [
+                  "dev_discovery",
+                  "locked_confirm"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "contender_id",
+              "split",
+              "n_docs",
+              "mean_tier1_annotation_copy",
+              "mean_d2_mathml_recursive",
+              "mean_circularity_gap",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "type": "array"
         },
+        "page_observations_v5": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "bytes_out": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "contender_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "corpus": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "denominator": {
+                "type": "number"
+              },
+              "doc_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "numerator": {
+                "type": "number"
+              },
+              "psu_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "script_family": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "split": {
+                "enum": [
+                  "dev_discovery",
+                  "locked_confirm"
+                ],
+                "type": "string"
+              },
+              "status": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "tokens_o200k": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "value": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "contender_id",
+              "corpus",
+              "split",
+              "doc_id",
+              "psu_id",
+              "script_family",
+              "metric_id",
+              "numerator",
+              "denominator",
+              "value",
+              "tokens_o200k",
+              "bytes_out",
+              "status",
+              "epistemic_tag"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
         "pareto_6d_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "contender_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "delta_recall_vs_base": {
+                "type": "number"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "feasible": {
+                "type": "boolean"
+              },
+              "infeasibility_reason": {
+                "type": "string"
+              },
+              "is_pareto_optimal": {
+                "type": "boolean"
+              },
+              "j1a_fidelity_loss": {
+                "type": "number"
+              },
+              "j1b_autuc_loss": {
+                "type": "number"
+              },
+              "j2_cpu_p99_us_per_kib": {
+                "type": "number"
+              },
+              "j3_peak_heap_bytes": {
+                "type": "number"
+              },
+              "j4_cost_usd_per_1k": {
+                "type": "number"
+              },
+              "j5_websec_leak_rate": {
+                "type": "number"
+              },
+              "utopia_distance": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "contender_id",
+              "j1a_fidelity_loss",
+              "j1b_autuc_loss",
+              "delta_recall_vs_base",
+              "j2_cpu_p99_us_per_kib",
+              "j3_peak_heap_bytes",
+              "j4_cost_usd_per_1k",
+              "j5_websec_leak_rate",
+              "feasible",
+              "infeasibility_reason",
+              "is_pareto_optimal",
+              "utopia_distance",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "minItems": 2,
@@ -412,6 +1163,128 @@
         },
         "rsm_surfaces_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "intercept": {
+                "type": "number"
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "predicted_optimum": {
+                "type": "number"
+              },
+              "r2_adj": {
+                "type": "number"
+              },
+              "split": {
+                "const": "dev_discovery",
+                "type": "string"
+              },
+              "stationary_point": {
+                "type": "object"
+              },
+              "surface_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "surface_id",
+              "split",
+              "metric_id",
+              "intercept",
+              "r2_adj",
+              "predicted_optimum",
+              "stationary_point",
+              "epistemic_tag"
+            ],
+            "type": "object"
+          },
+          "minItems": 6,
+          "type": "array"
+        },
+        "runs_v5": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "config": {
+                "type": "object"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "git_commit": {
+                "minLength": 7,
+                "type": "string"
+              },
+              "host_arch": {
+                "minLength": 3,
+                "type": "string"
+              },
+              "mode": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "plane": {
+                "enum": [
+                  "mac",
+                  "gha",
+                  "gcp"
+                ],
+                "type": "string"
+              },
+              "recorded_at": {
+                "minLength": 10,
+                "type": "string"
+              },
+              "run_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "seed": {
+                "type": "integer"
+              },
+              "split": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "track": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "recorded_at",
+              "plane",
+              "host_arch",
+              "git_commit",
+              "track",
+              "mode",
+              "split",
+              "seed",
+              "config",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "minItems": 1,
@@ -419,6 +1292,58 @@
         },
         "suites_c1_c8_v5": {
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "diag_id": {
+                "minLength": 2,
+                "type": "string"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "measured_val": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "metric_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_citation": {
+                "minLength": 3,
+                "type": "string"
+              },
+              "status": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "summary": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "threshold_val": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "diag_id",
+              "source_citation",
+              "metric_id",
+              "measured_val",
+              "threshold_val",
+              "status",
+              "summary",
+              "epistemic_tag"
+            ],
             "type": "object"
           },
           "maxItems": 8,
@@ -426,10 +1351,149 @@
           "type": "array"
         },
         "uniscript12_equity_v5": {
+          "additionalProperties": false,
+          "properties": {
+            "breakthrough_macro_mean": {
+              "type": "number"
+            },
+            "breakthrough_worst_script": {
+              "type": "number"
+            },
+            "canonical_script_count": {
+              "const": 12,
+              "type": "integer"
+            },
+            "epistemic_tag": {
+              "enum": [
+                "[STD]",
+                "[DERIVED]",
+                "[IMPLEMENTED]",
+                "[MEASURE]",
+                "[PROPOSED]"
+              ],
+              "type": "string"
+            },
+            "equal_script_weight": {
+              "type": "number"
+            },
+            "legacy_macro_mean": {
+              "type": "number"
+            },
+            "per_script": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "breakthrough_ndcg10": {
+                    "type": "number"
+                  },
+                  "legacy_ndcg10": {
+                    "type": "number"
+                  },
+                  "script_family": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "weight": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "script_family",
+                  "weight",
+                  "legacy_ndcg10",
+                  "breakthrough_ndcg10"
+                ],
+                "type": "object"
+              },
+              "maxItems": 12,
+              "minItems": 12,
+              "type": "array"
+            }
+          },
+          "required": [
+            "canonical_script_count",
+            "equal_script_weight",
+            "legacy_macro_mean",
+            "breakthrough_macro_mean",
+            "breakthrough_worst_script",
+            "per_script",
+            "epistemic_tag"
+          ],
           "type": "object"
+        },
+        "v_math_d2_strata_comparison_v5": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "annotation_circularity_gap": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "contender_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "corpus": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "d2_mathml_recursive_score": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "doc_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "epistemic_tag": {
+                "enum": [
+                  "[STD]",
+                  "[DERIVED]",
+                  "[IMPLEMENTED]",
+                  "[MEASURE]",
+                  "[PROPOSED]"
+                ],
+                "type": "string"
+              },
+              "psu_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "split": {
+                "enum": [
+                  "dev_discovery",
+                  "locked_confirm"
+                ],
+                "type": "string"
+              },
+              "tier1_annotation_copy_score": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "contender_id",
+              "corpus",
+              "split",
+              "doc_id",
+              "psu_id",
+              "tier1_annotation_copy_score",
+              "d2_mathml_recursive_score",
+              "annotation_circularity_gap",
+              "epistemic_tag"
+            ],
+            "type": "object"
+          },
+          "type": "array"
         }
       },
       "required": [
+        "runs_v5",
+        "page_observations_v5",
+        "macroblock_timings_v5",
         "confirmation_family_v5",
         "macroblock_summary_v5",
         "corpus_psu_equity_v5",
@@ -438,6 +1502,7 @@
         "rsm_surfaces_v5",
         "cart_failure_rules_v5",
         "pareto_6d_v5",
+        "v_math_d2_strata_comparison_v5",
         "math_d2_strata_comparison_v5",
         "errata_ledger_v5",
         "suites_c1_c8_v5",

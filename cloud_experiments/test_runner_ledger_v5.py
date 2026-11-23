@@ -758,6 +758,73 @@ class TestRunnerLedgerV5(unittest.TestCase):
             verify_discovery_ledger(results_dir=out_d, repo_root=repo_d, strict=True)
         self.assertTrue(any("RUNNER_STATE_SHA_DRIFT" in v for v in ctx_d.exception.violations))
 
+        # Case E: Verify all 9 corpus artifacts use full_sha256, Erratum D4 is bounded in [0, 1], and RSM surfaces are distinct
+        for c_key, c_meta in self.clean_manifest["corpus_provenance"].items():
+            self.assertEqual(c_meta["digest_mode"], "full_sha256", f"{c_key} must use full_sha256")
+        clean_st = json.loads((self.clean_out / "runner_state_v5.json").read_text(encoding="utf-8"))
+        d4_entry = next(e for e in clean_st["errata_ledger"] if e["item_id"] == "D4")
+        self.assertGreaterEqual(float(d4_entry["measured_val"]), 0.0)
+        self.assertLessEqual(float(d4_entry["measured_val"]), 1.0)
+
+        conn_rsm = sqlite3.connect(str(self.clean_out / "telemetry_v5.sqlite"))
+        rsm_fits = conn_rsm.execute(
+            "SELECT metric_id, ROUND(intercept, 9), ROUND(r2_adj, 9), ROUND(predicted_optimum, 9) FROM rsm_surfaces_v5"
+        ).fetchall()
+        conn_rsm.close()
+        self.assertEqual(len({(r[1], r[2], r[3]) for r in rsm_fits}), len({r[0] for r in rsm_fits}))
+
+        # Case F: Fake 2-byte corpus swap with matching size+sha256 caught via relpath & pinned manifest verification
+        repo_f, out_f = self._clone_clean_sandbox()
+        fake_corp = repo_f / "fake_manifest.json"
+        fake_corp.write_bytes(b"{}")
+        mf_f = out_f / "manifest_v5.json"
+        st_f = out_f / "runner_state_v5.json"
+        mf_f_obj = json.loads(mf_f.read_text(encoding="utf-8"))
+        st_f_obj = json.loads(st_f.read_text(encoding="utf-8"))
+        forged_entry = {
+            "path": str(fake_corp),
+            "relpath": "v5_pinned/DATASET_MANIFEST_V5.json",
+            "bytes": 2,
+            "digest_mode": "full_sha256",
+            "sha256": sha256_file(fake_corp),
+        }
+        mf_f_obj["corpus_provenance"]["dataset_manifest_v5"] = forged_entry
+        st_f_obj["corpus_provenance"]["dataset_manifest_v5"] = forged_entry
+        st_f.write_text(json.dumps(st_f_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mf_f_obj["runner_state_sha256"] = sha256_file(st_f)
+        mf_f.write_text(json.dumps(mf_f_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo_f)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_f:
+            verify_discovery_ledger(results_dir=out_f, repo_root=repo_f, strict=True)
+        self.assertTrue(any("CORPUS_PROVENANCE_DISK_MISMATCH" in v for v in ctx_f.exception.violations))
+
+        # Case G: Overwriting Parquet file with non-Parquet bytes + matching sha256 caught by physical Parquet inspection
+        repo_g, out_g = self._clone_clean_sandbox()
+        pq_runs = out_g / "parquet" / "runs_v5.parquet"
+        pq_runs.write_bytes(b"NOT_A_VALID_PARQUET_PAYLOAD")
+        mf_g = out_g / "manifest_v5.json"
+        mf_g_obj = json.loads(mf_g.read_text(encoding="utf-8"))
+        mf_g_obj["parquet_exports"]["runs_v5"]["sha256"] = sha256_file(pq_runs)
+        mf_g.write_text(json.dumps(mf_g_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo_g)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_g:
+            verify_discovery_ledger(results_dir=out_g, repo_root=repo_g, strict=True)
+        self.assertTrue(any("PARQUET_CORRUPT_OR_INVALID" in v for v in ctx_g.exception.violations))
+
+        # Case H: Cloned RSM surfaces across distinct metrics fail closed
+        repo_h, out_h = self._clone_clean_sandbox()
+        conn_h = sqlite3.connect(str(out_h / "telemetry_v5.sqlite"))
+        with conn_h:
+            conn_h.execute(
+                "UPDATE rsm_surfaces_v5 SET intercept = 0.25, r2_adj = 0.5, predicted_optimum = 0.75"
+            )
+        conn_h.close()
+        _refresh_manifest_digests(out_h)
+        refresh_sha256sums(repo_h)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_h:
+            verify_discovery_ledger(results_dir=out_h, repo_root=repo_h, strict=True)
+        self.assertTrue(any("ANTI_FAB_CLONED_RSM_SURFACES" in v for v in ctx_h.exception.violations))
+
     def test_14_track_b_shard_ingestion_and_tamper_rejection(self) -> None:
         tb_ing = self.clean_manifest["track_b_ingestion"]
         self.assertGreater(tb_ing["shards_ingested"], 0)
@@ -768,8 +835,14 @@ class TestRunnerLedgerV5(unittest.TestCase):
         tb_cnt = int(
             conn.execute("SELECT COUNT(*) FROM page_observations_v5 WHERE contender_id LIKE 'track_b:%'").fetchone()[0]
         )
+        tb_nonzero_bytes = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM page_observations_v5 WHERE contender_id LIKE 'track_b:%' AND bytes_out > 0"
+            ).fetchone()[0]
+        )
         conn.close()
         self.assertEqual(tb_cnt, tb_ing["rows_ingested"])
+        self.assertGreater(tb_nonzero_bytes, 0)
 
         # Case A: Corrupt uncompressed payload in a Track-B shard .rows.jsonl.gz (breaking rows_sha256)
         with tempfile.TemporaryDirectory(dir=self.base_dir) as td:
@@ -825,6 +898,38 @@ class TestRunnerLedgerV5(unittest.TestCase):
                     recorded_at="2026-11-24T00:00:00Z",
                 )
 
+        # Case D: Zero-shard Track-B bypass or nonexistent rows_file on disk fails closed in verify_discovery_ledger --strict
+        repo_z, out_z = self._clone_clean_sandbox()
+        mf_z = out_z / "manifest_v5.json"
+        st_z = out_z / "runner_state_v5.json"
+        mf_z_obj = json.loads(mf_z.read_text(encoding="utf-8"))
+        st_z_obj = json.loads(st_z.read_text(encoding="utf-8"))
+        mf_z_obj["track_b_ingestion"]["shard_digests"][0]["rows_file"] = "/tmp/nonexistent_track_b_shard.rows.jsonl.gz"
+        st_z_obj["track_b_ingestion"]["shard_digests"][0]["rows_file"] = "/tmp/nonexistent_track_b_shard.rows.jsonl.gz"
+        st_z.write_text(json.dumps(st_z_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mf_z_obj["runner_state_sha256"] = sha256_file(st_z)
+        mf_z.write_text(json.dumps(mf_z_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo_z)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_z:
+            verify_discovery_ledger(results_dir=out_z, repo_root=repo_z, strict=True)
+        self.assertTrue(any("TRACK_B_SHARD_MISSING_ON_DISK" in v for v in ctx_z.exception.violations))
+
+        # Case E: Real full-eval Track-B checkpoint ingestion (if staged on host) maintains exact PK/row parity
+        tb_full_host = Path.home() / "athena_data" / "v5_track_b_full_eval"
+        if (tb_full_host / "checkpoints").is_dir():
+            full_ing = ingest_track_b_shards(
+                tb_full_host,
+                run_id="r-tb-full",
+                plane="mac",
+                recorded_at="2026-11-24T00:00:00Z",
+            )
+            pks = {
+                (o["run_id"], o["contender_id"], o["corpus"], o["doc_id"], o["metric_id"])
+                for o in full_ing["observations"]
+            }
+            self.assertEqual(len(pks), full_ing["rows_ingested"])
+            self.assertGreater(full_ing["shards_ingested"], 100)
+
     def test_15_ui_contract_v5_and_ui_bundle_exporter_validation(self) -> None:
         contract = load_ui_contract(UI_CONTRACT_PATH)
         self.assertEqual(contract["schema_version"], UI_SCHEMA_VERSION)
@@ -878,6 +983,15 @@ class TestRunnerLedgerV5(unittest.TestCase):
         bad_url_ui["bundle_digest_sha256"] = compute_ui_bundle_digest(bad_url_ui)
         with self.assertRaises(UiContractValidationError):
             validate_ui_bundle_against_contract(bad_url_ui)
+
+        # Case E: All 8 canonical tables + v_math_d2_strata_comparison_v5 present, and hollow row objects fail closed
+        for req_tbl in (*CANONICAL_8_TABLES, "v_math_d2_strata_comparison_v5"):
+            self.assertIn(req_tbl, ui_obj["tables"])
+        hollow_ui = json.loads(json.dumps(ui_obj))
+        hollow_ui["tables"]["confirmation_family_v5"] = [{"epistemic_tag": "[MEASURE]"} for _ in range(24)]
+        hollow_ui["bundle_digest_sha256"] = compute_ui_bundle_digest(hollow_ui)
+        with self.assertRaises(UiContractValidationError):
+            validate_ui_bundle_against_contract(hollow_ui)
 
 
 if __name__ == "__main__":

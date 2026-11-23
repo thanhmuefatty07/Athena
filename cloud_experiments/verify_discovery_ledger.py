@@ -42,7 +42,10 @@ from cloud_experiments.athena_cloudbench_runner import (
     MAX_ABS_R_LAG1,
     MIN_POST_WARMUP_MACROBLOCKS,
     REQUIRED_CORPUS_ARTIFACTS,
+    SQLITE_STRICT_SCHEMA_DDL,
     SourceImmutabilityError,
+    find_canonical_schema_sql,
+    load_v5_modules,
     compute_lag1_autocorr,
     sha256_bytes,
     sha256_file,
@@ -241,10 +244,43 @@ def _audit_canonical_schema_and_immutability(
         violations.append(
             f"NON_CANONICAL_SQLITE_TABLES: expected={sorted(expected_tables)} vs got={sorted(got_tables)}"
         )
-    for r in tbl_rows:
-        tname, tsql = str(r[0]), str(r[1] or "")
+    sql_by_tbl = {str(r[0]): str(r[1] or "") for r in tbl_rows}
+    for tname, tsql in sql_by_tbl.items():
         if tname in expected_tables and "STRICT" not in tsql.upper():
             violations.append(f"SQLITE_TABLE_NOT_STRICT: table '{tname}' missing STRICT keyword")
+    if "cart_failure_rules_v5" in sql_by_tbl and "CHECK" not in sql_by_tbl["cart_failure_rules_v5"].upper():
+        violations.append("SQLITE_CART_CHECK_MISSING: cart_failure_rules_v5 missing CHECK (split = 'dev_discovery')")
+
+    ref_sql_path = find_canonical_schema_sql(repo_root)
+    if ref_sql_path is not None:
+        cde_mod = load_v5_modules(repo_root)["causal_discovery_v5"]
+        ref_ddl = cde_mod.extract_sqlite_strict_ddl(ref_sql_path)
+    else:
+        ref_ddl = SQLITE_STRICT_SCHEMA_DDL
+    ref_conn = sqlite3.connect(":memory:")
+    try:
+        ref_conn.executescript(ref_ddl)
+        expected_cols_by_tbl: dict[str, list[tuple[str, str, int, int]]] = {}
+        for tname in expected_tables:
+            expected_cols_by_tbl[tname] = [
+                (str(c[1]), str(c[2]).upper(), int(c[3]), int(c[5]))
+                for c in ref_conn.execute(f"PRAGMA table_info({tname})").fetchall()
+            ]
+            if tname in got_tables:
+                got_cols = [
+                    (str(c[1]), str(c[2]).upper(), int(c[3]), int(c[5]))
+                    for c in conn.execute(f"PRAGMA table_info({tname})").fetchall()
+                ]
+                if got_cols != expected_cols_by_tbl[tname]:
+                    violations.append(
+                        f"SQLITE_COLUMN_SCHEMA_DRIFT:{tname}: expected={expected_cols_by_tbl[tname]} vs got={got_cols}"
+                    )
+    finally:
+        ref_conn.close()
+
+    fk_errs = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if fk_errs:
+        violations.append(f"SQLITE_FK_VIOLATION: {len(fk_errs)} foreign key violations detected")
 
     views = {
         str(r[0])
@@ -266,6 +302,11 @@ def _audit_canonical_schema_and_immutability(
                 f"PARQUET_DISK_SET_DRIFT: disk parquet stems={sorted(disk_pq)} != {sorted(expected_tables)}"
             )
 
+    try:
+        import pyarrow.parquet as pq_lib
+    except ImportError:
+        pq_lib = None  # type: ignore[assignment]
+
     for tbl_name, meta in pq_exports.items():
         if tbl_name not in expected_tables:
             continue
@@ -283,9 +324,32 @@ def _audit_canonical_schema_and_immutability(
             violations.append(
                 f"PARQUET_ROW_COUNT_DRIFT: {tbl_name} manifest_rows={meta['rows']} vs sqlite_rows={sql_cnt}"
             )
+        if pq_lib is not None:
+            try:
+                pf = pq_lib.ParquetFile(pq_path)
+                phys_rows = int(pf.metadata.num_rows)
+                if phys_rows != sql_cnt:
+                    violations.append(
+                        f"PARQUET_PHYSICAL_ROW_DRIFT: {tbl_name} parquet_rows={phys_rows} vs sqlite_rows={sql_cnt}"
+                    )
+                exp_col_names = [c[0] for c in expected_cols_by_tbl.get(tbl_name, [])]
+                got_col_names = list(pf.schema_arrow.names)
+                if exp_col_names and got_col_names != exp_col_names:
+                    violations.append(
+                        f"PARQUET_SCHEMA_DRIFT: {tbl_name} expected_cols={exp_col_names} vs got_cols={got_col_names}"
+                    )
+                if pf.metadata.num_row_groups > 0 and phys_rows > 0 and pf.metadata.row_group(0).num_columns > 0:
+                    codec = str(pf.metadata.row_group(0).column(0).compression).upper()
+                    if codec != "ZSTD":
+                        violations.append(
+                            f"PARQUET_COMPRESSION_NOT_ZSTD: {tbl_name} codec={codec}"
+                        )
+            except Exception as exc:
+                violations.append(f"PARQUET_CORRUPT_OR_INVALID: {tbl_name} ({pq_path.name}): {exc}")
 
 
 def _audit_anti_fabrication_provenance(
+    repo_root: Path,
     results_dir: Path,
     manifest: Mapping[str, Any],
     runner_state: Mapping[str, Any],
@@ -293,7 +357,6 @@ def _audit_anti_fabrication_provenance(
     run_id: str,
     violations: list[str],
 ) -> None:
-    # 1. Scan SQLite, manifest, and runner_state for forbidden synthetic URLs / synthetic PRNG flags
     for label, text_blob in (
         ("manifest_v5.json", json.dumps(manifest, sort_keys=True)),
         ("runner_state_v5.json", json.dumps(runner_state, sort_keys=True)),
@@ -302,28 +365,52 @@ def _audit_anti_fabrication_provenance(
         if m is not None:
             violations.append(f"ANTI_FAB_SYNTHETIC_URL:{label}: found '{m.group(0).strip()}'")
 
-    for row in conn.execute(
-        "SELECT doc_id, psu_id, contender_id FROM page_observations_v5 WHERE run_id = ?",
-        (run_id,),
-    ).fetchall():
-        for col_name, val in (("doc_id", str(row[0])), ("psu_id", str(row[1])), ("contender_id", str(row[2]))):
-            m = FORBIDDEN_SYNTHETIC_URL_RE.search(val)
-            if m is not None:
-                violations.append(f"ANTI_FAB_SYNTHETIC_URL:page_observations_v5.{col_name}: '{val}'")
+    existing_tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()
+    }
+    for tbl_name in CANONICAL_8_TABLES:
+        if tbl_name not in existing_tables:
+            continue
+        text_cols = [
+            str(c[1])
+            for c in conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()
+            if "TEXT" in str(c[2]).upper()
+        ]
+        if not text_cols:
+            continue
+        col_sql = ", ".join(text_cols)
+        for row in conn.execute(f"SELECT {col_sql} FROM {tbl_name} WHERE run_id = ?", (run_id,)).fetchall():
+            for col_name, val in zip(text_cols, row):
+                if val is None:
+                    continue
+                sval = str(val)
+                m = FORBIDDEN_SYNTHETIC_URL_RE.search(sval)
+                if m is not None:
+                    violations.append(f"ANTI_FAB_SYNTHETIC_URL:{tbl_name}.{col_name}: '{sval[:120]}'")
 
     run_cfg_row = conn.execute("SELECT config_json FROM runs_v5 WHERE run_id = ?", (run_id,)).fetchone()
-    run_cfg: dict[str, Any] = {}
     if run_cfg_row is not None:
-        raw_cfg = str(run_cfg_row[0])
-        m_cfg = FORBIDDEN_SYNTHETIC_URL_RE.search(raw_cfg)
-        if m_cfg is not None:
-            violations.append(f"ANTI_FAB_SYNTHETIC_URL:runs_v5.config_json: '{m_cfg.group(0).strip()}'")
-        run_cfg = json.loads(raw_cfg)
+        run_cfg = json.loads(str(run_cfg_row[0]))
         for bad_flag in ("synthetic_prng", "mock_telemetry", "use_synthetic"):
             if run_cfg.get(bad_flag):
                 violations.append(f"ANTI_FAB_SYNTHETIC_FLAG:runs_v5.config_json.{bad_flag}=True")
 
-    # 2. Verify real binary provenance on disk
+    if "rsm_surfaces_v5" in existing_tables:
+        rsm_sigs = conn.execute(
+            """
+            SELECT metric_id, ROUND(intercept, 9), ROUND(r2_adj, 9), ROUND(predicted_optimum, 9)
+            FROM rsm_surfaces_v5 WHERE run_id = ?
+            """,
+            (run_id,),
+        ).fetchall()
+        distinct_metrics = {str(r[0]) for r in rsm_sigs}
+        distinct_tuples = {(float(r[1]), float(r[2]), float(r[3])) for r in rsm_sigs}
+        if len(distinct_metrics) >= 2 and len(distinct_tuples) < len(distinct_metrics):
+            violations.append(
+                f"ANTI_FAB_CLONED_RSM_SURFACES: {len(distinct_metrics)} distinct metrics share only {len(distinct_tuples)} unique RSM fits"
+            )
+
     bin_prov = manifest.get("binary_provenance") or {}
     state_bin_prov = runner_state.get("binary_provenance") or {}
     if bin_prov != state_bin_prov:
@@ -347,7 +434,6 @@ def _audit_anti_fabrication_provenance(
                 f"BINARY_PROVENANCE_DISK_MISMATCH: {req_bin} recorded={bsha} vs disk={disk_bsha}"
             )
 
-    # 3. Verify real corpus provenance on disk
     corp_prov = manifest.get("corpus_provenance") or {}
     state_corp_prov = runner_state.get("corpus_provenance") or {}
     if corp_prov != state_corp_prov:
@@ -358,12 +444,15 @@ def _audit_anti_fabrication_provenance(
             violations.append(f"CORPUS_PROVENANCE_MISSING: missing required corpus '{req_key}'")
             continue
         try:
-            verify_corpus_provenance_entry(req_key, centry)
+            verify_corpus_provenance_entry(req_key, centry, repo_root=repo_root)
         except AntiFabricationError as exc:
             violations.append(f"CORPUS_PROVENANCE_DISK_MISMATCH: {exc}")
 
-    # 4. Verify Track-B shard ingestion provenance
-    tb_ing = manifest.get("track_b_ingestion") or runner_state.get("track_b_ingestion") or {}
+    mf_tb_ing = manifest.get("track_b_ingestion") or {}
+    st_tb_ing = runner_state.get("track_b_ingestion") or {}
+    if mf_tb_ing != st_tb_ing:
+        violations.append("TRACK_B_PROVENANCE_STATE_MISMATCH: manifest vs runner_state track_b_ingestion drift")
+    tb_ing = mf_tb_ing or st_tb_ing
     shards_n = int(tb_ing.get("shards_ingested", 0))
     rows_n = int(tb_ing.get("rows_ingested", 0))
     db_tb_rows = int(
@@ -372,6 +461,10 @@ def _audit_anti_fabrication_provenance(
             (run_id,),
         ).fetchone()[0]
     )
+    if shards_n <= 0 or rows_n <= 0:
+        violations.append(
+            f"TRACK_B_SHARDS_MISSING: real Track-B shard ingestion required (got shards_ingested={shards_n}, rows_ingested={rows_n})"
+        )
     if db_tb_rows != rows_n:
         violations.append(
             f"TRACK_B_ROW_COUNT_DRIFT: manifest rows_ingested={rows_n} vs SQLite track_b:* rows={db_tb_rows}"
@@ -383,18 +476,28 @@ def _audit_anti_fabrication_provenance(
                 f"TRACK_B_SHARD_COUNT_DRIFT: shards_ingested={shards_n} vs shard_digests={len(digests)}"
             )
         for sd in digests:
+            shard_id = str(sd.get("shard_id") or "")
             rsha = str(sd.get("rows_sha256") or "")
-            if not re.fullmatch(r"[0-9a-f]{64}", rsha) or int(sd.get("row_count", 0)) <= 0:
+            if not shard_id or not re.fullmatch(r"[0-9a-f]{64}", rsha) or int(sd.get("row_count", 0)) <= 0:
                 violations.append(f"TRACK_B_SHARD_INVALID_DIGEST: {sd}")
                 continue
             rf = Path(str(sd.get("rows_file") or ""))
-            if rf.is_file():
-                with gzip.open(rf, "rb") as gzf:
-                    actual_rsha = sha256_bytes(gzf.read())
-                if actual_rsha != rsha:
-                    violations.append(
-                        f"TRACK_B_SHARD_DISK_MISMATCH: {sd.get('shard_id')} expected={rsha} vs disk={actual_rsha}"
-                    )
+            if not rf.is_file():
+                violations.append(f"TRACK_B_SHARD_MISSING_ON_DISK: {shard_id} missing payload {rf}")
+                continue
+            meta_f = rf.parent / f"{shard_id}.meta.json"
+            if not meta_f.is_file():
+                violations.append(f"TRACK_B_SHARD_META_MISSING_ON_DISK: {shard_id} missing metadata {meta_f}")
+            else:
+                meta_disk = json.loads(meta_f.read_text(encoding="utf-8"))
+                if meta_disk.get("schema") != "athena-track-b-shard-v5/1" or meta_disk.get("rows_sha256") != rsha:
+                    violations.append(f"TRACK_B_SHARD_META_MISMATCH: {shard_id} disk meta does not match manifest digest")
+            with gzip.open(rf, "rb") as gzf:
+                actual_rsha = sha256_bytes(gzf.read())
+            if actual_rsha != rsha:
+                violations.append(
+                    f"TRACK_B_SHARD_DISK_MISMATCH: {shard_id} expected={rsha} vs disk={actual_rsha}"
+                )
 
 
 def _audit_statistical_and_leakage_invariants(
@@ -867,6 +970,9 @@ def _audit_prose_decision_and_ui_bundle_zero_drift(
         else:
             inner = ckpt_text.split(CHECKPOINT_BEGIN_MARKER, 1)[1].split(CHECKPOINT_END_MARKER, 1)[0]
             actual_block = f"{CHECKPOINT_BEGIN_MARKER}{inner}{CHECKPOINT_END_MARKER}"
+            m_csyn = FORBIDDEN_SYNTHETIC_URL_RE.search(actual_block)
+            if m_csyn is not None:
+                violations.append(f"ANTI_FAB_SYNTHETIC_URL:CHECKPOINT.md: '{m_csyn.group(0).strip()}'")
             _check_epistemic_tags_on_markdown(actual_block, "CHECKPOINT.md(v5_block)", violations)
             expected_block = render_checkpoint_block(expected_decision, manifest)
             if actual_block.strip() != expected_block.strip():
@@ -945,7 +1051,7 @@ def verify_discovery_ledger(
     conn.row_factory = sqlite3.Row
     try:
         _audit_canonical_schema_and_immutability(repo_root, results_dir, manifest, conn, violations)
-        _audit_anti_fabrication_provenance(results_dir, manifest, runner_state, conn, target_run_id, violations)
+        _audit_anti_fabrication_provenance(repo_root, results_dir, manifest, runner_state, conn, target_run_id, violations)
         _audit_statistical_and_leakage_invariants(conn, manifest, runner_state, target_run_id, violations)
         _audit_prose_decision_and_ui_bundle_zero_drift(
             conn, manifest, runner_state, repo_root, results_dir, target_run_id, ui_bundle_path, violations
