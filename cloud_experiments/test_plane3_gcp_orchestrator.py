@@ -514,7 +514,7 @@ class OrchestratorLifecycleTests(unittest.TestCase):
                 )
             if cmd[:4] == ["gcloud", "storage", "buckets", "list"]:
                 return p3.CommandResult(0, json.dumps([{"name": "athena-bench-evidence-261017"}]), "")
-            if cmd[0] == "bq" and cmd[2] == "show":
+            if cmd[0] == "bq" and "show" in cmd and "--label" not in cmd:
                 return p3.CommandResult(0, '{"id":"exists"}', "")
             raise AssertionError(f"Unexpected create command when Wave-0 already exists: {cmd}")
 
@@ -628,6 +628,165 @@ class SequentialCampaignAndResilientCleanupTests(unittest.TestCase):
             orch = p3.Plane3Orchestrator(runner=runner_stuck_orphan, sleep_fn=lambda _: None)
             with self.assertRaises(p3.OrchestratorError):
                 orch.run_wave(w5, run_id="v5-orphan", local_work_root=Path(td))
+
+
+
+
+class AdversarialHardeningRegressionTests(unittest.TestCase):
+    def test_gcs_rsync_and_bq_global_flag_alignment(self) -> None:
+        up = p3.build_gcs_upload_command(
+            Path("/tmp/w3/artifacts"),
+            "gs://athena-bench-evidence-261017/plane3/r1/W3/",
+        )
+        self.assertEqual(up[:4], ["gcloud", "storage", "rsync", "--recursive"])
+        self.assertEqual(up[5], "gs://athena-bench-evidence-261017/plane3/r1/W3")
+
+        bq_cmd = p3.build_bq_load_command(
+            "runs_v5",
+            "gs://athena-bench-evidence-261017/plane3/r1/W3/parquet/runs_v5.parquet",
+        )
+        load_idx = bq_cmd.index("load")
+        self.assertLess(bq_cmd.index("--project_id=athena-core-research-261017"), load_idx)
+        self.assertLess(bq_cmd.index("--location=us-central1"), load_idx)
+        self.assertGreater(bq_cmd.index("--label"), load_idx)
+        self.assertEqual(bq_cmd[bq_cmd.index("--label") + 1], p3.DAK_BQ_LABEL)
+
+    def test_two_vm_three_phase_lifecycle_and_sut_stop_on_loadgen_failure(self) -> None:
+        plans = p3.build_default_wave_plans("v5-sync")
+        w3 = plans["W3"]
+        ssh_events: list[tuple[str, str]] = []
+        active_vms: set[str] = set()
+
+        def runner_lg_fails(cmd, env, timeout_s):
+            if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+                return p3.CommandResult(0, json.dumps([{"name": n} for n in sorted(active_vms)]), "")
+            if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
+                active_vms.add(cmd[4])
+                return p3.CommandResult(0, "CREATED", "")
+            if cmd[:4] == ["gcloud", "compute", "instances", "delete"]:
+                for tok in cmd[4:]:
+                    if tok.startswith("--"):
+                        break
+                    active_vms.discard(tok)
+                return p3.CommandResult(0, "DELETED", "")
+            if cmd[:4] == ["gcloud", "compute", "instances", "describe"]:
+                return p3.CommandResult(0, "10.72.0.42\n", "")
+            if cmd[:3] == ["gcloud", "compute", "ssh"]:
+                vm_name = cmd[3]
+                remote = next(a.split("=", 1)[1] for a in cmd if a.startswith("--command="))
+                if remote != "true":
+                    ssh_events.append((vm_name, remote))
+                if "SUT_INTERNAL_IP=" in remote:
+                    return p3.CommandResult(1, "", "LOADGEN_BOOM")
+                return p3.CommandResult(0, "OK", "")
+            return p3.CommandResult(0, "OK", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = p3.Plane3Orchestrator(runner=runner_lg_fails, sleep_fn=lambda _: None)
+            with self.assertRaises(p3.CommandExecutionError):
+                orch.run_wave(w3, run_id="v5-sync", local_work_root=Path(td))
+
+            self.assertEqual(len(ssh_events), 3)
+            self.assertIn("SUT_PHASE=start", ssh_events[0][1])
+            self.assertIn("SUT_INTERNAL_IP=10.72.0.42", ssh_events[1][1])
+            self.assertIn("SUT_PHASE=stop", ssh_events[2][1])
+            self.assertEqual(active_vms, set())
+
+            receipt_file = Path(td) / "v5-sync" / "W3" / "receipt_W3.json"
+            self.assertTrue(receipt_file.is_file())
+            rec = json.loads(receipt_file.read_text(encoding="utf-8"))
+            self.assertEqual(rec["status"], "failed")
+            self.assertIn("LOADGEN_BOOM", rec["error"])
+            self.assertEqual(rec["orphan_vms_after_cleanup"], [])
+
+    def test_duration_bounds_intermediate_symlink_and_script_validity(self) -> None:
+        import ipaddress
+        import subprocess
+
+        for bad_dur in ("", "0s", "0h", "30s", "90s", "10d"):
+            bad = p3.VmSpec(
+                name="athena-bad-dur",
+                role="cdm",
+                machine_type="n4-standard-16",
+                max_run_duration=bad_dur,
+            )
+            with self.assertRaises(p3.SpecValidationError):
+                p3.validate_vm_spec(bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "bundle"
+            outside = Path(td) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            secret = outside / "secret.bin"
+            secret.write_bytes(b"secret-payload")
+            (root / "sub").symlink_to(outside, target_is_directory=True)
+            digest = hashlib.sha256(b"secret-payload").hexdigest()
+            (root / "SHA256SUMS.txt").write_text(f"{digest}  sub/secret.bin\n", encoding="utf-8")
+            with self.assertRaises(p3.ManifestVerificationError):
+                p3.verify_sha256_manifest(root)
+
+        plans = p3.build_default_wave_plans("v5-bashcheck")
+        for wid, pl in plans.items():
+            for role, script in pl.remote_scripts.items():
+                res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 0, f"{wid}/{role} bash -n failed: {res.stderr}")
+
+        lg_w3 = plans["W3"].remote_scripts["loadgen"]
+        self.assertNotIn("fd00:72:he::", lg_w3)
+        self.assertIn("fd00:72:4845::2/64", lg_w3)
+        self.assertIn("link set veth_he_c up", lg_w3)
+        self.assertIn("tc qdisc add dev", lg_w3)
+        ipaddress.ip_interface("fd00:72:4845::2/64")
+
+        w2_s = plans["W2"].remote_scripts["sut"]
+        self.assertIn("CPUQuota=", w2_s)
+        self.assertIn("llvm-bolt", w2_s)
+        self.assertIn("-Cprofile-generate=", w2_s)
+
+        w5_s = plans["W5"].remote_scripts["cdm"]
+        self.assertIn("MathThreeTierOracle", w5_s)
+        self.assertIn("evaluate_visual_cdm", w5_s)
+        self.assertNotIn("--visual-cdm-full", w5_s)
+
+    def test_repo_bundle_staging_via_iap_scp(self) -> None:
+        plans = p3.build_default_wave_plans("v5-stage")
+        w5 = plans["W5"]
+        cmds: list[list[str]] = []
+
+        def fake_runner(cmd, env, timeout_s):
+            cmds.append(list(cmd))
+            if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+                return p3.CommandResult(0, "[]", "")
+            if cmd[:3] == ["gcloud", "compute", "scp"] and ":/var/tmp/athena_artifacts/*" in cmd[-3]:
+                _write_verified_bundle(
+                    Path(cmd[-2]),
+                    {
+                        "raw/w5.json": b"{}",
+                        "parquet/runs_v5.parquet": b"PAR1rPAR1",
+                        "parquet/page_observations_v5.parquet": b"PAR1pPAR1",
+                    },
+                )
+                return p3.CommandResult(0, "", "")
+            return p3.CommandResult(0, "OK", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            tarball = Path(td) / "athena_repo.tar.gz"
+            tarball.write_bytes(b"fake-tar-gz")
+            orch = p3.Plane3Orchestrator(runner=fake_runner, sleep_fn=lambda _: None)
+            receipt = orch.run_wave(
+                w5,
+                run_id="v5-stage",
+                local_work_root=Path(td),
+                repo_bundle_tarball=tarball,
+            )
+            self.assertEqual(receipt.status, "completed")
+            self.assertTrue(
+                any(c[:3] == ["gcloud", "compute", "scp"] and ":/tmp/athena_repo.tar.gz" in c[-2] for c in cmds)
+            )
+            self.assertTrue(
+                any(c[:3] == ["gcloud", "compute", "ssh"] and any("tar -xzf /tmp/athena_repo.tar.gz" in a for a in c) for c in cmds)
+            )
 
 
 if __name__ == "__main__":
