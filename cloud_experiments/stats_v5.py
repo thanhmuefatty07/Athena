@@ -33,7 +33,6 @@ from pathlib import Path
 import platform
 import re
 import subprocess
-import zlib
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -51,12 +50,13 @@ def resolve_default_pinned_root() -> Path:
     for cand in (
         repo_root / "corpora_v5",
         Path(__file__).resolve().parent / "corpora_v5",
-        Path("/Users/ngohuy/corpora_v5"),
-        Path("/Users/ngohuy/athena_data/v5_pinned"),
+        (repo_root / "../../athena_data/v5_pinned").resolve(),
+        Path.home() / "corpora_v5",
+        Path.home() / "athena_data" / "v5_pinned",
     ):
         if cand.exists():
             return cand
-    return Path("/Users/ngohuy/athena_data/v5_pinned")
+    return Path.home() / "athena_data" / "v5_pinned"
 
 
 DEFAULT_PINNED_ROOT = resolve_default_pinned_root()
@@ -605,6 +605,7 @@ void athena_run_cluster_bootstrap_uniform_den(
 
 typedef struct {
     const double *cg_quads;
+    const uint8_t *nz;
     double sign;
     uint32_t G;
     uint32_t K;
@@ -633,6 +634,7 @@ static void *bootstrap_grouped_pcore_worker(void *arg) {
     const uint32_t sub = t->substream;
     const double sign = t->sign;
     const double *cg = t->cg_quads;
+    const uint8_t *nz = t->nz;
     uint32_t r16[16];
     uint32_t r4[4];
     double sbn[32];
@@ -649,6 +651,7 @@ static void *bootstrap_grouped_pcore_worker(void *arg) {
             philox_4x32_10_x4(k0, k1, q, sub, b, r16);
             for (int j = 0; j < 16; ++j) {
                 uint32_t idx = (uint32_t)(((uint64_t)r16[j] * G64) >> 32);
+                if (!nz[idx]) continue;
                 const double *row = cg + ((size_t)idx * (size_t)stride);
                 for (uint32_t g = 0; g < K; ++g) {
                     sbn[g] += row[4U * g];
@@ -663,6 +666,7 @@ static void *bootstrap_grouped_pcore_worker(void *arg) {
             uint32_t base_slot = q << 2;
             for (uint32_t j = 0; j < 4 && (base_slot + j) < G; ++j) {
                 uint32_t idx = (uint32_t)(((uint64_t)r4[j] * G64) >> 32);
+                if (!nz[idx]) continue;
                 const double *row = cg + ((size_t)idx * (size_t)stride);
                 for (uint32_t g = 0; g < K; ++g) {
                     sbn[g] += row[4U * g];
@@ -717,6 +721,14 @@ void athena_run_cluster_bootstrap_grouped(
     if (G == 0 || K == 0 || K > 32 || B == 0) return;
     if (n_threads < 1) n_threads = 1;
     if ((uint32_t)n_threads > B) n_threads = (int)B;
+    const size_t stride_sz = (size_t)K * 4U;
+    uint8_t *nz = (uint8_t *)calloc((size_t)G, sizeof(uint8_t));
+    for (uint32_t r = 0; r < G; ++r) {
+        const double *rp = cg_quads + ((size_t)r * stride_sz);
+        for (size_t c = 0; c < stride_sz; ++c) {
+            if (rp[c] != 0.0) { nz[r] = 1U; break; }
+        }
+    }
     pthread_t *ths = (pthread_t *)malloc((size_t)n_threads * sizeof(pthread_t));
     grouped_worker_task_t *tasks = (grouped_worker_task_t *)malloc((size_t)n_threads * sizeof(grouped_worker_task_t));
     uint32_t chunk = (B + (uint32_t)n_threads - 1U) / (uint32_t)n_threads;
@@ -727,6 +739,7 @@ void athena_run_cluster_bootstrap_grouped(
         if (s >= B) break;
         if (e > B) e = B;
         tasks[spawned].cg_quads = cg_quads;
+        tasks[spawned].nz = nz;
         tasks[spawned].sign = sign;
         tasks[spawned].G = G;
         tasks[spawned].K = K;
@@ -742,6 +755,7 @@ void athena_run_cluster_bootstrap_grouped(
     for (int i = 0; i < spawned; ++i) pthread_join(ths[i], NULL);
     free(ths);
     free(tasks);
+    free(nz);
 }
 """
 
@@ -1325,21 +1339,16 @@ def evaluate_confirmation_family(
     counts_full = np.bincount(cluster_inv_full, minlength=n_clusters_full).astype(np.float64)
     n_eff_design_cap_full = (float(n_obs_full) ** 2) / max(1.0, float(np.dot(counts_full, counts_full)))
 
-    corpus_str_arr: np.ndarray | None = None
-    distinct_corpora_total = 1
     if corpus_ids is not None:
         raw_c_arr = np.asarray(corpus_ids)
         if raw_c_arr.ndim != 1 or int(raw_c_arr.shape[0]) != n_obs_full:
             raise ValueError(f"corpus_ids length mismatch: expected {n_obs_full}, got {raw_c_arr.shape}")
-        corpus_str_arr = np.asarray([str(c) for c in raw_c_arr], dtype=object)
-        distinct_corpora_total = len(set(corpus_str_arr.tolist()))
-    canon_corpus_cache: dict[tuple[str, ...], tuple[np.ndarray, np.ndarray, int, int]] = {}
 
     m_eff_family = max(int(m_family), len(metric_ids))
     alpha_tail = float(alpha) / (2.0 * float(m_eff_family))
 
     raw_entries: list[dict[str, Any]] = []
-    # Preserve canonical per-corpus PSU indices (zero-padding inactive PSUs) so draw b resamples identical PSUs!
+    # Preserve global canonical PSU indices (zero-padding inactive PSUs, substream=0) across all metrics & corpora!
     for idx_pos, mid in enumerate(metric_ids):
         spec = M24_BY_ID.get(mid)
         if orientation_signs is not None and mid in orientation_signs:
@@ -1403,21 +1412,9 @@ def evaluate_confirmation_family(
             )
             continue
 
-        if corpus_str_arr is not None:
-            act_corps = tuple(sorted(set(corpus_str_arr[active_mask].tolist())))
-            if act_corps not in canon_corpus_cache:
-                c_mask = np.isin(corpus_str_arr, act_corps)
-                c_inv, c_n = _encode_psu_ids(psu_arr[c_mask])
-                c_sub = 0 if distinct_corpora_total <= 1 else (zlib.crc32(":".join(act_corps).encode("utf-8")) & 0x7FFFFFFF)
-                canon_corpus_cache[act_corps] = (c_mask, c_inv, c_n, c_sub)
-            boot_corpus_mask, boot_corpus_inv, boot_n_clusters, boot_substream = canon_corpus_cache[act_corps]
-            boot_active_inv = boot_corpus_inv if bool(np.all(active_mask[boot_corpus_mask])) else boot_corpus_inv[active_mask[boot_corpus_mask]]
-        else:
-            boot_corpus_mask = None
-            boot_corpus_inv = cluster_inv_full
-            boot_n_clusters = n_clusters_full
-            boot_substream = 0
-            boot_active_inv = cluster_inv_full if bool(np.all(active_mask)) else cluster_inv_full[active_mask]
+        boot_n_clusters = n_clusters_full
+        boot_substream = 0
+        boot_active_inv = cluster_inv_full if bool(np.all(active_mask)) else cluster_inv_full[active_mask]
 
         cg_quads_boot: np.ndarray | None = None
         if m_kind == "group_minimax":
@@ -1562,22 +1559,12 @@ def evaluate_confirmation_family(
                     backend="auto",
                 )
             else:
-                if boot_corpus_mask is not None:
-                    boot_bn = b_num_raw[boot_corpus_mask]
-                    boot_bd = b_den_raw[boot_corpus_mask]
-                    boot_cn = c_num_raw[boot_corpus_mask]
-                    boot_cd = c_den_raw[boot_corpus_mask]
-                else:
-                    boot_bn = b_num_raw
-                    boot_bd = b_den_raw
-                    boot_cn = c_num_raw
-                    boot_cd = c_den_raw
                 draws = paired_cluster_bootstrap_draws(
-                    base_num=boot_bn,
-                    base_den=boot_bd,
-                    cand_num=boot_cn,
-                    cand_den=boot_cd,
-                    cluster_inv=boot_corpus_inv,
+                    base_num=b_num,
+                    base_den=b_den,
+                    cand_num=c_num,
+                    cand_den=c_den,
+                    cluster_inv=boot_active_inv,
                     n_clusters=boot_n_clusters,
                     orientation_sign=sign,
                     b_draws=b_draws,

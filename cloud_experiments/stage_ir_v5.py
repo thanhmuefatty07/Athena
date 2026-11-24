@@ -489,8 +489,13 @@ _O200K_ENCODER_BY_PATH: dict[str, Any] = {}
 def get_o200k_encoder(cache_dir: Path | str | None = None):
     if cache_dir is not None:
         eff_dir = Path(cache_dir).expanduser()
-    elif os.environ.get("TIKTOKEN_CACHE_DIR"):
-        eff_dir = Path(os.environ["TIKTOKEN_CACHE_DIR"]).expanduser()
+    elif "TIKTOKEN_CACHE_DIR" in os.environ:
+        raw_env = os.environ["TIKTOKEN_CACHE_DIR"].strip()
+        if not raw_env:
+            raise FileNotFoundError(
+                "TIKTOKEN_CACHE_DIR is empty; refusing live network download of o200k_base."
+            )
+        eff_dir = Path(raw_env).expanduser()
     else:
         repo_root = Path(__file__).resolve().parent.parent
         cand = (repo_root / "../../athena_data/v5_pinned/tiktoken_cache").resolve()
@@ -1338,10 +1343,6 @@ _SR_ONLY_SYNTAX_CHARS = frozenset(":;/\\<>{}[]=`$@|_\"*&%~^+")
 
 
 def _has_interactive_a11y_ancestor(el: Any, parent_map: dict[Any, Any] | None) -> bool:
-    if parent_map is None:
-        getp = getattr(el, "getparent", None)
-        if getp is None or getp() is None:
-            return True
     cur = el
     hops = 0
     while cur is not None and hops < 16:
@@ -1370,9 +1371,17 @@ def _count_compact_script_chars(s: str) -> int:
         cp = ord(ch)
         if (
             (0x3040 <= cp <= 0x30FF)
+            or (0x31F0 <= cp <= 0x31FF)
             or (0x3400 <= cp <= 0x4DBF)
             or (0x4E00 <= cp <= 0x9FFF)
             or (0xF900 <= cp <= 0xFAFF)
+            or (0xFF65 <= cp <= 0xFF9F)
+            or (0x20000 <= cp <= 0x323AF)
+            or (0xAC00 <= cp <= 0xD7A3)
+            or (0x1100 <= cp <= 0x11FF)
+            or (0x3130 <= cp <= 0x318F)
+            or (0xA960 <= cp <= 0xA97F)
+            or (0xD7B0 <= cp <= 0xD7FF)
             or (0x0E00 <= cp <= 0x0E7F)
             or (0x0E80 <= cp <= 0x0EFF)
             or (0x0F00 <= cp <= 0x0FFF)
@@ -1409,9 +1418,11 @@ def _is_benign_sr_only_micro_label(
         if w.startswith("-"):
             return False
         stripped_w = w.strip("()'\"-")
-        if not stripped_w:
+        if not stripped_w or len(stripped_w) > 20:
             return False
         if len(stripped_w) >= 4 and stripped_w.isalpha() and stripped_w.isupper():
+            return False
+        if sum(1 for a, b in zip(stripped_w, stripped_w[1:]) if a.islower() and b.isupper()) >= 2:
             return False
     low = raw.lower()
     if "http://" in low or "https://" in low or "javascript:" in low or "data:" in low:

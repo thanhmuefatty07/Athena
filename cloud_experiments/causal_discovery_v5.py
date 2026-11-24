@@ -631,7 +631,7 @@ def mine_cart_residual_failures(
     *,
     split: str = "dev_discovery",
     splits: Sequence[str] | None = None,
-    psu_ids: Sequence[str] | None = None,
+    psu_ids: Iterable[str] | None = None,
     locked_confirm_psus: Iterable[str] | None = None,
 ) -> list[CartFailureRule]:
     """Fit a depth-bounded ccp_alpha-pruned regression tree emitting executable SQL predicates (`dev_discovery` only)."""
@@ -666,10 +666,11 @@ def mine_cart_residual_failures(
                 )
     locked_set = {str(p) for p in locked_confirm_psus} if locked_confirm_psus is not None else set()
     if psu_ids is not None:
-        if len(psu_ids) != n_total:
-            raise ValueError(f"psu_ids length {len(psu_ids)} != {n_total}")
+        psu_seq = tuple(psu_ids)
+        if len(psu_seq) != n_total:
+            raise ValueError(f"psu_ids length {len(psu_seq)} != {n_total}")
         if locked_set:
-            for row_idx, pid in enumerate(psu_ids):
+            for row_idx, pid in enumerate(psu_seq):
                 if str(pid) in locked_set:
                     raise ValueError(
                         f"Constitutional Zero-Leakage Veto: CART input row {row_idx} psu_id={pid!r} "
@@ -939,31 +940,38 @@ def compute_autuc_o200k(
         t_f1.append(f1_b)
         t_rec.append(r_b)
 
-    def _cum_token_byte_lengths(toks: Sequence[int]) -> list[int]:
-        cum = [0]
-        acc = 0
-        for tok in toks:
-            acc += len(enc.decode_single_token_bytes(tok))
-            cum.append(acc)
-        return cum
+    tok_byte_len: dict[int, int] = {
+        tok: len(enc.decode_single_token_bytes(tok))
+        for tok in (*gold_counter.keys(), *set(cand_toks))
+    }
+    gold_total_bytes = sum(cnt * tok_byte_len[tok] for tok, cnt in gold_counter.items())
 
-    gold_sorted_lens = sorted(len(enc.decode_single_token_bytes(tok)) for tok in gold_toks)
-    gold_min_cum_bytes = [0]
-    acc_g = 0
-    for gl_b in gold_sorted_lens:
-        acc_g += gl_b
-        gold_min_cum_bytes.append(acc_g)
+    cand_cum_bytes = [0]
+    acc_c = 0
+    for tok in cand_toks:
+        acc_c += tok_byte_len[tok]
+        cand_cum_bytes.append(acc_c)
 
-    cand_cum_bytes = _cum_token_byte_lengths(cand_toks)
     b_budgets = tuple(int(b) for b in byte_budgets)
     b_f1: list[float] = []
     for b_lim in b_budgets:
         b_lim_int = max(0, int(b_lim))
         k_cand = max(0, bisect_right(cand_cum_bytes, b_lim_int) - 1)
-        denom_b = max(0, bisect_right(gold_min_cum_bytes, b_lim_int) - 1)
-        cand_pref_b = cand_toks[:k_cand]
-        _, _, f1_b = _multiset_prf(cand_pref_b, gold_counter, denom_b)
-        b_f1.append(f1_b)
+        cand_bytes = cand_cum_bytes[k_cand]
+        denom_bytes = min(gold_total_bytes, b_lim_int)
+        if denom_bytes <= 0 or cand_bytes <= 0 or k_cand <= 0:
+            b_f1.append(0.0)
+        else:
+            c_cnt_b = Counter(cand_toks[:k_cand])
+            ov_bytes = sum(
+                min(cnt, gold_counter[tok]) * tok_byte_len[tok]
+                for tok, cnt in c_cnt_b.items()
+                if tok in gold_counter
+            )
+            prec_b = min(1.0, max(0.0, float(ov_bytes) / float(cand_bytes)))
+            rec_b = min(1.0, max(0.0, float(ov_bytes) / float(denom_bytes)))
+            f1_b = (2.0 * prec_b * rec_b / (prec_b + rec_b)) if (prec_b + rec_b) > 0.0 else 0.0
+            b_f1.append(min(1.0, max(0.0, f1_b)))
 
     if len(t_budgets) >= 2:
         log_t = np.log2(np.asarray(t_budgets, dtype=np.float64))
@@ -1440,6 +1448,8 @@ class CausalDiscoveryEngine:
         splits: Sequence[str] | None = None,
     ) -> RsmSurfaceFit:
         self._assert_run_not_locked_confirm(run_id, "run_and_record_rsm")
+        psu_seq = tuple(psu_ids) if psu_ids is not None else None
+        locked_seq = tuple(locked_confirm_psus) if locked_confirm_psus is not None else None
         ts = recorded_at or _utc_now_iso()
         fit = fit_rsm_quadratic_surface(
             surface_id=surface_id,
@@ -1450,8 +1460,8 @@ class CausalDiscoveryEngine:
             y=y,
             bounds=bounds,
             maximize=maximize,
-            psu_ids=psu_ids,
-            locked_confirm_psus=locked_confirm_psus,
+            psu_ids=psu_seq,
+            locked_confirm_psus=locked_seq,
             splits=splits,
         )
         with self.conn:
@@ -1492,7 +1502,7 @@ class CausalDiscoveryEngine:
         *,
         split: str = "dev_discovery",
         splits: Sequence[str] | None = None,
-        psu_ids: Sequence[str] | None = None,
+        psu_ids: Iterable[str] | None = None,
         locked_confirm_psus: Iterable[str] | None = None,
     ) -> list[CartFailureRule]:
         self._assert_run_not_locked_confirm(run_id, "run_and_record_cart")

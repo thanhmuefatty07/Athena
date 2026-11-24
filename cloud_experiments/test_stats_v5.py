@@ -1402,11 +1402,16 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
         salient_tail = " ".join(f"omega_{i}_theorem" for i in range(120))
         gold_doc = f"\n{lead_part}\n{salient_tail}"
         reordered_cand = f"\n{salient_tail}\n{lead_part}"
+        curve_self = causal_v5.compute_autuc_o200k(gold_doc, gold_doc)
         curve_reord = causal_v5.compute_autuc_o200k(reordered_cand, gold_doc)
         self.assertEqual(curve_reord.byte_budgets[-1], 65536)
         self.assertAlmostEqual(curve_reord.token_recall_curve[0], 1.0, places=12)
         self.assertAlmostEqual(curve_reord.token_f1_curve[0], 1.0, places=12)
         self.assertAlmostEqual(curve_reord.autuc_token, 1.0, places=12)
+        self.assertGreater(curve_self.byte_f1_curve[0], 0.985)
+        self.assertGreater(curve_self.autuc_byte, 0.995)
+        self.assertGreater(curve_reord.byte_f1_curve[0], 0.985)
+        self.assertGreater(curve_reord.autuc_byte, 0.995)
 
         with tempfile.TemporaryDirectory() as empty_dir:
             with mock.patch.object(socket, "socket", side_effect=AssertionError("Live network socket attempted!")):
@@ -1565,6 +1570,58 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
         self.assertEqual(m0.n_clusters, int(sum(1 for i in range(g_tot) if (i % 2 == 0 or i % 3 == 0))))
         self.assertLess(m0.p_westfall_young, min(1.0, 4.0 * m0.p_raw))
 
+        # Verify multi-corpus (autuc spanning ('wcxb', 'webmainbench')) + cross-corpus shared PSU coupling:
+        cross_psus = [f"shared_psu_{i}" for i in range(100)] + [f"wmb_only_{i}" for i in range(60)] + [f"shared_psu_{i}" for i in range(40)]
+        cross_corps = ["wcxb"] * 100 + ["webmainbench"] * 60 + ["dom_churn_merkle"] * 40
+        shock_cross = rng.normal(0.0, 0.28, size=160)
+        y_cand_160 = 0.50 + 0.055 + shock_cross
+        lhs_mc = {
+            "wcxb_only": (np.r_[np.full(100, 0.50), np.zeros(100)], np.r_[np.ones(100), np.zeros(100)]),
+            "autuc_both": (np.r_[np.full(160, 0.50), np.zeros(40)], np.r_[np.ones(160), np.zeros(40)]),
+            "churn_shared": (np.r_[np.zeros(160), np.full(40, 0.50)], np.r_[np.zeros(160), np.ones(40)]),
+        }
+        rhs_mc = {
+            "wcxb_only": (np.r_[y_cand_160[:100], np.zeros(100)], np.r_[np.ones(100), np.zeros(100)]),
+            "autuc_both": (np.r_[y_cand_160, np.zeros(40)], np.r_[np.ones(160), np.zeros(40)]),
+            "churn_shared": (np.r_[np.zeros(160), y_cand_160[:40]], np.r_[np.zeros(160), np.ones(40)]),
+        }
+        rep_mc_with_corp = stats_v5.evaluate_confirmation_family(
+            lhs=lhs_mc,
+            rhs=rhs_mc,
+            psu_ids=cross_psus,
+            corpus_ids=cross_corps,
+            orientation_signs={"wcxb_only": -1, "autuc_both": -1, "churn_shared": -1},
+            m_family=3,
+            b_draws=4096,
+            seed=20261114,
+        )
+        rep_mc_global = stats_v5.evaluate_confirmation_family(
+            lhs=lhs_mc,
+            rhs=rhs_mc,
+            psu_ids=cross_psus,
+            corpus_ids=None,
+            orientation_signs={"wcxb_only": -1, "autuc_both": -1, "churn_shared": -1},
+            m_family=3,
+            b_draws=4096,
+            seed=20261114,
+        )
+        for k_mc in ("wcxb_only", "autuc_both", "churn_shared"):
+            self.assertAlmostEqual(
+                rep_mc_with_corp.metrics[k_mc].p_westfall_young,
+                rep_mc_global.metrics[k_mc].p_westfall_young,
+                places=12,
+            )
+
+        # Verify C99 grouped zero-row skip matches pure-NumPy backend identically:
+        cg_sparse = np.zeros((150, 12, 4), dtype=np.float64)
+        cg_sparse[:30, :, 0] = rng.uniform(0.2, 0.8, size=(30, 12))
+        cg_sparse[:30, :, 1] = 1.0
+        cg_sparse[:30, :, 2] = rng.uniform(0.3, 0.9, size=(30, 12))
+        cg_sparse[:30, :, 3] = 1.0
+        d_c = stats_v5.paired_cluster_bootstrap_grouped_draws(cg_sparse, -1, "group_minimax", b_draws=512, seed=77, backend="c_pcore")
+        d_py = stats_v5.paired_cluster_bootstrap_grouped_draws(cg_sparse, -1, "group_minimax", b_draws=512, seed=77, backend="numpy")
+        np.testing.assert_allclose(d_c, d_py, rtol=1e-12, atol=1e-12)
+
         with tempfile.TemporaryDirectory() as td_gen:
             eng2 = causal_v5.CausalDiscoveryEngine(sqlite_path=Path(td_gen) / "gen_veto.sqlite")
             try:
@@ -1587,6 +1644,15 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
                         residual_regrets=[0.1, 0.2, 0.3, 0.4],
                         min_samples_leaf=1,
                     )
+                cart_gen_rules = causal_v5.mine_cart_residual_failures(
+                    features={"x": [1.0, 2.0, 3.0, 4.0]},
+                    residual_regrets=[0.1, 0.2, 0.3, 0.4],
+                    metric_id="m",
+                    min_samples_leaf=1,
+                    psu_ids=(p for p in ("dev_1", "dev_2", "dev_3", "dev_4")),
+                    locked_confirm_psus=(p for p in ("lock_1", "lock_2")),
+                )
+                self.assertGreaterEqual(len(cart_gen_rules), 1)
             finally:
                 eng2.close()
 

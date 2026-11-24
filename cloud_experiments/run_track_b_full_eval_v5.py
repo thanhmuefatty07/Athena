@@ -337,7 +337,7 @@ def inspect_contender_registry(
         "clean_html": {
             "version": f"lxml:{_pkg_ver('lxml', 'lxml') or 'unknown'}",
             "adapter": "stage_ir_v5.adapt_clean_html",
-            "adapter_rev": 2,
+            "adapter_rev": 3,
             "mode": "default",
             "role": "internal_dom_reference",
         },
@@ -1887,7 +1887,8 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def _shard_eval_rev(dataset: str) -> int:
-    _ = dataset
+    if dataset in ("wcxb", "webmainbench", "nq"):
+        return 4
     return 3
 
 
@@ -2519,23 +2520,50 @@ def _measure_contender_peak_rss_bytes(
     sample_records: Sequence[dict[str, Any]],
     core_probe_bin: Path | None,
 ) -> dict[str, float]:
-    """Measure real OS-kernel peak RSS bytes (`ru_maxrss`) per contender in isolated child processes."""
+    """Measure real OS-kernel peak RSS bytes (`ru_maxrss`) per contender in pure isolated child processes."""
     repo_root = str(Path(__file__).resolve().parent.parent)
     html_paths = [str(r["html_path"]) for r in sample_records if r.get("html_path") and Path(r["html_path"]).is_file()][:8]
     urls = [str(r.get("source_url") or "https://example.org/") for r in sample_records[: len(html_paths)]]
+    synth_tbl_html = (
+        "<html><body><article><h1>Table Sample</h1><table><thead><tr><th>Metric</th><th>Q1</th><th>Q2</th></tr></thead>"
+        "<tbody><tr><td>Revenue</td><td>120</td><td>145</td></tr><tr><td>Margin</td><td>0.32</td><td>0.35</td></tr></tbody>"
+        "</table></article></body></html>"
+    )
     out: dict[str, float] = {}
     ru_scale = 1.0 if sys.platform == "darwin" else 1024.0
+
+    def _run_probe_rss(subcmd: str, payload: bytes) -> float:
+        assert core_probe_bin is not None
+        proc = subprocess.Popen(
+            _core_probe_argv(core_probe_bin, subcmd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(payload)
+        except BrokenPipeError:
+            pass
+        proc.stdin.close()
+        if hasattr(os, "wait4"):
+            _, _, rusage = os.wait4(proc.pid, 0)
+            proc.returncode = 0
+            return float(rusage.ru_maxrss) * ru_scale
+        proc.wait(timeout=30.0)
+        return 0.0
 
     for cid in contenders:
         if cid.startswith("athena_core") and core_probe_bin is not None and core_probe_bin.is_file():
             bp = cid.split(":", 1)[1] if ":" in cid else "cetd_entropy_v1"
             rss_samples: list[float] = []
             for hp, u in zip(html_paths or [""], urls or ["https://example.org/"]):
-                raw_h = _read_text_maybe_gz(Path(hp)) if hp else "<html><body><article><p>Sample</p></article></body></html>"
+                raw_h = _read_text_maybe_gz(Path(hp)) if hp else synth_tbl_html
+                norm_u = warc_ingest.normalize_probe_url(u)
                 payload = json.dumps(
                     {
                         "html": raw_h,
-                        "url": warc_ingest.normalize_probe_url(u),
+                        "url": norm_u,
                         "archetype": "multihop_ir_contrastive_aae2",
                         "query": "main content",
                         "boilerplate": bp,
@@ -2543,40 +2571,44 @@ def _measure_contender_peak_rss_bytes(
                     },
                     ensure_ascii=False,
                 ).encode("utf-8")
-                proc = subprocess.Popen(
-                    _core_probe_argv(core_probe_bin, "cloud-024"),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                assert proc.stdin is not None
-                try:
-                    proc.stdin.write(payload)
-                except BrokenPipeError:
-                    pass
-                proc.stdin.close()
-                if hasattr(os, "wait4"):
-                    _, _, rusage = os.wait4(proc.pid, 0)
-                    proc.returncode = 0
-                    rss_samples.append(float(rusage.ru_maxrss) * ru_scale)
-                else:
-                    proc.wait(timeout=30.0)
+                rss_samples.append(_run_probe_rss("cloud-024", payload))
+                if "<table" in raw_h.lower():
+                    tbl_payload = json.dumps({"html": raw_h, "url": norm_u}, ensure_ascii=False).encode("utf-8")
+                    rss_samples.append(_run_probe_rss("html-table", tbl_payload))
+            tbl_fallback = json.dumps({"html": synth_tbl_html, "url": "https://example.org/"}, ensure_ascii=False).encode("utf-8")
+            rss_samples.append(_run_probe_rss("html-table", tbl_fallback))
             out[cid] = float(max(rss_samples)) if rss_samples else 0.0
         else:
             probe_py = (
-                "import json, sys; from pathlib import Path; "
+                "import gzip, json, resource, sys; from pathlib import Path; "
                 f"sys.path.insert(0, {repo_root!r}); "
-                "import cloud_experiments.lifecycle as lc, cloud_experiments.run_track_b_full_eval_v5 as rv5; "
+                "import cloud_experiments.stage_ir_v5 as sir; "
                 "cfg = json.loads(sys.stdin.read()); "
-                "[rv5.run_contender(cfg['cid'], rv5._read_text_maybe_gz(Path(hp)) if hp else '<p>x</p>', "
-                "doc_id='rss', source_url=u, core_probe_bin=None) for hp, u in zip(cfg['paths'], cfg['urls'])]; "
-                "print(int(lc.memory_peak_bytes()))"
+                "cid = cfg['cid']; "
+                "dispatch = {"
+                "'trafilatura': lambda h, u: sir.adapt_trafilatura(h, doc_id='rss', source_url=u, mode='default'), "
+                "'trafilatura:favor_recall': lambda h, u: sir.adapt_trafilatura(h, doc_id='rss', source_url=u, mode='favor_recall'), "
+                "'readability': lambda h, u: sir.adapt_readability(h, doc_id='rss', source_url=u, mode='default'), "
+                "'justext': lambda h, u: sir.adapt_justext(h, doc_id='rss', source_url=u, mode='default'), "
+                "'resiliparse': lambda h, u: sir.adapt_resiliparse(h, doc_id='rss', source_url=u, mode='default'), "
+                "'clean_html': lambda h, u: sir.adapt_clean_html(h, doc_id='rss', source_url=u, mode='default')"
+                "}; "
+                "fn = dispatch[cid]; "
+                "read_h = lambda p: ("
+                "gzip.decompress(Path(p).read_bytes()).decode('utf-8', 'replace') if p.endswith('.gz') "
+                "else Path(p).read_text(encoding='utf-8', errors='replace')"
+                ") if p else cfg['synth_tbl']; "
+                "[fn(read_h(hp), u) for hp, u in zip(cfg['paths'], cfg['urls'])]; "
+                "fn(cfg['synth_tbl'], 'https://example.org/'); "
+                "scale = 1 if sys.platform == 'darwin' else 1024; "
+                "print(int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale))"
             )
             cfg_in = json.dumps(
                 {
                     "cid": cid,
                     "paths": html_paths or [""],
                     "urls": urls or ["https://example.org/"],
+                    "synth_tbl": synth_tbl_html,
                 }
             ).encode("utf-8")
             cp = subprocess.run(

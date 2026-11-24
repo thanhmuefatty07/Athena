@@ -4491,16 +4491,44 @@ def compute_token_bounded_short_f1(
     *,
     question: str = "",
     context_qualifiers: Sequence[str] = (),
+    max_block_tokens: int = 512,
+    max_total_tokens: int = 1024,
 ) -> dict[str, Any]:
-    """Tier-3 token-bounded short-answer F1@5 + qualifier constraint coverage (`G8`)."""
-    top5_text = "\n".join(candidate_blocks[:5])
+    """Tier-3 token-bounded short-answer F1@5 + qualifier constraint coverage (`G8`) with block/budget caps."""
     if not short_answers:
         return {"short_f1_at_5": 1.0, "token_bounded_hit_at_5": 1.0, "missing_constraint_coverage": 1.0}
-    if not top5_text.strip():
+
+    capped_blocks: list[str] = []
+    cand_tokens: list[str] = []
+    budget_rem = max(0, int(max_total_tokens))
+    blk_cap = max(1, int(max_block_tokens))
+    for blk in candidate_blocks[:5]:
+        if budget_rem <= 0:
+            break
+        btoks = tokenize_uniscript_uax29(blk)
+        if not btoks or len(btoks) > blk_cap:
+            continue
+        if len(btoks) <= budget_rem:
+            capped_blocks.append(blk)
+            cand_tokens.extend(btoks)
+            budget_rem -= len(btoks)
+        else:
+            taken = btoks[:budget_rem]
+            cand_tokens.extend(taken)
+            pos = 0
+            blk_cf = blk.casefold()
+            for tk in taken:
+                idx_tk = blk_cf.find(tk, pos)
+                if idx_tk >= 0:
+                    pos = idx_tk + len(tk)
+            capped_blocks.append(blk[:pos] if pos > 0 else " ".join(taken))
+            budget_rem = 0
+
+    top5_text = "\n".join(capped_blocks)
+    if not top5_text.strip() or not cand_tokens:
         return {"short_f1_at_5": 0.0, "token_bounded_hit_at_5": 0.0, "missing_constraint_coverage": 0.0}
 
     hit = any(contains_token_bounded_span(top5_text, sa) for sa in short_answers if sa.strip())
-    cand_tokens = tokenize_uniscript_uax29(top5_text)
     cand_set = Counter(cand_tokens)
 
     # Evaluate against tight sliding token windows matching gold short answer length so giant blocks cannot game F1,
@@ -4656,7 +4684,8 @@ class NqThreeTierCalibratedOracle:
         margin_1_2 = top1_score - top2_score
 
         q_toks = set(uax29_word_tokens(question.casefold()))
-        top1_toks = set(uax29_word_tokens(top5_blocks[0].casefold())) if top5_blocks else set()
+        top1_tok_list = uax29_word_tokens(top5_blocks[0].casefold()) if top5_blocks else []
+        top1_toks = set(top1_tok_list[:512]) if len(top1_tok_list) <= 2048 else set()
         q_cov = (len(q_toks & top1_toks) / float(len(q_toks))) if q_toks else 0.0
         features = (top1_score, margin_1_2, q_cov)
 
@@ -4726,10 +4755,17 @@ class NqThreeTierCalibratedOracle:
             if t2_hit >= 1.0:
                 break
 
-        # Tier 3: Token-bounded Short Answer F1@5
+        # Tier 3: Token-bounded Short Answer F1@5 (sharing per-block & cumulative top-5 token caps with Tier 1)
         has_short = len(short_answers) > 0
         if has_short:
-            t3 = compute_token_bounded_short_f1(top5_blocks, short_answers, question=question)
+            max_gtot = max((len(tokenize_uniscript_uax29(gl)) for gl in gold_longs), default=0)
+            t3 = compute_token_bounded_short_f1(
+                top5_blocks,
+                short_answers,
+                question=question,
+                max_block_tokens=max(384, int(max_gtot * 3.0)),
+                max_total_tokens=max(768, int(max_gtot * 4.0)),
+            )
             s_f1 = t3["short_f1_at_5"]
             s_hit = t3["token_bounded_hit_at_5"]
             c_cov = t3["missing_constraint_coverage"]
