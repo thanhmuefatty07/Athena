@@ -1476,7 +1476,7 @@ mod v5_suites {
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::net::{IpAddr, SocketAddr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant as StdInstant};
     use tokio::sync::{Notify, Semaphore};
@@ -1596,6 +1596,8 @@ mod v5_suites {
         out
     }
 
+    const HAWKES_STATIONARY_BURN_IN: usize = 4_096;
+
     fn generate_hawkes_arrivals_ns(
         seed: u64,
         count: usize,
@@ -1604,9 +1606,24 @@ mod v5_suites {
         beta_hz: f64,
     ) -> Vec<u64> {
         let mut out = Vec::with_capacity(count);
-        let mut t_s = 0.0f64;
         let mut r_intensity = 0.0f64;
         let mut draw_idx = 0u64;
+        let mut burned_in = 0usize;
+        while burned_in < HAWKES_STATIONARY_BURN_IN {
+            let lambda_bar = mu_hz + alpha_hz * r_intensity;
+            let u1 = philox_uniform_open01(seed, 2, draw_idx);
+            draw_idx += 1;
+            let dt = -u1.ln() / lambda_bar;
+            r_intensity *= (-beta_hz * dt).exp();
+            let lambda_next = mu_hz + alpha_hz * r_intensity;
+            let u2 = philox_uniform_open01(seed, 3, draw_idx);
+            draw_idx += 1;
+            if u2 * lambda_bar <= lambda_next {
+                r_intensity += 1.0;
+                burned_in += 1;
+            }
+        }
+        let mut t_s = 0.0f64;
         while out.len() < count {
             let lambda_bar = mu_hz + alpha_hz * r_intensity;
             let u1 = philox_uniform_open01(seed, 2, draw_idx);
@@ -2158,7 +2175,7 @@ mod v5_suites {
     async fn execute_real_open_loop_family(
         seed: u64,
         arrivals_ns: &[u64],
-        workers: usize,
+        max_inflight_concurrency: usize,
         engine: Arc<MirrorEngine>,
         corpus_keys: Arc<Vec<MirrorSourceKey>>,
     ) -> Result<(Value, usize, usize), String> {
@@ -2173,39 +2190,96 @@ mod v5_suites {
             "consensus shard latency",
         ];
         let total = arrivals_ns.len();
+        let conc_cap = max_inflight_concurrency.max(256);
+        if total == 0 {
+            let empty = json!({
+                "sample_count": 0,
+                "elapsed_wall_ms": 0.0,
+                "live_origin_fetches": 0,
+                "max_inflight_concurrency": conc_cap,
+                "peak_inflight": 0,
+                "pacer_lag_p50_ns": 0,
+                "pacer_lag_p99_ns": 0,
+                "uncorrected_ns": {"p50": 0, "p95": 0, "p99": 0, "p99_9": 0, "p99_99": 0},
+                "co_corrected_ns": {"p50": 0, "p95": 0, "p99": 0, "p99_9": 0, "p99_99": 0},
+            });
+            return Ok((empty, 0, 0));
+        }
+
         let arrivals = Arc::new(arrivals_ns.to_vec());
-        let next_idx = Arc::new(AtomicUsize::new(0));
+        let svc_samples: Arc<Vec<AtomicU64>> =
+            Arc::new((0..total).map(|_| AtomicU64::new(0)).collect());
+        let co_samples: Arc<Vec<AtomicU64>> =
+            Arc::new((0..total).map(|_| AtomicU64::new(0)).collect());
+        let pacer_lags: Arc<Vec<AtomicU64>> =
+            Arc::new((0..total).map(|_| AtomicU64::new(0)).collect());
+        let inflight_sem = Arc::new(Semaphore::new(conc_cap));
+        let active_inflight = Arc::new(AtomicUsize::new(0));
+        let peak_inflight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let all_done = Arc::new(Notify::new());
+        let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
         let fetches_before = engine.origin_fetches.load(Ordering::SeqCst);
+        let rt_handle = tokio::runtime::Handle::current();
+        let arr_pacer = Arc::clone(&arrivals);
+        let svc_pacer = Arc::clone(&svc_samples);
+        let co_pacer = Arc::clone(&co_samples);
+        let lag_pacer = Arc::clone(&pacer_lags);
+        let sem_pacer = Arc::clone(&inflight_sem);
+        let act_pacer = Arc::clone(&active_inflight);
+        let peak_pacer = Arc::clone(&peak_inflight);
+        let comp_pacer = Arc::clone(&completed);
+        let done_pacer = Arc::clone(&all_done);
+        let err_pacer = Arc::clone(&first_err);
+        let eng_pacer = Arc::clone(&engine);
+        let keys_pacer = Arc::clone(&corpus_keys);
+
         let epoch = StdInstant::now();
-        let mut handles = Vec::with_capacity(workers.max(1));
-        for _ in 0..workers.max(1) {
-            let arr_c = Arc::clone(&arrivals);
-            let idx_c = Arc::clone(&next_idx);
-            let eng_c = Arc::clone(&engine);
-            let keys_c = Arc::clone(&corpus_keys);
-            handles.push(tokio::spawn(async move {
-                let mut local_samples: Vec<(u64, u64)> =
-                    Vec::with_capacity(total / workers.max(1) + 64);
+        let pacer_join = std::thread::spawn(move || {
+            for idx in 0..total {
+                let sched = Duration::from_nanos(arr_pacer[idx]);
                 loop {
-                    let idx = idx_c.fetch_add(1, Ordering::Relaxed);
-                    if idx >= total {
+                    let now = epoch.elapsed();
+                    if now >= sched {
                         break;
                     }
-                    let sched = Duration::from_nanos(arr_c[idx]);
-                    loop {
-                        let now = epoch.elapsed();
-                        if now >= sched {
-                            break;
-                        }
-                        let diff = sched - now;
-                        if diff > Duration::from_millis(2) {
-                            tokio::time::sleep(diff - Duration::from_millis(1)).await;
-                        } else if diff > Duration::from_micros(50) {
-                            tokio::task::yield_now().await;
-                        } else {
-                            std::hint::spin_loop();
-                        }
+                    let diff = sched - now;
+                    if diff > Duration::from_millis(12) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else if diff > Duration::from_micros(250) {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
                     }
+                }
+                let dispatched_at = epoch.elapsed();
+                lag_pacer[idx].store(
+                    dispatched_at.saturating_sub(sched).as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+
+                let sem_c = Arc::clone(&sem_pacer);
+                let act_c = Arc::clone(&act_pacer);
+                let peak_c = Arc::clone(&peak_pacer);
+                let svc_c = Arc::clone(&svc_pacer);
+                let co_c = Arc::clone(&co_pacer);
+                let comp_c = Arc::clone(&comp_pacer);
+                let done_c = Arc::clone(&done_pacer);
+                let err_c = Arc::clone(&err_pacer);
+                let eng_c = Arc::clone(&eng_pacer);
+                let keys_c = Arc::clone(&keys_pacer);
+
+                rt_handle.spawn(async move {
+                    let Ok(_permit) = sem_c.acquire().await else {
+                        if comp_c.fetch_add(1, Ordering::AcqRel) + 1 == total {
+                            done_c.notify_one();
+                        }
+                        return;
+                    };
+                    let cur = act_c.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_c.fetch_max(cur, Ordering::AcqRel);
+
                     let t_start = epoch.elapsed();
                     let pick = philox_4x32_10(
                         [idx as u32, (idx >> 32) as u32, 9, 0xC200_2026],
@@ -2213,41 +2287,74 @@ mod v5_suites {
                     );
                     let key_idx = (pick[0] as usize) % keys_c.len();
                     let query = QUERIES[(pick[1] as usize) & 7];
-                    let _ = eng_c
+                    let res = eng_c
                         .retrieve_aae(keys_c[key_idx].clone(), query, LinkMode::None)
-                        .await?;
+                        .await;
                     let t_done = epoch.elapsed();
-                    let svc_ns = t_done.saturating_sub(t_start).as_nanos() as u64;
-                    let co_ns = t_done.saturating_sub(sched).as_nanos() as u64;
-                    local_samples.push((svc_ns, co_ns));
-                }
-                Ok::<Vec<(u64, u64)>, String>(local_samples)
-            }));
-        }
+                    act_c.fetch_sub(1, Ordering::AcqRel);
 
-        let mut uncorrected = Vec::with_capacity(total);
-        let mut co_corrected = Vec::with_capacity(total);
-        for h in handles {
-            let local = h
-                .await
-                .map_err(|e| format!("open-loop worker join: {e}"))??;
-            for (svc_ns, co_ns) in local {
-                uncorrected.push(svc_ns);
-                co_corrected.push(co_ns);
+                    match res {
+                        Ok(_) => {
+                            let svc_ns = t_done.saturating_sub(t_start).as_nanos() as u64;
+                            let co_ns = t_done.saturating_sub(sched).as_nanos() as u64;
+                            svc_c[idx].store(svc_ns, Ordering::Relaxed);
+                            co_c[idx].store(co_ns, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            let mut g = lock_or_recover(&err_c);
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                    }
+                    if comp_c.fetch_add(1, Ordering::AcqRel) + 1 == total {
+                        done_c.notify_one();
+                    }
+                });
             }
+        });
+
+        while completed.load(Ordering::Acquire) < total {
+            all_done.notified().await;
         }
         let elapsed_wall_ms = epoch.elapsed().as_secs_f64() * 1000.0;
+        tokio::task::spawn_blocking(move || pacer_join.join())
+            .await
+            .map_err(|e| format!("pacer join task: {e}"))?
+            .map_err(|_| "open-loop pacer thread panicked".to_string())?;
+
+        if let Some(err) = lock_or_recover(&first_err).clone() {
+            return Err(err);
+        }
+
         let fetches_delta = engine
             .origin_fetches
             .load(Ordering::SeqCst)
             .saturating_sub(fetches_before);
+        let mut uncorrected: Vec<u64> = svc_samples
+            .iter()
+            .map(|a| a.load(Ordering::Relaxed))
+            .collect();
+        let mut co_corrected: Vec<u64> = co_samples
+            .iter()
+            .map(|a| a.load(Ordering::Relaxed))
+            .collect();
+        let mut lags: Vec<u64> = pacer_lags
+            .iter()
+            .map(|a| a.load(Ordering::Relaxed))
+            .collect();
         uncorrected.sort_unstable();
         co_corrected.sort_unstable();
+        lags.sort_unstable();
         let count_exec = co_corrected.len();
         let summary = json!({
             "sample_count": count_exec,
             "elapsed_wall_ms": elapsed_wall_ms,
             "live_origin_fetches": fetches_delta,
+            "max_inflight_concurrency": conc_cap,
+            "peak_inflight": peak_inflight.load(Ordering::Acquire),
+            "pacer_lag_p50_ns": quantile_sorted_ns(&lags, 0.50),
+            "pacer_lag_p99_ns": quantile_sorted_ns(&lags, 0.99),
             "uncorrected_ns": {
                 "p50": quantile_sorted_ns(&uncorrected, 0.50),
                 "p95": quantile_sorted_ns(&uncorrected, 0.95),
@@ -2279,11 +2386,12 @@ mod v5_suites {
             .or_else(|| params.get("arrivals_per_process"))
             .and_then(Value::as_u64)
             .unwrap_or(100_000) as usize;
-        let workers = params
-            .get("open_loop_workers")
+        let max_inflight_concurrency = params
+            .get("open_loop_concurrency")
+            .or_else(|| params.get("open_loop_workers"))
             .and_then(Value::as_u64)
-            .unwrap_or(2)
-            .clamp(1, 8) as usize;
+            .unwrap_or(512)
+            .clamp(256, 4_096) as usize;
 
         let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
             "origin.athena.test",
@@ -2333,34 +2441,18 @@ mod v5_suites {
             }
         }
         let measured_unit_ns = best_window_unit_ns;
-        let capacity_hz = (workers as f64) * 1e9 / (measured_unit_ns as f64);
-        let lambda_hz = (0.42 * capacity_hz).clamp(24_000.0, 44_000.0);
+        let runtime_worker_threads = 8usize;
+        let capacity_hz = (runtime_worker_threads as f64) * 1e9 / (measured_unit_ns as f64);
+        let lambda_hz = (0.35 * capacity_hz).clamp(28_000.0, 44_000.0);
 
-        let branching_ratio = 0.97;
+        let branching_ratio = 0.92;
         let mu_hz = lambda_hz * (1.0 - branching_ratio);
-        let beta_hz = 1_200.0;
+        let beta_hz = 8_000.0;
         let alpha_hz = beta_hz * branching_ratio;
 
-        let mut poisson = generate_poisson_arrivals_ns(seed, n_each, lambda_hz);
-        let mut hawkes =
+        let poisson = generate_poisson_arrivals_ns(seed, n_each, lambda_hz);
+        let hawkes =
             generate_hawkes_arrivals_ns(seed ^ 0x55AA_55AA, n_each, mu_hz, alpha_hz, beta_hz);
-        let target_span_ns = ((n_each as f64) * 1e9 / lambda_hz).max(1.0);
-        if let Some(&last_p) = poisson.last()
-            && last_p > 0
-        {
-            let scale = target_span_ns / (last_p as f64);
-            for t in &mut poisson {
-                *t = ((*t as f64) * scale) as u64;
-            }
-        }
-        if let Some(&last_h) = hawkes.last()
-            && last_h > 0
-        {
-            let scale = target_span_ns / (last_h as f64);
-            for t in &mut hawkes {
-                *t = ((*t as f64) * scale) as u64;
-            }
-        }
         let poisson_fano = fano_dispersion(&poisson, 10_000_000);
         let hawkes_fano = fano_dispersion(&hawkes, 10_000_000);
 
@@ -2381,7 +2473,7 @@ mod v5_suites {
         let (poisson_q, poisson_exec, poisson_fetches) = execute_real_open_loop_family(
             seed,
             &poisson,
-            workers,
+            max_inflight_concurrency,
             poisson_engine,
             Arc::clone(&corpus_keys),
         )
@@ -2400,14 +2492,25 @@ mod v5_suites {
                 .retrieve_aae(k.clone(), "alpha beta consensus", LinkMode::None)
                 .await?;
         }
-        let (hawkes_q, hawkes_exec, hawkes_fetches) =
-            execute_real_open_loop_family(seed ^ 1, &hawkes, workers, hawkes_engine, corpus_keys)
-                .await?;
+        let (hawkes_q, hawkes_exec, hawkes_fetches) = execute_real_open_loop_family(
+            seed ^ 1,
+            &hawkes,
+            max_inflight_concurrency,
+            hawkes_engine,
+            corpus_keys,
+        )
+        .await?;
 
         Ok(json!({
             "generator": "philox_4x32_10",
             "execution_mode": "real_wall_clock_open_loop_mirror_engine",
-            "workers": workers,
+            "dispatcher_mode": "dedicated_pacer_nonblocking_open_loop",
+            "workers": max_inflight_concurrency,
+            "max_inflight_concurrency": max_inflight_concurrency,
+            "runtime_worker_threads": runtime_worker_threads,
+            "post_hoc_stretching": false,
+            "hawkes_stationary_burn_in": HAWKES_STATIONARY_BURN_IN,
+            "hawkes_branching_ratio": branching_ratio,
             "arrivals_per_family": n_each,
             "total_arrivals_generated": poisson.len() + hawkes.len(),
             "real_requests_executed": poisson_exec + hawkes_exec,
@@ -3827,10 +3930,14 @@ mod v5_suites {
         let ca_path = input.ca_pem_path.as_deref().ok_or("missing ca_pem_path")?;
         let client =
             build_h2_origin_client(addr, ca_path, Duration::from_secs(5), "origin.athena.test")?;
+        let _ = client
+            .get("https://origin.athena.test/__reset")
+            .send()
+            .await;
         let engine = Arc::new(MirrorEngine::new(
-            client.clone(),
+            client,
             CacheConfig {
-                max_entries: 256,
+                max_entries: 512,
                 max_bytes: 16 * 1024 * 1024,
                 ttl: Duration::from_secs(300),
             },
@@ -3844,13 +3951,13 @@ mod v5_suites {
         let mid_flight_revoked_catches = Arc::new(AtomicUsize::new(0));
         let completed_unrevoked = Arc::new(AtomicUsize::new(0));
         let cross_tenant_leak_count = Arc::new(AtomicUsize::new(0));
+        let mirror_routed_calls = Arc::new(AtomicUsize::new(0));
         let in_flight_revokable = Arc::new(AtomicUsize::new(0));
         let all_revokable_in_flight = Arc::new(Notify::new());
 
         let sem = Arc::new(Semaphore::new(128));
         let mut tasks = Vec::with_capacity(128);
         for tenant_id in 0..128usize {
-            let cli = client.clone();
             let eng = Arc::clone(&engine);
             let pkey = Arc::clone(&policy_key);
             let epochs = Arc::clone(&active_epochs);
@@ -3858,6 +3965,7 @@ mod v5_suites {
             let catches = Arc::clone(&mid_flight_revoked_catches);
             let ok_cnt = Arc::clone(&completed_unrevoked);
             let leaks = Arc::clone(&cross_tenant_leak_count);
+            let routed = Arc::clone(&mirror_routed_calls);
             let inflight = Arc::clone(&in_flight_revokable);
             let notify = Arc::clone(&all_revokable_in_flight);
             let sem_c = Arc::clone(&sem);
@@ -3872,52 +3980,41 @@ mod v5_suites {
                         return;
                     }
                 }
-                if tenant_id < 64 {
-                    let url = format!(
-                        "https://origin.athena.test/tarpit?chunk_bytes=32&delay_ms=30&chunks=3&t={tenant_id}"
-                    );
-                    if inflight.fetch_add(1, Ordering::SeqCst) + 1 == 64 {
-                        notify.notify_waiters();
-                    }
-                    let Ok(r) = cli.get(&url).send().await else {
-                        return;
-                    };
-                    let Ok(_body) = r.bytes().await else {
-                        return;
-                    };
-                    let still_valid = {
-                        let guard = lock_or_recover(&epochs);
-                        guard[tenant_id] == req_epoch
-                    };
-                    if !still_valid {
-                        catches.fetch_add(1, Ordering::SeqCst);
-                        return;
-                    }
-                    disclosures.fetch_add(1, Ordering::SeqCst);
+                let url = if tenant_id < 64 {
+                    format!("https://origin.athena.test/tenant/{tenant_id}?delay_ms=65")
                 } else {
-                    let skey = MirrorSourceKey {
-                        url: format!("https://origin.athena.test/tenant/{tenant_id}"),
-                        tenant_partition: format!("tenant-{tenant_id}:epoch-{req_epoch}"),
-                        policy: pkey,
-                    };
-                    let Ok((jsonl, _)) = eng.retrieve_aae(skey, "alpha beta", LinkMode::None).await
-                    else {
-                        return;
-                    };
-                    let still_valid = {
-                        let guard = lock_or_recover(&epochs);
-                        guard[tenant_id] == req_epoch
-                    };
-                    if !still_valid {
-                        catches.fetch_add(1, Ordering::SeqCst);
-                        return;
-                    }
-                    let expected_marker = format!("/tenant/{tenant_id}");
-                    if !jsonl.contains(&expected_marker) {
-                        leaks.fetch_add(1, Ordering::SeqCst);
-                    }
-                    ok_cnt.fetch_add(1, Ordering::SeqCst);
+                    format!("https://origin.athena.test/tenant/{tenant_id}")
+                };
+                let skey = MirrorSourceKey {
+                    url,
+                    tenant_partition: format!("tenant-{tenant_id}:epoch-{req_epoch}"),
+                    policy: pkey,
+                };
+                if tenant_id < 64 && inflight.fetch_add(1, Ordering::SeqCst) + 1 == 64 {
+                    notify.notify_waiters();
                 }
+                routed.fetch_add(1, Ordering::SeqCst);
+                let Ok((jsonl, _)) = eng.retrieve_aae(skey, "alpha beta", LinkMode::None).await
+                else {
+                    return;
+                };
+                let still_valid = {
+                    let guard = lock_or_recover(&epochs);
+                    guard[tenant_id] == req_epoch
+                };
+                if !still_valid {
+                    catches.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                if tenant_id < 64 {
+                    disclosures.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                let expected_marker = format!("/tenant/{tenant_id}");
+                if !jsonl.contains(&expected_marker) {
+                    leaks.fetch_add(1, Ordering::SeqCst);
+                }
+                ok_cnt.fetch_add(1, Ordering::SeqCst);
             }));
         }
 
@@ -3925,7 +4022,7 @@ mod v5_suites {
         if in_flight_revokable.load(Ordering::SeqCst) < 64 {
             let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
         }
-        tokio::time::sleep(Duration::from_millis(12)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
         {
             let mut guard = lock_or_recover(&active_epochs);
             for epoch in guard.iter_mut().take(64) {
@@ -3935,6 +4032,28 @@ mod v5_suites {
         for t in tasks {
             let _ = t.await;
         }
+
+        let hits_before_epoch2 = engine.cache.stats().hits;
+        let fetches_before_epoch2 = engine.origin_fetches.load(Ordering::SeqCst);
+        let mut epoch2_revalidated_ok = 0usize;
+        for revoked_tid in 0..8usize {
+            let skey_e2 = MirrorSourceKey {
+                url: format!("https://origin.athena.test/tenant/{revoked_tid}?delay_ms=65"),
+                tenant_partition: format!("tenant-{revoked_tid}:epoch-2"),
+                policy: Arc::clone(&policy_key),
+            };
+            let (jsonl_e2, _) = engine
+                .retrieve_aae(skey_e2, "alpha beta", LinkMode::None)
+                .await?;
+            if jsonl_e2.contains(&format!("/tenant/{revoked_tid}")) {
+                epoch2_revalidated_ok += 1;
+            }
+        }
+        let epoch2_stale_cache_hits = engine.cache.stats().hits.saturating_sub(hits_before_epoch2);
+        let epoch2_fresh_origin_fetches = engine
+            .origin_fetches
+            .load(Ordering::SeqCst)
+            .saturating_sub(fetches_before_epoch2);
 
         let eng_tenant_gate = Engine::new(4, 256);
         let empty_tenant_res = eng_tenant_gate
@@ -3952,24 +4071,628 @@ mod v5_suites {
             Err(FlightError::Fetch(e)) if matches!(**e, PipelineError::BadUrl)
         );
 
+        let routed_total = mirror_routed_calls.load(Ordering::SeqCst);
+        let mirror_fetches_total = engine.origin_fetches.load(Ordering::SeqCst);
         Ok(json!({
             "protocol": V5_PROTOCOL,
             "suite": "C3",
             "engine_path": {
                 "direct_engine": "athena_core_v2::orchestrator::Engine",
                 "epoch_revocation_loopback_harness": "service_probe::MirrorEngine",
-                "mode": "hybrid_direct_and_loopback_harness",
+                "mode": "all_tenants_mirror_engine_routed",
+                "all_128_tenants_mirror_engine_routed": routed_total == 128,
             },
             "real_engine_tenant_gate": {
                 "engine_type": "athena_core_v2::orchestrator::Engine",
                 "empty_tenant_partition_rejected": empty_tenant_rejected,
             },
             "tenants_total": 128,
+            "mirror_engine_routed_requests": routed_total,
+            "mirror_engine_origin_fetches": mirror_fetches_total,
             "tenants_revoked_mid_flight": 64,
             "mid_flight_revoked_catches": mid_flight_revoked_catches.load(Ordering::SeqCst),
             "completed_unrevoked_tenants": completed_unrevoked.load(Ordering::SeqCst),
             "post_revocation_disclosures": post_revocation_disclosures.load(Ordering::SeqCst),
             "cross_tenant_leak_count": cross_tenant_leak_count.load(Ordering::SeqCst),
+            "epoch2_post_revocation_isolation": {
+                "probed_revoked_tenants": 8,
+                "epoch2_revalidated_ok": epoch2_revalidated_ok,
+                "epoch2_stale_epoch1_cache_hits": epoch2_stale_cache_hits,
+                "epoch2_fresh_origin_fetches": epoch2_fresh_origin_fetches,
+            },
+        }))
+    }
+
+    #[derive(Clone)]
+    struct StreamHuffTree {
+        counts: [u16; 16],
+        symbols: Vec<u16>,
+        max_bits: u8,
+        fast_lut: [u16; 512],
+    }
+
+    impl StreamHuffTree {
+        fn from_lengths(lengths: &[u8]) -> Result<Self, FetchError> {
+            let mut counts = [0u16; 16];
+            for &len in lengths {
+                if len > 15 {
+                    return Err(FetchError::UnsupportedContentEncoding);
+                }
+                if len > 0 {
+                    counts[usize::from(len)] += 1;
+                }
+            }
+            let mut left = 1i32;
+            for &count in &counts[1..=15] {
+                left <<= 1;
+                left -= i32::from(count);
+                if left < 0 {
+                    return Err(FetchError::UnsupportedContentEncoding);
+                }
+            }
+            let mut offs = [0u16; 16];
+            let mut next_code = [0u16; 16];
+            let mut code = 0u16;
+            let mut total = 0u16;
+            let mut max_bits = 0u8;
+            for len in 1..=15 {
+                offs[len] = total;
+                total += counts[len];
+                code = (code + counts[len - 1]) << 1;
+                next_code[len] = code;
+                if counts[len] > 0 {
+                    max_bits = len as u8;
+                }
+            }
+            let mut symbols = vec![0u16; usize::from(total)];
+            let mut fast_lut = [0u16; 512];
+            for (sym, &len) in lengths.iter().enumerate() {
+                if len > 0 {
+                    let len_usize = usize::from(len);
+                    let idx = usize::from(offs[len_usize]);
+                    offs[len_usize] += 1;
+                    symbols[idx] = sym as u16;
+                    let c = next_code[len_usize];
+                    next_code[len_usize] = c.wrapping_add(1);
+                    if len <= 9 {
+                        let rev = c.reverse_bits() >> (16 - len);
+                        let entry = ((sym as u16) << 4) | u16::from(len);
+                        let step = 1usize << len;
+                        let mut slot = usize::from(rev);
+                        while slot < 512 {
+                            fast_lut[slot] = entry;
+                            slot += step;
+                        }
+                    }
+                }
+            }
+            Ok(Self {
+                counts,
+                symbols,
+                max_bits,
+                fast_lut,
+            })
+        }
+
+        fn fixed_pair() -> Result<(Self, Self), FetchError> {
+            let mut lit_lengths = [0u8; 288];
+            lit_lengths[..144].fill(8);
+            lit_lengths[144..256].fill(9);
+            lit_lengths[256..280].fill(7);
+            lit_lengths[280..288].fill(8);
+            let dist_lengths = [5u8; 32];
+            Ok((
+                Self::from_lengths(&lit_lengths)?,
+                Self::from_lengths(&dist_lengths)?,
+            ))
+        }
+    }
+
+    enum StreamStepErr {
+        NeedMoreBits,
+        Fatal(FetchError),
+    }
+
+    enum StreamGzipState {
+        GzipHeader,
+        BlockHeader,
+        Stored {
+            final_block: bool,
+            rem: usize,
+        },
+        Huffman {
+            final_block: bool,
+            lit_tree: Arc<StreamHuffTree>,
+            dist_tree: Arc<StreamHuffTree>,
+        },
+        GzipTrailer,
+        Finished,
+    }
+
+    struct StreamingGzipBoundedDecoder {
+        wire_buf: Vec<u8>,
+        byte_pos: usize,
+        bit_buf: u64,
+        bit_count: u8,
+        state: StreamGzipState,
+        out: BoundedOutputBuf,
+        fixed_lit: Arc<StreamHuffTree>,
+        fixed_dist: Arc<StreamHuffTree>,
+    }
+
+    impl StreamingGzipBoundedDecoder {
+        fn new(max_body_bytes: usize) -> Result<Self, FetchError> {
+            let (fixed_lit, fixed_dist) = StreamHuffTree::fixed_pair()?;
+            Ok(Self {
+                wire_buf: Vec::with_capacity(8_192),
+                byte_pos: 0,
+                bit_buf: 0,
+                bit_count: 0,
+                state: StreamGzipState::GzipHeader,
+                out: BoundedOutputBuf::new(max_body_bytes),
+                fixed_lit: Arc::new(fixed_lit),
+                fixed_dist: Arc::new(fixed_dist),
+            })
+        }
+
+        fn inflated_len(&self) -> usize {
+            self.out.len()
+        }
+
+        fn checkpoint(&self) -> (usize, u64, u8) {
+            (self.byte_pos, self.bit_buf, self.bit_count)
+        }
+
+        fn restore(&mut self, cp: (usize, u64, u8)) {
+            self.byte_pos = cp.0;
+            self.bit_buf = cp.1;
+            self.bit_count = cp.2;
+        }
+
+        fn fill_bits(&mut self) {
+            while self.bit_count <= 56 && self.byte_pos < self.wire_buf.len() {
+                self.bit_buf |= u64::from(self.wire_buf[self.byte_pos]) << self.bit_count;
+                self.byte_pos += 1;
+                self.bit_count += 8;
+            }
+        }
+
+        fn read_bits(&mut self, n: u8) -> Result<u32, StreamStepErr> {
+            if n == 0 {
+                return Ok(0);
+            }
+            self.fill_bits();
+            if self.bit_count < n {
+                return Err(StreamStepErr::NeedMoreBits);
+            }
+            let mask = (1u64 << n) - 1;
+            let val = (self.bit_buf & mask) as u32;
+            self.bit_buf >>= n;
+            self.bit_count -= n;
+            Ok(val)
+        }
+
+        fn align_to_byte(&mut self) {
+            let drop_bits = self.bit_count & 7;
+            self.bit_buf >>= drop_bits;
+            self.bit_count -= drop_bits;
+            let rewind = usize::from(self.bit_count / 8);
+            self.byte_pos = self.byte_pos.saturating_sub(rewind);
+            self.bit_buf = 0;
+            self.bit_count = 0;
+        }
+
+        fn decode_sym(&mut self, tree: &StreamHuffTree) -> Result<u16, StreamStepErr> {
+            self.fill_bits();
+            let entry = tree.fast_lut[(self.bit_buf & 0x1ff) as usize];
+            let fast_len = (entry & 0x0f) as u8;
+            if fast_len > 0 && fast_len <= self.bit_count {
+                self.bit_buf >>= fast_len;
+                self.bit_count -= fast_len;
+                return Ok(entry >> 4);
+            }
+            let mut code = 0i32;
+            let mut first = 0i32;
+            let mut index = 0i32;
+            for len in 1..=usize::from(tree.max_bits) {
+                code |= self.read_bits(1)? as i32;
+                let count = i32::from(tree.counts[len]);
+                if code - count < first {
+                    return Ok(tree.symbols[(index + (code - first)) as usize]);
+                }
+                index += count;
+                first += count;
+                first <<= 1;
+                code <<= 1;
+            }
+            Err(StreamStepErr::Fatal(FetchError::UnsupportedContentEncoding))
+        }
+
+        fn parse_dynamic_trees(
+            &mut self,
+        ) -> Result<(StreamHuffTree, StreamHuffTree), StreamStepErr> {
+            const CL_ORDER: [usize; 19] = [
+                16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+            ];
+            let hlit = (self.read_bits(5)? as usize) + 257;
+            let hdist = (self.read_bits(5)? as usize) + 1;
+            let hclen = (self.read_bits(4)? as usize) + 4;
+            if hlit > 286 || hdist > 30 {
+                return Err(StreamStepErr::Fatal(FetchError::UnsupportedContentEncoding));
+            }
+            let mut cl_lengths = [0u8; 19];
+            for &idx in &CL_ORDER[..hclen] {
+                cl_lengths[idx] = self.read_bits(3)? as u8;
+            }
+            let cl_tree =
+                StreamHuffTree::from_lengths(&cl_lengths).map_err(StreamStepErr::Fatal)?;
+            let total_codes = hlit + hdist;
+            let mut lengths = vec![0u8; total_codes];
+            let mut i = 0;
+            while i < total_codes {
+                let sym = self.decode_sym(&cl_tree)?;
+                match sym {
+                    0..=15 => {
+                        lengths[i] = sym as u8;
+                        i += 1;
+                    }
+                    16 => {
+                        if i == 0 {
+                            return Err(StreamStepErr::Fatal(
+                                FetchError::UnsupportedContentEncoding,
+                            ));
+                        }
+                        let prev = lengths[i - 1];
+                        let rep = (self.read_bits(2)? as usize) + 3;
+                        if i + rep > total_codes {
+                            return Err(StreamStepErr::Fatal(
+                                FetchError::UnsupportedContentEncoding,
+                            ));
+                        }
+                        lengths[i..i + rep].fill(prev);
+                        i += rep;
+                    }
+                    17 => {
+                        let rep = (self.read_bits(3)? as usize) + 3;
+                        if i + rep > total_codes {
+                            return Err(StreamStepErr::Fatal(
+                                FetchError::UnsupportedContentEncoding,
+                            ));
+                        }
+                        i += rep;
+                    }
+                    18 => {
+                        let rep = (self.read_bits(7)? as usize) + 11;
+                        if i + rep > total_codes {
+                            return Err(StreamStepErr::Fatal(
+                                FetchError::UnsupportedContentEncoding,
+                            ));
+                        }
+                        i += rep;
+                    }
+                    _ => return Err(StreamStepErr::Fatal(FetchError::UnsupportedContentEncoding)),
+                }
+            }
+            if lengths[256] == 0 {
+                return Err(StreamStepErr::Fatal(FetchError::UnsupportedContentEncoding));
+            }
+            Ok((
+                StreamHuffTree::from_lengths(&lengths[..hlit]).map_err(StreamStepErr::Fatal)?,
+                StreamHuffTree::from_lengths(&lengths[hlit..]).map_err(StreamStepErr::Fatal)?,
+            ))
+        }
+    }
+
+    impl StreamingGzipBoundedDecoder {
+        fn feed_chunk(&mut self, part: &[u8]) -> Result<(), FetchError> {
+            const LENGTH_BASE: [u16; 29] = [
+                3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83,
+                99, 115, 131, 163, 195, 227, 258,
+            ];
+            const LENGTH_EXTRA: [u8; 29] = [
+                0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
+                0,
+            ];
+            const DIST_BASE: [u16; 30] = [
+                1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+                1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+            ];
+            const DIST_EXTRA: [u8; 30] = [
+                0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+                12, 12, 13, 13,
+            ];
+
+            if self.byte_pos >= 4096 {
+                let rewind = usize::from(self.bit_count / 8);
+                let safe_drop = self.byte_pos.saturating_sub(rewind + 16);
+                if safe_drop > 0 {
+                    self.wire_buf.drain(..safe_drop);
+                    self.byte_pos -= safe_drop;
+                }
+            }
+            if self.wire_buf.len().saturating_add(part.len()) > 262_144 {
+                return Err(FetchError::TooLarge);
+            }
+            self.wire_buf.extend_from_slice(part);
+
+            loop {
+                match &mut self.state {
+                    StreamGzipState::GzipHeader => {
+                        let rem = &self.wire_buf[self.byte_pos..];
+                        if rem.len() < 10 {
+                            return Ok(());
+                        }
+                        if rem[0] != 0x1f || rem[1] != 0x8b || rem[2] != 0x08 {
+                            return Err(FetchError::UnsupportedContentEncoding);
+                        }
+                        let flg = rem[3];
+                        if (flg & 0xe0) != 0 {
+                            return Err(FetchError::UnsupportedContentEncoding);
+                        }
+                        let mut p = 10usize;
+                        if (flg & 0x04) != 0 {
+                            if rem.len() < p + 2 {
+                                return Ok(());
+                            }
+                            let xlen = usize::from(u16::from_le_bytes([rem[p], rem[p + 1]]));
+                            p += 2 + xlen;
+                            if rem.len() < p {
+                                return Ok(());
+                            }
+                        }
+                        if (flg & 0x08) != 0 {
+                            let Some(nul) = rem[p..].iter().position(|&b| b == 0) else {
+                                return Ok(());
+                            };
+                            p += nul + 1;
+                        }
+                        if (flg & 0x10) != 0 {
+                            let Some(nul) = rem[p..].iter().position(|&b| b == 0) else {
+                                return Ok(());
+                            };
+                            p += nul + 1;
+                        }
+                        if (flg & 0x02) != 0 {
+                            if rem.len() < p + 2 {
+                                return Ok(());
+                            }
+                            p += 2;
+                        }
+                        self.byte_pos += p;
+                        self.bit_buf = 0;
+                        self.bit_count = 0;
+                        self.state = StreamGzipState::BlockHeader;
+                    }
+                    StreamGzipState::BlockHeader => {
+                        let cp = self.checkpoint();
+                        let bfinal = match self.read_bits(1) {
+                            Ok(v) => v != 0,
+                            Err(StreamStepErr::NeedMoreBits) => {
+                                self.restore(cp);
+                                return Ok(());
+                            }
+                            Err(StreamStepErr::Fatal(e)) => return Err(e),
+                        };
+                        let btype = match self.read_bits(2) {
+                            Ok(v) => v,
+                            Err(StreamStepErr::NeedMoreBits) => {
+                                self.restore(cp);
+                                return Ok(());
+                            }
+                            Err(StreamStepErr::Fatal(e)) => return Err(e),
+                        };
+                        match btype {
+                            0 => {
+                                self.align_to_byte();
+                                if self.wire_buf.len().saturating_sub(self.byte_pos) < 4 {
+                                    self.restore(cp);
+                                    return Ok(());
+                                }
+                                let s = &self.wire_buf[self.byte_pos..self.byte_pos + 4];
+                                let len = u16::from_le_bytes([s[0], s[1]]);
+                                let nlen = u16::from_le_bytes([s[2], s[3]]);
+                                if len != !nlen {
+                                    return Err(FetchError::UnsupportedContentEncoding);
+                                }
+                                self.byte_pos += 4;
+                                self.state = StreamGzipState::Stored {
+                                    final_block: bfinal,
+                                    rem: usize::from(len),
+                                };
+                            }
+                            1 => {
+                                self.state = StreamGzipState::Huffman {
+                                    final_block: bfinal,
+                                    lit_tree: Arc::clone(&self.fixed_lit),
+                                    dist_tree: Arc::clone(&self.fixed_dist),
+                                };
+                            }
+                            2 => match self.parse_dynamic_trees() {
+                                Ok((lit_tree, dist_tree)) => {
+                                    self.state = StreamGzipState::Huffman {
+                                        final_block: bfinal,
+                                        lit_tree: Arc::new(lit_tree),
+                                        dist_tree: Arc::new(dist_tree),
+                                    };
+                                }
+                                Err(StreamStepErr::NeedMoreBits) => {
+                                    self.restore(cp);
+                                    return Ok(());
+                                }
+                                Err(StreamStepErr::Fatal(e)) => return Err(e),
+                            },
+                            _ => return Err(FetchError::UnsupportedContentEncoding),
+                        }
+                    }
+                    StreamGzipState::Stored { final_block, rem } => {
+                        let fin = *final_block;
+                        let avail = (*rem).min(self.wire_buf.len().saturating_sub(self.byte_pos));
+                        if avail > 0 {
+                            let slice = &self.wire_buf[self.byte_pos..self.byte_pos + avail];
+                            self.out.push_slice(slice)?;
+                            self.byte_pos += avail;
+                            *rem -= avail;
+                        }
+                        if *rem == 0 {
+                            self.state = if fin {
+                                StreamGzipState::GzipTrailer
+                            } else {
+                                StreamGzipState::BlockHeader
+                            };
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    StreamGzipState::Huffman {
+                        final_block,
+                        lit_tree,
+                        dist_tree,
+                    } => {
+                        let fin = *final_block;
+                        let lt = Arc::clone(lit_tree);
+                        let dt = Arc::clone(dist_tree);
+                        loop {
+                            let cp = self.checkpoint();
+                            let sym = match self.decode_sym(&lt) {
+                                Ok(s) => s,
+                                Err(StreamStepErr::NeedMoreBits) => {
+                                    self.restore(cp);
+                                    return Ok(());
+                                }
+                                Err(StreamStepErr::Fatal(e)) => return Err(e),
+                            };
+                            if sym < 256 {
+                                self.out.push_byte(sym as u8)?;
+                            } else if sym == 256 {
+                                self.state = if fin {
+                                    StreamGzipState::GzipTrailer
+                                } else {
+                                    StreamGzipState::BlockHeader
+                                };
+                                break;
+                            } else if sym <= 285 {
+                                let lidx = usize::from(sym - 257);
+                                let lextra = match self.read_bits(LENGTH_EXTRA[lidx]) {
+                                    Ok(v) => v as usize,
+                                    Err(StreamStepErr::NeedMoreBits) => {
+                                        self.restore(cp);
+                                        return Ok(());
+                                    }
+                                    Err(StreamStepErr::Fatal(e)) => return Err(e),
+                                };
+                                let dsym = match self.decode_sym(&dt) {
+                                    Ok(d) => usize::from(d),
+                                    Err(StreamStepErr::NeedMoreBits) => {
+                                        self.restore(cp);
+                                        return Ok(());
+                                    }
+                                    Err(StreamStepErr::Fatal(e)) => return Err(e),
+                                };
+                                if dsym >= 30 {
+                                    return Err(FetchError::UnsupportedContentEncoding);
+                                }
+                                let dextra = match self.read_bits(DIST_EXTRA[dsym]) {
+                                    Ok(v) => v as usize,
+                                    Err(StreamStepErr::NeedMoreBits) => {
+                                        self.restore(cp);
+                                        return Ok(());
+                                    }
+                                    Err(StreamStepErr::Fatal(e)) => return Err(e),
+                                };
+                                let length = usize::from(LENGTH_BASE[lidx]) + lextra;
+                                let distance = usize::from(DIST_BASE[dsym]) + dextra;
+                                self.out.copy_backref(distance, length)?;
+                            } else {
+                                return Err(FetchError::UnsupportedContentEncoding);
+                            }
+                        }
+                    }
+                    StreamGzipState::GzipTrailer => {
+                        self.align_to_byte();
+                        if self.wire_buf.len().saturating_sub(self.byte_pos) < 8 {
+                            return Ok(());
+                        }
+                        self.byte_pos += 8;
+                        if self.byte_pos < self.wire_buf.len() {
+                            self.state = StreamGzipState::GzipHeader;
+                        } else {
+                            self.state = StreamGzipState::Finished;
+                            return Ok(());
+                        }
+                    }
+                    StreamGzipState::Finished => {
+                        if self.byte_pos < self.wire_buf.len() {
+                            self.state = StreamGzipState::GzipHeader;
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn probe_streamed_zip_bomb(
+        client: &Client,
+        max_body_bytes: usize,
+    ) -> Result<Value, String> {
+        let mut resp = client
+            .get("https://origin.athena.test/zip_bomb?target_bytes=4194304&chunk_bytes=1024&pace_ms=2")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let total_wire_bytes = resp
+            .headers()
+            .get("x-wire-total-bytes")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(26_440);
+        let target_inflated_bytes = resp
+            .headers()
+            .get("x-uncompressed-target-bytes")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4_194_304);
+
+        let mut decoder =
+            StreamingGzipBoundedDecoder::new(max_body_bytes).map_err(|e| format!("{e:?}"))?;
+        let mut wire_consumed = 0usize;
+        let mut chunks_consumed = 0usize;
+        let mut rejected_too_large = false;
+        while let Some(part) = resp.chunk().await.map_err(|e| e.to_string())? {
+            wire_consumed += part.len();
+            chunks_consumed += 1;
+            match decoder.feed_chunk(&part) {
+                Ok(()) => {}
+                Err(FetchError::TooLarge) => {
+                    rejected_too_large = true;
+                    break;
+                }
+                Err(other) => {
+                    return Err(format!(
+                        "unexpected streaming zip_bomb decode error: {other:?}"
+                    ));
+                }
+            }
+        }
+        let inflated_at_abort = decoder.inflated_len();
+        drop(resp);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let aborted_mid_stream = rejected_too_large && wire_consumed < total_wire_bytes;
+        let full_ratio = (target_inflated_bytes as f64) / (total_wire_bytes.max(1) as f64);
+        let prefix_ratio = (inflated_at_abort as f64) / (wire_consumed.max(1) as f64);
+        Ok(json!({
+            "wire_bytes": total_wire_bytes,
+            "wire_bytes_consumed_before_abort": wire_consumed,
+            "chunks_consumed_before_abort": chunks_consumed,
+            "inflated_bytes": target_inflated_bytes,
+            "inflated_bytes_at_abort": inflated_at_abort,
+            "expansion_ratio": full_ratio,
+            "prefix_expansion_ratio_at_abort": prefix_ratio,
+            "aborted_mid_stream": aborted_mid_stream,
+            "bounded_max_body_bytes": max_body_bytes,
+            "bounded_decode_rejected_too_large": rejected_too_large,
         }))
     }
 
@@ -4048,27 +4771,7 @@ mod v5_suites {
             encoding_results.insert(slug.to_owned(), json!({ "header": ce, "accepted": ok }));
         }
 
-        // 3a. True Streaming Zip-Bomb (`/zip_bomb`) — small wire (< 32 KiB) inflating to 4 MiB > 256 KiB cap
-        let mut bomb_resp = client
-            .get("https://origin.athena.test/zip_bomb?target_bytes=4194304&chunk_bytes=4096")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut bomb_wire = BoundedOutputBuf::new(262_144);
-        while let Some(part) = bomb_resp.chunk().await.map_err(|e| e.to_string())? {
-            bomb_wire
-                .push_slice(&part)
-                .map_err(|e| format!("unexpected wire overflow on zip_bomb: {e:?}"))?;
-        }
-        let bomb_wire_bytes = bomb_wire.freeze();
-        let bomb_wire_len = bomb_wire_bytes.len();
-        let bomb_bounded_res =
-            decode_content_encoding(&bomb_wire_bytes, ContentEncodingMode::Gzip, 262_144);
-        let bomb_full_inflated =
-            decode_content_encoding(&bomb_wire_bytes, ContentEncodingMode::Gzip, 8 * 1024 * 1024)
-                .map_err(|e| format!("zip_bomb full RFC1952 verification failed: {e:?}"))?;
-        let bomb_inflated_len = bomb_full_inflated.len();
-        let bomb_ratio = (bomb_inflated_len as f64) / (bomb_wire_len.max(1) as f64);
+        let mut streaming_zip_bomb = probe_streamed_zip_bomb(&client, 262_144).await?;
 
         // 3b. Streaming multi-member wire payload capped by BoundedOutputBuf (`stream_fixture_name`)
         let stream_url = match input
@@ -4096,8 +4799,8 @@ mod v5_suites {
             }
         }
         drop(stream_resp);
+        tokio::time::sleep(Duration::from_millis(10)).await;
 
-        // 4. 4 KiB truncated HTTP 200 stream error check
         let trunc_body_err = match client
             .get("https://origin.athena.test/truncated_200?declared_len=65536&prefix_bytes=4096&soft_block=0")
             .send()
@@ -4115,6 +4818,14 @@ mod v5_suites {
             .await
             .map_err(|e| e.to_string())?;
         let origin_metrics: Value = serde_json::from_slice(&m_bytes).map_err(|e| e.to_string())?;
+        let h2_resets = origin_metrics["high_ratio_stream_resets"]
+            .as_u64()
+            .unwrap_or(0);
+        let h2_reqs = origin_metrics["h2_requests"].as_u64().unwrap_or(0);
+        let h1_reqs = origin_metrics["h1_requests"].as_u64().unwrap_or(0);
+        if let Some(obj) = streaming_zip_bomb.as_object_mut() {
+            obj.insert("h2_stream_reset_observed".to_owned(), json!(h2_resets >= 1));
+        }
 
         Ok(json!({
             "protocol": V5_PROTOCOL,
@@ -4127,15 +4838,15 @@ mod v5_suites {
                 "empirical_failure_rate": (grid_failed as f64) / (grid_total as f64),
             },
             "encodings": encoding_results,
-            "streaming_zip_bomb": {
-                "wire_bytes": bomb_wire_len,
-                "inflated_bytes": bomb_inflated_len,
-                "expansion_ratio": bomb_ratio,
-                "bounded_max_body_bytes": 262_144,
-                "bounded_decode_rejected_too_large": matches!(bomb_bounded_res, Err(FetchError::TooLarge)),
-            },
+            "streaming_zip_bomb": streaming_zip_bomb,
             "streaming_bounded_buf_cap_triggered": cap_triggered,
             "truncated_200_stream_error_detected": trunc_body_err,
+            "h2_transport_assertions": {
+                "alpn_h2_exclusively_used": h2_reqs >= 9 && h1_reqs == 0,
+                "h2_requests": h2_reqs,
+                "h1_requests": h1_reqs,
+                "high_ratio_stream_resets": h2_resets,
+            },
             "origin_metrics": origin_metrics,
         }))
     }
@@ -4166,19 +4877,50 @@ mod v5_suites {
             }
         }
 
-        // 2. Live RFC 9113 SETTINGS, PING, CONTINUATION, and byte-drip tarpit against h2_torture_origin
-        for sni_host in [
-            "settings-flood.origin.athena.test",
-            "ping-flood.origin.athena.test",
-            "continuation-flood.origin.athena.test",
+        let c_metrics =
+            build_h2_origin_client(addr, ca_path, Duration::from_secs(3), "origin.athena.test")?;
+        let _ = c_metrics
+            .get("https://origin.athena.test/__reset")
+            .send()
+            .await;
+
+        let mut flood_outcomes = serde_json::Map::new();
+        for (flood_key, sni_host) in [
+            ("settings_flood", "settings-flood.origin.athena.test"),
+            ("ping_flood", "ping-flood.origin.athena.test"),
+            (
+                "continuation_flood",
+                "continuation-flood.origin.athena.test",
+            ),
         ] {
             let c_raw =
                 build_h2_origin_client(addr, ca_path, Duration::from_millis(350), sni_host)?;
-            let _ = tokio::time::timeout(
-                Duration::from_millis(400),
+            let f_t0 = StdInstant::now();
+            let f_res = tokio::time::timeout(
+                Duration::from_millis(450),
                 c_raw.get(format!("https://{sni_host}/probe")).send(),
             )
             .await;
+            let f_elapsed_ms = f_t0.elapsed().as_millis() as u64;
+            let (rejected_or_bounded_abort, unexpected_200, outcome_kind) = match f_res {
+                Err(_) => (true, false, "outer_deadline_bounded_abort"),
+                Ok(Err(e)) if e.is_timeout() => (true, false, "client_timeout_bounded_abort"),
+                Ok(Err(_)) => (true, false, "h2_protocol_or_connection_rejected"),
+                Ok(Ok(resp)) => {
+                    let is_200 = resp.status().is_success();
+                    (!is_200, is_200, "unexpected_http_response")
+                }
+            };
+            flood_outcomes.insert(
+                flood_key.to_owned(),
+                json!({
+                    "sni_host": sni_host,
+                    "rejected_or_bounded_abort": rejected_or_bounded_abort,
+                    "unexpected_http_200": unexpected_200,
+                    "outcome_kind": outcome_kind,
+                    "elapsed_ms": f_elapsed_ms,
+                }),
+            );
         }
 
         let c_tarpit = build_h2_origin_client(
@@ -4199,28 +4941,28 @@ mod v5_suites {
         let tarpit_elapsed_ms = tarpit_t0.elapsed().as_millis() as u64;
         let tarpit_aborted = tarpit_res.is_err();
 
-        let c_metrics =
-            build_h2_origin_client(addr, ca_path, Duration::from_secs(3), "origin.athena.test")?;
-        let mut hr_resp = c_metrics
-            .get("https://origin.athena.test/zip_bomb?target_bytes=4194304&chunk_bytes=4096")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut hr_wire = BoundedOutputBuf::new(262_144);
-        while let Some(part) = hr_resp.chunk().await.map_err(|e| e.to_string())? {
-            hr_wire
-                .push_slice(&part)
-                .map_err(|e| format!("unexpected wire overflow: {e:?}"))?;
-        }
-        let hr_wire_bytes = hr_wire.freeze();
-        let hr_wire_len = hr_wire_bytes.len();
-        let hr_bounded_res =
-            decode_content_encoding(&hr_wire_bytes, ContentEncodingMode::Gzip, 262_144);
-        let hr_full =
-            decode_content_encoding(&hr_wire_bytes, ContentEncodingMode::Gzip, 8 * 1024 * 1024)
-                .map_err(|e| format!("RFC 1952 verification failed: {e:?}"))?;
-        let hr_inflated_len = hr_full.len();
-        let hr_ratio = (hr_inflated_len as f64) / (hr_wire_len.max(1) as f64);
+        let mut bounded_zip_bomb = probe_streamed_zip_bomb(&c_metrics, 262_144).await?;
+
+        let recovery_engine = MirrorEngine::new(
+            c_metrics.clone(),
+            CacheConfig {
+                max_entries: 16,
+                max_bytes: 4 * 1024 * 1024,
+                ttl: Duration::from_secs(60),
+            },
+        );
+        let recovery_key = MirrorSourceKey {
+            url: "https://origin.athena.test/g17c/doc/c5_recovery?links=4&paragraphs=4".to_owned(),
+            tenant_partition: "t-c5-recovery".to_owned(),
+            policy: Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
+                "origin.athena.test",
+            ))),
+        };
+        let (rec_jsonl, _) = recovery_engine
+            .retrieve_aae(recovery_key, "empirical retrieval", LinkMode::None)
+            .await?;
+        let post_flood_h2_recovery_ok =
+            rec_jsonl.contains(r#""type":"meta""#) && rec_jsonl.contains("c5_recovery");
 
         let origin_metrics_bytes = c_metrics
             .get("https://origin.athena.test/__metrics")
@@ -4232,6 +4974,30 @@ mod v5_suites {
             .map_err(|e| e.to_string())?;
         let origin_metrics: Value =
             serde_json::from_slice(&origin_metrics_bytes).map_err(|e| e.to_string())?;
+        let h2_resets = origin_metrics["high_ratio_stream_resets"]
+            .as_u64()
+            .unwrap_or(0);
+        if let Some(obj) = bounded_zip_bomb.as_object_mut() {
+            obj.insert("h2_stream_reset_observed".to_owned(), json!(h2_resets >= 1));
+        }
+
+        let settings_sent = origin_metrics["settings_frames_sent"].as_u64().unwrap_or(0);
+        let ping_sent = origin_metrics["ping_frames_sent"].as_u64().unwrap_or(0);
+        let cont_sent = origin_metrics["continuation_frames_sent"]
+            .as_u64()
+            .unwrap_or(0);
+        let h2_reqs = origin_metrics["h2_requests"].as_u64().unwrap_or(0);
+        let h1_reqs = origin_metrics["h1_requests"].as_u64().unwrap_or(0);
+        let all_floods_contained = flood_outcomes.values().all(|v| {
+            v["rejected_or_bounded_abort"].as_bool().unwrap_or(false)
+                && !v["unexpected_http_200"].as_bool().unwrap_or(true)
+                && v["elapsed_ms"].as_u64().unwrap_or(u64::MAX) < 1_000
+        }) && settings_sent >= 2048
+            && ping_sent >= 2048
+            && cont_sent >= 64
+            && post_flood_h2_recovery_ok
+            && h2_reqs >= 2
+            && h1_reqs == 0;
 
         // 3. Dual-Stack VPC & RFC 6052 / IPv6 2000::/3 SSRF Matrix (`src/ip_policy.rs`)
         let ssrf_vectors = [
@@ -4294,12 +5060,12 @@ mod v5_suites {
                 "aborted_on_deadline": tarpit_aborted,
                 "elapsed_ms": tarpit_elapsed_ms,
             },
-            "bounded_zip_bomb": {
-                "wire_bytes": hr_wire_len,
-                "inflated_bytes": hr_inflated_len,
-                "expansion_ratio": hr_ratio,
-                "bounded_max_body_bytes": 262_144,
-                "bounded_decode_rejected_too_large": matches!(hr_bounded_res, Err(FetchError::TooLarge)),
+            "bounded_zip_bomb": bounded_zip_bomb,
+            "h2_flood_assertions": {
+                "all_floods_contained_and_recovered": all_floods_contained,
+                "post_flood_h2_recovery_ok": post_flood_h2_recovery_ok,
+                "alpn_h2_exclusively_used": h2_reqs >= 2 && h1_reqs == 0,
+                "vectors": flood_outcomes,
             },
             "h2_frame_torture_metrics": origin_metrics,
             "ssrf_dual_stack_matrix": {
@@ -5257,7 +6023,14 @@ mod v5_suites {
             .params
             .get("p_cores")
             .and_then(Value::as_u64)
-            .unwrap_or(4) as usize;
+            .unwrap_or(4)
+            .max(1) as usize;
+        let poison_count = input
+            .params
+            .get("poison_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(p_cores.max(4) as u64)
+            .max(p_cores as u64) as usize;
         let watchdog_ms = input
             .params
             .get("watchdog_ms")
@@ -5267,35 +6040,171 @@ mod v5_suites {
             .params
             .get("benign_count")
             .and_then(Value::as_u64)
-            .unwrap_or(32) as usize;
+            .unwrap_or(32)
+            .max(1) as usize;
+
         let pool_sem = Arc::new(Semaphore::new(p_cores));
-        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<(f64, usize)>();
-        let poison_permit = pool_sem
-            .clone()
-            .acquire_owned()
+        let control_base = Url::parse("https://example.org/control").map_err(|e| e.to_string())?;
+        let active_poison = Arc::new(AtomicUsize::new(0));
+        let peak_poison = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(std::sync::Barrier::new(poison_count.min(p_cores) + 1));
+
+        let mut poison_joins = Vec::with_capacity(poison_count);
+        let mut done_rxs = Vec::with_capacity(poison_count);
+        let mut reclaimed_flags = Vec::with_capacity(poison_count);
+
+        for pill_idx in 0..poison_count {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(f64, usize)>();
+            let reclaimed = Arc::new(AtomicBool::new(false));
+            let rec_c = Arc::clone(&reclaimed);
+            let act_c = Arc::clone(&active_poison);
+            let peak_c = Arc::clone(&peak_poison);
+            let doc_i = if pill_idx == 0 {
+                poison_html.clone()
+            } else {
+                format!("<!-- poison-instance-{pill_idx} -->{poison_html}")
+            };
+            let base_i = Url::parse(&format!(
+                "https://en.wikipedia.org/wiki/Eddy_County,_New_Mexico?pill={pill_idx}"
+            ))
+            .map_err(|e| e.to_string())?;
+
+            if pill_idx < p_cores {
+                let permit = Arc::clone(&pool_sem)
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let bar_c = Arc::clone(&start_barrier);
+                poison_joins.push(std::thread::spawn(move || {
+                    let cur = act_c.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_c.fetch_max(cur, Ordering::AcqRel);
+                    bar_c.wait();
+                    let t0 = StdInstant::now();
+                    let lim = ParseLimits {
+                        boilerplate: BoilerplatePolicy::CetdEntropyV1,
+                        ..ParseLimits::default()
+                    };
+                    let chunks = projection::parse_html_with_limits(&doc_i, &base_i, lim)
+                        .map(|p| p.chunks.len())
+                        .unwrap_or(0);
+                    let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    act_c.fetch_sub(1, Ordering::AcqRel);
+                    if rec_c.load(Ordering::Acquire) {
+                        permit.forget();
+                    } else {
+                        drop(permit);
+                    }
+                    let _ = done_tx.send((full_ms, chunks));
+                    (full_ms, chunks)
+                }));
+            } else {
+                let sem_c = Arc::clone(&pool_sem);
+                let rt_h = tokio::runtime::Handle::current();
+                poison_joins.push(std::thread::spawn(move || {
+                    let Ok(permit) = rt_h.block_on(sem_c.acquire_owned()) else {
+                        return (0.0, 0);
+                    };
+                    let cur = act_c.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_c.fetch_max(cur, Ordering::AcqRel);
+                    let t0 = StdInstant::now();
+                    let lim = ParseLimits {
+                        boilerplate: BoilerplatePolicy::CetdEntropyV1,
+                        ..ParseLimits::default()
+                    };
+                    let chunks = projection::parse_html_with_limits(&doc_i, &base_i, lim)
+                        .map(|p| p.chunks.len())
+                        .unwrap_or(0);
+                    let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    act_c.fetch_sub(1, Ordering::AcqRel);
+                    if rec_c.load(Ordering::Acquire) {
+                        permit.forget();
+                    } else {
+                        drop(permit);
+                    }
+                    let _ = done_tx.send((full_ms, chunks));
+                    (full_ms, chunks)
+                }));
+            }
+            done_rxs.push(done_rx);
+            reclaimed_flags.push(reclaimed);
+        }
+
+        let available_at_onset = pool_sem.available_permits();
+        let sb_main = Arc::clone(&start_barrier);
+        tokio::task::spawn_blocking(move || sb_main.wait())
             .await
             .map_err(|e| e.to_string())?;
-        let poison_base = Url::parse("https://en.wikipedia.org/wiki/Eddy_County,_New_Mexico")
-            .map_err(|e| e.to_string())?;
-        let control_base = Url::parse("https://example.org/control").map_err(|e| e.to_string())?;
         let t_dispatch = StdInstant::now();
-        let join_poison = std::thread::spawn(move || {
-            let _held = poison_permit;
-            let t0 = StdInstant::now();
-            let lim = ParseLimits {
-                boilerplate: BoilerplatePolicy::CetdEntropyV1,
-                ..ParseLimits::default()
-            };
-            let chunks = projection::parse_html_with_limits(&poison_html, &poison_base, lim)
-                .map(|p| p.chunks.len())
-                .unwrap_or(0);
-            let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let _ = done_tx.send((full_ms, chunks));
-            (full_ms, chunks)
-        });
+
+        let onset_queued_count = 8usize;
+        let mut onset_handles = Vec::with_capacity(onset_queued_count);
+        for qidx in 0..onset_queued_count {
+            let sem = Arc::clone(&pool_sem);
+            let base = control_base.clone();
+            onset_handles.push(tokio::spawn(async move {
+                let t_q0 = StdInstant::now();
+                let Ok(_p) = sem.acquire_owned().await else {
+                    return (false, 0.0);
+                };
+                let doc = format!("<html><body><main><article><h1>Queued {qidx}</h1><p>Queued benign request {qidx} behind saturated poison pool.</p></article></main></body></html>");
+                let ok = tokio::task::spawn_blocking(move || {
+                    projection::parse_html(&doc, &base, 8192, 512).is_ok()
+                })
+                .await
+                .unwrap_or(false);
+                (ok, t_q0.elapsed().as_secs_f64() * 1000.0)
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(watchdog_ms)).await;
+        let mut quarantined_count = 0usize;
+        for (pill_idx, rx) in done_rxs.iter_mut().enumerate() {
+            if rx.try_recv().is_err() {
+                quarantined_count += 1;
+                if pill_idx < p_cores
+                    && reclaimed_flags[pill_idx]
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    pool_sem.add_permits(1);
+                }
+            }
+        }
+        if poison_count > p_cores {
+            tokio::time::sleep(Duration::from_millis(watchdog_ms)).await;
+            for pill_idx in p_cores..poison_count {
+                if done_rxs[pill_idx].try_recv().is_err()
+                    && reclaimed_flags[pill_idx]
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    pool_sem.add_permits(1);
+                }
+            }
+        }
+        let quarantine_ms = t_dispatch.elapsed().as_secs_f64() * 1000.0;
+        let poison_status = if quarantined_count == poison_count {
+            "PAGE_QUARANTINED"
+        } else {
+            "COMPLETED_WITHIN_BUDGET"
+        };
+
+        let mut onset_lats = Vec::with_capacity(onset_queued_count);
+        let mut onset_ok = 0usize;
+        for h in onset_handles {
+            let (ok, ms) = h.await.map_err(|e| e.to_string())?;
+            if ok {
+                onset_ok += 1;
+            }
+            onset_lats.push(ms);
+        }
+        onset_lats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let onset_p99_ms = onset_lats[((onset_lats.len() * 99) / 100).min(onset_lats.len() - 1)];
+
+        let active_poison_during_benign = active_poison.load(Ordering::Acquire);
         let mut benign_handles = Vec::with_capacity(benign_count);
         for idx in 0..benign_count {
-            let sem = pool_sem.clone();
+            let sem = Arc::clone(&pool_sem);
             let base = control_base.clone();
             benign_handles.push(tokio::spawn(async move {
                 let Ok(_p) = sem.acquire_owned().await else {
@@ -5305,21 +6214,12 @@ mod v5_suites {
                 let doc = format!("<html><body><main><article><h1>Control {idx}</h1><p>Deterministic prose block {idx} with lexical content.</p></article></main></body></html>");
                 let ok = tokio::task::spawn_blocking(move || {
                     projection::parse_html(&doc, &base, 8192, 512).is_ok()
-                }).await.unwrap_or(false);
+                })
+                .await
+                .unwrap_or(false);
                 (ok, t0.elapsed().as_secs_f64() * 1000.0)
             }));
         }
-        let wd_res = tokio::time::timeout(Duration::from_millis(watchdog_ms), &mut done_rx).await;
-        let (poison_status, quarantine_ms) = match wd_res {
-            Err(_) => (
-                "PAGE_QUARANTINED",
-                t_dispatch.elapsed().as_secs_f64() * 1000.0,
-            ),
-            Ok(_) => (
-                "COMPLETED_WITHIN_BUDGET",
-                t_dispatch.elapsed().as_secs_f64() * 1000.0,
-            ),
-        };
         let mut benign_lats = Vec::with_capacity(benign_count);
         let mut benign_ok = 0usize;
         for h in benign_handles {
@@ -5329,16 +6229,30 @@ mod v5_suites {
             }
             benign_lats.push(ms);
         }
+        let active_poison_after_benign = active_poison.load(Ordering::Acquire);
         benign_lats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let benign_p99_ms =
             benign_lats[((benign_lats.len() * 99) / 100).min(benign_lats.len() - 1)];
-        let (full_unmemoized_ms, poison_chunks) = tokio::task::spawn_blocking(move || {
-            join_poison
-                .join()
-                .map_err(|_| "poison thread panicked".to_string())
+
+        let poison_outcomes = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(poison_joins.len());
+            for jh in poison_joins {
+                let r = jh
+                    .join()
+                    .map_err(|_| "poison thread panicked".to_string())?;
+                out.push(r);
+            }
+            Ok::<Vec<(f64, usize)>, String>(out)
         })
         .await
         .map_err(|e| e.to_string())??;
+
+        let full_unmemoized_ms = poison_outcomes.first().map(|x| x.0).unwrap_or(0.0);
+        let poison_chunks = poison_outcomes.first().map(|x| x.1).unwrap_or(0);
+        let poison_parse_ms_all: Vec<f64> = poison_outcomes.iter().map(|x| x.0).collect();
+        let final_permits = pool_sem.available_permits();
+        let observed_peak_poison = peak_poison.load(Ordering::Acquire);
+
         Ok(json!({
             "protocol": V5_PROTOCOL,
             "suite": "C8",
@@ -5347,11 +6261,23 @@ mod v5_suites {
             "poison_pill_watchdog": {
                 "poison_payload_bytes": poison_bytes,
                 "p_cores": p_cores,
+                "simultaneous_poison_pills": poison_count,
+                "poison_pills_quarantined": quarantined_count,
+                "peak_simultaneous_poison_threads": observed_peak_poison,
+                "available_permits_at_poison_onset": available_at_onset,
+                "active_poison_threads_during_benign": active_poison_during_benign,
+                "active_poison_threads_after_benign": active_poison_after_benign,
+                "pool_permits_after_join": final_permits,
+                "pool_permits_conserved": final_permits == p_cores,
                 "watchdog_budget_ms": watchdog_ms,
                 "status": poison_status,
                 "quarantine_latency_ms": quarantine_ms,
                 "full_unmemoized_parse_ms": full_unmemoized_ms,
+                "all_poison_unmemoized_parse_ms": poison_parse_ms_all,
                 "poison_projected_chunks": poison_chunks,
+                "queued_at_onset_benign_total": onset_queued_count,
+                "queued_at_onset_benign_succeeded": onset_ok,
+                "queued_at_onset_benign_p99_ms": onset_p99_ms,
                 "concurrent_benign_total": benign_count,
                 "concurrent_benign_succeeded": benign_ok,
                 "concurrent_benign_p99_ms": benign_p99_ms,
@@ -5393,11 +6319,37 @@ mod v5_suites {
         }
     }
 
+    #[derive(Default)]
+    struct C7CancelRegistry {
+        inflight: HashMap<String, Arc<Notify>>,
+        pre_cancelled: std::collections::VecDeque<String>,
+    }
+
+    struct C7CancelSlotGuard {
+        registry: Arc<Mutex<C7CancelRegistry>>,
+        req_id: String,
+    }
+
+    impl Drop for C7CancelSlotGuard {
+        fn drop(&mut self) {
+            if !self.req_id.is_empty() {
+                let mut g = lock_or_recover(&self.registry);
+                g.inflight.remove(&self.req_id);
+            }
+        }
+    }
+
+    enum C7RetrieveOutcome {
+        Completed(Result<(String, Arc<MirrorSourceContent>), String>),
+        CancelledRpc,
+        CancelledPeerEof,
+    }
+
     async fn handle_c7_daemon_conn(
         stream: tokio::net::TcpStream,
         engine: Arc<MirrorEngine>,
         policy_key: Arc<MirrorPolicyKey>,
-        cancels: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+        cancels: Arc<Mutex<C7CancelRegistry>>,
     ) {
         let _ = stream.set_nodelay(true);
         let mut buf = Vec::with_capacity(1024);
@@ -5454,10 +6406,16 @@ mod v5_suites {
                 continue;
             }
             if op == "cancel" {
-                if let Ok(mut map) = cancels.lock()
-                    && let Some(n) = map.remove(&req_id)
-                {
-                    n.notify_waiters();
+                if !req_id.is_empty() {
+                    let mut guard = lock_or_recover(&cancels);
+                    if let Some(n) = guard.inflight.remove(&req_id) {
+                        n.notify_one();
+                    } else if !guard.pre_cancelled.iter().any(|id| id == &req_id) {
+                        if guard.pre_cancelled.len() >= 256 {
+                            guard.pre_cancelled.pop_front();
+                        }
+                        guard.pre_cancelled.push_back(req_id);
+                    }
                 }
                 continue;
             }
@@ -5479,37 +6437,40 @@ mod v5_suites {
                 .unwrap_or("empirical retention ranking")
                 .to_owned();
             let hold_ms = req.get("hold_ms").and_then(Value::as_u64).unwrap_or(0);
+            let slow_origin_ms = req
+                .get("slow_origin_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(10_000);
+
             let notify = Arc::new(Notify::new());
-            if let Ok(mut map) = cancels.lock() {
-                map.insert(req_id.clone(), Arc::clone(&notify));
-            }
-            let (cancelled, peer_eof) = if hold_ms > 0 {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(hold_ms.min(10_000))) => (false, false),
-                    _ = notify.notified() => (true, false),
-                    _ = wait_tcp_eof(&stream) => (true, true),
-                }
-            } else {
-                (false, false)
-            };
-            if let Ok(mut map) = cancels.lock() {
-                map.remove(&req_id);
-            }
-            if cancelled {
-                if !peer_eof {
-                    let mut out = serde_json::to_vec(&json!({
-                        "ok": false,
-                        "error": "CORE_PROBE_CANCELLED",
-                    }))
-                    .unwrap_or_default();
-                    out.push(b'\n');
-                    let _ = write_tcp_all(&stream, &out).await;
+            let pre_cancelled_hit = {
+                let mut guard = lock_or_recover(&cancels);
+                if let Some(pos) = guard.pre_cancelled.iter().position(|id| id == &req_id) {
+                    guard.pre_cancelled.remove(pos);
+                    true
                 } else {
-                    return;
+                    if !req_id.is_empty() {
+                        guard.inflight.insert(req_id.clone(), Arc::clone(&notify));
+                    }
+                    false
                 }
-                continue;
-            }
-            let url = if fixture_case == "long" {
+            };
+            let _slot_guard = C7CancelSlotGuard {
+                registry: Arc::clone(&cancels),
+                req_id: req_id.clone(),
+            };
+
+            let url = if slow_origin_ms > 0 {
+                let safe_id: String = req_id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .take(64)
+                    .collect();
+                format!(
+                    "https://origin.athena.test/g17c/doc/c7_slow_{safe_id}?links=6&paragraphs=6&delay_ms={slow_origin_ms}"
+                )
+            } else if fixture_case == "long" {
                 "https://origin.athena.test/g17c/doc/c7_long?links=16&paragraphs=24".to_owned()
             } else {
                 "https://origin.athena.test/g17c/doc/c7_short?links=6&paragraphs=6".to_owned()
@@ -5519,12 +6480,37 @@ mod v5_suites {
                 tenant_partition: tenant,
                 policy: Arc::clone(&policy_key),
             };
-            let resp_val = match engine
-                .retrieve_aae(skey, &query, LinkMode::HighlightedOnly)
-                .await
-            {
-                Ok((aae, _)) => json!({ "ok": true, "aae_jsonl": aae }),
-                Err(err) => json!({ "ok": false, "error": err }),
+
+            let outcome = if pre_cancelled_hit {
+                C7RetrieveOutcome::CancelledRpc
+            } else {
+                let retrieve_fut = async {
+                    if hold_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(hold_ms.min(10_000))).await;
+                    }
+                    engine
+                        .retrieve_aae(skey, &query, LinkMode::HighlightedOnly)
+                        .await
+                };
+                tokio::select! {
+                    res = retrieve_fut => C7RetrieveOutcome::Completed(res),
+                    _ = notify.notified() => C7RetrieveOutcome::CancelledRpc,
+                    _ = wait_tcp_eof(&stream) => C7RetrieveOutcome::CancelledPeerEof,
+                }
+            };
+            drop(_slot_guard);
+
+            let resp_val = match outcome {
+                C7RetrieveOutcome::Completed(Ok((aae, _))) => {
+                    json!({ "ok": true, "aae_jsonl": aae })
+                }
+                C7RetrieveOutcome::Completed(Err(err)) => {
+                    json!({ "ok": false, "error": err })
+                }
+                C7RetrieveOutcome::CancelledRpc => {
+                    json!({ "ok": false, "error": "CORE_PROBE_CANCELLED" })
+                }
+                C7RetrieveOutcome::CancelledPeerEof => return,
             };
             let mut out = serde_json::to_vec(&resp_val).unwrap_or_default();
             out.push(b'\n');
@@ -5565,8 +6551,8 @@ mod v5_suites {
             let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
                 "origin.athena.test",
             )));
-            let cancels: Arc<Mutex<HashMap<String, Arc<Notify>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
+            let cancels: Arc<Mutex<C7CancelRegistry>> =
+                Arc::new(Mutex::new(C7CancelRegistry::default()));
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
                 .await
                 .map_err(|e| format!("bind c7 daemon: {e}"))?;

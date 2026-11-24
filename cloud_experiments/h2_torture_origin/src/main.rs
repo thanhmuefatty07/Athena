@@ -560,6 +560,7 @@ impl DeflateBitWriter {
     }
 }
 
+#[cfg(test)]
 fn build_rfc1952_high_ratio_html_uncached(target_bytes: usize) -> Bytes {
     const PREFIX: &[u8] = b"<!doctype html><html><body><main><article><h1>ZipBomb</h1><p>";
     const SUFFIX: &[u8] = b"</p></article></main></body></html>";
@@ -608,6 +609,7 @@ fn build_rfc1952_high_ratio_html_uncached(target_bytes: usize) -> Bytes {
     Bytes::from(bw.out)
 }
 
+#[cfg(test)]
 fn encode_rfc1952_high_ratio_html(target_bytes: usize) -> Bytes {
     if target_bytes == 4_194_304 {
         static DEFAULT_BOMB: OnceLock<Bytes> = OnceLock::new();
@@ -616,6 +618,129 @@ fn encode_rfc1952_high_ratio_html(target_bytes: usize) -> Bytes {
             .clone();
     }
     build_rfc1952_high_ratio_html_uncached(target_bytes)
+}
+
+enum ZipBombStreamPhase {
+    Init,
+    Matches { rem: usize },
+    TailAndTrailer,
+    Done,
+}
+
+struct StreamingRfc1952ZipBomb {
+    total_uncompressed: usize,
+    total_wire_bytes: usize,
+    tail_literals: usize,
+    crc32: u32,
+    phase: ZipBombStreamPhase,
+    bw: DeflateBitWriter,
+}
+
+impl StreamingRfc1952ZipBomb {
+    const PREFIX: &'static [u8] = b"<!doctype html><html><body><main><article><h1>ZipBomb</h1><p>";
+    const SUFFIX: &'static [u8] = b"</p></article></main></body></html>";
+
+    fn fixed_literal_bits(bytes: &[u8]) -> usize {
+        bytes
+            .iter()
+            .map(|&b| if b <= 143 { 8usize } else { 9usize })
+            .sum()
+    }
+
+    fn new(target_bytes: usize, chunk_hint: usize) -> Self {
+        let min_len = Self::PREFIX.len() + Self::SUFFIX.len() + 259;
+        let total_uncompressed = target_bytes.max(min_len);
+        let repeat_total = total_uncompressed - Self::PREFIX.len() - Self::SUFFIX.len();
+        let after_seed = repeat_total - 1;
+        let full_matches = after_seed / 258;
+        let tail_literals = after_seed % 258;
+
+        let deflate_bits = 3
+            + Self::fixed_literal_bits(Self::PREFIX)
+            + 8
+            + full_matches * 13
+            + tail_literals * 8
+            + Self::fixed_literal_bits(Self::SUFFIX)
+            + 7;
+        let total_wire_bytes = 10 + deflate_bits.div_ceil(8) + 8;
+
+        let mut crc = crc32_ieee_slice(Self::PREFIX, 0);
+        let block_a = [b'a'; 4096];
+        let mut rem_a = repeat_total;
+        while rem_a > 0 {
+            let step = rem_a.min(block_a.len());
+            crc = crc32_ieee_slice(&block_a[..step], crc);
+            rem_a -= step;
+        }
+        crc = crc32_ieee_slice(Self::SUFFIX, crc);
+
+        let mut s = Self {
+            total_uncompressed,
+            total_wire_bytes,
+            tail_literals,
+            crc32: crc,
+            phase: ZipBombStreamPhase::Init,
+            bw: DeflateBitWriter::with_capacity(chunk_hint.clamp(256, 65_536) + 512),
+        };
+        s.bw.out
+            .extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x02, 0xff]);
+        s.bw.push_bits_lsb(1, 1);
+        s.bw.push_bits_lsb(0b01, 2);
+        for &b in Self::PREFIX {
+            s.bw.push_fixed_literal(b);
+        }
+        s.bw.push_fixed_literal(b'a');
+        s.phase = ZipBombStreamPhase::Matches { rem: full_matches };
+        s
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self.phase, ZipBombStreamPhase::Done) && self.bw.out.is_empty()
+    }
+
+    fn next_chunk(&mut self, max_chunk: usize) -> Option<Bytes> {
+        let cap = max_chunk.max(1);
+        while self.bw.out.len() < cap {
+            match self.phase {
+                ZipBombStreamPhase::Init => unreachable!(),
+                ZipBombStreamPhase::Matches { mut rem } => {
+                    while self.bw.out.len() < cap && rem > 0 {
+                        self.bw.push_huff_msb(0xC5, 8);
+                        self.bw.push_huff_msb(0x00, 5);
+                        rem -= 1;
+                    }
+                    self.phase = if rem == 0 {
+                        ZipBombStreamPhase::TailAndTrailer
+                    } else {
+                        ZipBombStreamPhase::Matches { rem }
+                    };
+                }
+                ZipBombStreamPhase::TailAndTrailer => {
+                    for _ in 0..self.tail_literals {
+                        self.bw.push_fixed_literal(b'a');
+                    }
+                    for &b in Self::SUFFIX {
+                        self.bw.push_fixed_literal(b);
+                    }
+                    self.bw.push_huff_msb(0x00, 7);
+                    self.bw.finish_to_byte_boundary();
+                    self.bw.out.extend_from_slice(&self.crc32.to_le_bytes());
+                    self.bw
+                        .out
+                        .extend_from_slice(&(self.total_uncompressed as u32).to_le_bytes());
+                    self.phase = ZipBombStreamPhase::Done;
+                }
+                ZipBombStreamPhase::Done => break,
+            }
+        }
+        if self.bw.out.is_empty() {
+            return None;
+        }
+        let take = cap.min(self.bw.out.len());
+        let piece = Bytes::copy_from_slice(&self.bw.out[..take]);
+        self.bw.out.drain(..take);
+        Some(piece)
+    }
 }
 
 fn encode_rfc7932_uncompressed(payload: &[u8]) -> Bytes {
@@ -851,6 +976,12 @@ enum RoutePlan {
         headers: Vec<(&'static str, String)>,
         body: Bytes,
     },
+    DelayedImmediate {
+        status: StatusCode,
+        headers: Vec<(&'static str, String)>,
+        body: Bytes,
+        delay_ms: u64,
+    },
     PacedChunks {
         chunk_bytes: usize,
         delay_ms: u64,
@@ -867,6 +998,11 @@ enum RoutePlan {
         repeats: usize,
         wire_chunk_bytes: usize,
         encoding: String,
+    },
+    ZipBombStream {
+        target_bytes: usize,
+        wire_chunk_bytes: usize,
+        pace_ms: u64,
     },
 }
 
@@ -1020,14 +1156,18 @@ fn plan_route(
         let wire_chunk_bytes = params
             .get("chunk_bytes")
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4096)
+            .unwrap_or(1024)
             .clamp(256, 65_536);
+        let pace_ms = params
+            .get("pace_ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(500);
         metrics.zip_bomb_served.fetch_add(1, Ordering::Relaxed);
-        return RoutePlan::RepeatedStream {
-            member: encode_rfc1952_high_ratio_html(target_bytes),
-            repeats: 1,
+        return RoutePlan::ZipBombStream {
+            target_bytes,
             wire_chunk_bytes,
-            encoding: "gzip".to_owned(),
+            pace_ms,
         };
     }
 
@@ -1242,18 +1382,32 @@ fn plan_route(
             .get("paragraphs")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(16);
+        let delay_ms = params
+            .get("delay_ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(10_000);
         let multi_topic = params.get("multi_topic").is_some_and(|v| v == "1");
         let body = if multi_topic {
             build_g17c_multi_topic_html(id, links, paragraphs)
         } else {
             build_g17c_html(id, links, paragraphs)
         };
+        let headers = vec![
+            ("content-type", "text/html; charset=utf-8".to_owned()),
+            ("etag", format!("\"g17c-doc-{id}\"")),
+        ];
+        if delay_ms > 0 {
+            return RoutePlan::DelayedImmediate {
+                status: StatusCode::OK,
+                headers,
+                body,
+                delay_ms,
+            };
+        }
         return RoutePlan::Immediate {
             status: StatusCode::OK,
-            headers: vec![
-                ("content-type", "text/html; charset=utf-8".to_owned()),
-                ("etag", format!("\"g17c-doc-{id}\"")),
-            ],
+            headers,
             body,
         };
     }
@@ -1285,13 +1439,29 @@ fn plan_route(
         };
     }
 
+    let delay_ms = params
+        .get("delay_ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(10_000);
     let html = format!(
         "<!doctype html><html><body><main><article><h1>Athena Origin {path}</h1><p>Canonical loopback origin payload for path {path} with ranking tokens alpha beta gamma delta.</p></article></main></body></html>"
     );
-    RoutePlan::Immediate {
-        status: StatusCode::OK,
-        headers: vec![("content-type", "text/html; charset=utf-8".to_owned())],
-        body: Bytes::from(html.into_bytes()),
+    let headers = vec![("content-type", "text/html; charset=utf-8".to_owned())];
+    let body = Bytes::from(html.into_bytes());
+    if delay_ms > 0 {
+        RoutePlan::DelayedImmediate {
+            status: StatusCode::OK,
+            headers,
+            body,
+            delay_ms,
+        }
+    } else {
+        RoutePlan::Immediate {
+            status: StatusCode::OK,
+            headers,
+            body,
+        }
     }
 }
 
@@ -1345,6 +1515,40 @@ async fn serve_h2_stream(
 
     let plan = plan_route(&path, query.as_deref(), inm.as_deref(), &metrics, true);
     match plan {
+        RoutePlan::DelayedImmediate {
+            status,
+            headers,
+            body,
+            delay_ms,
+        } => {
+            let sleep_fut = tokio::time::sleep(Duration::from_millis(delay_ms));
+            tokio::pin!(sleep_fut);
+            let aborted = tokio::select! {
+                _ = &mut sleep_fut => false,
+                _ = poll_fn(|cx| respond.poll_reset(cx)) => true,
+            };
+            if aborted {
+                metrics.paced_aborts.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let mut builder = Response::builder().status(status);
+            for (k, v) in headers {
+                if let Ok(hv) = HeaderValue::from_str(&v) {
+                    builder = builder.header(k, hv);
+                }
+            }
+            builder = builder.header("content-length", body.len().to_string());
+            let Ok(resp) = builder.body(()) else {
+                return;
+            };
+            let Ok(mut send) = respond.send_response(resp, false) else {
+                metrics.paced_aborts.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if send_h2_data_paced(&mut send, body, true).await.is_err() {
+                metrics.paced_aborts.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         RoutePlan::Immediate {
             status,
             headers,
@@ -1474,6 +1678,61 @@ async fn serve_h2_stream(
                         .high_ratio_bytes_sent
                         .fetch_add(len, Ordering::Relaxed);
                 }
+            }
+        }
+        RoutePlan::ZipBombStream {
+            target_bytes,
+            wire_chunk_bytes,
+            pace_ms,
+        } => {
+            let mut stream_gen = StreamingRfc1952ZipBomb::new(target_bytes, wire_chunk_bytes);
+            let Ok(resp) = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/html; charset=utf-8")
+                .header("content-encoding", "gzip")
+                .header(
+                    "x-wire-total-bytes",
+                    stream_gen.total_wire_bytes.to_string(),
+                )
+                .header(
+                    "x-uncompressed-target-bytes",
+                    stream_gen.total_uncompressed.to_string(),
+                )
+                .body(())
+            else {
+                return;
+            };
+            let Ok(mut send) = respond.send_response(resp, false) else {
+                return;
+            };
+            let mut first = true;
+            while let Some(piece) = stream_gen.next_chunk(wire_chunk_bytes) {
+                if !first && pace_ms > 0 {
+                    let sleep_fut = tokio::time::sleep(Duration::from_millis(pace_ms));
+                    tokio::pin!(sleep_fut);
+                    let aborted = tokio::select! {
+                        _ = &mut sleep_fut => false,
+                        _ = poll_fn(|cx| send.poll_reset(cx)) => true,
+                    };
+                    if aborted {
+                        metrics
+                            .high_ratio_stream_resets
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
+                first = false;
+                let eos = stream_gen.is_done();
+                let len = piece.len() as u64;
+                if send_h2_data_paced(&mut send, piece, eos).await.is_err() {
+                    metrics
+                        .high_ratio_stream_resets
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                metrics
+                    .high_ratio_bytes_sent
+                    .fetch_add(len, Ordering::Relaxed);
             }
         }
     }
@@ -1770,6 +2029,27 @@ async fn handle_http1_conn(
                 }
                 return;
             }
+            RoutePlan::DelayedImmediate {
+                status,
+                headers,
+                body,
+                delay_ms,
+            } => {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let reason = status.canonical_reason().unwrap_or("OK");
+                let mut resp = format!("HTTP/1.1 {} {reason}\r\n", status.as_u16());
+                for (k, v) in headers {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+                if tls.write_all(resp.as_bytes()).await.is_err()
+                    || tls.write_all(&body).await.is_err()
+                    || tls.flush().await.is_err()
+                {
+                    metrics.paced_aborts.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
             RoutePlan::RepeatedStream {
                 member,
                 repeats,
@@ -1794,6 +2074,37 @@ async fn handle_http1_conn(
                             .high_ratio_bytes_sent
                             .fetch_add(slice.len() as u64, Ordering::Relaxed);
                     }
+                }
+                return;
+            }
+            RoutePlan::ZipBombStream {
+                target_bytes,
+                wire_chunk_bytes,
+                pace_ms,
+            } => {
+                let mut stream_gen = StreamingRfc1952ZipBomb::new(target_bytes, wire_chunk_bytes);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-encoding: gzip\r\nx-wire-total-bytes: {}\r\nx-uncompressed-target-bytes: {}\r\nconnection: close\r\n\r\n",
+                    stream_gen.total_wire_bytes, stream_gen.total_uncompressed
+                );
+                if tls.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut first = true;
+                while let Some(piece) = stream_gen.next_chunk(wire_chunk_bytes) {
+                    if !first && pace_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(pace_ms)).await;
+                    }
+                    first = false;
+                    if tls.write_all(&piece).await.is_err() || tls.flush().await.is_err() {
+                        metrics
+                            .high_ratio_stream_resets
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    metrics
+                        .high_ratio_bytes_sent
+                        .fetch_add(piece.len() as u64, Ordering::Relaxed);
                 }
                 return;
             }
@@ -2076,6 +2387,25 @@ mod tests {
             ratio > 120.0,
             "expected >120x compression ratio, got {ratio}"
         );
+    }
+
+    #[test]
+    fn streaming_rfc1952_zip_bomb_matches_uncached_byte_for_byte() {
+        for (target, chunk_sz) in [(65_536, 257), (524_288, 1024), (4_194_304, 1024)] {
+            let expected = build_rfc1952_high_ratio_html_uncached(target);
+            let mut stream_gen = StreamingRfc1952ZipBomb::new(target, chunk_sz);
+            assert_eq!(stream_gen.total_wire_bytes, expected.len());
+            let mut actual = Vec::with_capacity(expected.len());
+            let mut chunk_count = 0usize;
+            while let Some(part) = stream_gen.next_chunk(chunk_sz) {
+                assert!(part.len() <= chunk_sz);
+                actual.extend_from_slice(&part);
+                chunk_count += 1;
+            }
+            assert!(stream_gen.is_done());
+            assert!(chunk_count >= 2);
+            assert_eq!(actual.as_slice(), expected.as_ref());
+        }
     }
 
     #[tokio::test]

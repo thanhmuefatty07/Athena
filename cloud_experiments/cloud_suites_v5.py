@@ -17,6 +17,7 @@ import resource
 import secrets
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -907,10 +908,58 @@ def _run_persistent_gateway_benchmark(
                     st_bogus_cancel = bogus_resp.status
                 finally:
                     bogus_cancel_conn.close()
+                wrong_port = gw_port + 1 if gw_port < 65535 else gw_port - 1
+                st_null_origin, _, _, _ = mcp_driver._http_exchange(
+                    gw_port, disc_msg, token, origin="null"
+                )
+                st_wrong_port, _, _, _ = mcp_driver._http_exchange(
+                    gw_port, disc_msg, token, origin=f"http://127.0.0.1:{wrong_port}"
+                )
+                st_wrong_scheme, _, _, _ = mcp_driver._http_exchange(
+                    gw_port, disc_msg, token, origin=f"https://127.0.0.1:{gw_port}"
+                )
+                st_spoofed_host, _, _, _ = mcp_driver._http_exchange(
+                    gw_port,
+                    disc_msg,
+                    token,
+                    origin=f"http://127.0.0.1.attacker.invalid:{gw_port}",
+                )
+                st_path_origin, _, _, _ = mcp_driver._http_exchange(
+                    gw_port, disc_msg, token, origin=f"http://127.0.0.1:{gw_port}/mcp"
+                )
+                lh_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                try:
+                    lh_body = json.dumps(disc_msg, separators=(",", ":")).encode("utf-8")
+                    lh_conn.request(
+                        "POST",
+                        "/mcp",
+                        body=lh_body,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Accept": "application/json, text/event-stream",
+                            "Content-Type": "application/json",
+                            "Mcp-Method": "server/discover",
+                            "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
+                            "Host": f"localhost:{gw_port}",
+                            "Origin": f"http://localhost:{gw_port}",
+                        },
+                    )
+                    lh_resp = lh_conn.getresponse()
+                    lh_resp.read()
+                    st_localhost_ok = lh_resp.status
+                finally:
+                    lh_conn.close()
+
                 security_boundaries = {
                     "unauthorized_401": st_unauth == 401,
                     "bad_origin_mcp_403": st_origin_mcp == 403,
                     "bad_origin_diagnostics_403": st_origin_diag == 403,
+                    "null_origin_mcp_403": st_null_origin == 403,
+                    "wrong_port_origin_mcp_403": st_wrong_port == 403,
+                    "wrong_scheme_origin_mcp_403": st_wrong_scheme == 403,
+                    "spoofed_host_origin_mcp_403": st_spoofed_host == 403,
+                    "path_in_origin_mcp_403": st_path_origin == 403,
+                    "localhost_loopback_origin_200": st_localhost_ok == 200,
                     "legacy_protocol_400": st_legacy == 400,
                     "bogus_cancel_path_404": st_bogus_cancel == 404,
                 }
@@ -1319,6 +1368,146 @@ def _run_persistent_gateway_benchmark(
                     cap_sthread.join(timeout=1.0)
                     _close_proc_pipes(cap_proc)
 
+                # Vector E: Live engine.retrieve_aae(...) mid-flight cancellation (hold_ms=0, slow_origin_ms=2000)
+                aae_cancel_req_id = "c7p-cancel-aae-notif-1"
+                aae_slow_msg = mcp_driver._request(
+                    "tools/call",
+                    aae_cancel_req_id,
+                    {
+                        "name": tool_name,
+                        "arguments": {
+                            "fixture_case": "short",
+                            "tenant_id": "tenant-02",
+                            "hold_ms": 0,
+                            "slow_origin_ms": 2000,
+                        },
+                    },
+                )
+                with ThreadPoolExecutor(max_workers=1) as aae_pool:
+                    aae_fut = aae_pool.submit(
+                        mcp_driver._http_exchange, gw_port, aae_slow_msg, token
+                    )
+                    deadline_e1 = time.perf_counter() + 2.0
+                    while time.perf_counter() < deadline_e1:
+                        if int(_fetch_gateway_diagnostics(gw_port, token).get("active_handlers", 0)) >= 1:
+                            break
+                        time.sleep(0.002)
+                    time.sleep(0.015)
+                    aae_notif_body = json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": aae_cancel_req_id, "reason": "slow_origin_timeout"},
+                    }, separators=(",", ":")).encode("utf-8")
+                    t_aae_c0 = time.perf_counter()
+                    aae_c_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                    try:
+                        aae_c_conn.request(
+                            "POST",
+                            "/mcp",
+                            body=aae_notif_body,
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Content-Type": "application/json",
+                                "Mcp-Method": "notifications/cancelled",
+                                "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
+                                "Host": f"127.0.0.1:{gw_port}",
+                                "Origin": f"http://127.0.0.1:{gw_port}",
+                                "X-Athena-Tenant": "tenant-02",
+                            },
+                        )
+                        aae_c_resp = aae_c_conn.getresponse()
+                        aae_c_resp.read()
+                        aae_notif_status = aae_c_resp.status
+                    finally:
+                        aae_c_conn.close()
+                    aae_st, aae_dec, _, _ = aae_fut.result(timeout=3.0)
+                    while _fetch_gateway_diagnostics(gw_port, token).get("active_handlers", 1) != 0:
+                        if time.perf_counter() - t_aae_c0 > 1.0:
+                            break
+                        time.sleep(0.001)
+                    retrieve_aae_notif_cancel_ms = (time.perf_counter() - t_aae_c0) * 1000.0
+                retrieve_aae_notif_cancelled_cleanly = (
+                    aae_notif_status == 202
+                    and aae_st == 200
+                    and isinstance(aae_dec, dict)
+                    and "CORE_PROBE_CANCELLED" in json.dumps(aae_dec)
+                )
+
+                pre_aae_rst_cancelled = int(
+                    _fetch_gateway_diagnostics(gw_port, token).get("cancelled_rpcs", 0)
+                )
+                aae_rst_payload = json.dumps(
+                    mcp_driver._request(
+                        "tools/call",
+                        "c7p-cancel-aae-rst-1",
+                        {
+                            "name": tool_name,
+                            "arguments": {
+                                "fixture_case": "short",
+                                "tenant_id": "tenant-03",
+                                "hold_ms": 0,
+                                "slow_origin_ms": 2000,
+                            },
+                        },
+                    ),
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                raw_aae_http = (
+                    f"POST /mcp HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{gw_port}\r\n"
+                    f"Origin: http://127.0.0.1:{gw_port}\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    f"Accept: application/json, text/event-stream\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Mcp-Method: tools/call\r\n"
+                    f"Mcp-Name: {tool_name}\r\n"
+                    f"MCP-Protocol-Version: {mcp_driver.PROTOCOL_VERSION}\r\n"
+                    f"Content-Length: {len(aae_rst_payload)}\r\n"
+                    f"\r\n"
+                ).encode("ascii") + aae_rst_payload
+                aae_sock = socket.create_connection(("127.0.0.1", gw_port), timeout=5.0)
+                aae_sock.sendall(raw_aae_http)
+                deadline_e2 = time.perf_counter() + 2.0
+                while time.perf_counter() < deadline_e2:
+                    if int(_fetch_gateway_diagnostics(gw_port, token).get("active_handlers", 0)) >= 1:
+                        break
+                    time.sleep(0.002)
+                time.sleep(0.015)
+                t_aae_rst0 = time.perf_counter()
+                aae_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                aae_sock.close()
+                while True:
+                    d_aae = _fetch_gateway_diagnostics(gw_port, token)
+                    if (
+                        int(d_aae.get("active_handlers", 1)) == 0
+                        and int(d_aae.get("cancelled_rpcs", 0)) > pre_aae_rst_cancelled
+                    ):
+                        break
+                    if time.perf_counter() - t_aae_rst0 > 1.0:
+                        break
+                    time.sleep(0.001)
+                retrieve_aae_disconnect_cancel_ms = (time.perf_counter() - t_aae_rst0) * 1000.0
+                time.sleep(0.015)
+
+                origin_host, origin_port_s = str(banner["listening_addr"]).rsplit(":", 1)
+                ssl_ctx = ssl.create_default_context(cafile=str(banner["ca_pem_path"]))
+                ssl_ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+                ssl_ctx.set_alpn_protocols(["http/1.1"])
+                with socket.create_connection((origin_host, int(origin_port_s)), timeout=5.0) as osock:
+                    with ssl_ctx.wrap_socket(osock, server_hostname="origin.athena.test") as tsock:
+                        tsock.sendall(
+                            b"GET /__metrics HTTP/1.1\r\nHost: origin.athena.test\r\nConnection: close\r\n\r\n"
+                        )
+                        obuf = bytearray()
+                        while True:
+                            ochunk = tsock.recv(4096)
+                            if not ochunk:
+                                break
+                            obuf.extend(ochunk)
+                _, _, obody = bytes(obuf).partition(b"\r\n\r\n")
+                origin_c7_metrics = json.loads(obody.decode("utf-8"))
+                origin_paced_aborts = int(origin_c7_metrics.get("paced_aborts", 0))
+
                 final_diag = _fetch_gateway_diagnostics(gw_port, token)
                 return {
                     "mode": "persistent_multitenant_streamable_http",
@@ -1339,6 +1528,10 @@ def _run_persistent_gateway_benchmark(
                         "notification_cancel_ms": notification_cancel_ms,
                         "notification_cancelled_cleanly": hold_cancelled_cleanly,
                         "disconnect_cancel_ms": disconnect_cancel_ms,
+                        "retrieve_aae_notification_cancel_ms": retrieve_aae_notif_cancel_ms,
+                        "retrieve_aae_notification_cancelled_cleanly": retrieve_aae_notif_cancelled_cleanly,
+                        "retrieve_aae_disconnect_cancel_ms": retrieve_aae_disconnect_cancel_ms,
+                        "origin_paced_aborts_observed": origin_paced_aborts,
                         "cross_tenant_cancel_isolated": survived_cross_tenant_attack,
                         "colliding_id_cancel_ms": colliding_id_cancel_ms,
                         "colliding_id_cancelled_cleanly": colliding_id_cancelled_cleanly,
@@ -1560,6 +1753,7 @@ def run_suite_c8(
                     "minimized_reproducer_path": str(min_repro),
                     "poison_html_path": str(poison_html),
                     "p_cores": 4,
+                    "poison_count": 4,
                     "watchdog_ms": 50,
                     "benign_count": 32,
                 },
@@ -1634,7 +1828,14 @@ def main(argv: list[str] | None = None) -> int:
         c4_out = _run_c4_inner_worker()
         if not c4_out.get("rfc1951_fcheck_collision", {}).get("live_collision_rejected"):
             return 1
-        if not c4_out.get("streaming_zip_bomb", {}).get("bounded_decode_rejected_too_large"):
+        zb4 = c4_out.get("streaming_zip_bomb", {})
+        if (
+            not zb4.get("bounded_decode_rejected_too_large")
+            or not zb4.get("aborted_mid_stream")
+            or not zb4.get("h2_stream_reset_observed")
+        ):
+            return 1
+        if not c4_out.get("h2_transport_assertions", {}).get("alpn_h2_exclusively_used"):
             return 1
         if not c4_out.get("streaming_bounded_buf_cap_triggered"):
             return 1
@@ -1648,6 +1849,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         if c5_out["ssrf_dual_stack_matrix"]["unexpected_private_or_special_admissions"] != 0:
             return 1
+        if not c5_out.get("h2_flood_assertions", {}).get("all_floods_contained_and_recovered"):
+            return 1
         ft = c5_out.get("h2_frame_torture_metrics", {})
         if (
             int(ft.get("settings_frames_sent", 0)) < 2048
@@ -1656,7 +1859,11 @@ def main(argv: list[str] | None = None) -> int:
         ):
             return 1
         zb = c5_out.get("bounded_zip_bomb", {})
-        if not zb.get("bounded_decode_rejected_too_large"):
+        if (
+            not zb.get("bounded_decode_rejected_too_large")
+            or not zb.get("aborted_mid_stream")
+            or not zb.get("h2_stream_reset_observed")
+        ):
             return 1
         print(json.dumps(c5_out, separators=(",", ":")))
         return 0

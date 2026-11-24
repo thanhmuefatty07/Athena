@@ -550,26 +550,268 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CanonicalOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl CanonicalOrigin {
+    fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty()
+            || raw.eq_ignore_ascii_case("null")
+            || raw
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return None;
+        }
+        let (scheme_raw, authority) = raw.split_once("://")?;
+        let scheme = scheme_raw.to_ascii_lowercase();
+        let default_port = match scheme.as_str() {
+            "http" => 80_u16,
+            "https" => 443_u16,
+            _ => return None,
+        };
+        if authority.is_empty()
+            || authority
+                .bytes()
+                .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+        {
+            return None;
+        }
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            let close_idx = rest.find(']')?;
+            let ipv6_str = &rest[..close_idx];
+            if ipv6_str.is_empty() {
+                return None;
+            }
+            let ipv6: std::net::Ipv6Addr = ipv6_str.parse().ok()?;
+            let after = &rest[close_idx + 1..];
+            let port = if after.is_empty() {
+                default_port
+            } else {
+                parse_strict_port(after.strip_prefix(':')?)?
+            };
+            (format!("[{ipv6}]"), port)
+        } else {
+            let (host_part, port) = match authority.rsplit_once(':') {
+                Some((h, port_str)) => (h, parse_strict_port(port_str)?),
+                None => (authority, default_port),
+            };
+            if host_part.is_empty()
+                || host_part.contains(':')
+                || !host_part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+            {
+                return None;
+            }
+            let normalized_host = match host_part.parse::<std::net::Ipv4Addr>() {
+                Ok(ipv4) => ipv4.to_string(),
+                Err(_) => host_part.to_ascii_lowercase(),
+            };
+            (normalized_host, port)
+        };
+        Some(Self { scheme, host, port })
+    }
+
+    fn to_rmcp_origin(&self) -> String {
+        format!("{}://{}:{}", self.scheme, self.host, self.port)
+    }
+
+    fn bare_host(&self) -> String {
+        self.host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned()
+    }
+}
+
+fn parse_strict_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    (port > 0).then_some(port)
+}
+
+#[derive(Clone, Debug)]
+struct OriginPolicy {
+    allowed: std::collections::HashSet<CanonicalOrigin>,
+    allow_missing_origin: bool,
+}
+
+impl OriginPolicy {
+    fn for_bind_and_config(
+        bind_ip: std::net::IpAddr,
+        port: u16,
+        configured_csv: Option<&str>,
+        require_origin: bool,
+    ) -> Result<Self, String> {
+        let mut allowed = std::collections::HashSet::new();
+        if let Some(csv) = configured_csv.map(str::trim).filter(|s| !s.is_empty()) {
+            for item in csv.split(',') {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let parsed = CanonicalOrigin::parse(trimmed)
+                    .ok_or_else(|| format!("invalid configured origin: {trimmed}"))?;
+                allowed.insert(parsed);
+            }
+            if allowed.is_empty() {
+                return Err("ATHENA_MCP_ALLOWED_ORIGINS produced an empty allowlist".into());
+            }
+        } else {
+            if bind_ip.is_unspecified() {
+                return Err(
+                    "unspecified bind address requires explicit ATHENA_MCP_ALLOWED_ORIGINS".into(),
+                );
+            }
+            if port == 0 {
+                return Err("resolved listener port must be non-zero".into());
+            }
+            if bind_ip.is_loopback() {
+                for host in ["127.0.0.1", "localhost", "[::1]"] {
+                    let raw = format!("http://{host}:{port}");
+                    allowed.insert(
+                        CanonicalOrigin::parse(&raw)
+                            .ok_or_else(|| format!("invalid loopback origin {raw}"))?,
+                    );
+                }
+            } else {
+                let raw = match bind_ip {
+                    std::net::IpAddr::V4(v4) => format!("http://{v4}:{port}"),
+                    std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
+                };
+                allowed.insert(
+                    CanonicalOrigin::parse(&raw)
+                        .ok_or_else(|| format!("invalid bound origin {raw}"))?,
+                );
+            }
+        }
+        Ok(Self {
+            allowed,
+            allow_missing_origin: !require_origin,
+        })
+    }
+
+    fn from_env(bind_ip: std::net::IpAddr, port: u16) -> Result<Self, String> {
+        let configured = env::var("ATHENA_MCP_ALLOWED_ORIGINS").ok();
+        let require_origin = env::var("ATHENA_MCP_REQUIRE_ORIGIN").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
+        Self::for_bind_and_config(bind_ip, port, configured.as_deref(), require_origin)
+    }
+
+    fn verify_and_normalize_request(&self, request: &mut Request<Body>) -> Result<(), StatusCode> {
+        let headers = request.headers();
+        let mut iter = headers.get_all(axum::http::header::ORIGIN).iter();
+        let Some(first) = iter.next() else {
+            return if self.allow_missing_origin {
+                Ok(())
+            } else {
+                Err(StatusCode::FORBIDDEN)
+            };
+        };
+        if iter.next().is_some() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let Ok(raw) = first.to_str() else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        let Some(candidate) = CanonicalOrigin::parse(raw) else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if !self.allowed.contains(&candidate) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let canonical_hv = HeaderValue::from_str(&candidate.to_rmcp_origin())
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        request
+            .headers_mut()
+            .insert(axum::http::header::ORIGIN, canonical_hv);
+        Ok(())
+    }
+
+    fn rmcp_allowed_origins(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .allowed
+            .iter()
+            .map(CanonicalOrigin::to_rmcp_origin)
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn rmcp_allowed_hosts(&self, bind_ip: std::net::IpAddr) -> Vec<String> {
+        let mut hosts = std::collections::BTreeSet::new();
+        if bind_ip.is_loopback() {
+            hosts.insert("127.0.0.1".to_owned());
+            hosts.insert("localhost".to_owned());
+            hosts.insert("::1".to_owned());
+        } else if !bind_ip.is_unspecified() {
+            hosts.insert(bind_ip.to_string());
+        }
+        for orig in &self.allowed {
+            hosts.insert(orig.bare_host());
+        }
+        hosts.into_iter().collect()
+    }
+}
+
+fn resolve_bind_ip_from_env() -> Result<std::net::IpAddr, String> {
+    match env::var("ATHENA_MCP_BIND_HOST") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .map_err(|e| format!("invalid ATHENA_MCP_BIND_HOST '{raw}': {e}")),
+        _ => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+    }
+}
+
+async fn enforce_origin_policy(
+    policy: Arc<OriginPolicy>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Err(code) = policy.verify_and_normalize_request(&mut request) {
+        return code.into_response();
+    }
+    next.run(request).await
+}
+
 async fn run_http(port: u16, limiter: Arc<InflightLimiter>) -> Result<(), Box<dyn Error>> {
-    let origin = format!("http://127.0.0.1:{port}");
+    let bind_ip = resolve_bind_ip_from_env()?;
+    let listener = tokio::net::TcpListener::bind((bind_ip, port)).await?;
+    let bound_port = listener.local_addr()?.port();
+    let policy = Arc::new(OriginPolicy::from_env(bind_ip, bound_port)?);
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_stateless_protocol_metadata_required(true)
         .with_json_response(true)
         .with_sse_keep_alive(None)
         .with_max_request_body_bytes(65_536)
-        .with_allowed_origins([origin]);
+        .with_allowed_hosts(policy.rmcp_allowed_hosts(bind_ip))
+        .with_allowed_origins(policy.rmcp_allowed_origins())
+        .enforce_origin_validation();
     let service = StreamableHttpService::new(
         move || Ok(FixtureServer::new(Arc::clone(&limiter))),
         LocalSessionManager::default().into(),
         config,
     );
+    let mw_policy = Arc::clone(&policy);
     let app = Router::new()
         .nest_service("/mcp", service)
         .layer(middleware::from_fn(require_modern_protocol))
+        .layer(middleware::from_fn(move |req, next| {
+            let pol = Arc::clone(&mw_policy);
+            enforce_origin_policy(pol, req, next)
+        }))
         .layer(middleware::from_fn(authorize));
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    eprintln!("MCP_READY {port}");
+    eprintln!("MCP_READY {bound_port}");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -583,7 +825,7 @@ struct InflightCallEntry {
 
 struct PersistentGatewayState {
     limiter: Arc<InflightLimiter>,
-    allowed_origin: String,
+    origin_policy: OriginPolicy,
     engine_addr: Option<std::net::SocketAddr>,
     conn_pool: std::sync::Mutex<Vec<tokio::net::TcpStream>>,
     warm_short: String,
@@ -606,7 +848,6 @@ struct ActiveCallGuard {
     req_id: String,
     daemon_req_id: String,
     call_seq: u64,
-    hold_ms: u64,
     completed: bool,
 }
 
@@ -615,7 +856,6 @@ impl ActiveCallGuard {
         state: &Arc<PersistentGatewayState>,
         tenant: String,
         req_id: String,
-        hold_ms: u64,
         ct: tokio_util::sync::CancellationToken,
     ) -> Self {
         let cur = state.active_handlers.fetch_add(1, Ordering::AcqRel) + 1;
@@ -638,7 +878,6 @@ impl ActiveCallGuard {
             req_id,
             daemon_req_id,
             call_seq,
-            hold_ms,
             completed: false,
         }
     }
@@ -663,7 +902,6 @@ impl Drop for ActiveCallGuard {
         if !self.completed {
             self.state.cancelled_rpcs.fetch_add(1, Ordering::AcqRel);
             if let Some(addr) = self.state.engine_addr
-                && self.hold_ms > 0
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let daemon_req_id = self.daemon_req_id.clone();
@@ -685,6 +923,8 @@ struct PersistentFixtureArgs {
     query: Option<String>,
     #[serde(default)]
     hold_ms: Option<u64>,
+    #[serde(default)]
+    slow_origin_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -718,10 +958,12 @@ async fn query_persistent_backend(
     fixture_case: &str,
     query: Option<&str>,
     hold_ms: u64,
+    slow_origin_ms: u64,
 ) -> Result<String, McpError> {
     let Some(addr) = state.engine_addr else {
-        if hold_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(hold_ms.min(10_000))).await;
+        let wait_ms = hold_ms.saturating_add(slow_origin_ms).min(10_000);
+        if wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
         return match fixture_case {
             "short" => Ok(state.warm_short.clone()),
@@ -737,6 +979,7 @@ async fn query_persistent_backend(
         "fixture_case": fixture_case,
         "query": query.unwrap_or("empirical retention ranking"),
         "hold_ms": hold_ms,
+        "slow_origin_ms": slow_origin_ms,
     });
     let mut req_bytes = serde_json::to_vec(&req_json)
         .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_ENCODE_FAILED", None))?;
@@ -883,13 +1126,9 @@ impl PersistentGatewayServer {
             rmcp::model::NumberOrString::String(s) => s.to_string(),
         };
         let hold_ms = args.hold_ms.unwrap_or(0);
-        let mut guard = ActiveCallGuard::register(
-            &self.state,
-            tenant.clone(),
-            req_id,
-            hold_ms,
-            context.ct.clone(),
-        );
+        let slow_origin_ms = args.slow_origin_ms.unwrap_or(0);
+        let mut guard =
+            ActiveCallGuard::register(&self.state, tenant.clone(), req_id, context.ct.clone());
         let daemon_req_id = guard.daemon_request_id().to_owned();
         let fixture_case = match args.fixture_case {
             FixtureCase::Long => "long",
@@ -905,6 +1144,7 @@ impl PersistentGatewayServer {
                     fixture_case,
                     args.query.as_deref(),
                     hold_ms,
+                    slow_origin_ms,
                 ) => {
                     guard.mark_completed();
                     res
@@ -912,9 +1152,7 @@ impl PersistentGatewayServer {
                 _ = context.ct.cancelled() => {
                     guard.mark_completed();
                     self.state.cancelled_rpcs.fetch_add(1, Ordering::AcqRel);
-                    if let Some(addr) = self.state.engine_addr
-                        && hold_ms > 0
-                    {
+                    if let Some(addr) = self.state.engine_addr {
                         send_engine_cancel(addr, &daemon_req_id).await;
                     }
                     Err(McpError::internal_error("CORE_PROBE_CANCELLED", None))
@@ -978,16 +1216,14 @@ async fn fetch_engine_stats(addr: std::net::SocketAddr) -> Option<serde_json::Va
 
 async fn persistent_gateway_middleware(
     state: Arc<PersistentGatewayState>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    if let Some(origin_hdr) = request.headers().get("origin") {
-        let valid_origin = origin_hdr
-            .to_str()
-            .is_ok_and(|val| val == state.allowed_origin);
-        if !valid_origin {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    if let Err(code) = state
+        .origin_policy
+        .verify_and_normalize_request(&mut request)
+    {
+        return code.into_response();
     }
 
     let req_path = request.uri().path();
@@ -1116,6 +1352,35 @@ async fn warm_fallback_payload(case_name: &str) -> String {
     String::from_utf8(out.stdout).unwrap_or_default()
 }
 
+fn build_persistent_gateway_router(
+    state: Arc<PersistentGatewayState>,
+    bind_ip: std::net::IpAddr,
+) -> Router {
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_stateless_protocol_metadata_required(true)
+        .with_json_response(true)
+        .with_sse_keep_alive(None)
+        .with_max_request_body_bytes(65_536)
+        .with_allowed_hosts(state.origin_policy.rmcp_allowed_hosts(bind_ip))
+        .with_allowed_origins(state.origin_policy.rmcp_allowed_origins())
+        .enforce_origin_validation();
+    let svc_state = Arc::clone(&state);
+    let service = StreamableHttpService::new(
+        move || Ok(PersistentGatewayServer::new(Arc::clone(&svc_state))),
+        LocalSessionManager::default().into(),
+        config,
+    );
+    let mw_state = Arc::clone(&state);
+    Router::new()
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn(require_modern_protocol))
+        .layer(middleware::from_fn(move |req, next| {
+            let st = Arc::clone(&mw_state);
+            persistent_gateway_middleware(st, req, next)
+        }))
+}
+
 async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
     let max_conc = env::var("ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY")
         .ok()
@@ -1135,10 +1400,13 @@ async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
     } else {
         (String::new(), String::new())
     };
-    let origin = format!("http://127.0.0.1:{port}");
+    let bind_ip = resolve_bind_ip_from_env()?;
+    let listener = tokio::net::TcpListener::bind((bind_ip, port)).await?;
+    let bound_port = listener.local_addr()?.port();
+    let origin_policy = OriginPolicy::from_env(bind_ip, bound_port)?;
     let state = Arc::new(PersistentGatewayState {
         limiter: Arc::new(InflightLimiter::new(max_conc)),
-        allowed_origin: origin.clone(),
+        origin_policy,
         engine_addr,
         conn_pool: std::sync::Mutex::new(Vec::with_capacity(64)),
         warm_short,
@@ -1153,30 +1421,8 @@ async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
         cancelled_notifications_received: AtomicUsize::new(0),
         cross_tenant_cancel_rejections: AtomicUsize::new(0),
     });
-    let config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_stateless_protocol_metadata_required(true)
-        .with_json_response(true)
-        .with_sse_keep_alive(None)
-        .with_max_request_body_bytes(65_536)
-        .with_allowed_origins([origin]);
-    let svc_state = Arc::clone(&state);
-    let service = StreamableHttpService::new(
-        move || Ok(PersistentGatewayServer::new(Arc::clone(&svc_state))),
-        LocalSessionManager::default().into(),
-        config,
-    );
-    let mw_state = Arc::clone(&state);
-    let app = Router::new()
-        .nest_service("/mcp", service)
-        .layer(middleware::from_fn(require_modern_protocol))
-        .layer(middleware::from_fn(move |req, next| {
-            let st = Arc::clone(&mw_state);
-            persistent_gateway_middleware(st, req, next)
-        }))
-        .layer(middleware::from_fn(authorize));
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    eprintln!("MCP_READY {port}");
+    let app = build_persistent_gateway_router(state, bind_ip).layer(middleware::from_fn(authorize));
+    eprintln!("MCP_READY {bound_port}");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -1223,22 +1469,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn inflight_limiter_and_active_guard_drop_accounting() {
-        let limiter = Arc::new(InflightLimiter::new(2));
-        let p1 = limiter.try_acquire().expect("permit 1");
-        let p2 = limiter.try_acquire().expect("permit 2");
-        assert!(limiter.try_acquire().is_none());
-        drop(p1);
-        assert!(limiter.try_acquire().is_some());
-        drop(p2);
-
-        let state = Arc::new(PersistentGatewayState {
-            limiter,
-            allowed_origin: "http://127.0.0.1:0".to_string(),
+    fn test_state(policy: OriginPolicy) -> Arc<PersistentGatewayState> {
+        Arc::new(PersistentGatewayState {
+            limiter: Arc::new(InflightLimiter::new(8)),
+            origin_policy: policy,
             engine_addr: None,
             conn_pool: std::sync::Mutex::new(Vec::new()),
-            warm_short: String::new(),
+            warm_short: "{\"type\":\"meta\",\"url\":\"https://origin.athena.test/short\"}\n"
+                .to_string(),
             warm_long: String::new(),
             inflight_cancellations: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_call_seq: AtomicU64::new(0),
@@ -1249,13 +1487,32 @@ mod tests {
             cancelled_rpcs: AtomicUsize::new(0),
             cancelled_notifications_received: AtomicUsize::new(0),
             cross_tenant_cancel_rejections: AtomicUsize::new(0),
-        });
+        })
+    }
+
+    #[test]
+    fn inflight_limiter_and_active_guard_drop_accounting() {
+        let limiter = Arc::new(InflightLimiter::new(2));
+        let p1 = limiter.try_acquire().expect("permit 1");
+        let p2 = limiter.try_acquire().expect("permit 2");
+        assert!(limiter.try_acquire().is_none());
+        drop(p1);
+        assert!(limiter.try_acquire().is_some());
+        drop(p2);
+
+        let policy = OriginPolicy::for_bind_and_config(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            8080,
+            None,
+            false,
+        )
+        .expect("loopback policy");
+        let state = test_state(policy);
         {
             let _dropped = ActiveCallGuard::register(
                 &state,
                 "tenant-a".to_string(),
                 "r-drop".to_string(),
-                0,
                 tokio_util::sync::CancellationToken::new(),
             );
             assert_eq!(state.active_handlers.load(Ordering::Acquire), 1);
@@ -1270,7 +1527,6 @@ mod tests {
                 &state,
                 "tenant-00".to_string(),
                 "shared-1".to_string(),
-                1000,
                 ct_slow.clone(),
             );
             {
@@ -1278,7 +1534,6 @@ mod tests {
                     &state,
                     "tenant-01".to_string(),
                     "shared-1".to_string(),
-                    0,
                     tokio_util::sync::CancellationToken::new(),
                 );
                 assert_eq!(state.peak_active_handlers.load(Ordering::Acquire), 2);
@@ -1295,5 +1550,150 @@ mod tests {
         assert_eq!(state.cancelled_rpcs.load(Ordering::Acquire), 1);
         assert!(constant_time_eq(b"Bearer tok1", b"Bearer tok1"));
         assert!(!constant_time_eq(b"Bearer tok1", b"Bearer tok2"));
+    }
+
+    async fn raw_http_status(addr: std::net::SocketAddr, raw_req: &str) -> u16 {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(raw_req.as_bytes()).await.expect("write");
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0_u8; 512];
+        loop {
+            let n = stream.read(&mut chunk).await.expect("read");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf);
+        head.lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("http status code")
+    }
+
+    #[tokio::test]
+    async fn origin_policy_enforces_missing_non_browser_vs_forged_and_non_127_origins() {
+        let v6_loopback = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind ephemeral");
+        let addr = listener.local_addr().expect("addr");
+        let port = addr.port();
+        let policy = OriginPolicy::for_bind_and_config(v6_loopback, port, None, false)
+            .expect("loopback policy");
+        let app = build_persistent_gateway_router(test_state(policy), v6_loopback);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let discover_body = r#"{"jsonrpc":"2.0","id":"o-1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"origin-test","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let mcp_no_origin = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost:{port}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Method: server/discover\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{discover_body}",
+            discover_body.len()
+        );
+        assert_eq!(raw_http_status(addr, &mcp_no_origin).await, 200);
+
+        let diag_no_origin = format!(
+            "GET /mcp/diagnostics HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(raw_http_status(addr, &diag_no_origin).await, 200);
+
+        for allowed_origin in [
+            format!("http://localhost:{port}"),
+            format!("HTTP://LOCALHOST:{port}"),
+            format!("http://[::1]:{port}"),
+            format!("http://[0:0:0:0:0:0:0:1]:{port}"),
+            format!("http://127.0.0.1:{port}"),
+        ] {
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: {allowed_origin}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Method: server/discover\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{discover_body}",
+                discover_body.len()
+            );
+            assert_eq!(
+                raw_http_status(addr, &req).await,
+                200,
+                "expected allowed origin {allowed_origin} to pass"
+            );
+        }
+
+        for forged_origin in [
+            "https://attacker.invalid".to_string(),
+            "null".to_string(),
+            String::new(),
+            format!("https://localhost:{port}"),
+            format!("http://localhost:{}", port.wrapping_add(1).max(1)),
+            format!("http://localhost.attacker.invalid:{port}"),
+            format!("http://localhost:{port}/mcp"),
+            format!("http://user@localhost:{port}"),
+        ] {
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: {forged_origin}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Method: server/discover\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{discover_body}",
+                discover_body.len()
+            );
+            assert_eq!(
+                raw_http_status(addr, &req).await,
+                403,
+                "expected forged origin '{forged_origin}' to be rejected with 403"
+            );
+        }
+
+        let dup_origin_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nOrigin: https://attacker.invalid\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Method: server/discover\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{discover_body}",
+            discover_body.len()
+        );
+        assert_eq!(raw_http_status(addr, &dup_origin_req).await, 403);
+        srv.abort();
+
+        let listener_custom = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind custom");
+        let custom_addr = listener_custom.local_addr().expect("custom addr");
+        let custom_port = custom_addr.port();
+        let custom_ip: std::net::IpAddr = "10.24.0.8".parse().expect("private bind ip");
+        let custom_policy = OriginPolicy::for_bind_and_config(
+            custom_ip,
+            custom_port,
+            Some("https://console.athena.example, http://10.24.0.8:9443"),
+            true,
+        )
+        .expect("explicit custom policy");
+        let custom_app = build_persistent_gateway_router(test_state(custom_policy), custom_ip);
+        let srv_custom = tokio::spawn(async move {
+            let _ = axum::serve(listener_custom, custom_app).await;
+        });
+
+        let custom_missing =
+            "GET /mcp/diagnostics HTTP/1.1\r\nHost: console.athena.example\r\nConnection: close\r\n\r\n"
+                .to_string();
+        assert_eq!(raw_http_status(custom_addr, &custom_missing).await, 403);
+
+        let custom_127_rejected = format!(
+            "GET /mcp/diagnostics HTTP/1.1\r\nHost: console.athena.example\r\nOrigin: http://127.0.0.1:{custom_port}\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            raw_http_status(custom_addr, &custom_127_rejected).await,
+            403
+        );
+
+        let custom_allowed = format!(
+            "POST /mcp HTTP/1.1\r\nHost: console.athena.example\r\nOrigin: https://console.athena.example:443\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Method: server/discover\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{discover_body}",
+            discover_body.len()
+        );
+        assert_eq!(raw_http_status(custom_addr, &custom_allowed).await, 200);
+        srv_custom.abort();
+
+        assert!(
+            OriginPolicy::for_bind_and_config(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                8080,
+                None,
+                false
+            )
+            .is_err()
+        );
     }
 }

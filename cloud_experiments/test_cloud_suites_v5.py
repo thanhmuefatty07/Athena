@@ -95,6 +95,13 @@ class CloudSuitesV5Tests(unittest.TestCase):
         ol = c2["open_loop_200k"]
         self.assertEqual(ol["generator"], "philox_4x32_10")
         self.assertEqual(ol["execution_mode"], "real_wall_clock_open_loop_mirror_engine")
+        self.assertEqual(ol["dispatcher_mode"], "dedicated_pacer_nonblocking_open_loop")
+        self.assertGreaterEqual(ol["max_inflight_concurrency"], 256)
+        self.assertGreaterEqual(ol["workers"], 256)
+        self.assertFalse(ol["post_hoc_stretching"])
+        self.assertGreaterEqual(ol["hawkes_stationary_burn_in"], 1024)
+        self.assertGreater(ol["poisson"]["latency"]["peak_inflight"], 2)
+        self.assertGreaterEqual(ol["hawkes"]["latency"]["peak_inflight"], 16)
         self.assertEqual(ol["total_arrivals_generated"], 200_000)
         self.assertEqual(ol["real_requests_executed"], 200_000)
         self.assertEqual(ol["poisson"]["latency"]["sample_count"], 100_000)
@@ -239,6 +246,13 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertEqual(c3["completed_unrevoked_tenants"], 64)
         self.assertEqual(c3["post_revocation_disclosures"], 0)
         self.assertEqual(c3["cross_tenant_leak_count"], 0)
+        self.assertTrue(c3["engine_path"]["all_128_tenants_mirror_engine_routed"])
+        self.assertEqual(c3["mirror_engine_routed_requests"], 128)
+        self.assertGreaterEqual(c3["mirror_engine_origin_fetches"], 128)
+        e2 = c3["epoch2_post_revocation_isolation"]
+        self.assertEqual(e2["epoch2_revalidated_ok"], 8)
+        self.assertEqual(e2["epoch2_stale_epoch1_cache_hits"], 0)
+        self.assertEqual(e2["epoch2_fresh_origin_fetches"], 8)
         self.assertEqual(
             c3["real_engine_tenant_gate"]["engine_type"],
             "athena_core_v2::orchestrator::Engine",
@@ -260,9 +274,19 @@ class CloudSuitesV5Tests(unittest.TestCase):
 
         zb = c4["streaming_zip_bomb"]
         self.assertLess(zb["wire_bytes"], 65_536)
+        self.assertLess(zb["wire_bytes_consumed_before_abort"], zb["wire_bytes"])
+        self.assertLessEqual(zb["wire_bytes_consumed_before_abort"], 4096)
         self.assertEqual(zb["inflated_bytes"], 4_194_304)
+        self.assertLessEqual(zb["inflated_bytes_at_abort"], 262_144)
         self.assertGreater(zb["expansion_ratio"], 100.0)
+        self.assertGreater(zb["prefix_expansion_ratio_at_abort"], 100.0)
+        self.assertTrue(zb["aborted_mid_stream"])
+        self.assertTrue(zb["h2_stream_reset_observed"])
         self.assertTrue(zb["bounded_decode_rejected_too_large"])
+        h2_c4 = c4["h2_transport_assertions"]
+        self.assertTrue(h2_c4["alpn_h2_exclusively_used"])
+        self.assertEqual(h2_c4["h1_requests"], 0)
+        self.assertGreaterEqual(h2_c4["high_ratio_stream_resets"], 1)
 
         self.assertEqual(c4["origin_metrics"]["zip_bomb_served"], 1)
         self.assertEqual(
@@ -297,11 +321,26 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertEqual(
             c5["ssrf_dual_stack_matrix"]["unexpected_private_or_special_admissions"], 0
         )
+        h2f = c5["h2_flood_assertions"]
+        self.assertTrue(h2f["all_floods_contained_and_recovered"])
+        self.assertTrue(h2f["post_flood_h2_recovery_ok"])
+        self.assertTrue(h2f["alpn_h2_exclusively_used"])
+        for vec_name in ("settings_flood", "ping_flood", "continuation_flood"):
+            vec_row = h2f["vectors"][vec_name]
+            self.assertTrue(vec_row["rejected_or_bounded_abort"], msg=vec_name)
+            self.assertFalse(vec_row["unexpected_http_200"], msg=vec_name)
+            self.assertLess(vec_row["elapsed_ms"], 1000, msg=vec_name)
+
         zb5 = c5["bounded_zip_bomb"]
         self.assertLess(zb5["wire_bytes"], 65_536)
+        self.assertLess(zb5["wire_bytes_consumed_before_abort"], zb5["wire_bytes"])
+        self.assertLessEqual(zb5["wire_bytes_consumed_before_abort"], 4096)
         self.assertEqual(zb5["inflated_bytes"], 4_194_304)
         self.assertEqual(zb5["bounded_max_body_bytes"], 262_144)
         self.assertGreater(zb5["expansion_ratio"], 100.0)
+        self.assertGreater(zb5["prefix_expansion_ratio_at_abort"], 100.0)
+        self.assertTrue(zb5["aborted_mid_stream"])
+        self.assertTrue(zb5["h2_stream_reset_observed"])
         self.assertTrue(zb5["bounded_decode_rejected_too_large"])
 
         buf = io.StringIO()
@@ -490,6 +529,12 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertTrue(sec["unauthorized_401"])
         self.assertTrue(sec["bad_origin_mcp_403"])
         self.assertTrue(sec["bad_origin_diagnostics_403"])
+        self.assertTrue(sec["null_origin_mcp_403"])
+        self.assertTrue(sec["wrong_port_origin_mcp_403"])
+        self.assertTrue(sec["wrong_scheme_origin_mcp_403"])
+        self.assertTrue(sec["spoofed_host_origin_mcp_403"])
+        self.assertTrue(sec["path_in_origin_mcp_403"])
+        self.assertTrue(sec["localhost_loopback_origin_200"])
         self.assertTrue(sec["legacy_protocol_400"])
         self.assertTrue(sec["bogus_cancel_path_404"])
 
@@ -515,6 +560,10 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertTrue(gw_cancel["notification_cancelled_cleanly"])
         self.assertLess(gw_cancel["notification_cancel_ms"], 50.0)
         self.assertLess(gw_cancel["disconnect_cancel_ms"], 50.0)
+        self.assertTrue(gw_cancel["retrieve_aae_notification_cancelled_cleanly"])
+        self.assertLess(gw_cancel["retrieve_aae_notification_cancel_ms"], 50.0)
+        self.assertLess(gw_cancel["retrieve_aae_disconnect_cancel_ms"], 50.0)
+        self.assertGreaterEqual(gw_cancel["origin_paced_aborts_observed"], 2)
         self.assertTrue(gw_cancel["cross_tenant_cancel_isolated"])
         self.assertTrue(gw_cancel["colliding_id_cancelled_cleanly"])
         self.assertLess(gw_cancel["colliding_id_cancel_ms"], 50.0)
@@ -550,8 +599,24 @@ class CloudSuitesV5Tests(unittest.TestCase):
 
         wd = c8["poison_pill_watchdog"]
         self.assertEqual(wd["status"], "PAGE_QUARANTINED")
+        self.assertGreaterEqual(wd["p_cores"], 4)
+        self.assertGreaterEqual(wd["simultaneous_poison_pills"], wd["p_cores"])
+        self.assertEqual(wd["poison_pills_quarantined"], wd["simultaneous_poison_pills"])
+        self.assertGreaterEqual(wd["peak_simultaneous_poison_threads"], wd["p_cores"])
+        self.assertEqual(wd["available_permits_at_poison_onset"], 0)
+        self.assertGreaterEqual(wd["active_poison_threads_during_benign"], wd["p_cores"])
+        self.assertGreaterEqual(wd["active_poison_threads_after_benign"], wd["p_cores"])
+        self.assertTrue(wd["pool_permits_conserved"])
+        self.assertEqual(wd["pool_permits_after_join"], wd["p_cores"])
         self.assertLess(wd["quarantine_latency_ms"], 100.0)
         self.assertGreater(wd["full_unmemoized_parse_ms"], 10_000.0)
+        self.assertEqual(
+            len(wd["all_poison_unmemoized_parse_ms"]), wd["simultaneous_poison_pills"]
+        )
+        for p_ms in wd["all_poison_unmemoized_parse_ms"]:
+            self.assertGreater(p_ms, 10_000.0)
+        self.assertEqual(wd["queued_at_onset_benign_succeeded"], wd["queued_at_onset_benign_total"])
+        self.assertLess(wd["queued_at_onset_benign_p99_ms"], 100.0)
         self.assertEqual(wd["concurrent_benign_succeeded"], 32)
         self.assertLess(wd["concurrent_benign_p99_ms"], 20.0)
 
@@ -613,6 +678,13 @@ class CloudSuitesV5Tests(unittest.TestCase):
     def test_edge_cases_tamper_and_unknown_suite(self) -> None:
         with self.assertRaises(ValueError):
             v5.run_all_suites_v5(suites=("C99",))
+        c2_zero = v5.run_suite_c2(arrivals_per_family=0)
+        self.assertEqual(c2_zero["open_loop_200k"]["total_arrivals_generated"], 0)
+        self.assertEqual(c2_zero["open_loop_200k"]["real_requests_executed"], 0)
+        self.assertGreaterEqual(c2_zero["open_loop_200k"]["max_inflight_concurrency"], 256)
+        c2_single = v5.run_suite_c2(arrivals_per_family=1)
+        self.assertEqual(c2_single["open_loop_200k"]["total_arrivals_generated"], 2)
+        self.assertEqual(c2_single["open_loop_200k"]["real_requests_executed"], 2)
         with self.assertRaises(RuntimeError):
             v5.invoke_service_probe_v5({"suite": "UNKNOWN"})
         with v5.running_h2_torture_origin() as b_bad:
