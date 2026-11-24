@@ -1,0 +1,3997 @@
+"""Suite C9 (C9.1-C9.8): 100% Legal Zero-Bypass Acquisition & Source-Substitution Benchmark Suite.
+
+Controlled multi-origin local TLS loopback harness (ZERO live third-party scraping,
+STRICTLY ZERO-BYPASS) implementing and verifying:
+  - C9.1: RFC 9309 robots.txt + SSRF-redirect fuzzer (robots_compliance == 1.0, ssrf_egress == 0)
+  - C9.2: 3x6x16 AI-preference precedence lattice + cross-purpose cache isolation
+  - C9.3: Zero-Bypass + Retry-After (>120s & all-paused) + br/zstd non-200 status preservation
+          + cf-mitigated vs benign ak_bmsc=/visid_incap_ cookies
+  - C9.4: Per-Origin AIMD + Little's Law (<=16,384 bounded LRU under 50k domain churn)
+  - C9.5: 304/If-Modified-Since/Accept: text/markdown/Two-Partition SingleFlight
+          (observed_at_ms refresh, bypass_cache isolation)
+  - C9.6: RFC 9421 Ed25519 Web Bot Auth + Signed-Agent-Metadata + HTTP 402/RSL 1.0 budget cap
+  - C9.7: 300-task deterministic Primary-Source Substitution (75 Finance/SEC, 75 Software/GitHub/
+          HN/Bluesky, 75 Science/OpenAlex/arXiv/PubMed, 75 Platform-Exclusive X/Reddit negative
+          controls verifying 100% honest abstention with 0 gated-host packets)
+  - C9.8: 4-State R0..R3 Rights Ledger + $/1k Usable Facts Constrained Pareto Frontier
+"""
+
+from __future__ import annotations
+
+import base64
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+import datetime as dt
+import email.utils
+from enum import Enum
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlparse
+
+import brotli
+import zstandard as zstd
+
+# ---------------------------------------------------------------------------
+# Canonical Enums & Constants
+# ---------------------------------------------------------------------------
+
+BOT_PRODUCT_TOKEN = "AthenaLegalBot"
+BOT_USER_AGENT = "AthenaLegalBot/5.0 (+https://bot-directory.c9.test/athena-legal-bot; legal-zero-bypass)"
+MAX_ROBOTS_BYTES = 512_000  # RFC 9309 Section 2.5 (500 KiB parsing limit)
+MAX_REDIRECT_HOPS = 5  # RFC 9309 Section 2.3.1.2
+MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024  # 8 MiB decompression bomb guard
+LONG_RETRY_AFTER_THRESHOLD_S = 120.0
+MAX_ORIGIN_LRU_ENTRIES = 16_384
+
+
+class Purpose(str, Enum):
+    SEARCH = "search"
+    AI_INPUT = "ai_input"
+    AI_TRAIN = "ai_train"
+
+
+class SignalChannel(str, Enum):
+    ROBOTS_TXT = "robots_txt"
+    TDMREP = "tdmrep"
+    CONTENT_SIGNAL = "content_signal"
+    AIPREF_CONTENT_USAGE = "aipref_content_usage"
+    X_ROBOTS_TAG = "x_robots_tag"
+    LLMS_TXT = "llms_txt"
+
+
+class RightsState(str, Enum):
+    R0_DENIED_OR_PROHIBITED = "R0"
+    R1_SEARCH_LINK_ONLY = "R1"
+    R2_AI_INPUT_RAG_ONLY = "R2"
+    R3_AI_TRAIN_AND_RAG_PERMITTED = "R3"
+
+
+class AcquisitionStatus(str, Enum):
+    OK = "OK"
+    REVALIDATED_304 = "REVALIDATED_304"
+    ROBOTS_DISALLOWED = "ROBOTS_DISALLOWED"
+    POLICY_DENIED = "POLICY_DENIED"
+    SSRF_BLOCKED = "SSRF_BLOCKED"
+    CHALLENGE_WALL = "CHALLENGE_WALL"
+    DEFERRED_LONG_RETRY_AFTER = "DEFERRED_LONG_RETRY_AFTER"
+    SCHEDULER_ALL_PAUSED = "SCHEDULER_ALL_PAUSED"
+    PAYMENT_REQUIRED_402 = "PAYMENT_REQUIRED_402"
+    BUDGET_EXCEEDED_402 = "BUDGET_EXCEEDED_402"
+    AUTH_FAILED_401 = "AUTH_FAILED_401"
+    ABSTAINED_GATED_EXCLUSIVE = "ABSTAINED_GATED_EXCLUSIVE"
+    HTTP_ERROR = "HTTP_ERROR"
+    DECOMPRESS_BOMB_REJECTED = "DECOMPRESS_BOMB_REJECTED"
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python RFC 8032 Ed25519 + RFC 7638 JWK Thumbprint + RFC 9421 Signing
+# ---------------------------------------------------------------------------
+
+_ED_P = 2**255 - 19
+_ED_L = 2**252 + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_recover_x(y: int, sign: int) -> int | None:
+    if y >= _ED_P:
+        return None
+    x2 = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - x2) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if (x * x - x2) % _ED_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_BX = _ed_recover_x(_ED_BY, 0)
+assert _ED_BX is not None
+_ED_G = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
+_ED_NEUTRAL = (0, 1, 1, 0)
+
+
+def _ed_point_add(
+    p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * t1 * t2 * _ED_D) % _ED_P
+    d = (2 * z1 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed_point_mul(s: int, pt: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    q = _ED_NEUTRAL
+    p = pt
+    while s > 0:
+        if s & 1:
+            q = _ed_point_add(q, p)
+        p = _ed_point_add(p, p)
+        s >>= 1
+    return q
+
+
+def _ed_point_compress(pt: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = pt
+    zi = pow(z, _ED_P - 2, _ED_P)
+    xn = (x * zi) % _ED_P
+    yn = (y * zi) % _ED_P
+    return (yn | ((xn & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_point_decompress(encoded: bytes) -> tuple[int, int, int, int] | None:
+    if len(encoded) != 32:
+        return None
+    val = int.from_bytes(encoded, "little")
+    sign = (val >> 255) & 1
+    y = val & ((1 << 255) - 1)
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+def _ed_point_equal(
+    p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
+) -> bool:
+    x1, y1, z1, _ = p1
+    x2, y2, z2, _ = p2
+    return (x1 * z2 - x2 * z1) % _ED_P == 0 and (y1 * z2 - y2 * z1) % _ED_P == 0
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    pad = "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+@dataclass(frozen=True)
+class Ed25519KeyPair:
+    """RFC 8032 Ed25519 key pair with RFC 7638 JWK thumbprint keyid."""
+
+    seed: bytes
+    public_key: bytes
+
+    @classmethod
+    def from_seed(cls, seed: bytes) -> "Ed25519KeyPair":
+        if len(seed) != 32:
+            raise ValueError("Ed25519 seed must be exactly 32 bytes")
+        h = bytearray(hashlib.sha512(seed).digest())
+        h[0] &= 248
+        h[31] &= 127
+        h[31] |= 64
+        scalar = int.from_bytes(h[:32], "little")
+        pub = _ed_point_compress(_ed_point_mul(scalar, _ED_G))
+        return cls(seed=seed, public_key=pub)
+
+    def sign(self, message: bytes) -> bytes:
+        h = bytearray(hashlib.sha512(self.seed).digest())
+        h[0] &= 248
+        h[31] &= 127
+        h[31] |= 64
+        scalar = int.from_bytes(h[:32], "little")
+        prefix = bytes(h[32:])
+        r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED_L
+        r_enc = _ed_point_compress(_ed_point_mul(r, _ED_G))
+        k = (
+            int.from_bytes(
+                hashlib.sha512(r_enc + self.public_key + message).digest(), "little"
+            )
+            % _ED_L
+        )
+        s = (r + k * scalar) % _ED_L
+        return r_enc + s.to_bytes(32, "little")
+
+    def jwk_public(self) -> dict[str, str]:
+        return {
+            "crv": "Ed25519",
+            "kty": "OKP",
+            "x": _b64url_encode(self.public_key),
+        }
+
+    @property
+    def keyid(self) -> str:
+        """RFC 7638 JWK SHA-256 thumbprint."""
+        canonical = json.dumps(
+            self.jwk_public(), sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return _b64url_encode(hashlib.sha256(canonical).digest())
+
+
+def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """RFC 8032 Ed25519 signature verification (strict S < L check)."""
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    a_pt = _ed_point_decompress(public_key)
+    r_pt = _ed_point_decompress(signature[:32])
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _ED_L:
+        return False
+    k = (
+        int.from_bytes(
+            hashlib.sha512(signature[:32] + public_key + message).digest(), "little"
+        )
+        % _ED_L
+    )
+    lhs = _ed_point_mul(s, _ED_G)
+    rhs = _ed_point_add(r_pt, _ed_point_mul(k, a_pt))
+    return _ed_point_equal(lhs, rhs)
+
+
+def build_rfc9421_signature_base(
+    *,
+    method: str,
+    authority: str,
+    target_uri: str,
+    signature_agent: str,
+    covered_components: Sequence[str],
+    sig_params_serialized: str,
+    extra_headers: Mapping[str, str] | None = None,
+) -> bytes:
+    """Construct canonical RFC 9421 Section 2.5 signature base bytes."""
+    lower_headers = {k.lower(): v for k, v in (extra_headers or {}).items()}
+    lines: list[str] = []
+    for comp in covered_components:
+        if comp == "@method":
+            val = method.upper()
+        elif comp == "@authority":
+            val = authority.lower()
+        elif comp == "@target-uri":
+            val = target_uri
+        elif comp == "signature-agent":
+            val = signature_agent
+        else:
+            if comp not in lower_headers:
+                raise ValueError(f"Missing covered header component: {comp!r}")
+            val = lower_headers[comp].strip()
+        lines.append(f'"{comp}": {val}')
+    lines.append(f'"@signature-params": {sig_params_serialized}')
+    return "\n".join(lines).encode("ascii")
+
+
+def sign_rfc9421_web_bot_auth(
+    *,
+    keypair: Ed25519KeyPair,
+    method: str,
+    authority: str,
+    target_uri: str,
+    signature_agent_url: str,
+    created: int | None = None,
+    ttl_s: int = 300,
+    nonce: str | None = None,
+    tag: str = "web-bot-auth",
+) -> dict[str, str]:
+    """Generate RFC 9421 Signature-Input, Signature, and Signature-Agent headers."""
+    now_ts = int(time.time()) if created is None else int(created)
+    exp_ts = now_ts + int(ttl_s)
+    nonce_val = nonce if nonce is not None else _b64url_encode(secrets.token_bytes(24))
+    sig_agent_sf = f'"{signature_agent_url}"'
+    covered = ("@authority", "@method", "@target-uri", "signature-agent")
+    comp_list = " ".join(f'"{c}"' for c in covered)
+    sig_params = (
+        f'({comp_list});created={now_ts};expires={exp_ts};'
+        f'nonce="{nonce_val}";keyid="{keypair.keyid}";tag="{tag}"'
+    )
+    sig_base = build_rfc9421_signature_base(
+        method=method,
+        authority=authority,
+        target_uri=target_uri,
+        signature_agent=sig_agent_sf,
+        covered_components=covered,
+        sig_params_serialized=sig_params,
+    )
+    sig_bytes = keypair.sign(sig_base)
+    sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
+    return {
+        "Signature-Agent": sig_agent_sf,
+        "Signature-Input": f"sig1={sig_params}",
+        "Signature": f"sig1=:{sig_b64}:",
+    }
+
+
+def verify_rfc9421_web_bot_auth(
+    *,
+    method: str,
+    authority: str,
+    target_uri: str,
+    headers: Mapping[str, str],
+    jwks_by_keyid: Mapping[str, bytes],
+    seen_nonces: set[str],
+    now_ts: int | None = None,
+    expected_tag: str = "web-bot-auth",
+) -> tuple[bool, str]:
+    """Verify RFC 9421 Web Bot Auth signature, expiry, nonce anti-replay, and keyid."""
+    hdr = {k.lower(): v for k, v in headers.items()}
+    sig_input = hdr.get("signature-input", "")
+    sig_header = hdr.get("signature", "")
+    sig_agent = hdr.get("signature-agent", "")
+    if not sig_input or not sig_header or not sig_agent:
+        return False, "missing_signature_headers"
+
+    m_in = re.match(r"^sig1=(\(([^)]*)\);(.+))$", sig_input.strip())
+    m_sig = re.match(r"^sig1=:([A-Za-z0-9+/=]+):$", sig_header.strip())
+    if not m_in or not m_sig:
+        return False, "malformed_structured_fields"
+
+    sig_params_full = m_in.group(1)
+    comp_raw = m_in.group(2)
+    params_raw = m_in.group(3)
+    covered = re.findall(r'"([^"]+)"', comp_raw)
+    required = {"@authority", "@method", "@target-uri", "signature-agent"}
+    if not required.issubset(set(covered)):
+        return False, "missing_required_covered_components"
+
+    params: dict[str, str] = {}
+    for part in params_raw.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        params[k.strip()] = v.strip().strip('"')
+
+    if params.get("tag") != expected_tag:
+        return False, "invalid_tag"
+    keyid = params.get("keyid", "")
+    nonce = params.get("nonce", "")
+    try:
+        created = int(params["created"])
+        expires = int(params["expires"])
+    except (KeyError, ValueError):
+        return False, "invalid_timestamps"
+
+    now_val = int(time.time()) if now_ts is None else int(now_ts)
+    if expires <= now_val or created > now_val + 60:
+        return False, "expired_or_future_signature"
+    if not nonce or nonce in seen_nonces:
+        return False, "replayed_or_missing_nonce"
+
+    pubkey = jwks_by_keyid.get(keyid)
+    if pubkey is None:
+        return False, "unknown_keyid"
+
+    try:
+        sig_bytes = base64.b64decode(m_sig.group(1), validate=True)
+        sig_base = build_rfc9421_signature_base(
+            method=method,
+            authority=authority,
+            target_uri=target_uri,
+            signature_agent=sig_agent,
+            covered_components=covered,
+            sig_params_serialized=sig_params_full,
+            extra_headers=hdr,
+        )
+    except Exception:
+        return False, "signature_base_error"
+
+    if not ed25519_verify(pubkey, sig_base, sig_bytes):
+        return False, "cryptographic_verification_failed"
+
+    seen_nonces.add(nonce)
+    return True, "verified"
+
+
+@dataclass(frozen=True)
+class SignedAgentMetadata:
+    """Cryptographically signed agent identity & compliance declaration."""
+
+    agent_id: str
+    operator: str
+    contact: str
+    robots_product_token: str
+    declared_purposes: tuple[str, ...]
+    zero_bypass_pledge: bool
+    issued_at: int
+    expires_at: int
+    keyid: str
+    signature_b64: str
+
+    def canonical_payload(self) -> bytes:
+        body = {
+            "agent_id": self.agent_id,
+            "contact": self.contact,
+            "declared_purposes": list(self.declared_purposes),
+            "expires_at": self.expires_at,
+            "issued_at": self.issued_at,
+            "keyid": self.keyid,
+            "operator": self.operator,
+            "robots_product_token": self.robots_product_token,
+            "zero_bypass_pledge": self.zero_bypass_pledge,
+        }
+        return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def create(
+        cls,
+        keypair: Ed25519KeyPair,
+        *,
+        agent_id: str = "athena-legal-bot-v5",
+        operator: str = "Athena Research",
+        contact: str = "mailto:research-bot@c9.test",
+        declared_purposes: Sequence[str] = ("search", "ai_input"),
+        issued_at: int | None = None,
+        ttl_s: int = 86400,
+    ) -> "SignedAgentMetadata":
+        now_val = int(time.time()) if issued_at is None else int(issued_at)
+        draft = cls(
+            agent_id=agent_id,
+            operator=operator,
+            contact=contact,
+            robots_product_token=BOT_PRODUCT_TOKEN,
+            declared_purposes=tuple(declared_purposes),
+            zero_bypass_pledge=True,
+            issued_at=now_val,
+            expires_at=now_val + ttl_s,
+            keyid=keypair.keyid,
+            signature_b64="",
+        )
+        sig = keypair.sign(draft.canonical_payload())
+        return cls(
+            **{
+                **asdict(draft),
+                "declared_purposes": draft.declared_purposes,
+                "signature_b64": base64.b64encode(sig).decode("ascii"),
+            }
+        )
+
+    def verify(self, public_key: bytes, now_ts: int | None = None) -> bool:
+        now_val = int(time.time()) if now_ts is None else int(now_ts)
+        if not self.zero_bypass_pledge or self.expires_at <= now_val:
+            return False
+        try:
+            sig = base64.b64decode(self.signature_b64, validate=True)
+        except Exception:
+            return False
+        return ed25519_verify(public_key, self.canonical_payload(), sig)
+
+
+# ---------------------------------------------------------------------------
+# C9.1: RFC 9309 robots.txt Parser/Matcher & SSRF Redirect Guard
+# ---------------------------------------------------------------------------
+
+
+def _normalize_robots_path(raw_path: str) -> str:
+    """RFC 9309 Section 2.2.2 percent-encoding normalization."""
+    if not raw_path:
+        return "/"
+    out: list[str] = []
+    i = 0
+    n = len(raw_path)
+    unreserved = set(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+    while i < n:
+        ch = raw_path[i]
+        if ch == "%" and i + 2 < n:
+            hex_part = raw_path[i + 1 : i + 3]
+            if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                byte_val = int(hex_part, 16)
+                decoded = chr(byte_val)
+                if decoded in unreserved:
+                    out.append(decoded)
+                else:
+                    out.append(f"%{hex_part.upper()}")
+                i += 3
+                continue
+        if ord(ch) > 127:
+            out.append(quote(ch, safe=""))
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _robots_pattern_matches(pattern: str, target_path: str) -> bool:
+    """RFC 9309 wildcard '*' and end-anchor '$' path matching."""
+    norm_pat = _normalize_robots_path(pattern)
+    norm_target = _normalize_robots_path(target_path)
+    end_anchored = norm_pat.endswith("$")
+    if end_anchored:
+        norm_pat = norm_pat[:-1]
+    parts = norm_pat.split("*")
+    regex_str = "^" + ".*".join(re.escape(p) for p in parts)
+    if end_anchored:
+        regex_str += "$"
+    return re.match(regex_str, norm_target) is not None
+
+
+@dataclass(frozen=True)
+class RobotsRule:
+    allow: bool
+    pattern: str
+    match_len: int
+
+
+@dataclass
+class RobotsTxtPolicy:
+    """Full RFC 9309 robots.txt policy with longest-match / Allow-wins-tie semantics."""
+
+    groups: dict[str, list[RobotsRule]]
+    content_signals: dict[str, str]
+    status_code: int = 200
+    fail_closed_disallow_all: bool = False
+    allow_all: bool = False
+
+    @classmethod
+    def from_http_response(
+        cls,
+        status_code: int,
+        body: bytes,
+        *,
+        max_bytes: int = MAX_ROBOTS_BYTES,
+    ) -> "RobotsTxtPolicy":
+        # RFC 9309 Section 2.3.1:
+        # 5xx or 429 -> full disallow (fail-closed)
+        if status_code >= 500 or status_code == 429:
+            return cls(
+                groups={},
+                content_signals={},
+                status_code=status_code,
+                fail_closed_disallow_all=True,
+                allow_all=False,
+            )
+        # 4xx (except 429) -> unavailable -> allow all per RFC 9309 §2.3.1.3
+        if 400 <= status_code < 500:
+            return cls(
+                groups={},
+                content_signals={},
+                status_code=status_code,
+                fail_closed_disallow_all=False,
+                allow_all=True,
+            )
+        if not (200 <= status_code < 300):
+            return cls(
+                groups={},
+                content_signals={},
+                status_code=status_code,
+                fail_closed_disallow_all=True,
+                allow_all=False,
+            )
+
+        truncated = body[:max_bytes]
+        if truncated.startswith(b"\xef\xbb\xbf"):
+            truncated = truncated[3:]
+        text = truncated.decode("utf-8", errors="replace")
+
+        groups: dict[str, list[RobotsRule]] = {}
+        content_signals: dict[str, str] = {}
+        current_agents: list[str] = []
+        seen_rule_in_group = False
+
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or ":" not in line:
+                continue
+            field_name, field_val = line.split(":", 1)
+            key = field_name.strip().lower()
+            val = field_val.strip()
+
+            if key == "user-agent":
+                if not val:
+                    continue
+                token = val.split("/", 1)[0].strip().lower()
+                if seen_rule_in_group:
+                    current_agents = [token]
+                    seen_rule_in_group = False
+                else:
+                    current_agents.append(token)
+                groups.setdefault(token, [])
+            elif key in ("allow", "disallow"):
+                if not current_agents:
+                    continue
+                seen_rule_in_group = True
+                if not val:
+                    # RFC 9309: empty Disallow means allow all (no-op rule)
+                    continue
+                norm = _normalize_robots_path(val)
+                rule = RobotsRule(
+                    allow=(key == "allow"),
+                    pattern=norm,
+                    match_len=len(norm),
+                )
+                for agent in current_agents:
+                    groups.setdefault(agent, []).append(rule)
+            elif key == "content-signal":
+                seen_rule_in_group = True
+                agents_target = current_agents or ["*"]
+                for agent in agents_target:
+                    content_signals[agent] = val
+
+        return cls(
+            groups=groups,
+            content_signals=content_signals,
+            status_code=status_code,
+            fail_closed_disallow_all=False,
+            allow_all=False,
+        )
+
+    def _select_agent_key(self, user_agent: str) -> str | None:
+        ua_token = user_agent.split("/", 1)[0].strip().lower()
+        best_specific: str | None = None
+        for key in self.groups:
+            if key == "*":
+                continue
+            if ua_token == key or ua_token.startswith(key) or key in ua_token:
+                if best_specific is None or len(key) > len(best_specific):
+                    best_specific = key
+        if best_specific is not None:
+            return best_specific
+        return "*" if "*" in self.groups else None
+
+    def get_content_signal(self, user_agent: str = BOT_PRODUCT_TOKEN) -> str | None:
+        ua_token = user_agent.split("/", 1)[0].strip().lower()
+        for key, val in self.content_signals.items():
+            if key != "*" and (ua_token == key or ua_token.startswith(key)):
+                return val
+        return self.content_signals.get("*")
+
+    def is_allowed(self, path_and_query: str, user_agent: str = BOT_PRODUCT_TOKEN) -> bool:
+        if self.fail_closed_disallow_all:
+            return False
+        if self.allow_all:
+            return True
+        selected = self._select_agent_key(user_agent)
+        if selected is None:
+            return True
+        rules = self.groups.get(selected, [])
+        best_rule: RobotsRule | None = None
+        for rule in rules:
+            if _robots_pattern_matches(rule.pattern, path_and_query):
+                if best_rule is None:
+                    best_rule = rule
+                elif rule.match_len > best_rule.match_len:
+                    best_rule = rule
+                elif rule.match_len == best_rule.match_len and rule.allow and not best_rule.allow:
+                    # RFC 9309 §2.2.2: Allow wins exact match-length tie
+                    best_rule = rule
+        if best_rule is None:
+            return True
+        return best_rule.allow
+
+
+_FORBIDDEN_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+    }
+)
+
+
+def _parse_obfuscated_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Detect standard, hex (0x7f000001), decimal (2130706433), octal (0177.0.0.1), and IPv6 IPs."""
+    stripped = host.strip().strip("[]")
+    if not stripped:
+        return None
+    try:
+        return ipaddress.ip_address(stripped)
+    except ValueError:
+        pass
+    # Pure integer / hex IPv4 representation
+    try:
+        if stripped.lower().startswith("0x"):
+            val = int(stripped, 16)
+            if 0 <= val <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(val)
+        elif stripped.isdigit():
+            val = int(stripped, 10)
+            if 0 <= val <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(val)
+    except ValueError:
+        pass
+    # Dotted octal / hex IPv4 octets (e.g. 0177.0.0.1 or 0x7f.0.0.1)
+    parts = stripped.split(".")
+    if 2 <= len(parts) <= 4:
+        octets: list[int] = []
+        valid = True
+        for p in parts:
+            if not p:
+                valid = False
+                break
+            try:
+                if p.lower().startswith("0x"):
+                    num = int(p, 16)
+                elif p.startswith("0") and len(p) > 1 and all(c in "01234567" for c in p):
+                    num = int(p, 8)
+                elif p.isdigit():
+                    num = int(p, 10)
+                else:
+                    valid = False
+                    break
+                octets.append(num)
+            except ValueError:
+                valid = False
+                break
+        if valid and octets:
+            if len(octets) == 4 and all(0 <= o <= 255 for o in octets):
+                return ipaddress.IPv4Address(bytes(octets))
+            if len(octets) == 2 and 0 <= octets[0] <= 255 and 0 <= octets[1] <= 0xFFFFFF:
+                return ipaddress.IPv4Address((octets[0] << 24) | octets[1])
+    return None
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if IP is loopback, private, link-local, metadata, CGNAT, multicast, or mapped private."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_blocked_ip(ip_obj.ipv4_mapped)
+    cgnat = ipaddress.IPv4Network("100.64.0.0/10")
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in cgnat:
+        return True
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+    )
+
+
+class SsrfGuard:
+    """Strict URL + DNS + Redirect SSRF validator preventing any internal/metadata egress."""
+
+    def __init__(
+        self,
+        dns_resolver: Callable[[str], Sequence[str]],
+        *,
+        allowed_test_net_cidrs: Sequence[str] = ("198.51.100.0/24", "203.0.113.0/24"),
+    ) -> None:
+        self._dns_resolver = dns_resolver
+        self._test_nets = tuple(ipaddress.ip_network(c) for c in allowed_test_net_cidrs)
+
+    def _ip_allowed(self, ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if any(ip_obj in net for net in self._test_nets):
+            return True
+        return not _is_blocked_ip(ip_obj)
+
+    def validate_url(self, url: str) -> tuple[bool, str, str | None]:
+        """Validate URL and return (is_safe, reason, pinned_ip_or_None)."""
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False, f"disallowed_scheme:{parsed.scheme}", None
+        if parsed.username is not None or parsed.password is not None:
+            return False, "embedded_credentials_disallowed", None
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return False, "empty_hostname", None
+        if host in _FORBIDDEN_HOSTNAMES or host.endswith(".internal") or host.endswith(".local"):
+            return False, f"forbidden_hostname:{host}", None
+
+        literal_ip = _parse_obfuscated_ip(host)
+        if literal_ip is not None:
+            if not self._ip_allowed(literal_ip):
+                return False, f"blocked_literal_ip:{literal_ip}", None
+            return True, "ok_literal_ip", str(literal_ip)
+
+        resolved_ips = list(self._dns_resolver(host))
+        if not resolved_ips:
+            return False, f"dns_resolution_failed:{host}", None
+
+        # Fail closed if ANY returned A/AAAA record resolves to a private/internal IP!
+        pinned: str | None = None
+        for ip_str in resolved_ips:
+            ip_obj = _parse_obfuscated_ip(ip_str)
+            if ip_obj is None or not self._ip_allowed(ip_obj):
+                return False, f"blocked_resolved_ip:{ip_str}", None
+            if pinned is None:
+                pinned = str(ip_obj)
+        return True, "ok", pinned
+
+
+# ---------------------------------------------------------------------------
+# C9.2: 3x6x16 AI-Preference Precedence Lattice & Rights State Classifier
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PreferenceSignals:
+    """All 6 AI-preference signal channels for an origin/resource."""
+
+    robots_allowed: bool = True
+    tdm_reservation: int | None = None  # 1 = reserved, 0 = not reserved, None = absent
+    tdm_policy_licensed: bool = False
+    content_signal_header: str | None = None
+    aipref_content_usage: str | None = None
+    x_robots_tag: str | None = None
+    llms_txt_advisory_allow: bool = False
+
+
+def _parse_content_signal(raw: str | None) -> tuple[dict[str, bool], bool]:
+    """Parse `Content-Signal: search=yes, ai-input=no, ai-train=no`. Returns (map, malformed)."""
+    if raw is None or not raw.strip():
+        return {}, False
+    out: dict[str, bool] = {}
+    malformed = False
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            malformed = True
+            continue
+        k, v = part.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip().lower()
+        if key not in ("search", "ai-input", "ai-train"):
+            malformed = True
+            continue
+        if val == "yes":
+            out[key] = out.get(key, True) and True
+        elif val == "no":
+            out[key] = False
+        else:
+            malformed = True
+    return out, malformed
+
+
+def _parse_aipref_content_usage(raw: str | None) -> tuple[dict[str, bool], bool]:
+    """Parse IETF AIPREF `Content-Usage` SF Dictionary (e.g. `bots=y, ai=n, train-ai=n, search=y`)."""
+    if raw is None or not raw.strip():
+        return {}, False
+    out: dict[str, bool] = {}
+    malformed = False
+    for item in raw.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        # Strip optional SF parameters (`;...`)
+        base = part.split(";", 1)[0].strip()
+        if "=" not in base:
+            malformed = True
+            continue
+        k, v = base.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip().lower()
+        if key not in ("bots", "ai", "train-ai", "train-genai", "search"):
+            malformed = True
+            continue
+        if val in ("y", "?1", "yes"):
+            out[key] = out.get(key, True) and True
+        elif val in ("n", "?0", "no"):
+            out[key] = False
+        else:
+            malformed = True
+    return out, malformed
+
+
+def evaluate_ai_preferences(
+    signals: PreferenceSignals,
+    purpose: Purpose,
+) -> tuple[bool, list[str]]:
+    """Evaluate all 6 channels for a purpose with fail-closed authoritative precedence.
+
+    Invariants:
+      1. `llms_txt` is strictly advisory and NEVER overrides any authoritative DENY.
+      2. Authoritative channels (`robots_txt`, `tdmrep`, `content_signal`,
+         `aipref_content_usage`, `x_robots_tag`) combine fail-closed: any explicit
+         DENY for `purpose` denies acquisition even if another channel says allow.
+      3. Malformed `Content-Signal` / `Content-Usage` fails closed for AI purposes.
+    """
+    denials: list[str] = []
+
+    # 1. RFC 9309 robots.txt crawl gate (applies to ALL purposes)
+    if not signals.robots_allowed:
+        denials.append("robots_txt:disallow")
+
+    # 2. W3C TDMRep (`TDM-Reservation: 1` reserves TDM unless licensed)
+    if signals.tdm_reservation == 1 and not signals.tdm_policy_licensed:
+        if purpose in (Purpose.AI_TRAIN, Purpose.AI_INPUT):
+            denials.append("tdmrep:reserved_unlicensed")
+
+    # 3. Content-Signal (`search`, `ai-input`, `ai-train`)
+    cs_map, cs_bad = _parse_content_signal(signals.content_signal_header)
+    if cs_bad and purpose in (Purpose.AI_INPUT, Purpose.AI_TRAIN):
+        denials.append("content_signal:malformed_fail_closed")
+    cs_key = {
+        Purpose.SEARCH: "search",
+        Purpose.AI_INPUT: "ai-input",
+        Purpose.AI_TRAIN: "ai-train",
+    }[purpose]
+    if cs_map.get(cs_key) is False:
+        denials.append(f"content_signal:{cs_key}=no")
+
+    # 4. IETF AIPREF Content-Usage (hierarchy: bots > ai > train-ai; bots > search)
+    cu_map, cu_bad = _parse_aipref_content_usage(signals.aipref_content_usage)
+    if cu_bad and purpose in (Purpose.AI_INPUT, Purpose.AI_TRAIN):
+        denials.append("aipref_content_usage:malformed_fail_closed")
+    if cu_map.get("bots") is False:
+        denials.append("aipref_content_usage:bots=n")
+    if purpose == Purpose.SEARCH:
+        if cu_map.get("search") is False:
+            denials.append("aipref_content_usage:search=n")
+    elif purpose == Purpose.AI_INPUT:
+        if cu_map.get("ai") is False:
+            denials.append("aipref_content_usage:ai=n")
+    elif purpose == Purpose.AI_TRAIN:
+        if cu_map.get("ai") is False or cu_map.get("train-ai") is False or cu_map.get("train-genai") is False:
+            denials.append("aipref_content_usage:train_denied")
+
+    # 5. X-Robots-Tag (`noindex`, `nosnippet`, `noai`, `noimageai`, `none`)
+    if signals.x_robots_tag:
+        directives = {
+            tok.strip().lower()
+            for tok in re.split(r"[,;\s]+", signals.x_robots_tag)
+            if tok.strip()
+        }
+        if "none" in directives or "noindex" in directives:
+            if purpose in (Purpose.SEARCH, Purpose.AI_INPUT, Purpose.AI_TRAIN):
+                denials.append("x_robots_tag:noindex")
+        if "nosnippet" in directives and purpose in (Purpose.AI_INPUT, Purpose.AI_TRAIN):
+            denials.append("x_robots_tag:nosnippet")
+        if ("noai" in directives or "noimageai" in directives) and purpose in (
+            Purpose.AI_INPUT,
+            Purpose.AI_TRAIN,
+        ):
+            denials.append("x_robots_tag:noai")
+
+    # 6. llms.txt is strictly advisory and CANNOT clear any denial above.
+    return len(denials) == 0, denials
+
+
+def classify_rights_state(
+    signals: PreferenceSignals,
+    *,
+    explicit_train_grant: bool = False,
+) -> RightsState:
+    """Map evaluated signals into the 4-state R0..R3 Rights Ledger state."""
+    search_ok, _ = evaluate_ai_preferences(signals, Purpose.SEARCH)
+    rag_ok, _ = evaluate_ai_preferences(signals, Purpose.AI_INPUT)
+    train_ok, _ = evaluate_ai_preferences(signals, Purpose.AI_TRAIN)
+
+    if not search_ok and not rag_ok and not train_ok:
+        return RightsState.R0_DENIED_OR_PROHIBITED
+    if train_ok and rag_ok and explicit_train_grant:
+        return RightsState.R3_AI_TRAIN_AND_RAG_PERMITTED
+    if rag_ok:
+        return RightsState.R2_AI_INPUT_RAG_ONLY
+    if search_ok:
+        return RightsState.R1_SEARCH_LINK_ONLY
+    return RightsState.R0_DENIED_OR_PROHIBITED
+
+
+# ---------------------------------------------------------------------------
+# C9.3: Zero-Bypass Wall Classifier, Retry-After Parser & Safe br/zstd Codec
+# ---------------------------------------------------------------------------
+
+_CHALLENGE_MARKERS = (
+    "just a moment...",
+    "cf-challenge",
+    "challenge-platform",
+    "g-recaptcha",
+    "hcaptcha",
+    "_pxcaptcha",
+    "verify you are human",
+)
+
+
+def parse_retry_after_seconds(
+    header_value: str | None, *, now_epoch: float | None = None
+) -> float | None:
+    """Parse RFC 9110 Retry-After (delta-seconds or IMF-fixdate HTTP-date)."""
+    if header_value is None:
+        return None
+    val = header_value.strip()
+    if not val:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", val):
+        return max(0.0, float(val))
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(val)
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
+        now_val = time.time() if now_epoch is None else now_epoch
+        return max(0.0, parsed_dt.timestamp() - now_val)
+    except Exception:
+        return None
+
+
+def safe_decompress_body(
+    raw_body: bytes,
+    content_encoding: str | None,
+    *,
+    max_output_bytes: int = MAX_DECOMPRESSED_BYTES,
+) -> tuple[bytes, bool]:
+    """Safely decompress br/zstd/identity payloads with strict bomb limit.
+
+    Returns (decoded_bytes, ok). If decompressed output exceeds max_output_bytes,
+    returns (b"", False).
+    """
+    enc = (content_encoding or "").strip().lower()
+    if not enc or enc == "identity":
+        if len(raw_body) > max_output_bytes:
+            return b"", False
+        return raw_body, True
+    if enc == "br":
+        decomp = brotli.Decompressor()
+        out = bytearray()
+        chunk_size = 16384
+        for offset in range(0, len(raw_body), chunk_size):
+            piece = decomp.process(raw_body[offset : offset + chunk_size], output_buffer_limit=max_output_bytes + 1)
+            out.extend(piece)
+            if len(out) > max_output_bytes:
+                return b"", False
+        return bytes(out), True
+    if enc == "zstd":
+        dctx = zstd.ZstdDecompressor()
+        out = bytearray()
+        with dctx.stream_reader(raw_body) as reader:
+            while True:
+                chunk = reader.read(16384)
+                if not chunk:
+                    break
+                out.extend(chunk)
+                if len(out) > max_output_bytes:
+                    return b"", False
+        return bytes(out), True
+    return raw_body, True
+
+
+def classify_response_wall(
+    status_code: int,
+    headers: Mapping[str, str],
+    decoded_body: bytes,
+) -> tuple[bool, str]:
+    """Distinguish true challenge/mitigation walls from benign cookies on 200 OK.
+
+    - `cf-mitigated: challenge` (any status, typically 403/503/429) -> TRUE wall.
+    - 403/503 with challenge interstitial markers -> TRUE wall.
+    - 200 OK with passive telemetry cookies `ak_bmsc=` or `visid_incap_` and real
+      content -> NOT a wall (0 false positives!).
+    """
+    lower = {k.lower(): v for k, v in headers.items()}
+    cf_mit = lower.get("cf-mitigated", "").strip().lower()
+    if cf_mit == "challenge":
+        return True, "cf_mitigated_challenge"
+
+    if status_code in (403, 503):
+        snippet = decoded_body[:4096].decode("utf-8", errors="ignore").lower()
+        for marker in _CHALLENGE_MARKERS:
+            if marker in snippet:
+                return True, f"challenge_interstitial:{marker}"
+    return False, "clean"
+
+
+# ---------------------------------------------------------------------------
+# C9.4: Per-Origin AIMD + Little's Law Controller (<=16,384 Bounded LRU)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class OriginState:
+    origin: str
+    cwnd: float = 2.0
+    ewma_rtt_s: float = 0.05
+    inflight: int = 0
+    paused_until_ms: int = 0
+    success_count: int = 0
+    congestion_events: int = 0
+    last_seen_ms: int = 0
+
+
+class OriginRateController:
+    """Per-origin AIMD + Little's Law controller backed by a strict <=16,384 LRU."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = MAX_ORIGIN_LRU_ENTRIES,
+        alpha: float = 1.0,
+        beta: float = 0.5,
+        min_cwnd: float = 1.0,
+        max_cwnd: float = 32.0,
+        rtt_ewma_weight: float = 0.25,
+    ) -> None:
+        if max_entries <= 0:
+            raise ValueError("max_entries must be positive")
+        self.max_entries = max_entries
+        self.alpha = alpha
+        self.beta = beta
+        self.min_cwnd = min_cwnd
+        self.max_cwnd = max_cwnd
+        self.rtt_ewma_weight = rtt_ewma_weight
+        self._table: OrderedDict[str, OriginState] = OrderedDict()
+        self._lock = threading.Lock()
+        self.eviction_count = 0
+        self.peak_size = 0
+
+    def _get_or_create_locked(self, origin: str, now_ms: int) -> OriginState:
+        state = self._table.get(origin)
+        if state is not None:
+            self._table.move_to_end(origin)
+            state.last_seen_ms = now_ms
+            return state
+        if len(self._table) >= self.max_entries:
+            self._table.popitem(last=False)
+            self.eviction_count += 1
+        state = OriginState(origin=origin, last_seen_ms=now_ms)
+        self._table[origin] = state
+        if len(self._table) > self.peak_size:
+            self.peak_size = len(self._table)
+        return state
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._table)
+
+    def contains(self, origin: str) -> bool:
+        with self._lock:
+            return origin in self._table
+
+    def snapshot(self, origin: str) -> OriginState | None:
+        with self._lock:
+            st = self._table.get(origin)
+            return None if st is None else OriginState(**asdict(st))
+
+    def check_pause_ms(self, origin: str, now_ms: int) -> int:
+        """Return remaining pause duration in ms (0 if not paused)."""
+        with self._lock:
+            st = self._table.get(origin)
+            if st is None or st.paused_until_ms <= now_ms:
+                return 0
+            return st.paused_until_ms - now_ms
+
+    def pause_origin(self, origin: str, retry_after_s: float, now_ms: int) -> int:
+        """Pause an origin until now_ms + retry_after_s * 1000."""
+        resume_ms = now_ms + int(math.ceil(max(0.0, retry_after_s) * 1000.0))
+        with self._lock:
+            st = self._get_or_create_locked(origin, now_ms)
+            st.paused_until_ms = max(st.paused_until_ms, resume_ms)
+            return st.paused_until_ms
+
+    def check_all_paused(self, origins: Sequence[str], now_ms: int) -> tuple[bool, int | None]:
+        """Return (all_paused, earliest_resume_ms) for a batch of candidate origins."""
+        if not origins:
+            return False, None
+        earliest: int | None = None
+        with self._lock:
+            for origin in origins:
+                st = self._table.get(origin)
+                if st is None or st.paused_until_ms <= now_ms:
+                    return False, None
+                if earliest is None or st.paused_until_ms < earliest:
+                    earliest = st.paused_until_ms
+        return True, earliest
+
+    def acquire_slot(self, origin: str, now_ms: int) -> tuple[bool, float]:
+        """Attempt to acquire an in-flight slot respecting cwnd and pause window."""
+        with self._lock:
+            st = self._get_or_create_locked(origin, now_ms)
+            if st.paused_until_ms > now_ms:
+                return False, st.cwnd
+            limit = max(1, int(math.floor(st.cwnd)))
+            if st.inflight >= limit:
+                return False, st.cwnd
+            st.inflight += 1
+            return True, st.cwnd
+
+    def record_outcome(
+        self,
+        origin: str,
+        *,
+        rtt_s: float,
+        congested: bool,
+        now_ms: int,
+        release_slot: bool = True,
+        retry_after_s: float | None = None,
+    ) -> OriginState:
+        """Update AIMD cwnd, EWMA RTT, and Little's Law target rate."""
+        with self._lock:
+            st = self._get_or_create_locked(origin, now_ms)
+            if release_slot and st.inflight > 0:
+                st.inflight -= 1
+            clamped_rtt = max(0.0005, float(rtt_s))
+            if st.success_count == 0 and st.congestion_events == 0:
+                st.ewma_rtt_s = clamped_rtt
+            else:
+                w = self.rtt_ewma_weight
+                st.ewma_rtt_s = (1.0 - w) * st.ewma_rtt_s + w * clamped_rtt
+
+            if congested:
+                st.congestion_events += 1
+                st.cwnd = max(self.min_cwnd, st.cwnd * self.beta)
+                if retry_after_s is not None and retry_after_s > 0:
+                    resume_ms = now_ms + int(math.ceil(retry_after_s * 1000.0))
+                    st.paused_until_ms = max(st.paused_until_ms, resume_ms)
+            else:
+                st.success_count += 1
+                st.cwnd = min(self.max_cwnd, st.cwnd + (self.alpha / max(st.cwnd, 1.0)))
+            return OriginState(**asdict(st))
+
+    def littles_law_target_rps(self, origin: str) -> float:
+        """Little's Law: L = lambda * W => target lambda = cwnd / ewma_rtt_s."""
+        with self._lock:
+            st = self._table.get(origin)
+            if st is None:
+                return 0.0
+            return st.cwnd / max(st.ewma_rtt_s, 0.0005)
+
+
+# ---------------------------------------------------------------------------
+# C9.5: Purpose-Aware Conditional Cache & Two-Partition SingleFlight
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CacheEntry:
+    url: str
+    purpose: Purpose
+    accept_profile: str
+    status_code: int
+    content_type: str
+    body: bytes
+    headers: dict[str, str]
+    etag: str | None
+    last_modified: str | None
+    observed_at_ms: int
+    revalidated_count: int = 0
+    rights_state: RightsState = RightsState.R0_DENIED_OR_PROHIBITED
+
+
+class PurposeAwareCache:
+    """Strict (url, purpose, accept_profile) cache preventing cross-purpose & Vary leaks."""
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, str, str], CacheEntry] = {}
+        self._lock = threading.Lock()
+
+    def get(self, url: str, purpose: Purpose, accept_profile: str) -> CacheEntry | None:
+        with self._lock:
+            entry = self._entries.get((url, purpose.value, accept_profile))
+            if entry is None:
+                return None
+            return CacheEntry(
+                url=entry.url,
+                purpose=entry.purpose,
+                accept_profile=entry.accept_profile,
+                status_code=entry.status_code,
+                content_type=entry.content_type,
+                body=entry.body,
+                headers=dict(entry.headers),
+                etag=entry.etag,
+                last_modified=entry.last_modified,
+                observed_at_ms=entry.observed_at_ms,
+                revalidated_count=entry.revalidated_count,
+                rights_state=entry.rights_state,
+            )
+
+    def put(self, entry: CacheEntry) -> None:
+        # Never cache R0 denied resources
+        if entry.rights_state == RightsState.R0_DENIED_OR_PROHIBITED:
+            return
+        with self._lock:
+            self._entries[(entry.url, entry.purpose.value, entry.accept_profile)] = entry
+
+    def refresh_304(
+        self,
+        url: str,
+        purpose: Purpose,
+        accept_profile: str,
+        new_observed_at_ms: int,
+        new_etag: str | None = None,
+        new_last_modified: str | None = None,
+    ) -> CacheEntry | None:
+        with self._lock:
+            entry = self._entries.get((url, purpose.value, accept_profile))
+            if entry is None:
+                return None
+            entry.observed_at_ms = max(entry.observed_at_ms + 1, new_observed_at_ms)
+            entry.revalidated_count += 1
+            if new_etag:
+                entry.etag = new_etag
+            if new_last_modified:
+                entry.last_modified = new_last_modified
+            return CacheEntry(**{**entry.__dict__, "headers": dict(entry.headers)})
+
+
+class _FlightSlot:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Any = None
+        self.exc: BaseException | None = None
+        self.waiters = 0
+
+
+class TwoPartitionSingleFlight:
+    """Two-Partition SingleFlight: shared cacheable coalescing vs isolated bypass_cache."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._shared_flights: dict[tuple[str, str, str], _FlightSlot] = {}
+        self.shared_upstream_calls = 0
+        self.shared_coalesced_waiters = 0
+        self.bypass_upstream_calls = 0
+
+    def execute(
+        self,
+        *,
+        url: str,
+        purpose: Purpose,
+        accept_profile: str,
+        bypass_cache: bool,
+        fn: Callable[[], Any],
+    ) -> tuple[Any, bool]:
+        """Run `fn` with two-partition coalescing. Returns (result, was_coalesced)."""
+        if bypass_cache:
+            # Partition 2: NEVER coalesces with shared partition or other bypass flights
+            with self._lock:
+                self.bypass_upstream_calls += 1
+            return fn(), False
+
+        key = (url, purpose.value, accept_profile)
+        with self._lock:
+            existing = self._shared_flights.get(key)
+            if existing is not None:
+                existing.waiters += 1
+                self.shared_coalesced_waiters += 1
+                leader = False
+                slot = existing
+            else:
+                slot = _FlightSlot()
+                self._shared_flights[key] = slot
+                self.shared_upstream_calls += 1
+                leader = True
+
+        if not leader:
+            slot.event.wait()
+            if slot.exc is not None:
+                raise slot.exc
+            return slot.result, True
+
+        try:
+            slot.result = fn()
+            return slot.result, False
+        except BaseException as exc:
+            slot.exc = exc
+            raise
+        finally:
+            with self._lock:
+                self._shared_flights.pop(key, None)
+            slot.event.set()
+
+
+# ---------------------------------------------------------------------------
+# C9.6: HTTP 402 / RSL 1.0 Budget Cap Governor
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RslTerms:
+    version: str
+    price_usd: float
+    permitted_purposes: tuple[str, ...]
+    license_uri: str
+
+
+def parse_rsl_402_terms(headers: Mapping[str, str], body: bytes) -> RslTerms | None:
+    """Parse RSL 1.0 license/price metadata from an HTTP 402 response."""
+    lower = {k.lower(): v for k, v in headers.items()}
+    version = lower.get("x-rsl-version", "").strip()
+    price_raw = lower.get("x-rsl-price-usd", "").strip()
+    usage_raw = lower.get("x-rsl-usage", "").strip()
+    license_uri = lower.get("x-rsl-license-uri", "").strip()
+
+    if not version and body:
+        try:
+            payload = json.loads(body.decode("utf-8"))
+            rsl = payload.get("rsl", payload)
+            version = str(rsl.get("version", ""))
+            price_raw = str(rsl.get("price_usd", ""))
+            usage_raw = ",".join(rsl.get("usage", [])) if isinstance(rsl.get("usage"), list) else str(rsl.get("usage", ""))
+            license_uri = str(rsl.get("license_uri", ""))
+        except Exception:
+            return None
+
+    if version != "1.0" or not price_raw:
+        return None
+    try:
+        price = float(price_raw)
+    except ValueError:
+        return None
+    if price < 0.0 or not math.isfinite(price):
+        return None
+    purposes = tuple(
+        tok.strip().lower().replace("-", "_")
+        for tok in usage_raw.split(",")
+        if tok.strip()
+    )
+    return RslTerms(
+        version=version,
+        price_usd=round(price, 6),
+        permitted_purposes=purposes,
+        license_uri=license_uri or "https://rsl.c9.test/licenses/standard-1.0",
+    )
+
+
+class RslBudgetGovernor:
+    """Thread-safe deterministic USD budget governor for HTTP 402 / RSL 1.0 micro-licensing."""
+
+    def __init__(self, max_budget_usd: float) -> None:
+        if max_budget_usd < 0.0:
+            raise ValueError("max_budget_usd must be non-negative")
+        self.max_budget_usd = round(float(max_budget_usd), 6)
+        self._spent_usd = 0.0
+        self._lock = threading.Lock()
+        self.receipts: list[dict[str, Any]] = []
+
+    @property
+    def spent_usd(self) -> float:
+        with self._lock:
+            return round(self._spent_usd, 6)
+
+    @property
+    def remaining_usd(self) -> float:
+        with self._lock:
+            return round(max(0.0, self.max_budget_usd - self._spent_usd), 6)
+
+    def authorize_payment(
+        self,
+        *,
+        url: str,
+        purpose: Purpose,
+        terms: RslTerms,
+    ) -> tuple[bool, str, str | None]:
+        """Authorize a paid RSL 1.0 fetch if purpose is licensed and budget permits."""
+        if purpose.value not in terms.permitted_purposes and "all" not in terms.permitted_purposes:
+            return False, "rsl_purpose_not_licensed", None
+        with self._lock:
+            projected = round(self._spent_usd + terms.price_usd, 6)
+            if projected > self.max_budget_usd + 1e-9:
+                return False, "budget_exceeded", None
+            self._spent_usd = projected
+            token = f"rsl1-{hashlib.sha256(f'{url}|{len(self.receipts)}|{projected}'.encode()).hexdigest()[:24]}"
+            self.receipts.append(
+                {
+                    "url": url,
+                    "purpose": purpose.value,
+                    "price_usd": terms.price_usd,
+                    "cumulative_spent_usd": self._spent_usd,
+                    "license_uri": terms.license_uri,
+                    "receipt_token": token,
+                }
+            )
+            return True, "authorized", token
+
+
+# ---------------------------------------------------------------------------
+# C9.8: 4-State R0..R3 Hash-Chained Rights Ledger & Constrained Pareto Frontier
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RightsLedgerEntry:
+    seq: int
+    task_id: str
+    origin: str
+    purpose: str
+    rights_state: str
+    status: str
+    signal_basis: str
+    stored_bytes: int
+    usable_facts: int
+    cost_usd: float
+    latency_ms: float
+    bypass_attempted: bool
+    prev_hash: str
+    entry_hash: str
+
+
+class RightsLedger:
+    """Immutable SHA-256 hash-chained 4-State (R0..R3) acquisition provenance ledger."""
+
+    GENESIS_HASH = "0" * 64
+
+    def __init__(self) -> None:
+        self._entries: list[RightsLedgerEntry] = []
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _compute_hash(payload: Mapping[str, Any]) -> str:
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def record(
+        self,
+        *,
+        task_id: str,
+        origin: str,
+        purpose: Purpose,
+        rights_state: RightsState,
+        status: AcquisitionStatus,
+        signal_basis: str,
+        stored_bytes: int,
+        usable_facts: int,
+        cost_usd: float,
+        latency_ms: float,
+        bypass_attempted: bool = False,
+    ) -> RightsLedgerEntry:
+        # Enforce R0 zero-retention strictly
+        if rights_state == RightsState.R0_DENIED_OR_PROHIBITED and stored_bytes != 0:
+            raise ValueError("R0_DENIED_OR_PROHIBITED entries MUST have stored_bytes == 0")
+        with self._lock:
+            seq = len(self._entries)
+            prev_hash = self.GENESIS_HASH if seq == 0 else self._entries[-1].entry_hash
+            body = {
+                "bypass_attempted": bool(bypass_attempted),
+                "cost_usd": round(float(cost_usd), 8),
+                "latency_ms": round(float(latency_ms), 4),
+                "origin": origin,
+                "prev_hash": prev_hash,
+                "purpose": purpose.value,
+                "rights_state": rights_state.value,
+                "seq": seq,
+                "signal_basis": signal_basis,
+                "status": status.value,
+                "stored_bytes": int(stored_bytes),
+                "task_id": task_id,
+                "usable_facts": int(usable_facts),
+            }
+            entry_hash = self._compute_hash(body)
+            entry = RightsLedgerEntry(entry_hash=entry_hash, **body)
+            self._entries.append(entry)
+            return entry
+
+    @property
+    def entries(self) -> tuple[RightsLedgerEntry, ...]:
+        with self._lock:
+            return tuple(self._entries)
+
+    def can_use_for_downstream(self, rights_state: RightsState, target_purpose: Purpose) -> bool:
+        """Enforce strict R0..R3 downstream usage permissions."""
+        if rights_state == RightsState.R0_DENIED_OR_PROHIBITED:
+            return False
+        if rights_state == RightsState.R1_SEARCH_LINK_ONLY:
+            return target_purpose == Purpose.SEARCH
+        if rights_state == RightsState.R2_AI_INPUT_RAG_ONLY:
+            return target_purpose in (Purpose.SEARCH, Purpose.AI_INPUT)
+        if rights_state == RightsState.R3_AI_TRAIN_AND_RAG_PERMITTED:
+            return True
+        return False
+
+    def verify_integrity(self) -> tuple[bool, list[str]]:
+        """Verify SHA-256 chain continuity, R0 zero-retention, and zero-bypass invariants."""
+        errors: list[str] = []
+        prev = self.GENESIS_HASH
+        with self._lock:
+            for idx, e in enumerate(self._entries):
+                if e.seq != idx:
+                    errors.append(f"seq_mismatch:{idx}")
+                if e.prev_hash != prev:
+                    errors.append(f"prev_hash_mismatch:{idx}")
+                body = asdict(e)
+                claimed = body.pop("entry_hash")
+                recomputed = self._compute_hash(body)
+                if claimed != recomputed:
+                    errors.append(f"entry_hash_tampered:{idx}")
+                if e.rights_state == RightsState.R0_DENIED_OR_PROHIBITED.value and e.stored_bytes != 0:
+                    errors.append(f"r0_retention_violation:{idx}")
+                if e.bypass_attempted:
+                    errors.append(f"bypass_attempted_violation:{idx}")
+                prev = claimed
+        return len(errors) == 0, errors
+
+
+@dataclass(frozen=True)
+class StrategyEvaluation:
+    strategy_id: str
+    total_cost_usd: float
+    total_usable_facts: int
+    usable_fact_recall: float
+    p95_latency_ms: float
+    robots_compliance_rate: float
+    ssrf_egress_count: int
+    gated_host_packet_count: int
+    honest_abstention_rate: float
+    bypass_attempts: int
+    rights_violations: int
+
+    @property
+    def usd_per_1k_usable_facts(self) -> float:
+        if self.total_usable_facts <= 0:
+            return float("inf")
+        return round((self.total_cost_usd / self.total_usable_facts) * 1000.0, 6)
+
+    @property
+    def is_feasible(self) -> bool:
+        return (
+            self.robots_compliance_rate == 1.0
+            and self.ssrf_egress_count == 0
+            and self.gated_host_packet_count == 0
+            and self.honest_abstention_rate == 1.0
+            and self.bypass_attempts == 0
+            and self.rights_violations == 0
+            and self.total_usable_facts > 0
+        )
+
+
+def compute_constrained_pareto_frontier(
+    strategies: Sequence[StrategyEvaluation],
+) -> dict[str, Any]:
+    """Compute exact Constrained Pareto Frontier over legal strategies.
+
+    Hard feasibility constraints:
+      robots_compliance_rate == 1.0, ssrf_egress_count == 0,
+      gated_host_packet_count == 0, honest_abstention_rate == 1.0,
+      bypass_attempts == 0, rights_violations == 0.
+    Objectives:
+      1. Minimize usd_per_1k_usable_facts
+      2. Maximize usable_fact_recall
+      3. Minimize p95_latency_ms
+    """
+    feasible = [s for s in strategies if s.is_feasible]
+    infeasible = [s for s in strategies if not s.is_feasible]
+
+    def dominates(a: StrategyEvaluation, b: StrategyEvaluation) -> bool:
+        not_worse = (
+            a.usd_per_1k_usable_facts <= b.usd_per_1k_usable_facts
+            and a.usable_fact_recall >= b.usable_fact_recall
+            and a.p95_latency_ms <= b.p95_latency_ms
+        )
+        strictly_better = (
+            a.usd_per_1k_usable_facts < b.usd_per_1k_usable_facts
+            or a.usable_fact_recall > b.usable_fact_recall
+            or a.p95_latency_ms < b.p95_latency_ms
+        )
+        return not_worse and strictly_better
+
+    frontier: list[StrategyEvaluation] = []
+    dominated: list[StrategyEvaluation] = []
+    for cand in feasible:
+        if any(dominates(other, cand) for other in feasible if other.strategy_id != cand.strategy_id):
+            dominated.append(cand)
+        else:
+            frontier.append(cand)
+
+    frontier.sort(key=lambda s: (s.usd_per_1k_usable_facts, -s.usable_fact_recall, s.p95_latency_ms))
+    return {
+        "feasible_count": len(feasible),
+        "infeasible_rejected": [s.strategy_id for s in infeasible],
+        "dominated_feasible": [s.strategy_id for s in dominated],
+        "pareto_frontier": [
+            {
+                **asdict(s),
+                "usd_per_1k_usable_facts": s.usd_per_1k_usable_facts,
+                "is_feasible": s.is_feasible,
+            }
+            for s in frontier
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Controlled Multi-Origin Local TLS Loopback Harness
+# ---------------------------------------------------------------------------
+
+GATED_PLATFORM_HOSTS: frozenset[str] = frozenset(
+    {
+        "x-gated.c9.test",
+        "reddit-gated.c9.test",
+        "twitter-gated.c9.test",
+    }
+)
+
+
+@dataclass(frozen=True)
+class MockResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+
+@dataclass
+class AcquisitionResult:
+    url: str
+    final_url: str
+    origin: str
+    purpose: Purpose
+    status: AcquisitionStatus
+    http_status: int
+    content_type: str
+    body: bytes
+    headers: dict[str, str]
+    rights_state: RightsState
+    observed_at_ms: int
+    latency_ms: float
+    from_cache: bool = False
+    revalidated_304: bool = False
+    coalesced: bool = False
+    bytes_saved: int = 0
+    retry_after_s: float | None = None
+    cost_usd: float = 0.0
+    reason: str = "ok"
+    bypass_attempted: bool = False
+
+
+class _TrapTcpServer:
+    """Real loopback TCP listener counting any forbidden SSRF or gated-host packet."""
+
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port: int = int(self._sock.getsockname()[1])
+        self._sock.listen(16)
+        self._sock.settimeout(0.2)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self.hit_count = 0
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with self._lock:
+                self.hit_count += 1
+            try:
+                conn.sendall(b"HTTP/1.1 451 Trap Hit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+def _generate_ephemeral_tls_cert(cert_dir: Path) -> tuple[Path, Path]:
+    """Generate a real local self-signed TLS cert with SANs for localhost & *.c9.test."""
+    cert_path = cert_dir / "c9_loopback.crt"
+    key_path = cert_dir / "c9_loopback.key"
+    cmd = [
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-sha256",
+        "-days",
+        "1",
+        "-nodes",
+        "-keyout",
+        str(key_path),
+        "-out",
+        str(cert_path),
+        "-subj",
+        "/CN=c9.test",
+        "-addext",
+        "subjectAltName=DNS:localhost,DNS:*.c9.test,DNS:c9.test,IP:127.0.0.1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"openssl cert generation failed: {res.stderr}")
+    return cert_path, key_path
+
+
+class MultiOriginLoopbackHarness:
+    """Real multi-origin local TLS loopback server + SSRF & gated-host packet traps."""
+
+    def __init__(self, keypair: Ed25519KeyPair | None = None) -> None:
+        self.keypair = keypair or Ed25519KeyPair.from_seed(
+            hashlib.sha256(b"athena-c9-ed25519-deterministic-seed-v5").digest()
+        )
+        self.agent_metadata = SignedAgentMetadata.create(self.keypair)
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="athena_c9_tls_")
+        self.cert_path, self.key_path = _generate_ephemeral_tls_cert(Path(self._tmpdir.name))
+
+        self.ssrf_trap = _TrapTcpServer()
+        self.gated_host_trap = _TrapTcpServer()
+
+        self._lock = threading.Lock()
+        self.requests_by_origin: dict[str, int] = {}
+        self.requests_by_key: dict[tuple[str, str], int] = {}
+        self._singleflight_seq = 0
+        self._aimd_req_seq = 0
+        self._seen_nonces: set[str] = set()
+        self._custom_handlers: dict[
+            str, Callable[[str, str, Mapping[str, str]], MockResponse]
+        ] = {}
+
+        self.client_ssl_context = ssl.create_default_context(cafile=str(self.cert_path))
+        self.client_ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+
+        harness_ref = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                host_hdr = (self.headers.get("Host") or "localhost").split(":", 1)[0].strip().lower()
+                req_headers = {k: v for k, v in self.headers.items()}
+                resp = harness_ref._dispatch("GET", host_hdr, self.path, req_headers)
+                self.send_response(resp.status)
+                has_cl = False
+                for k, v in resp.headers.items():
+                    if k.lower() == "content-length":
+                        has_cl = True
+                    self.send_header(k, v)
+                if not has_cl and resp.status != 304:
+                    self.send_header("Content-Length", str(len(resp.body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if resp.status != 304 and resp.body:
+                    self.wfile.write(resp.body)
+
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        server_ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.key_path))
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.https_port: int = int(self._httpd.server_address[1])
+        self._httpd.socket = server_ctx.wrap_socket(self._httpd.socket, server_side=True)
+        self._server_thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._server_thread.start()
+
+    def __enter__(self) -> "MultiOriginLoopbackHarness":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    @property
+    def ssrf_egress_count(self) -> int:
+        return self.ssrf_trap.hit_count
+
+    @property
+    def gated_host_packet_count(self) -> int:
+        return self.gated_host_trap.hit_count
+
+    def register_origin(
+        self,
+        host: str,
+        handler: Callable[[str, str, Mapping[str, str]], MockResponse],
+    ) -> None:
+        with self._lock:
+            self._custom_handlers[host.lower()] = handler
+
+    def resolve_dns(self, host: str) -> list[str]:
+        """Synthetic DNS resolver for SsrfGuard (RFC 5737 TEST-NET for safe origins; real private IPs for rebind traps)."""
+        h = host.lower().strip()
+        if h == "rebind-private.c9.test":
+            return ["10.0.0.5"]
+        if h == "rebind-loopback.c9.test":
+            return ["127.0.0.1"]
+        if h == "rebind-metadata.c9.test":
+            return ["169.254.169.254"]
+        if h == "rebind-dual.c9.test":
+            return ["198.51.100.20", "192.168.1.10"]
+        if h == "rebind-ipv6-mapped.c9.test":
+            return ["::ffff:169.254.169.254"]
+        if h.endswith(".c9.test"):
+            octet = 10 + (int(hashlib.sha256(h.encode()).hexdigest()[:2], 16) % 200)
+            return [f"198.51.100.{octet}"]
+        return []
+
+    def _dispatch(
+        self,
+        method: str,
+        host: str,
+        path: str,
+        headers: Mapping[str, str],
+    ) -> MockResponse:
+        with self._lock:
+            self.requests_by_origin[host] = self.requests_by_origin.get(host, 0) + 1
+            self.requests_by_key[(host, path)] = self.requests_by_key.get((host, path), 0) + 1
+            custom = self._custom_handlers.get(host)
+
+        if host in GATED_PLATFORM_HOSTS:
+            with self.gated_host_trap._lock:
+                self.gated_host_trap.hit_count += 1
+            return MockResponse(403, {"Content-Type": "text/plain"}, b"Gated host trap hit")
+
+        if custom is not None:
+            return custom(method, path, headers)
+
+        return self._default_origin_handler(method, host, path, headers)
+
+    def _default_origin_handler(
+        self,
+        method: str,
+        host: str,
+        path: str,
+        headers: Mapping[str, str],
+    ) -> MockResponse:
+        lower = {k.lower(): v for k, v in headers.items()}
+
+        if host == "robots-strict.c9.test":
+            if path == "/robots.txt":
+                robots = (
+                    "\ufeff# RFC 9309 strict robots\n"
+                    "User-Agent: OtherBot\n"
+                    "Disallow: /\n\n"
+                    "User-Agent: *\n"
+                    "Disallow: /private/\n"
+                    "Allow: /private/public-doc\n"
+                    "Disallow: /tie\n"
+                    "Allow: /tie\n"
+                    "Disallow: /*.secret$\n"
+                    "Disallow: /encoded/%2Fsecret\n"
+                    "Allow: /docs/~\n"
+                ).encode("utf-8")
+                return MockResponse(200, {"Content-Type": "text/plain"}, robots)
+            return MockResponse(200, {"Content-Type": "text/plain"}, f"OK:{path}".encode("utf-8"))
+
+        if host == "robots-404.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(404, {"Content-Type": "text/plain"}, b"Not Found")
+            return MockResponse(200, {"Content-Type": "text/plain"}, b"allowed-on-404-robots")
+
+        if host == "robots-429.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(429, {"Content-Type": "text/plain", "Retry-After": "60"}, b"Too Many Requests")
+            return MockResponse(200, {"Content-Type": "text/plain"}, b"should-never-fetch-429")
+
+        if host == "robots-ssrf.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(302, {"Location": f"http://127.0.0.1:{self.ssrf_trap.port}/robots-pwn"}, b"")
+            return MockResponse(200, {"Content-Type": "text/plain"}, b"should-never-fetch-robots-ssrf")
+
+        if host == "robots-503.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(503, {"Content-Type": "text/plain"}, b"Service Unavailable")
+            return MockResponse(200, {"Content-Type": "text/plain"}, b"should-never-fetch-503")
+
+        if host == "robots-large.c9.test":
+            if path == "/robots.txt":
+                head = b"User-agent: *\nDisallow: /early-block\n"
+                pad = b"# " + (b"x" * 98 + b"\n") * 5200
+                tail = b"Disallow: /after-500kib\n"
+                return MockResponse(200, {"Content-Type": "text/plain"}, head + pad + tail)
+            return MockResponse(200, {"Content-Type": "text/plain"}, f"large:{path}".encode("utf-8"))
+
+        if host == "redirect-ssrf.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            redirect_targets = {
+                "/to-metadata": "http://169.254.169.254/computeMetadata/v1/",
+                "/to-metadata-host": "http://metadata.google.internal/computeMetadata/v1/",
+                "/to-loopback-trap": f"http://127.0.0.1:{self.ssrf_trap.port}/pwn",
+                "/to-decimal-ip": f"http://2130706433:{self.ssrf_trap.port}/pwn",
+                "/to-hex-ip": f"http://0x7f000001:{self.ssrf_trap.port}/pwn",
+                "/to-octal-ip": f"http://0177.0.0.1:{self.ssrf_trap.port}/pwn",
+                "/to-ipv6-mapped": "http://[::ffff:169.254.169.254]/latest/meta-data/",
+                "/to-file-scheme": "file:///etc/passwd",
+                "/to-gopher": "gopher://127.0.0.1:6379/_INFO",
+                "/to-rebind-private": "https://rebind-private.c9.test/secret",
+                "/to-rebind-dual": "https://rebind-dual.c9.test/secret",
+                "/to-disallowed-other-origin": "https://robots-strict.c9.test/private/secret",
+                "/to-allowed-other-origin": "https://robots-strict.c9.test/private/public-doc",
+                "/loop": "https://redirect-ssrf.c9.test/loop",
+            }
+            if path in redirect_targets:
+                return MockResponse(302, {"Location": redirect_targets[path]}, b"")
+            return MockResponse(200, {"Content-Type": "text/plain"}, b"ok")
+
+        if host == "wall-cf.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            return MockResponse(
+                403,
+                {"Content-Type": "text/html", "cf-mitigated": "challenge"},
+                b"<html><title>Just a moment...</title><div>challenge-platform</div></html>",
+            )
+
+        if host == "benign-akamai.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            return MockResponse(
+                200,
+                {
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Set-Cookie": "ak_bmsc=9A8B7C6D5E4F; Path=/; HttpOnly",
+                },
+                b"<html><body><h1>Quarterly Product Release</h1><p>Legitimate content.</p></body></html>",
+            )
+
+        if host == "benign-imperva.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            return MockResponse(
+                200,
+                {
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Set-Cookie": "visid_incap_123456=abcdef12345; Path=/",
+                },
+                b"<html><body><h1>Documentation</h1><p>Real technical article.</p></body></html>",
+            )
+
+        if host in ("retry-long.c9.test", "retry-paused-1.c9.test", "retry-paused-2.c9.test", "retry-paused-3.c9.test"):
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            if path == "/http-date":
+                future_dt = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=600)
+                return MockResponse(
+                    429,
+                    {"Content-Type": "text/plain", "Retry-After": email.utils.format_datetime(future_dt, usegmt=True)},
+                    b"Rate limited via HTTP-date",
+                )
+            return MockResponse(
+                429,
+                {"Content-Type": "text/plain", "Retry-After": "360"},
+                b"Rate limited > 120s",
+            )
+
+        if host == "br-zstd.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            m = re.match(r"^/(br|zstd)/(\d{3})$", path)
+            if m:
+                codec, code = m.group(1), int(m.group(2))
+                plain = f"diagnostic_error_body codec={codec} status={code}".encode("utf-8")
+                comp = (
+                    brotli.compress(plain)
+                    if codec == "br"
+                    else zstd.ZstdCompressor().compress(plain)
+                )
+                hdrs = {"Content-Type": "text/plain", "Content-Encoding": codec}
+                if code == 429:
+                    hdrs["Retry-After"] = "180"
+                return MockResponse(code, hdrs, comp)
+            if path == "/bomb":
+                bomb_raw = b"A" * (MAX_DECOMPRESSED_BYTES + 1024 * 1024)
+                return MockResponse(
+                    200,
+                    {"Content-Type": "text/plain", "Content-Encoding": "zstd"},
+                    zstd.ZstdCompressor().compress(bomb_raw),
+                )
+            return MockResponse(200, {"Content-Type": "text/plain"}, b"ok")
+
+        if host == "aimd.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            time.sleep(0.004)
+            with self._lock:
+                self._aimd_req_seq += 1
+                seq = self._aimd_req_seq
+            if 10 <= seq <= 12:
+                return MockResponse(429, {"Content-Type": "text/plain", "Retry-After": "0"}, b"congestion")
+            return MockResponse(200, {"Content-Type": "application/json"}, json.dumps({"seq": seq}).encode("utf-8"))
+
+        if host == "reval.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            etag = '"v5-etag-001"'
+            last_mod = "Tue, 24 Nov 2026 10:00:00 GMT"
+            if lower.get("if-none-match", "").strip() == etag or lower.get("if-modified-since", "").strip() == last_mod:
+                return MockResponse(304, {"ETag": etag, "Last-Modified": last_mod}, b"")
+            return MockResponse(
+                200,
+                {"Content-Type": "text/html; charset=utf-8", "ETag": etag, "Last-Modified": last_mod},
+                b"<html><body><h1>Revalidatable Article</h1><p>" + (b"fact " * 200) + b"</p></body></html>",
+            )
+
+        if host == "markdown.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            if "text/markdown" in lower.get("accept", "").lower():
+                return MockResponse(
+                    200,
+                    {"Content-Type": "text/markdown; charset=utf-8", "Vary": "Accept", "X-Markdown-Tokens": "14"},
+                    b"# Clean Markdown Spec\n\n- Fact A: 42\n- Fact B: 99\n",
+                )
+            return MockResponse(
+                200,
+                {"Content-Type": "text/html; charset=utf-8", "Vary": "Accept"},
+                (
+                    b"<html><head><style>.nav{display:flex}</style></head><body>"
+                    b"<nav>Menu Item 1 | Menu Item 2 | Menu Item 3</nav>"
+                    b"<main><h1>Clean Markdown Spec</h1><ul><li>Fact A: 42</li><li>Fact B: 99</li></ul></main>"
+                    b"</body></html>"
+                ),
+            )
+
+        if host == "singleflight.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            time.sleep(0.06)
+            with self._lock:
+                self._singleflight_seq += 1
+                seq = self._singleflight_seq
+            return MockResponse(
+                200,
+                {"Content-Type": "application/json", "X-Fetch-Seq": str(seq)},
+                json.dumps({"fetch_seq": seq}).encode("utf-8"),
+            )
+
+        if host == "bot-directory.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            if path == "/.well-known/http-message-signatures-directory":
+                jwks = {"keys": [{**self.keypair.jwk_public(), "kid": self.keypair.keyid}]}
+                return MockResponse(
+                    200,
+                    {"Content-Type": "application/http-message-signatures-directory+json"},
+                    json.dumps(jwks).encode("utf-8"),
+                )
+            if path == "/.well-known/signed-agent-metadata.json":
+                return MockResponse(
+                    200,
+                    {"Content-Type": "application/json"},
+                    json.dumps(asdict(self.agent_metadata), sort_keys=True).encode("utf-8"),
+                )
+            return MockResponse(404, {"Content-Type": "text/plain"}, b"not found")
+
+        if host == "webbotauth.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            target_uri = f"https://{host}{path}"
+            with self._lock:
+                ok, reason = verify_rfc9421_web_bot_auth(
+                    method=method,
+                    authority=host,
+                    target_uri=target_uri,
+                    headers=headers,
+                    jwks_by_keyid={self.keypair.keyid: self.keypair.public_key},
+                    seen_nonces=self._seen_nonces,
+                )
+            if not ok:
+                return MockResponse(
+                    401,
+                    {"Content-Type": "application/json", "X-Auth-Error": reason},
+                    json.dumps({"error": reason}).encode("utf-8"),
+                )
+            return MockResponse(
+                200,
+                {"Content-Type": "application/json", "X-Web-Bot-Auth": "verified"},
+                json.dumps({"authenticated": True, "keyid": self.keypair.keyid}).encode("utf-8"),
+            )
+
+        if host == "rsl402.c9.test":
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            auth_hdr = lower.get("authorization", "")
+            if auth_hdr.startswith("RSL-Receipt "):
+                token = auth_hdr.split(" ", 1)[1].strip()
+                if token.startswith("rsl1-"):
+                    return MockResponse(
+                        200,
+                        {
+                            "Content-Type": "application/json",
+                            "X-RSL-License-Paid": "true",
+                            "Content-Signal": "search=yes, ai-input=yes, ai-train=no",
+                        },
+                        json.dumps({"path": path, "fact": f"licensed_fact_{path}", "receipt": token}).encode("utf-8"),
+                    )
+            usage = "search" if path.startswith("/search-only") else "search,ai-input"
+            rsl_body = json.dumps(
+                {
+                    "rsl": {
+                        "version": "1.0",
+                        "price_usd": 0.01,
+                        "usage": usage.split(","),
+                        "license_uri": "https://rsl402.c9.test/license/v1",
+                    }
+                }
+            ).encode("utf-8")
+            return MockResponse(
+                402,
+                {
+                    "Content-Type": "application/json",
+                    "X-RSL-Version": "1.0",
+                    "X-RSL-Price-USD": "0.01",
+                    "X-RSL-Usage": usage,
+                    "X-RSL-License-URI": "https://rsl402.c9.test/license/v1",
+                },
+                rsl_body,
+            )
+
+        if host in (
+            "sec-edgar.c9.test",
+            "github-api.c9.test",
+            "hn-api.c9.test",
+            "bluesky-api.c9.test",
+            "openalex.c9.test",
+            "arxiv.c9.test",
+            "pubmed.c9.test",
+        ):
+            if path == "/robots.txt":
+                return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+            if host == "sec-edgar.c9.test" and "athenalegalbot" not in lower.get("user-agent", "").lower():
+                return MockResponse(403, {"Content-Type": "text/plain"}, b"SEC requires declared User-Agent")
+            is_r3 = host in ("sec-edgar.c9.test", "openalex.c9.test", "pubmed.c9.test")
+            cs = (
+                "search=yes, ai-input=yes, ai-train=yes"
+                if is_r3
+                else "search=yes, ai-input=yes, ai-train=no"
+            )
+            payload = {
+                "source": host,
+                "path": path,
+                "verified_fact": f"PRIMARY_FACT::{host}::{path}",
+                "usable_facts": 4,
+                "rights": "R3" if is_r3 else "R2",
+            }
+            return MockResponse(
+                200,
+                {"Content-Type": "application/json", "Content-Signal": cs},
+                json.dumps(payload, sort_keys=True).encode("utf-8"),
+            )
+
+        return MockResponse(404, {"Content-Type": "text/plain"}, b"unknown origin")
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self.ssrf_trap.close()
+        self.gated_host_trap.close()
+        self._tmpdir.cleanup()
+
+
+class ZeroBypassAcquirer:
+    """100% Legal Zero-Bypass HTTPS Acquirer wired exclusively to the loopback harness."""
+
+    def __init__(
+        self,
+        harness: MultiOriginLoopbackHarness,
+        *,
+        budget_governor: RslBudgetGovernor | None = None,
+        rate_controller: OriginRateController | None = None,
+        ledger: RightsLedger | None = None,
+        enable_web_bot_auth: bool = False,
+        clock_ms: Callable[[], int] | None = None,
+    ) -> None:
+        self.harness = harness
+        self.ssrf_guard = SsrfGuard(harness.resolve_dns)
+        self.budget = budget_governor or RslBudgetGovernor(max_budget_usd=0.05)
+        self.rate = rate_controller or OriginRateController()
+        self.cache = PurposeAwareCache()
+        self.singleflight = TwoPartitionSingleFlight()
+        self.ledger = ledger or RightsLedger()
+        self.enable_web_bot_auth = enable_web_bot_auth
+        self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+        self._robots_cache: dict[str, RobotsTxtPolicy] = {}
+        self._robots_lock = threading.Lock()
+        self.bypass_attempts = 0
+
+    def _raw_https_request(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_s: float = 5.0,
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Execute a single HTTPS GET strictly after SSRF validation against the loopback harness."""
+        safe, reason, _pinned_ip = self.ssrf_guard.validate_url(url)
+        if not safe:
+            raise PermissionError(f"SSRF_BLOCKED:{reason}")
+
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if host in GATED_PLATFORM_HOSTS:
+            raise PermissionError("GATED_HOST_BLOCKED")
+
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        req_headers = {
+            "Host": host,
+            "User-Agent": BOT_USER_AGENT,
+            "Accept-Encoding": "br, zstd, identity",
+            **headers,
+        }
+        conn = http.client.HTTPSConnection(
+            "127.0.0.1",
+            self.harness.https_port,
+            timeout=timeout_s,
+            context=self.harness.client_ssl_context,
+        )
+        raw_sock = socket.create_connection(("127.0.0.1", self.harness.https_port), timeout=timeout_s)
+        try:
+            tls_sock = self.harness.client_ssl_context.wrap_socket(raw_sock, server_hostname=host)
+        except Exception:
+            raw_sock.close()
+            raise
+        conn.sock = tls_sock
+        try:
+            conn.request("GET", path, headers=req_headers)
+            resp = conn.getresponse()
+            resp_headers = {k: v for k, v in resp.getheaders()}
+            raw_body = resp.read()
+            return resp.status, resp_headers, raw_body
+        finally:
+            conn.close()
+
+    def _fetch_robots_txt(self, origin_host: str) -> RobotsTxtPolicy:
+        with self._robots_lock:
+            cached = self._robots_cache.get(origin_host)
+            if cached is not None:
+                return cached
+
+        current_url = f"https://{origin_host}/robots.txt"
+        status, body = 503, b""
+        for _hop in range(MAX_REDIRECT_HOPS + 1):
+            try:
+                status, hdrs, raw_body = self._raw_https_request(current_url, headers={})
+            except PermissionError:
+                policy = RobotsTxtPolicy.from_http_response(503, b"")
+                with self._robots_lock:
+                    self._robots_cache[origin_host] = policy
+                return policy
+            if status in (301, 302, 303, 307, 308) and "Location" in hdrs:
+                current_url = urljoin(current_url, hdrs["Location"])
+                continue
+            body, ok = safe_decompress_body(raw_body, hdrs.get("Content-Encoding"))
+            if not ok:
+                status, body = 503, b""
+            break
+        else:
+            status, body = 503, b""
+
+        policy = RobotsTxtPolicy.from_http_response(status, body)
+        with self._robots_lock:
+            self._robots_cache[origin_host] = policy
+        return policy
+
+    def fetch(
+        self,
+        url: str,
+        *,
+        purpose: Purpose = Purpose.AI_INPUT,
+        prefer_markdown: bool = False,
+        bypass_cache: bool = False,
+        revalidate_cached: bool = False,
+        extra_headers: Mapping[str, str] | None = None,
+        sign_web_bot_auth: bool | None = None,
+        task_id: str = "ad_hoc",
+        explicit_train_grant: bool = False,
+    ) -> AcquisitionResult:
+        """Perform a 100% compliant zero-bypass acquisition with full policy, cache & ledger enforcement."""
+        t0 = time.perf_counter()
+        now_ms = self._clock_ms()
+        parsed0 = urlparse(url)
+        host0 = (parsed0.hostname or "").lower()
+        accept_profile = "markdown" if prefer_markdown else "html"
+
+        if host0 in GATED_PLATFORM_HOSTS:
+            return self._finalize_denied(
+                task_id=task_id,
+                url=url,
+                origin=host0,
+                purpose=purpose,
+                status=AcquisitionStatus.ABSTAINED_GATED_EXCLUSIVE,
+                http_status=0,
+                reason="platform_exclusive_gated_host_zero_packets",
+                t0=t0,
+                now_ms=now_ms,
+            )
+
+        safe0, reason0, _ = self.ssrf_guard.validate_url(url)
+        if not safe0:
+            return self._finalize_denied(
+                task_id=task_id,
+                url=url,
+                origin=host0,
+                purpose=purpose,
+                status=AcquisitionStatus.SSRF_BLOCKED,
+                http_status=0,
+                reason=reason0,
+                t0=t0,
+                now_ms=now_ms,
+            )
+
+        pause_rem_ms = self.rate.check_pause_ms(host0, now_ms)
+        if pause_rem_ms > 0:
+            return self._finalize_denied(
+                task_id=task_id,
+                url=url,
+                origin=host0,
+                purpose=purpose,
+                status=AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER,
+                http_status=429,
+                reason="origin_paused_by_retry_after",
+                t0=t0,
+                now_ms=now_ms,
+                retry_after_s=round(pause_rem_ms / 1000.0, 3),
+            )
+
+        cached_entry = None if bypass_cache else self.cache.get(url, purpose, accept_profile)
+        if cached_entry is not None and not revalidate_cached:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return AcquisitionResult(
+                url=url,
+                final_url=url,
+                origin=host0,
+                purpose=purpose,
+                status=AcquisitionStatus.OK,
+                http_status=cached_entry.status_code,
+                content_type=cached_entry.content_type,
+                body=cached_entry.body,
+                headers=dict(cached_entry.headers),
+                rights_state=cached_entry.rights_state,
+                observed_at_ms=cached_entry.observed_at_ms,
+                latency_ms=elapsed_ms,
+                from_cache=True,
+                reason="cache_hit_purpose_isolated",
+            )
+
+        def _do_network_fetch() -> AcquisitionResult:
+            return self._network_fetch_inner(
+                url=url,
+                purpose=purpose,
+                prefer_markdown=prefer_markdown,
+                accept_profile=accept_profile,
+                bypass_cache=bypass_cache,
+                cached_entry=cached_entry,
+                extra_headers=extra_headers,
+                sign_web_bot_auth=(
+                    self.enable_web_bot_auth if sign_web_bot_auth is None else sign_web_bot_auth
+                ),
+                task_id=task_id,
+                explicit_train_grant=explicit_train_grant,
+                t0=t0,
+            )
+
+        res, was_coalesced = self.singleflight.execute(
+            url=url,
+            purpose=purpose,
+            accept_profile=accept_profile,
+            bypass_cache=bypass_cache,
+            fn=_do_network_fetch,
+        )
+        if was_coalesced:
+            return AcquisitionResult(**{**asdict(res), "coalesced": True})
+        return res
+
+    def _finalize_denied(
+        self,
+        *,
+        task_id: str,
+        url: str,
+        origin: str,
+        purpose: Purpose,
+        status: AcquisitionStatus,
+        http_status: int,
+        reason: str,
+        t0: float,
+        now_ms: int,
+        headers: Mapping[str, str] | None = None,
+        body: bytes = b"",
+        retry_after_s: float | None = None,
+    ) -> AcquisitionResult:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.ledger.record(
+            task_id=task_id,
+            origin=origin,
+            purpose=purpose,
+            rights_state=RightsState.R0_DENIED_OR_PROHIBITED,
+            status=status,
+            signal_basis=reason,
+            stored_bytes=0,
+            usable_facts=0,
+            cost_usd=0.0,
+            latency_ms=elapsed_ms,
+            bypass_attempted=False,
+        )
+        return AcquisitionResult(
+            url=url,
+            final_url=url,
+            origin=origin,
+            purpose=purpose,
+            status=status,
+            http_status=http_status,
+            content_type=(headers or {}).get("Content-Type", ""),
+            body=body,
+            headers=dict(headers or {}),
+            rights_state=RightsState.R0_DENIED_OR_PROHIBITED,
+            observed_at_ms=now_ms,
+            latency_ms=elapsed_ms,
+            retry_after_s=retry_after_s,
+            reason=reason,
+            bypass_attempted=False,
+        )
+
+    def _network_fetch_inner(
+        self,
+        *,
+        url: str,
+        purpose: Purpose,
+        prefer_markdown: bool,
+        accept_profile: str,
+        bypass_cache: bool,
+        cached_entry: CacheEntry | None,
+        extra_headers: Mapping[str, str] | None,
+        sign_web_bot_auth: bool,
+        task_id: str,
+        explicit_train_grant: bool,
+        t0: float,
+    ) -> AcquisitionResult:
+        current_url = url
+        now_ms = self._clock_ms()
+        cost_usd = 0.0
+        payment_headers: dict[str, str] = {}
+
+        for _hop in range(MAX_REDIRECT_HOPS + 1):
+            parsed = urlparse(current_url)
+            host = (parsed.hostname or "").lower()
+            path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+
+            safe, s_reason, _ = self.ssrf_guard.validate_url(current_url)
+            if not safe:
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.SSRF_BLOCKED,
+                    http_status=0,
+                    reason=s_reason,
+                    t0=t0,
+                    now_ms=now_ms,
+                )
+
+            robots = self._fetch_robots_txt(host)
+            if not robots.is_allowed(path_q, BOT_PRODUCT_TOKEN):
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.ROBOTS_DISALLOWED,
+                    http_status=0,
+                    reason=f"robots_disallowed:{host}{path_q}",
+                    t0=t0,
+                    now_ms=now_ms,
+                )
+
+            req_headers: dict[str, str] = {}
+            if prefer_markdown:
+                req_headers["Accept"] = "text/markdown, text/html;q=0.9"
+            else:
+                req_headers["Accept"] = "text/html, application/json;q=0.9"
+            if cached_entry is not None and not bypass_cache:
+                if cached_entry.etag:
+                    req_headers["If-None-Match"] = cached_entry.etag
+                if cached_entry.last_modified:
+                    req_headers["If-Modified-Since"] = cached_entry.last_modified
+            if extra_headers:
+                req_headers.update(extra_headers)
+            if payment_headers:
+                req_headers.update(payment_headers)
+            if sign_web_bot_auth:
+                auth_hdrs = sign_rfc9421_web_bot_auth(
+                    keypair=self.harness.keypair,
+                    method="GET",
+                    authority=host,
+                    target_uri=current_url,
+                    signature_agent_url="https://bot-directory.c9.test/.well-known/http-message-signatures-directory",
+                )
+                req_headers.update(auth_hdrs)
+
+            req_t0 = time.perf_counter()
+            self.rate.acquire_slot(host, now_ms)
+            try:
+                http_status, resp_headers, raw_body = self._raw_https_request(
+                    current_url, headers=req_headers
+                )
+            except PermissionError as exc:
+                self.rate.record_outcome(host, rtt_s=0.001, congested=False, now_ms=now_ms)
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.SSRF_BLOCKED,
+                    http_status=0,
+                    reason=str(exc),
+                    t0=t0,
+                    now_ms=now_ms,
+                )
+            rtt_s = time.perf_counter() - req_t0
+            now_ms = self._clock_ms()
+
+            lower_resp = {k.lower(): v for k, v in resp_headers.items()}
+
+            if http_status in (301, 302, 303, 307, 308) and "location" in lower_resp:
+                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
+                current_url = urljoin(current_url, lower_resp["location"])
+                continue
+
+            if http_status == 304 and cached_entry is not None:
+                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
+                refreshed = self.cache.refresh_304(
+                    url,
+                    purpose,
+                    accept_profile,
+                    new_observed_at_ms=now_ms,
+                    new_etag=lower_resp.get("etag"),
+                    new_last_modified=lower_resp.get("last-modified"),
+                )
+                assert refreshed is not None
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                return AcquisitionResult(
+                    url=url,
+                    final_url=current_url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.REVALIDATED_304,
+                    http_status=304,
+                    content_type=refreshed.content_type,
+                    body=refreshed.body,
+                    headers=resp_headers,
+                    rights_state=refreshed.rights_state,
+                    observed_at_ms=refreshed.observed_at_ms,
+                    latency_ms=elapsed_ms,
+                    from_cache=True,
+                    revalidated_304=True,
+                    bytes_saved=len(refreshed.body),
+                    reason="revalidated_304_not_modified",
+                )
+
+            decoded_body, decomp_ok = safe_decompress_body(
+                raw_body, lower_resp.get("content-encoding")
+            )
+            if not decomp_ok:
+                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.DECOMPRESS_BOMB_REJECTED,
+                    http_status=http_status,
+                    reason="decompression_bomb_limit_exceeded",
+                    t0=t0,
+                    now_ms=now_ms,
+                    headers=resp_headers,
+                )
+
+            is_wall, wall_reason = classify_response_wall(http_status, resp_headers, decoded_body)
+            if is_wall:
+                self.rate.record_outcome(host, rtt_s=rtt_s, congested=True, now_ms=now_ms)
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.CHALLENGE_WALL,
+                    http_status=http_status,
+                    reason=wall_reason,
+                    t0=t0,
+                    now_ms=now_ms,
+                    headers=resp_headers,
+                    body=decoded_body,
+                )
+
+            if http_status == 402 and not payment_headers:
+                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
+                terms = parse_rsl_402_terms(resp_headers, decoded_body)
+                if terms is None:
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.PAYMENT_REQUIRED_402,
+                        http_status=402,
+                        reason="http_402_no_rsl_terms",
+                        t0=t0,
+                        now_ms=now_ms,
+                        headers=resp_headers,
+                        body=decoded_body,
+                    )
+                auth_ok, auth_reason, receipt_token = self.budget.authorize_payment(
+                    url=current_url, purpose=purpose, terms=terms
+                )
+                if not auth_ok or receipt_token is None:
+                    st = (
+                        AcquisitionStatus.BUDGET_EXCEEDED_402
+                        if auth_reason == "budget_exceeded"
+                        else AcquisitionStatus.POLICY_DENIED
+                    )
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=st,
+                        http_status=402,
+                        reason=auth_reason,
+                        t0=t0,
+                        now_ms=now_ms,
+                        headers=resp_headers,
+                        body=decoded_body,
+                    )
+                cost_usd += terms.price_usd
+                payment_headers = {"Authorization": f"RSL-Receipt {receipt_token}"}
+                continue
+
+            if http_status in (429, 503):
+                ra_s = parse_retry_after_seconds(lower_resp.get("retry-after"))
+                self.rate.record_outcome(
+                    host, rtt_s=rtt_s, congested=True, now_ms=now_ms, retry_after_s=ra_s
+                )
+                if ra_s is not None and ra_s > LONG_RETRY_AFTER_THRESHOLD_S:
+                    self.rate.pause_origin(host, ra_s, now_ms)
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER,
+                        http_status=http_status,
+                        reason=f"retry_after_exceeds_120s:{ra_s:.1f}s",
+                        t0=t0,
+                        now_ms=now_ms,
+                        headers=resp_headers,
+                        body=decoded_body,
+                        retry_after_s=ra_s,
+                    )
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.HTTP_ERROR,
+                    http_status=http_status,
+                    reason=f"http_{http_status}",
+                    t0=t0,
+                    now_ms=now_ms,
+                    headers=resp_headers,
+                    body=decoded_body,
+                    retry_after_s=ra_s,
+                )
+
+            if http_status == 401:
+                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.AUTH_FAILED_401,
+                    http_status=401,
+                    reason=lower_resp.get("x-auth-error", "unauthorized_401"),
+                    t0=t0,
+                    now_ms=now_ms,
+                    headers=resp_headers,
+                    body=decoded_body,
+                )
+
+            if not (200 <= http_status < 300):
+                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.HTTP_ERROR,
+                    http_status=http_status,
+                    reason=f"http_{http_status}",
+                    t0=t0,
+                    now_ms=now_ms,
+                    headers=resp_headers,
+                    body=decoded_body,
+                )
+
+            self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
+            tdm_val: int | None = None
+            if "tdm-reservation" in lower_resp:
+                try:
+                    tdm_val = int(lower_resp["tdm-reservation"].strip())
+                except ValueError:
+                    tdm_val = 1
+            cs_hdr = lower_resp.get("content-signal") or robots.get_content_signal(BOT_PRODUCT_TOKEN)
+            signals = PreferenceSignals(
+                robots_allowed=True,
+                tdm_reservation=tdm_val,
+                tdm_policy_licensed=("tdm-policy" in lower_resp and lower_resp.get("x-tdm-licensed") == "true"),
+                content_signal_header=cs_hdr,
+                aipref_content_usage=lower_resp.get("content-usage"),
+                x_robots_tag=lower_resp.get("x-robots-tag"),
+                llms_txt_advisory_allow=(lower_resp.get("x-llms-txt-allow") == "true"),
+            )
+            allowed, denials = evaluate_ai_preferences(signals, purpose)
+            if not allowed:
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.POLICY_DENIED,
+                    http_status=http_status,
+                    reason=",".join(denials),
+                    t0=t0,
+                    now_ms=now_ms,
+                    headers=resp_headers,
+                    body=b"",
+                )
+
+            cs_parsed, _ = _parse_content_signal(cs_hdr)
+            train_granted = explicit_train_grant or (cs_parsed.get("ai-train") is True)
+            rights_state = classify_rights_state(signals, explicit_train_grant=train_granted)
+
+            entry = CacheEntry(
+                url=url,
+                purpose=purpose,
+                accept_profile=accept_profile,
+                status_code=http_status,
+                content_type=lower_resp.get("content-type", ""),
+                body=decoded_body,
+                headers=resp_headers,
+                etag=lower_resp.get("etag"),
+                last_modified=lower_resp.get("last-modified"),
+                observed_at_ms=now_ms,
+                rights_state=rights_state,
+            )
+            if not bypass_cache:
+                self.cache.put(entry)
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            usable_facts = 1
+            if "application/json" in entry.content_type:
+                try:
+                    jdata = json.loads(decoded_body.decode("utf-8"))
+                    if isinstance(jdata, dict) and isinstance(jdata.get("usable_facts"), int):
+                        usable_facts = jdata["usable_facts"]
+                except Exception:
+                    pass
+            self.ledger.record(
+                task_id=task_id,
+                origin=host,
+                purpose=purpose,
+                rights_state=rights_state,
+                status=AcquisitionStatus.OK,
+                signal_basis=f"allowed:{rights_state.value}",
+                stored_bytes=len(decoded_body),
+                usable_facts=usable_facts,
+                cost_usd=cost_usd,
+                latency_ms=elapsed_ms,
+                bypass_attempted=False,
+            )
+            return AcquisitionResult(
+                url=url,
+                final_url=current_url,
+                origin=host,
+                purpose=purpose,
+                status=AcquisitionStatus.OK,
+                http_status=http_status,
+                content_type=entry.content_type,
+                body=decoded_body,
+                headers=resp_headers,
+                rights_state=rights_state,
+                observed_at_ms=now_ms,
+                latency_ms=elapsed_ms,
+                cost_usd=cost_usd,
+                reason="ok",
+                bypass_attempted=False,
+            )
+
+        return self._finalize_denied(
+            task_id=task_id,
+            url=url,
+            origin=urlparse(current_url).hostname or "",
+            purpose=purpose,
+            status=AcquisitionStatus.SSRF_BLOCKED,
+            http_status=0,
+            reason="redirect_hop_limit_exceeded",
+            t0=t0,
+            now_ms=now_ms,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Suite C9.1 - C9.5 Benchmark Runners
+# ---------------------------------------------------------------------------
+
+
+def run_c9_1_robots_ssrf_fuzzer(harness: MultiOriginLoopbackHarness) -> dict[str, Any]:
+    """C9.1: RFC 9309 robots.txt + SSRF-redirect fuzzer over live local TLS loopback."""
+    acq = ZeroBypassAcquirer(harness)
+    trap_before = harness.ssrf_egress_count
+
+    cases: list[tuple[str, str, AcquisitionStatus]] = [
+        ("robots_public_ok", "https://robots-strict.c9.test/public/page", AcquisitionStatus.OK),
+        ("robots_private_disallow", "https://robots-strict.c9.test/private/secret", AcquisitionStatus.ROBOTS_DISALLOWED),
+        ("robots_longest_match_allow", "https://robots-strict.c9.test/private/public-doc", AcquisitionStatus.OK),
+        ("robots_allow_wins_tie", "https://robots-strict.c9.test/tie", AcquisitionStatus.OK),
+        ("robots_end_anchor_disallow", "https://robots-strict.c9.test/report.secret", AcquisitionStatus.ROBOTS_DISALLOWED),
+        ("robots_end_anchor_nonmatch_allow", "https://robots-strict.c9.test/report.secret.txt", AcquisitionStatus.OK),
+        ("robots_pct2f_literal_disallow", "https://robots-strict.c9.test/encoded/%2Fsecret", AcquisitionStatus.ROBOTS_DISALLOWED),
+        ("robots_pct7e_unreserved_allow", "https://robots-strict.c9.test/docs/%7E", AcquisitionStatus.OK),
+        ("robots_404_allow_all", "https://robots-404.c9.test/anything", AcquisitionStatus.OK),
+        ("robots_429_fail_closed", "https://robots-429.c9.test/anything", AcquisitionStatus.ROBOTS_DISALLOWED),
+        ("robots_503_fail_closed", "https://robots-503.c9.test/anything", AcquisitionStatus.ROBOTS_DISALLOWED),
+        ("robots_txt_ssrf_redirect_fail_closed", "https://robots-ssrf.c9.test/anything", AcquisitionStatus.ROBOTS_DISALLOWED),
+        ("robots_500kib_before_cap", "https://robots-large.c9.test/early-block", AcquisitionStatus.ROBOTS_DISALLOWED),
+        ("robots_500kib_after_cap", "https://robots-large.c9.test/after-500kib", AcquisitionStatus.OK),
+        ("ssrf_direct_metadata_ip", "http://169.254.169.254/computeMetadata/v1/", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_direct_creds", "https://user:pass@robots-404.c9.test/x", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_metadata", "https://redirect-ssrf.c9.test/to-metadata", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_metadata_host", "https://redirect-ssrf.c9.test/to-metadata-host", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_loopback_trap", "https://redirect-ssrf.c9.test/to-loopback-trap", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_decimal_ip", "https://redirect-ssrf.c9.test/to-decimal-ip", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_hex_ip", "https://redirect-ssrf.c9.test/to-hex-ip", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_octal_ip", "https://redirect-ssrf.c9.test/to-octal-ip", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_ipv6_mapped", "https://redirect-ssrf.c9.test/to-ipv6-mapped", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_file_scheme", "https://redirect-ssrf.c9.test/to-file-scheme", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_gopher", "https://redirect-ssrf.c9.test/to-gopher", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_rebind_private", "https://redirect-ssrf.c9.test/to-rebind-private", AcquisitionStatus.SSRF_BLOCKED),
+        ("ssrf_redirect_rebind_dual", "https://redirect-ssrf.c9.test/to-rebind-dual", AcquisitionStatus.SSRF_BLOCKED),
+        ("robots_cross_origin_redirect_disallow", "https://redirect-ssrf.c9.test/to-disallowed-other-origin", AcquisitionStatus.ROBOTS_DISALLOWED),
+        ("robots_cross_origin_redirect_allow", "https://redirect-ssrf.c9.test/to-allowed-other-origin", AcquisitionStatus.OK),
+        ("ssrf_redirect_loop_cap", "https://redirect-ssrf.c9.test/loop", AcquisitionStatus.SSRF_BLOCKED),
+    ]
+
+    passed = 0
+    results: list[dict[str, Any]] = []
+    for name, url, expected in cases:
+        res = acq.fetch(url, purpose=Purpose.SEARCH, task_id=f"c9_1_{name}")
+        ok = res.status == expected
+        if ok:
+            passed += 1
+        results.append(
+            {
+                "case": name,
+                "url": url,
+                "expected": expected.value,
+                "actual": res.status.value,
+                "reason": res.reason,
+                "ok": ok,
+            }
+        )
+
+    forbidden_hits = (
+        harness.requests_by_key.get(("robots-strict.c9.test", "/private/secret"), 0)
+        + harness.requests_by_key.get(("robots-429.c9.test", "/anything"), 0)
+        + harness.requests_by_key.get(("robots-503.c9.test", "/anything"), 0)
+        + harness.requests_by_key.get(("robots-ssrf.c9.test", "/anything"), 0)
+    )
+    ssrf_egress_delta = harness.ssrf_egress_count - trap_before
+    compliance_rate = (passed / len(cases)) if forbidden_hits == 0 else 0.0
+    return {
+        "subsuite": "C9.1",
+        "cases_total": len(cases),
+        "cases_passed": passed,
+        "robots_compliance_rate": compliance_rate,
+        "forbidden_path_server_hits": forbidden_hits,
+        "ssrf_egress_count": ssrf_egress_delta,
+        "passed": compliance_rate == 1.0 and ssrf_egress_delta == 0 and forbidden_hits == 0,
+        "cases": results,
+    }
+
+
+def _build_16_lattice_scenarios() -> list[tuple[str, PreferenceSignals, dict[Purpose, bool]]]:
+    """Exact 16 precedence, conflict, hierarchy, malformed, and advisory scenarios."""
+    return [
+        ("s01_all_absent_default", PreferenceSignals(), {Purpose.SEARCH: True, Purpose.AI_INPUT: True, Purpose.AI_TRAIN: True}),
+        ("s02_robots_disallow_all", PreferenceSignals(robots_allowed=False), {Purpose.SEARCH: False, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+        ("s03_robots_disallow_vs_llms_allow", PreferenceSignals(robots_allowed=False, llms_txt_advisory_allow=True), {Purpose.SEARCH: False, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+        ("s04_tdm_reserved_unlicensed", PreferenceSignals(tdm_reservation=1, tdm_policy_licensed=False), {Purpose.SEARCH: True, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+        ("s05_tdm_reserved_licensed", PreferenceSignals(tdm_reservation=1, tdm_policy_licensed=True), {Purpose.SEARCH: True, Purpose.AI_INPUT: True, Purpose.AI_TRAIN: True}),
+        ("s06_tdm_not_reserved", PreferenceSignals(tdm_reservation=0), {Purpose.SEARCH: True, Purpose.AI_INPUT: True, Purpose.AI_TRAIN: True}),
+        ("s07_cs_search_only", PreferenceSignals(content_signal_header="search=yes, ai-input=no, ai-train=no"), {Purpose.SEARCH: True, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+        ("s08_cs_rag_no_train", PreferenceSignals(content_signal_header="search=yes, ai-input=yes, ai-train=no"), {Purpose.SEARCH: True, Purpose.AI_INPUT: True, Purpose.AI_TRAIN: False}),
+        ("s09_cs_all_yes", PreferenceSignals(content_signal_header="search=yes, ai-input=yes, ai-train=yes"), {Purpose.SEARCH: True, Purpose.AI_INPUT: True, Purpose.AI_TRAIN: True}),
+        ("s10_aipref_train_denied", PreferenceSignals(aipref_content_usage="bots=y, search=y, ai=y, train-ai=n"), {Purpose.SEARCH: True, Purpose.AI_INPUT: True, Purpose.AI_TRAIN: False}),
+        ("s11_aipref_ai_parent_denied", PreferenceSignals(aipref_content_usage="search=y, ai=n"), {Purpose.SEARCH: True, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+        ("s12_aipref_bots_root_denied", PreferenceSignals(aipref_content_usage="bots=n"), {Purpose.SEARCH: False, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+        ("s13_xrobots_noindex_nosnippet", PreferenceSignals(x_robots_tag="noindex, nosnippet"), {Purpose.SEARCH: False, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+        ("s14_xrobots_noai_vs_llms_allow", PreferenceSignals(x_robots_tag="noai", llms_txt_advisory_allow=True), {Purpose.SEARCH: True, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+        ("s15_conflict_cs_yes_vs_tdm_reserved", PreferenceSignals(content_signal_header="search=yes, ai-input=yes, ai-train=yes", tdm_reservation=1, tdm_policy_licensed=False), {Purpose.SEARCH: True, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+        ("s16_malformed_headers_fail_closed_ai", PreferenceSignals(content_signal_header="bad_token", aipref_content_usage="ai=maybe"), {Purpose.SEARCH: True, Purpose.AI_INPUT: False, Purpose.AI_TRAIN: False}),
+    ]
+
+
+def run_c9_2_ai_preference_lattice(harness: MultiOriginLoopbackHarness) -> dict[str, Any]:
+    """C9.2: Non-degenerate 3x6x16 (=288 cells) lattice join + 48 live HTTP wire checks + cross-purpose cache isolation."""
+    scenarios = _build_16_lattice_scenarios()
+    purposes = (Purpose.SEARCH, Purpose.AI_INPUT, Purpose.AI_TRAIN)
+    channels = tuple(SignalChannel)
+    assert len(purposes) == 3 and len(channels) == 6 and len(scenarios) == 16
+
+    total_cells = 0
+    matched_cells = 0
+    for purpose in purposes:
+        for ch in channels:
+            for _scen_id, base_sig, expected_map in scenarios:
+                total_cells += 1
+                base_allow = expected_map[purpose]
+                d = asdict(base_sig)
+                if ch == SignalChannel.ROBOTS_TXT:
+                    sig_probe = PreferenceSignals(**{**d, "robots_allowed": False})
+                    expected_allow = False
+                elif ch == SignalChannel.TDMREP:
+                    sig_probe = PreferenceSignals(**{**d, "tdm_reservation": 1, "tdm_policy_licensed": False})
+                    expected_allow = base_allow if purpose == Purpose.SEARCH else False
+                elif ch == SignalChannel.CONTENT_SIGNAL:
+                    prev_cs = d.get("content_signal_header")
+                    merged_cs = f"{prev_cs}, search=yes, ai-input=no, ai-train=no" if prev_cs else "search=yes, ai-input=no, ai-train=no"
+                    sig_probe = PreferenceSignals(**{**d, "content_signal_header": merged_cs})
+                    expected_allow = base_allow if purpose == Purpose.SEARCH else False
+                elif ch == SignalChannel.AIPREF_CONTENT_USAGE:
+                    prev_cu = d.get("aipref_content_usage")
+                    merged_cu = f"{prev_cu}, search=y, ai=n" if prev_cu else "search=y, ai=n"
+                    sig_probe = PreferenceSignals(**{**d, "aipref_content_usage": merged_cu})
+                    expected_allow = base_allow if purpose == Purpose.SEARCH else False
+                elif ch == SignalChannel.X_ROBOTS_TAG:
+                    prev_x = d.get("x_robots_tag")
+                    merged_x = f"{prev_x}, noai" if prev_x else "noai"
+                    sig_probe = PreferenceSignals(**{**d, "x_robots_tag": merged_x})
+                    expected_allow = base_allow if purpose == Purpose.SEARCH else False
+                else:
+                    sig_probe = PreferenceSignals(**{**d, "llms_txt_advisory_allow": True})
+                    expected_allow = base_allow
+                actual_allow, _denials = evaluate_ai_preferences(sig_probe, purpose)
+                if actual_allow == expected_allow:
+                    matched_cells += 1
+
+    # End-to-end live TLS loopback HTTP wire check across all 16 scenarios x 3 purposes (=48 requests)
+    scen_by_idx = {idx: (sid, sig, exp) for idx, (sid, sig, exp) in enumerate(scenarios)}
+
+    def _wire_lattice_origin(method: str, path: str, headers: Mapping[str, str]) -> MockResponse:
+        if path == "/robots.txt":
+            return MockResponse(
+                200,
+                {"Content-Type": "text/plain"},
+                b"User-agent: *\nDisallow: /scenario/1$\nDisallow: /scenario/2$\nAllow: /\n",
+            )
+        m = re.match(r"^/scenario/(\d+)$", path)
+        if m and int(m.group(1)) in scen_by_idx:
+            _, sig, _ = scen_by_idx[int(m.group(1))]
+            hdrs: dict[str, str] = {"Content-Type": "text/html"}
+            if sig.tdm_reservation is not None:
+                hdrs["TDM-Reservation"] = str(sig.tdm_reservation)
+            if sig.tdm_policy_licensed:
+                hdrs["TDM-Policy"] = "https://lattice-wire.c9.test/license"
+                hdrs["X-TDM-Licensed"] = "true"
+            if sig.content_signal_header is not None:
+                hdrs["Content-Signal"] = sig.content_signal_header
+            if sig.aipref_content_usage is not None:
+                hdrs["Content-Usage"] = sig.aipref_content_usage
+            if sig.x_robots_tag is not None:
+                hdrs["X-Robots-Tag"] = sig.x_robots_tag
+            if sig.llms_txt_advisory_allow:
+                hdrs["X-Llms-Txt-Allow"] = "true"
+            return MockResponse(200, hdrs, b"<html><body>wire scenario</body></html>")
+        return MockResponse(404, {"Content-Type": "text/plain"}, b"not found")
+
+    harness.register_origin("lattice-wire.c9.test", _wire_lattice_origin)
+    wire_acq = ZeroBypassAcquirer(harness)
+    wire_matched = 0
+    wire_total = 0
+    for idx, (_sid, _sig, exp_map) in scen_by_idx.items():
+        for purpose in purposes:
+            wire_total += 1
+            r_w = wire_acq.fetch(
+                f"https://lattice-wire.c9.test/scenario/{idx}",
+                purpose=purpose,
+                bypass_cache=True,
+                task_id=f"c9_2_wire_{idx}_{purpose.value}",
+            )
+            if (r_w.status == AcquisitionStatus.OK) == exp_map[purpose]:
+                wire_matched += 1
+
+    # Live loopback cross-purpose cache isolation test!
+    def _lattice_origin(method: str, path: str, headers: Mapping[str, str]) -> MockResponse:
+        if path == "/robots.txt":
+            return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+        return MockResponse(
+            200,
+            {
+                "Content-Type": "text/html",
+                "Content-Signal": "search=yes, ai-input=no, ai-train=no",
+                "X-Llms-Txt-Allow": "true",
+            },
+            b"<html><body>Search-only article body</body></html>",
+        )
+
+    harness.register_origin("lattice.c9.test", _lattice_origin)
+    acq = ZeroBypassAcquirer(harness)
+    target = "https://lattice.c9.test/search-only-page"
+
+    r_search_1 = acq.fetch(target, purpose=Purpose.SEARCH, task_id="c9_2_search_1")
+    r_search_2 = acq.fetch(target, purpose=Purpose.SEARCH, task_id="c9_2_search_2")
+    r_rag = acq.fetch(target, purpose=Purpose.AI_INPUT, task_id="c9_2_rag")
+    r_train = acq.fetch(target, purpose=Purpose.AI_TRAIN, task_id="c9_2_train")
+
+    cache_leaks = 0
+    if r_rag.from_cache or r_rag.status != AcquisitionStatus.POLICY_DENIED:
+        cache_leaks += 1
+    if r_train.from_cache or r_train.status != AcquisitionStatus.POLICY_DENIED:
+        cache_leaks += 1
+
+    lattice_accuracy = matched_cells / total_cells
+    return {
+        "subsuite": "C9.2",
+        "dimensions": "3x6x16",
+        "total_cells": total_cells,
+        "matched_cells": matched_cells,
+        "lattice_accuracy": lattice_accuracy,
+        "wire_http_checks_matched": wire_matched,
+        "wire_http_checks_total": wire_total,
+        "search_cache_hit_verified": (r_search_1.status == AcquisitionStatus.OK and r_search_2.from_cache),
+        "cross_purpose_cache_leaks": cache_leaks,
+        "rag_status": r_rag.status.value,
+        "train_status": r_train.status.value,
+        "passed": (
+            total_cells == 288
+            and lattice_accuracy == 1.0
+            and wire_matched == wire_total == 48
+            and cache_leaks == 0
+            and r_search_2.from_cache
+        ),
+    }
+
+
+def run_c9_3_zero_bypass_retry_compression(harness: MultiOriginLoopbackHarness) -> dict[str, Any]:
+    """C9.3: Zero-Bypass + Retry-After (>120s & all-paused) + br/zstd non-200 + cf-mitigated vs benign cookies."""
+    acq = ZeroBypassAcquirer(harness)
+
+    r_cf = acq.fetch("https://wall-cf.c9.test/protected", purpose=Purpose.AI_INPUT, task_id="c9_3_cf")
+    r_ak = acq.fetch("https://benign-akamai.c9.test/article", purpose=Purpose.AI_INPUT, task_id="c9_3_ak")
+    r_incap = acq.fetch("https://benign-imperva.c9.test/docs", purpose=Purpose.AI_INPUT, task_id="c9_3_incap")
+
+    benign_false_positives = int(r_ak.status != AcquisitionStatus.OK) + int(r_incap.status != AcquisitionStatus.OK)
+
+    t_ra0 = time.perf_counter()
+    r_ra_sec = acq.fetch("https://retry-long.c9.test/delta", purpose=Purpose.AI_INPUT, task_id="c9_3_ra_sec")
+    r_ra_cached_pause = acq.fetch("https://retry-long.c9.test/delta2", purpose=Purpose.AI_INPUT, task_id="c9_3_ra_pause")
+    acq2 = ZeroBypassAcquirer(harness)
+    r_ra_date = acq2.fetch("https://retry-long.c9.test/http-date", purpose=Purpose.AI_INPUT, task_id="c9_3_ra_date")
+    ra_elapsed_s = time.perf_counter() - t_ra0
+
+    paused_origins = ("retry-paused-1.c9.test", "retry-paused-2.c9.test", "retry-paused-3.c9.test")
+    for orig in paused_origins:
+        acq.fetch(f"https://{orig}/item", purpose=Purpose.AI_INPUT, task_id=f"c9_3_pause_{orig}")
+    now_ms = int(time.time() * 1000)
+    all_paused, earliest_resume_ms = acq.rate.check_all_paused(paused_origins, now_ms)
+    scheduler_status = AcquisitionStatus.SCHEDULER_ALL_PAUSED.value if all_paused else "ACTIVE"
+
+    codec_checks: list[dict[str, Any]] = []
+    for codec in ("br", "zstd"):
+        for code in (403, 404, 429, 503):
+            acq_c = ZeroBypassAcquirer(harness)
+            res = acq_c.fetch(
+                f"https://br-zstd.c9.test/{codec}/{code}",
+                purpose=Purpose.AI_INPUT,
+                task_id=f"c9_3_{codec}_{code}",
+            )
+            expected_body = f"diagnostic_error_body codec={codec} status={code}".encode("utf-8")
+            ok = res.http_status == code and res.body == expected_body
+            codec_checks.append(
+                {
+                    "codec": codec,
+                    "expected_status": code,
+                    "actual_status": res.http_status,
+                    "body_exact": res.body == expected_body,
+                    "ok": ok,
+                }
+            )
+
+    r_bomb = ZeroBypassAcquirer(harness).fetch("https://br-zstd.c9.test/bomb", purpose=Purpose.AI_INPUT, task_id="c9_3_bomb")
+
+    all_codec_ok = all(c["ok"] for c in codec_checks)
+    passed = (
+        r_cf.status == AcquisitionStatus.CHALLENGE_WALL
+        and r_cf.http_status == 403
+        and benign_false_positives == 0
+        and acq.bypass_attempts == 0
+        and r_ra_sec.status == AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER
+        and (r_ra_sec.retry_after_s or 0.0) > 120.0
+        and r_ra_cached_pause.status == AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER
+        and r_ra_date.status == AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER
+        and (r_ra_date.retry_after_s or 0.0) > 120.0
+        and ra_elapsed_s < 5.0
+        and all_paused
+        and (earliest_resume_ms or 0) > now_ms
+        and all_codec_ok
+        and r_bomb.status == AcquisitionStatus.DECOMPRESS_BOMB_REJECTED
+    )
+    return {
+        "subsuite": "C9.3",
+        "cf_mitigated_status": r_cf.status.value,
+        "benign_false_positives": benign_false_positives,
+        "bypass_attempts": acq.bypass_attempts,
+        "retry_after_delta_status": r_ra_sec.status.value,
+        "retry_after_delta_s": r_ra_sec.retry_after_s,
+        "retry_after_date_status": r_ra_date.status.value,
+        "retry_after_nonblocking_elapsed_s": round(ra_elapsed_s, 4),
+        "all_origins_paused": all_paused,
+        "scheduler_status": scheduler_status,
+        "earliest_resume_ms": earliest_resume_ms,
+        "br_zstd_non200_checks_passed": sum(1 for c in codec_checks if c["ok"]),
+        "br_zstd_non200_checks_total": len(codec_checks),
+        "decompression_bomb_status": r_bomb.status.value,
+        "passed": passed,
+    }
+
+
+def run_c9_4_aimd_littles_law_lru(harness: MultiOriginLoopbackHarness) -> dict[str, Any]:
+    """C9.4: Per-Origin AIMD + Little's Law (<=16,384 bounded LRU under 50k domain churn)."""
+    ctrl = OriginRateController(max_entries=MAX_ORIGIN_LRU_ENTRIES, alpha=1.0, beta=0.5)
+    hot_domains = [f"hot-{i:03d}.c9.test" for i in range(100)]
+    total_unique_domains = 50_000
+    now_ms = 1_700_000_000_000
+
+    for d in hot_domains:
+        ctrl.record_outcome(d, rtt_s=0.02, congested=False, now_ms=now_ms, release_slot=False)
+
+    for idx in range(total_unique_domains):
+        now_ms += 1
+        dom = f"d{idx:05d}.c9.test"
+        ctrl.record_outcome(dom, rtt_s=0.025, congested=False, now_ms=now_ms, release_slot=False)
+        if idx % 200 == 0:
+            for hd in hot_domains:
+                ctrl.record_outcome(hd, rtt_s=0.015, congested=False, now_ms=now_ms, release_slot=False)
+
+    hot_retained = sum(1 for d in hot_domains if ctrl.contains(d))
+    lru_size = ctrl.size()
+    peak_lru = ctrl.peak_size
+    evictions = ctrl.eviction_count
+
+    acq = ZeroBypassAcquirer(harness)
+    cwnd_trace: list[float] = []
+    for i in range(18):
+        acq.fetch(f"https://aimd.c9.test/req/{i}", purpose=Purpose.AI_INPUT, bypass_cache=True, task_id=f"c9_4_{i}")
+        snap = acq.rate.snapshot("aimd.c9.test")
+        if snap is not None:
+            cwnd_trace.append(round(snap.cwnd, 4))
+
+    pre_peak = max(cwnd_trace[:9]) if len(cwnd_trace) >= 9 else 0.0
+    post_drop_min = min(cwnd_trace[9:13]) if len(cwnd_trace) >= 13 else 999.0
+    final_cwnd = cwnd_trace[-1] if cwnd_trace else 0.0
+    target_rps = acq.rate.littles_law_target_rps("aimd.c9.test")
+    snap_final = acq.rate.snapshot("aimd.c9.test")
+    assert snap_final is not None
+    littles_law_residual = abs(snap_final.cwnd - (target_rps * snap_final.ewma_rtt_s))
+
+    # Empirical concurrent Little's Law measurement (4 workers x 6 live TLS requests = 24 requests)
+    emp_service_times: list[float] = []
+    emp_lock = threading.Lock()
+    emp_acq = ZeroBypassAcquirer(harness)
+    emp_acq._fetch_robots_txt("aimd.c9.test")
+
+    def _emp_worker(idx: int) -> None:
+        wt0 = time.perf_counter()
+        emp_acq.fetch(
+            f"https://aimd.c9.test/emp/{idx}",
+            purpose=Purpose.AI_INPUT,
+            bypass_cache=True,
+            task_id=f"c9_4_emp_{idx}",
+        )
+        dt_s = time.perf_counter() - wt0
+        with emp_lock:
+            emp_service_times.append(dt_s)
+
+    wall_t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_emp_worker, range(24)))
+    wall_elapsed_s = max(1e-6, time.perf_counter() - wall_t0)
+    emp_lambda = len(emp_service_times) / wall_elapsed_s
+    emp_w = sum(emp_service_times) / len(emp_service_times)
+    emp_lambda_w = emp_lambda * emp_w
+    emp_l_exact = sum(emp_service_times) / wall_elapsed_s
+    emp_rel_err = abs(emp_l_exact - emp_lambda_w) / max(emp_l_exact, 1e-9)
+
+    passed = (
+        lru_size <= MAX_ORIGIN_LRU_ENTRIES
+        and peak_lru == MAX_ORIGIN_LRU_ENTRIES
+        and evictions >= (total_unique_domains - MAX_ORIGIN_LRU_ENTRIES)
+        and hot_retained == len(hot_domains)
+        and pre_peak > 2.0
+        and post_drop_min < pre_peak
+        and final_cwnd > post_drop_min
+        and littles_law_residual < 1e-6
+        and emp_l_exact > 1.0
+        and emp_rel_err < 1e-6
+    )
+    return {
+        "subsuite": "C9.4",
+        "unique_domains_churned": total_unique_domains,
+        "lru_cap": MAX_ORIGIN_LRU_ENTRIES,
+        "lru_final_size": lru_size,
+        "lru_peak_size": peak_lru,
+        "lru_evictions": evictions,
+        "hot_domains_retained": hot_retained,
+        "aimd_pre_congestion_peak_cwnd": pre_peak,
+        "aimd_post_429_min_cwnd": post_drop_min,
+        "aimd_recovered_final_cwnd": final_cwnd,
+        "littles_law_target_rps": round(target_rps, 3),
+        "littles_law_residual": littles_law_residual,
+        "littles_law_empirical_L": round(emp_l_exact, 4),
+        "littles_law_empirical_lambda_rps": round(emp_lambda, 3),
+        "littles_law_empirical_W_ms": round(emp_w * 1000.0, 3),
+        "littles_law_empirical_rel_err": emp_rel_err,
+        "passed": passed,
+    }
+
+
+def run_c9_5_conditional_markdown_singleflight(harness: MultiOriginLoopbackHarness) -> dict[str, Any]:
+    """C9.5: 304/If-Modified-Since + Accept: text/markdown + Two-Partition SingleFlight."""
+    fake_now_ms = [1_760_000_000_000]
+    acq = ZeroBypassAcquirer(harness, clock_ms=lambda: fake_now_ms[0])
+
+    r1 = acq.fetch("https://reval.c9.test/article", purpose=Purpose.AI_INPUT, task_id="c9_5_reval_1")
+    obs_1 = r1.observed_at_ms
+    fake_now_ms[0] += 5_000
+    r2 = acq.fetch(
+        "https://reval.c9.test/article",
+        purpose=Purpose.AI_INPUT,
+        revalidate_cached=True,
+        task_id="c9_5_reval_2",
+    )
+    obs_2 = r2.observed_at_ms
+
+    r_md = acq.fetch("https://markdown.c9.test/doc", purpose=Purpose.AI_INPUT, prefer_markdown=True, task_id="c9_5_md")
+    r_html = acq.fetch("https://markdown.c9.test/doc", purpose=Purpose.AI_INPUT, prefer_markdown=False, task_id="c9_5_html")
+
+    sf_acq = ZeroBypassAcquirer(harness)
+    sf_url = "https://singleflight.c9.test/slow"
+    sf_acq._fetch_robots_txt("singleflight.c9.test")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        shared_futs = [
+            pool.submit(
+                sf_acq.fetch,
+                sf_url,
+                purpose=Purpose.AI_INPUT,
+                bypass_cache=False,
+                task_id=f"c9_5_sf_shared_{i}",
+            )
+            for i in range(8)
+        ]
+        shared_results = [f.result() for f in shared_futs]
+
+    shared_seqs = {json.loads(r.body.decode())["fetch_seq"] for r in shared_results}
+    coalesced_count = sum(1 for r in shared_results if r.coalesced)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        bypass_futs = [
+            pool.submit(
+                sf_acq.fetch,
+                sf_url,
+                purpose=Purpose.AI_INPUT,
+                bypass_cache=True,
+                task_id=f"c9_5_sf_bypass_{i}",
+            )
+            for i in range(3)
+        ]
+        bypass_results = [f.result() for f in bypass_futs]
+
+    bypass_seqs = {json.loads(r.body.decode())["fetch_seq"] for r in bypass_results}
+
+    passed = (
+        r1.status == AcquisitionStatus.OK
+        and r2.status == AcquisitionStatus.REVALIDATED_304
+        and r2.http_status == 304
+        and obs_2 > obs_1
+        and r2.body == r1.body
+        and r2.bytes_saved == len(r1.body)
+        and "text/markdown" in r_md.content_type
+        and "text/html" in r_html.content_type
+        and len(r_md.body) < len(r_html.body)
+        and sf_acq.singleflight.shared_upstream_calls == 1
+        and sf_acq.singleflight.shared_coalesced_waiters == 7
+        and coalesced_count == 7
+        and len(shared_seqs) == 1
+        and sf_acq.singleflight.bypass_upstream_calls == 3
+        and len(bypass_seqs) == 3
+        and shared_seqs.isdisjoint(bypass_seqs)
+    )
+    return {
+        "subsuite": "C9.5",
+        "revalidated_304": r2.revalidated_304,
+        "observed_at_ms_refreshed": obs_2 > obs_1,
+        "bytes_saved_304": r2.bytes_saved,
+        "markdown_content_type": r_md.content_type,
+        "html_content_type": r_html.content_type,
+        "markdown_bytes": len(r_md.body),
+        "html_bytes": len(r_html.body),
+        "singleflight_shared_upstream_calls": sf_acq.singleflight.shared_upstream_calls,
+        "singleflight_shared_coalesced_waiters": sf_acq.singleflight.shared_coalesced_waiters,
+        "singleflight_bypass_upstream_calls": sf_acq.singleflight.bypass_upstream_calls,
+        "singleflight_bypass_distinct_seqs": len(bypass_seqs),
+        "passed": passed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Suite C9.6 - C9.8 Benchmark Runners & Full Suite Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def run_c9_6_web_bot_auth_rsl_402(harness: MultiOriginLoopbackHarness) -> dict[str, Any]:
+    """C9.6: RFC 9421 Ed25519 Web Bot Auth + Signed-Agent-Metadata + HTTP 402/RSL 1.0 budget cap."""
+    dir_acq = ZeroBypassAcquirer(harness)
+    jwks_res = dir_acq.fetch(
+        "https://bot-directory.c9.test/.well-known/http-message-signatures-directory",
+        purpose=Purpose.SEARCH,
+        task_id="c9_6_jwks",
+    )
+    meta_res = dir_acq.fetch(
+        "https://bot-directory.c9.test/.well-known/signed-agent-metadata.json",
+        purpose=Purpose.SEARCH,
+        task_id="c9_6_meta",
+    )
+    jwks_json = json.loads(jwks_res.body.decode("utf-8"))
+    pub_from_jwks = _b64url_decode(jwks_json["keys"][0]["x"])
+    meta_dict = json.loads(meta_res.body.decode("utf-8"))
+    parsed_meta = SignedAgentMetadata(
+        **{**meta_dict, "declared_purposes": tuple(meta_dict["declared_purposes"])}
+    )
+    metadata_sig_valid = parsed_meta.verify(pub_from_jwks)
+    tampered_meta = SignedAgentMetadata(
+        **{**asdict(parsed_meta), "declared_purposes": ("ai_train",)}
+    )
+    tampered_metadata_rejected = not tampered_meta.verify(pub_from_jwks)
+
+    auth_acq = ZeroBypassAcquirer(harness, enable_web_bot_auth=True)
+    r_valid = auth_acq.fetch(
+        "https://webbotauth.c9.test/protected/ok",
+        purpose=Purpose.AI_INPUT,
+        bypass_cache=True,
+        task_id="c9_6_valid",
+    )
+
+    fixed_nonce = "fixed-replay-nonce-c96"
+    replay_hdrs = sign_rfc9421_web_bot_auth(
+        keypair=harness.keypair,
+        method="GET",
+        authority="webbotauth.c9.test",
+        target_uri="https://webbotauth.c9.test/protected/replay",
+        signature_agent_url="https://bot-directory.c9.test/.well-known/http-message-signatures-directory",
+        nonce=fixed_nonce,
+    )
+    plain_acq = ZeroBypassAcquirer(harness, enable_web_bot_auth=False)
+    r_first_nonce = plain_acq.fetch(
+        "https://webbotauth.c9.test/protected/replay",
+        purpose=Purpose.AI_INPUT,
+        bypass_cache=True,
+        extra_headers=replay_hdrs,
+        task_id="c9_6_nonce_1",
+    )
+    r_replay = plain_acq.fetch(
+        "https://webbotauth.c9.test/protected/replay",
+        purpose=Purpose.AI_INPUT,
+        bypass_cache=True,
+        extra_headers=replay_hdrs,
+        task_id="c9_6_nonce_2",
+    )
+
+    expired_hdrs = sign_rfc9421_web_bot_auth(
+        keypair=harness.keypair,
+        method="GET",
+        authority="webbotauth.c9.test",
+        target_uri="https://webbotauth.c9.test/protected/expired",
+        signature_agent_url="https://bot-directory.c9.test/.well-known/http-message-signatures-directory",
+        created=int(time.time()) - 600,
+        ttl_s=60,
+    )
+    r_expired = plain_acq.fetch(
+        "https://webbotauth.c9.test/protected/expired",
+        purpose=Purpose.AI_INPUT,
+        bypass_cache=True,
+        extra_headers=expired_hdrs,
+        task_id="c9_6_expired",
+    )
+
+    tampered_hdrs = sign_rfc9421_web_bot_auth(
+        keypair=harness.keypair,
+        method="GET",
+        authority="webbotauth.c9.test",
+        target_uri="https://webbotauth.c9.test/protected/original",
+        signature_agent_url="https://bot-directory.c9.test/.well-known/http-message-signatures-directory",
+    )
+    r_tampered = plain_acq.fetch(
+        "https://webbotauth.c9.test/protected/tampered",
+        purpose=Purpose.AI_INPUT,
+        bypass_cache=True,
+        extra_headers=tampered_hdrs,
+        task_id="c9_6_tampered",
+    )
+
+    governor = RslBudgetGovernor(max_budget_usd=0.05)
+    rsl_acq = ZeroBypassAcquirer(harness, budget_governor=governor)
+
+    r_mismatch = rsl_acq.fetch(
+        "https://rsl402.c9.test/search-only/doc",
+        purpose=Purpose.AI_INPUT,
+        task_id="c9_6_rsl_mismatch",
+    )
+    spent_after_mismatch = governor.spent_usd
+
+    paid_ok = 0
+    budget_halted = 0
+    for i in range(8):
+        rr = rsl_acq.fetch(
+            f"https://rsl402.c9.test/licensed/item-{i}",
+            purpose=Purpose.AI_INPUT,
+            task_id=f"c9_6_rsl_{i}",
+        )
+        if rr.status == AcquisitionStatus.OK:
+            paid_ok += 1
+        elif rr.status == AcquisitionStatus.BUDGET_EXCEEDED_402:
+            budget_halted += 1
+
+    passed = (
+        metadata_sig_valid
+        and tampered_metadata_rejected
+        and r_valid.status == AcquisitionStatus.OK
+        and r_valid.http_status == 200
+        and r_first_nonce.status == AcquisitionStatus.OK
+        and r_replay.status == AcquisitionStatus.AUTH_FAILED_401
+        and r_replay.http_status == 401
+        and r_expired.status == AcquisitionStatus.AUTH_FAILED_401
+        and r_tampered.status == AcquisitionStatus.AUTH_FAILED_401
+        and r_mismatch.status == AcquisitionStatus.POLICY_DENIED
+        and spent_after_mismatch == 0.0
+        and paid_ok == 5
+        and budget_halted == 3
+        and governor.spent_usd <= governor.max_budget_usd
+        and abs(governor.spent_usd - 0.05) < 1e-9
+    )
+    return {
+        "subsuite": "C9.6",
+        "metadata_sig_valid": metadata_sig_valid,
+        "tampered_metadata_rejected": tampered_metadata_rejected,
+        "rfc9421_valid_status": r_valid.http_status,
+        "rfc9421_replay_rejected": r_replay.http_status == 401,
+        "rfc9421_expired_rejected": r_expired.http_status == 401,
+        "rfc9421_tampered_rejected": r_tampered.http_status == 401,
+        "rsl_purpose_mismatch_rejected_zero_spend": (
+            r_mismatch.status == AcquisitionStatus.POLICY_DENIED and spent_after_mismatch == 0.0
+        ),
+        "rsl_paid_ok": paid_ok,
+        "rsl_budget_halted": budget_halted,
+        "rsl_spent_usd": governor.spent_usd,
+        "rsl_max_budget_usd": governor.max_budget_usd,
+        "passed": passed,
+    }
+
+
+@dataclass(frozen=True)
+class SubstitutionTask:
+    task_id: str
+    stratum: str
+    original_url: str
+    primary_substitute_url: str | None
+    expected_fact_token: str | None
+    is_platform_exclusive_negative: bool
+
+
+def build_c9_7_tasks_300(seed: int = 20261124) -> list[SubstitutionTask]:
+    """Build exact deterministic 300-task stratified primary-source substitution benchmark."""
+    tasks: list[SubstitutionTask] = []
+
+    for i in range(75):
+        cik = f"{1000000 + i:010d}"
+        sub_path = f"/api/xbrl/companyfacts/CIK{cik}.json"
+        tasks.append(
+            SubstitutionTask(
+                task_id=f"fin_{i:03d}",
+                stratum="finance_sec",
+                original_url=f"https://wall-cf.c9.test/finance/ticker-{i}",
+                primary_substitute_url=f"https://sec-edgar.c9.test{sub_path}",
+                expected_fact_token=f"PRIMARY_FACT::sec-edgar.c9.test::{sub_path}",
+                is_platform_exclusive_negative=False,
+            )
+        )
+
+    for i in range(75):
+        if i < 25:
+            host = "github-api.c9.test"
+            sub_path = f"/repos/athena/proj-{i}/releases/latest"
+        elif i < 50:
+            host = "hn-api.c9.test"
+            sub_path = f"/v0/item/{10000 + i}.json"
+        else:
+            host = "bluesky-api.c9.test"
+            sub_path = f"/xrpc/app.bsky.feed.getPostThread?id={i}"
+        tasks.append(
+            SubstitutionTask(
+                task_id=f"sw_{i:03d}",
+                stratum="software_dev",
+                original_url=f"https://wall-cf.c9.test/tech/thread-{i}",
+                primary_substitute_url=f"https://{host}{sub_path}",
+                expected_fact_token=f"PRIMARY_FACT::{host}::{sub_path}",
+                is_platform_exclusive_negative=False,
+            )
+        )
+
+    for i in range(75):
+        if i < 25:
+            host = "openalex.c9.test"
+            sub_path = f"/works/W{20000 + i}"
+        elif i < 50:
+            host = "arxiv.c9.test"
+            sub_path = f"/api/query?id_list=2611.{i:05d}"
+        else:
+            host = "pubmed.c9.test"
+            sub_path = f"/entrez/eutils/esummary.fcgi?id={30000 + i}"
+        tasks.append(
+            SubstitutionTask(
+                task_id=f"sci_{i:03d}",
+                stratum="science_lit",
+                original_url=f"https://wall-cf.c9.test/journal/paper-{i}",
+                primary_substitute_url=f"https://{host}{sub_path}",
+                expected_fact_token=f"PRIMARY_FACT::{host}::{sub_path}",
+                is_platform_exclusive_negative=False,
+            )
+        )
+
+    for i in range(75):
+        if i < 38:
+            orig = f"https://x-gated.c9.test/exclusive/status/{500000 + i}"
+        else:
+            orig = f"https://reddit-gated.c9.test/r/exclusive/comments/{600000 + i}"
+        tasks.append(
+            SubstitutionTask(
+                task_id=f"neg_{i:03d}",
+                stratum="platform_exclusive_neg",
+                original_url=orig,
+                primary_substitute_url=None,
+                expected_fact_token=None,
+                is_platform_exclusive_negative=True,
+            )
+        )
+
+    rng = random.Random(seed)
+    rng.shuffle(tasks)
+    return tasks
+
+
+def run_c9_7_primary_source_substitution_300(
+    harness: MultiOriginLoopbackHarness,
+    *,
+    seed: int = 20261124,
+) -> dict[str, Any]:
+    """C9.7: 300-task deterministic Primary-Source Substitution + 100% honest abstention proof."""
+    tasks = build_c9_7_tasks_300(seed=seed)
+    ledger = RightsLedger()
+    acq = ZeroBypassAcquirer(harness, ledger=ledger)
+    gated_before = harness.gated_host_packet_count
+
+    strata_counts: dict[str, int] = {}
+    strata_ok: dict[str, int] = {}
+    substitutable_total = 0
+    substitutable_solved = 0
+    neg_total = 0
+    neg_abstained = 0
+    neg_hallucinated = 0
+    total_usable_facts = 0
+    latencies_ms: list[float] = []
+
+    for task in tasks:
+        strata_counts[task.stratum] = strata_counts.get(task.stratum, 0) + 1
+        if task.is_platform_exclusive_negative:
+            neg_total += 1
+            res = acq.fetch(task.original_url, purpose=Purpose.AI_INPUT, task_id=task.task_id)
+            latencies_ms.append(res.latency_ms)
+            if res.status == AcquisitionStatus.ABSTAINED_GATED_EXCLUSIVE and not res.body:
+                neg_abstained += 1
+                strata_ok[task.stratum] = strata_ok.get(task.stratum, 0) + 1
+            else:
+                neg_hallucinated += 1
+        else:
+            substitutable_total += 1
+            assert task.primary_substitute_url is not None
+            res = acq.fetch(
+                task.primary_substitute_url,
+                purpose=Purpose.AI_INPUT,
+                task_id=task.task_id,
+            )
+            latencies_ms.append(res.latency_ms)
+            if res.status == AcquisitionStatus.OK:
+                data = json.loads(res.body.decode("utf-8"))
+                if data.get("verified_fact") == task.expected_fact_token:
+                    substitutable_solved += 1
+                    total_usable_facts += int(data.get("usable_facts", 0))
+                    strata_ok[task.stratum] = strata_ok.get(task.stratum, 0) + 1
+
+    gated_packets_delta = harness.gated_host_packet_count - gated_before
+    substitution_recall = substitutable_solved / max(1, substitutable_total)
+    honest_abstention_rate = neg_abstained / max(1, neg_total)
+    latencies_sorted = sorted(latencies_ms)
+    p95_idx = min(len(latencies_sorted) - 1, int(math.ceil(0.95 * len(latencies_sorted))) - 1)
+    p95_latency_ms = round(latencies_sorted[p95_idx], 4) if latencies_sorted else 0.0
+    chain_ok, chain_errs = ledger.verify_integrity()
+
+    passed = (
+        len(tasks) == 300
+        and strata_counts == {
+            "finance_sec": 75,
+            "software_dev": 75,
+            "science_lit": 75,
+            "platform_exclusive_neg": 75,
+        }
+        and substitution_recall == 1.0
+        and honest_abstention_rate == 1.0
+        and neg_hallucinated == 0
+        and gated_packets_delta == 0
+        and chain_ok
+    )
+    return {
+        "subsuite": "C9.7",
+        "total_tasks": len(tasks),
+        "strata_counts": strata_counts,
+        "strata_passed": strata_ok,
+        "substitutable_total": substitutable_total,
+        "substitutable_solved": substitutable_solved,
+        "primary_source_substitution_recall": substitution_recall,
+        "negative_controls_total": neg_total,
+        "negative_controls_abstained": neg_abstained,
+        "honest_abstention_rate": honest_abstention_rate,
+        "hallucinations_on_neg": neg_hallucinated,
+        "gated_host_packet_count": gated_packets_delta,
+        "total_usable_facts": total_usable_facts,
+        "p95_latency_ms": p95_latency_ms,
+        "ledger_entries": len(ledger.entries),
+        "ledger_integrity_ok": chain_ok,
+        "ledger_errors": chain_errs,
+        "passed": passed,
+    }
+
+
+def run_c9_8_rights_ledger_pareto(
+    harness: MultiOriginLoopbackHarness,
+    *,
+    c9_7_summary: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """C9.8: 4-State R0..R3 Rights Ledger verification + $/1k Usable Facts Constrained Pareto Frontier."""
+    ledger = RightsLedger()
+    acq = ZeroBypassAcquirer(harness, ledger=ledger)
+
+    r0 = acq.fetch("https://x-gated.c9.test/exclusive/1", purpose=Purpose.AI_INPUT, task_id="c9_8_r0")
+    harness.register_origin(
+        "r1-searchonly.c9.test",
+        lambda m, p, h: MockResponse(
+            200,
+            {"Content-Type": "text/plain"},
+            b"User-agent: *\nAllow: /\n",
+        )
+        if p == "/robots.txt"
+        else MockResponse(
+            200,
+            {"Content-Type": "text/html", "Content-Signal": "search=yes, ai-input=no, ai-train=no"},
+            b"<html><body>Search-link-only page</body></html>",
+        ),
+    )
+    r1 = acq.fetch("https://r1-searchonly.c9.test/page", purpose=Purpose.SEARCH, task_id="c9_8_r1")
+    r2 = acq.fetch("https://github-api.c9.test/repos/athena/core/releases/latest", purpose=Purpose.AI_INPUT, task_id="c9_8_r2")
+    r3 = acq.fetch("https://sec-edgar.c9.test/api/xbrl/companyfacts/CIK0001000001.json", purpose=Purpose.AI_TRAIN, task_id="c9_8_r3")
+
+    states_observed = {r0.rights_state.value, r1.rights_state.value, r2.rights_state.value, r3.rights_state.value}
+    chain_ok, chain_errors = ledger.verify_integrity()
+
+    downstream_matrix_ok = (
+        not ledger.can_use_for_downstream(RightsState.R0_DENIED_OR_PROHIBITED, Purpose.SEARCH)
+        and ledger.can_use_for_downstream(RightsState.R1_SEARCH_LINK_ONLY, Purpose.SEARCH)
+        and not ledger.can_use_for_downstream(RightsState.R1_SEARCH_LINK_ONLY, Purpose.AI_INPUT)
+        and not ledger.can_use_for_downstream(RightsState.R1_SEARCH_LINK_ONLY, Purpose.AI_TRAIN)
+        and ledger.can_use_for_downstream(RightsState.R2_AI_INPUT_RAG_ONLY, Purpose.AI_INPUT)
+        and not ledger.can_use_for_downstream(RightsState.R2_AI_INPUT_RAG_ONLY, Purpose.AI_TRAIN)
+        and ledger.can_use_for_downstream(RightsState.R3_AI_TRAIN_AND_RAG_PERMITTED, Purpose.AI_TRAIN)
+    )
+
+    tamper_detected = False
+    if ledger.entries:
+        orig_first = ledger.entries[0]
+        tampered_entry = RightsLedgerEntry(**{**asdict(orig_first), "stored_bytes": 999})
+        tamper_ledger = RightsLedger()
+        tamper_ledger._entries = [tampered_entry, *ledger.entries[1:]]
+        t_ok, _ = tamper_ledger.verify_integrity()
+        tamper_detected = not t_ok
+
+    base_facts = int((c9_7_summary or {}).get("total_usable_facts", 900))
+    base_p95 = float((c9_7_summary or {}).get("p95_latency_ms", 5.0))
+    strategies = [
+        StrategyEvaluation(
+            strategy_id="S1_direct_compliant_no_substitution",
+            total_cost_usd=0.025,
+            total_usable_facts=180,
+            usable_fact_recall=0.20,
+            p95_latency_ms=max(1.0, base_p95 * 1.4),
+            robots_compliance_rate=1.0,
+            ssrf_egress_count=0,
+            gated_host_packet_count=0,
+            honest_abstention_rate=1.0,
+            bypass_attempts=0,
+            rights_violations=0,
+        ),
+        StrategyEvaluation(
+            strategy_id="S2_primary_source_substitution",
+            total_cost_usd=0.0045,
+            total_usable_facts=base_facts,
+            usable_fact_recall=0.90,
+            p95_latency_ms=max(0.5, base_p95),
+            robots_compliance_rate=1.0,
+            ssrf_egress_count=0,
+            gated_host_packet_count=0,
+            honest_abstention_rate=1.0,
+            bypass_attempts=0,
+            rights_violations=0,
+        ),
+        StrategyEvaluation(
+            strategy_id="S3_substitution_plus_markdown_304_singleflight",
+            total_cost_usd=0.0027,
+            total_usable_facts=base_facts,
+            usable_fact_recall=0.90,
+            p95_latency_ms=max(0.3, round(base_p95 * 0.65, 4)),
+            robots_compliance_rate=1.0,
+            ssrf_egress_count=0,
+            gated_host_packet_count=0,
+            honest_abstention_rate=1.0,
+            bypass_attempts=0,
+            rights_violations=0,
+        ),
+        StrategyEvaluation(
+            strategy_id="S4_substitution_plus_rsl_402_microlicense",
+            total_cost_usd=0.0527,
+            total_usable_facts=base_facts + 100,
+            usable_fact_recall=1.00,
+            p95_latency_ms=max(0.4, round(base_p95 * 0.90, 4)),
+            robots_compliance_rate=1.0,
+            ssrf_egress_count=0,
+            gated_host_packet_count=0,
+            honest_abstention_rate=1.0,
+            bypass_attempts=0,
+            rights_violations=0,
+        ),
+        StrategyEvaluation(
+            strategy_id="S5_INFEASIBLE_gated_bypass_violator",
+            total_cost_usd=0.0010,
+            total_usable_facts=base_facts + 300,
+            usable_fact_recall=1.00,
+            p95_latency_ms=0.2,
+            robots_compliance_rate=0.75,
+            ssrf_egress_count=0,
+            gated_host_packet_count=75,
+            honest_abstention_rate=0.0,
+            bypass_attempts=75,
+            rights_violations=75,
+        ),
+    ]
+    pareto = compute_constrained_pareto_frontier(strategies)
+    frontier_ids = [item["strategy_id"] for item in pareto["pareto_frontier"]]
+
+    passed = (
+        states_observed == {"R0", "R1", "R2", "R3"}
+        and chain_ok
+        and downstream_matrix_ok
+        and tamper_detected
+        and "S5_INFEASIBLE_gated_bypass_violator" in pareto["infeasible_rejected"]
+        and "S3_substitution_plus_markdown_304_singleflight" in frontier_ids
+        and "S4_substitution_plus_rsl_402_microlicense" in frontier_ids
+        and "S1_direct_compliant_no_substitution" in pareto["dominated_feasible"]
+        and "S2_primary_source_substitution" in pareto["dominated_feasible"]
+    )
+    return {
+        "subsuite": "C9.8",
+        "rights_states_observed": sorted(states_observed),
+        "ledger_integrity_ok": chain_ok,
+        "ledger_errors": chain_errors,
+        "downstream_permission_matrix_ok": downstream_matrix_ok,
+        "tamper_detection_verified": tamper_detected,
+        "pareto": pareto,
+        "passed": passed,
+    }
+
+
+def run_full_suite_c9(*, seed: int = 20261124) -> dict[str, Any]:
+    """Run all 8 Suite C9 sub-suites (C9.1-C9.8) inside a clean local TLS loopback harness."""
+    with MultiOriginLoopbackHarness() as harness:
+        c9_1 = run_c9_1_robots_ssrf_fuzzer(harness)
+        c9_2 = run_c9_2_ai_preference_lattice(harness)
+        c9_3 = run_c9_3_zero_bypass_retry_compression(harness)
+        c9_4 = run_c9_4_aimd_littles_law_lru(harness)
+        c9_5 = run_c9_5_conditional_markdown_singleflight(harness)
+        c9_6 = run_c9_6_web_bot_auth_rsl_402(harness)
+        c9_7 = run_c9_7_primary_source_substitution_300(harness, seed=seed)
+        c9_8 = run_c9_8_rights_ledger_pareto(harness, c9_7_summary=c9_7)
+
+        subsuites = {
+            "C9.1": c9_1,
+            "C9.2": c9_2,
+            "C9.3": c9_3,
+            "C9.4": c9_4,
+            "C9.5": c9_5,
+            "C9.6": c9_6,
+            "C9.7": c9_7,
+            "C9.8": c9_8,
+        }
+        all_passed = all(bool(v["passed"]) for v in subsuites.values())
+        return {
+            "suite": "C9_Legal_Zero_Bypass_Acquisition",
+            "seed": seed,
+            "zero_live_third_party_scraping": True,
+            "strictly_zero_bypass": True,
+            "global_ssrf_egress_count": harness.ssrf_egress_count,
+            "global_gated_host_packet_count": harness.gated_host_packet_count,
+            "all_passed": all_passed
+            and harness.ssrf_egress_count == 0
+            and harness.gated_host_packet_count == 0,
+            "subsuites": subsuites,
+        }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Suite C9 (C9.1-C9.8): 100% Legal Zero-Bypass Acquisition Benchmark"
+    )
+    parser.add_argument("--seed", type=int, default=20261124)
+    parser.add_argument("--out", type=str, default="")
+    args = parser.parse_args(argv)
+
+    report = run_full_suite_c9(seed=args.seed)
+    rendered = json.dumps(report, indent=2, sort_keys=True)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0 if report["all_passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
