@@ -950,10 +950,27 @@ def _run_persistent_gateway_benchmark(
                 finally:
                     lh_conn.close()
 
+                rebind_diag_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                try:
+                    rebind_diag_conn.request(
+                        "GET",
+                        "/mcp/diagnostics",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Host": f"evil-rebind.attacker.invalid:{gw_port}",
+                        },
+                    )
+                    rebind_diag_resp = rebind_diag_conn.getresponse()
+                    rebind_diag_resp.read()
+                    st_rebind_diag = rebind_diag_resp.status
+                finally:
+                    rebind_diag_conn.close()
+
                 security_boundaries = {
                     "unauthorized_401": st_unauth == 401,
                     "bad_origin_mcp_403": st_origin_mcp == 403,
                     "bad_origin_diagnostics_403": st_origin_diag == 403,
+                    "dns_rebind_host_diagnostics_403": st_rebind_diag == 403,
                     "null_origin_mcp_403": st_null_origin == 403,
                     "wrong_port_origin_mcp_403": st_wrong_port == 403,
                     "wrong_scheme_origin_mcp_403": st_wrong_scheme == 403,
@@ -1489,6 +1506,87 @@ def _run_persistent_gateway_benchmark(
                 retrieve_aae_disconnect_cancel_ms = (time.perf_counter() - t_aae_rst0) * 1000.0
                 time.sleep(0.015)
 
+                # Vector F: Same-tenant SingleFlight leader cancellation must not fail uncancelled follower
+                sf_leader_id = "c7p-sf-leader-1"
+                sf_follower_id = "c7p-sf-follower-1"
+                sf_leader_msg = mcp_driver._request(
+                    "tools/call",
+                    sf_leader_id,
+                    {
+                        "name": tool_name,
+                        "arguments": {
+                            "fixture_case": "short",
+                            "tenant_id": "tenant-04",
+                            "query": "c7-shared-slow:vec_f_coalesce",
+                            "hold_ms": 0,
+                            "slow_origin_ms": 280,
+                        },
+                    },
+                )
+                sf_follower_msg = mcp_driver._request(
+                    "tools/call",
+                    sf_follower_id,
+                    {
+                        "name": tool_name,
+                        "arguments": {
+                            "fixture_case": "short",
+                            "tenant_id": "tenant-04",
+                            "query": "c7-shared-slow:vec_f_coalesce",
+                            "hold_ms": 0,
+                            "slow_origin_ms": 280,
+                        },
+                    },
+                )
+                with ThreadPoolExecutor(max_workers=2) as sf_pool:
+                    sf_f1 = sf_pool.submit(mcp_driver._http_exchange, gw_port, sf_leader_msg, token)
+                    time.sleep(0.025)
+                    sf_f2 = sf_pool.submit(mcp_driver._http_exchange, gw_port, sf_follower_msg, token)
+                    deadline_sf = time.perf_counter() + 2.0
+                    while time.perf_counter() < deadline_sf:
+                        if int(_fetch_gateway_diagnostics(gw_port, token).get("active_handlers", 0)) >= 2:
+                            break
+                        time.sleep(0.002)
+                    time.sleep(0.015)
+                    sf_cancel_body = json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": sf_leader_id, "reason": "leader_cancelled_only"},
+                    }, separators=(",", ":")).encode("utf-8")
+                    sf_c_conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+                    try:
+                        sf_c_conn.request(
+                            "POST",
+                            "/mcp",
+                            body=sf_cancel_body,
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Content-Type": "application/json",
+                                "Mcp-Method": "notifications/cancelled",
+                                "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
+                                "Host": f"127.0.0.1:{gw_port}",
+                                "Origin": f"http://127.0.0.1:{gw_port}",
+                                "X-Athena-Tenant": "tenant-04",
+                            },
+                        )
+                        sf_c_resp = sf_c_conn.getresponse()
+                        sf_c_resp.read()
+                        sf_notif_st = sf_c_resp.status
+                    finally:
+                        sf_c_conn.close()
+                    sf_l_st, sf_l_dec, _, _ = sf_f1.result(timeout=4.0)
+                    sf_fol_st, sf_fol_dec, _, _ = sf_f2.result(timeout=4.0)
+                sf_follower_txt = json.dumps(sf_fol_dec) if isinstance(sf_fol_dec, dict) else ""
+                sf_follower_survived = (
+                    sf_notif_st == 202
+                    and sf_l_st == 200
+                    and isinstance(sf_l_dec, dict)
+                    and "CORE_PROBE_CANCELLED" in json.dumps(sf_l_dec)
+                    and sf_fol_st == 200
+                    and isinstance(sf_fol_dec, dict)
+                    and not sf_fol_dec.get("result", {}).get("isError", True)
+                    and "c7_slow_vec_f_coalesce" in sf_follower_txt
+                )
+
                 origin_host, origin_port_s = str(banner["listening_addr"]).rsplit(":", 1)
                 ssl_ctx = ssl.create_default_context(cafile=str(banner["ca_pem_path"]))
                 ssl_ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
@@ -1532,6 +1630,7 @@ def _run_persistent_gateway_benchmark(
                         "retrieve_aae_notification_cancelled_cleanly": retrieve_aae_notif_cancelled_cleanly,
                         "retrieve_aae_disconnect_cancel_ms": retrieve_aae_disconnect_cancel_ms,
                         "origin_paced_aborts_observed": origin_paced_aborts,
+                        "singleflight_follower_survived_leader_cancel": sf_follower_survived,
                         "cross_tenant_cancel_isolated": survived_cross_tenant_attack,
                         "colliding_id_cancel_ms": colliding_id_cancel_ms,
                         "colliding_id_cancelled_cleanly": colliding_id_cancelled_cleanly,
@@ -1732,6 +1831,8 @@ def run_suite_c8(
     *,
     poison_dir: Path = POISON_PILLS_DIR,
     scaling_rows: tuple[int, ...] = (256, 512, 1024, 2048, 4096),
+    p_cores: int = 4,
+    poison_count: int | None = None,
 ) -> dict[str, Any]:
     provenance = verify_poison_pill_manifest(poison_dir)
     poison_html = poison_dir / "eddy_county_new_mexico_response_544318512.html"
@@ -1752,8 +1853,8 @@ def run_suite_c8(
                     "scaling_pairs": pairs,
                     "minimized_reproducer_path": str(min_repro),
                     "poison_html_path": str(poison_html),
-                    "p_cores": 4,
-                    "poison_count": 4,
+                    "p_cores": p_cores,
+                    "poison_count": max(p_cores, 4) if poison_count is None else poison_count,
                     "watchdog_ms": 50,
                     "benign_count": 32,
                 },

@@ -6476,7 +6476,9 @@ fn static_role(role_str: &str) -> &'static str {
 }
 
 fn evaluate_v2_nfc_probe(req: &Value) -> Result<Value, String> {
-    let cases = req["cases"].as_array().ok_or("nfc_probe requires cases array")?;
+    let cases = req["cases"]
+        .as_array()
+        .ok_or("nfc_probe requires cases array")?;
     let mut results = Vec::with_capacity(cases.len());
     for case in cases {
         let id = case["id"].as_str().unwrap_or("");
@@ -6618,7 +6620,8 @@ fn evaluate_v2_aae_contract_probe(_req: &Value) -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     // Tight budget (512 bytes): Meta frame fits (~180 bytes), but chunk #1 (~1500 bytes) exceeds 512 bytes,
     // causing export_jsonl_with_limit to fail with Err("AAE output byte budget exceeded") even though chunk #2 is tiny!
-    let tight_res = export_jsonl_with_limit(&page, &url, 1_700_000_000_000, Some("quantum"), 5, 512);
+    let tight_res =
+        export_jsonl_with_limit(&page, &url, 1_700_000_000_000, Some("quantum"), 5, 512);
     let tight_failed_entire_envelope = tight_res.is_err();
     let tight_err_msg = tight_res.err().map(|e| e.to_string()).unwrap_or_default();
 
@@ -6635,13 +6638,8 @@ fn evaluate_v2_aae_contract_probe(_req: &Value) -> Result<Value, String> {
     );
     let bt_sparse = parse_html_breakthrough(html_sparse_neg, &url, ParseLimits::default())
         .map_err(|e| e.to_string())?;
-    let contrastive_recs = export_contrastive_training_records(
-        &bt_sparse,
-        &url,
-        "SSA register allocation LLVM",
-        1,
-        4,
-    );
+    let contrastive_recs =
+        export_contrastive_training_records(&bt_sparse, &url, "SSA register allocation LLVM", 1, 4);
     let mut zero_score_negs = 0usize;
     let mut total_negs = 0usize;
     for rec in &contrastive_recs {
@@ -6824,8 +6822,7 @@ fn evaluate_v2_bandit_factorial_probe(req: &Value) -> Result<Value, String> {
             let mut all_lats = Vec::with_capacity(seeds * steps_per_seed);
             for seed_idx in 0..seeds {
                 let epoch = Instant::now();
-                let mut router =
-                    ProxyPoolRouter::new(epoch, base_configs.clone(), algo, 0.000005);
+                let mut router = ProxyPoolRouter::new(epoch, base_configs.clone(), algo, 0.000005);
                 let mut rng = rand::rngs::StdRng::seed_from_u64(
                     0xB4D1_0000_u64
                         .wrapping_add((r_idx as u64) << 16)
@@ -7008,7 +7005,8 @@ fn evaluate_v2_bandit_factorial_probe(req: &Value) -> Result<Value, String> {
                         0.0
                     };
                     let eff_p = (0.75 * sampled_p + 0.25 * eb_prior + sticky).clamp(0.005, 0.999);
-                    let loss = (s.config.cost_usd_per_attempt + 0.000005 * s.ewma_latency_ms) / eff_p;
+                    let loss =
+                        (s.config.cost_usd_per_attempt + 0.000005 * s.ewma_latency_ms) / eff_p;
                     if loss < best_loss {
                         best_loss = loss;
                         best_arm = idx;
@@ -7217,16 +7215,14 @@ fn evaluate_v2_cache_heap_probe(req: &Value) -> Result<Value, String> {
             // True in-memory bytes of SourceContent:
             // Note: response.payload (bytes_downloaded) is dropped at the end of run_blocking (L652),
             // so SourceContent in memory holds Arc<Projection> + OnceLock<PreparedRank>.
-            let true_q1_in_memory_bytes =
-                proj_retained + std::mem::size_of::<Projection>() + 128;
+            let true_q1_in_memory_bytes = proj_retained + std::mem::size_of::<Projection>() + 128;
             let true_q2_in_memory_bytes = true_q1_in_memory_bytes + lazy_prepared_rank_bytes;
 
             // Untracked BreakthroughProjection heap allocations:
             let mut untracked_bt_bytes = 0usize;
             for rc in &bt_page.rich_chunks {
-                untracked_bt_bytes += std::mem::size_of::<
-                    athena_core_v2::projection::BreakthroughChunk,
-                >();
+                untracked_bt_bytes +=
+                    std::mem::size_of::<athena_core_v2::projection::BreakthroughChunk>();
                 untracked_bt_bytes += rc.dom_path_slug.capacity();
                 for h in rc.heading_stack.iter().flatten() {
                     untracked_bt_bytes += h.capacity();
@@ -7253,7 +7249,8 @@ fn evaluate_v2_cache_heap_probe(req: &Value) -> Result<Value, String> {
                     untracked_bt_bytes += cell.text.capacity();
                 }
                 for slot_row in &grid.slots {
-                    untracked_bt_bytes += slot_row.capacity() * std::mem::size_of::<Option<usize>>();
+                    untracked_bt_bytes +=
+                        slot_row.capacity() * std::mem::size_of::<Option<usize>>();
                 }
             }
 
@@ -7695,13 +7692,15 @@ fn run_evaluate_v2_stream(input_arg: &str) -> Result<(), String> {
         Box::new(fs::File::open(input_arg).map_err(|e| e.to_string())?)
     };
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    let stream = serde_json::Deserializer::from_reader(io::BufReader::new(reader)).into_iter::<Value>();
+    let stream =
+        serde_json::Deserializer::from_reader(io::BufReader::new(reader)).into_iter::<Value>();
     for item in stream {
         let req = item.map_err(|e| format!("invalid evaluate-v2 JSON input: {e}"))?;
         let catch_panic = req["catch_panic"].as_bool().unwrap_or(true);
         let response = if catch_panic {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evaluate_v2_record(&req)))
-            {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                evaluate_v2_record(&req)
+            })) {
                 Ok(Ok(val)) => val,
                 Ok(Err(err)) => json!({"status": "ERROR", "error": err}),
                 Err(panic_payload) => {
@@ -7722,7 +7721,9 @@ fn run_evaluate_v2_stream(input_arg: &str) -> Result<(), String> {
             }
         };
         let line = serde_json::to_string(&response).map_err(|e| e.to_string())?;
-        stdout.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+        stdout
+            .write_all(line.as_bytes())
+            .map_err(|e| e.to_string())?;
         stdout.write_all(b"\n").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;
     }

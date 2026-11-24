@@ -1476,7 +1476,7 @@ mod v5_suites {
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::net::{IpAddr, SocketAddr};
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant as StdInstant};
     use tokio::sync::{Notify, Semaphore};
@@ -1598,22 +1598,37 @@ mod v5_suites {
 
     const HAWKES_STATIONARY_BURN_IN: usize = 4_096;
 
-    fn generate_hawkes_arrivals_ns(
+    pub(crate) fn generate_hawkes_arrivals_with_burn_in(
         seed: u64,
         count: usize,
         mu_hz: f64,
         alpha_hz: f64,
         beta_hz: f64,
-    ) -> Vec<u64> {
+    ) -> (Vec<u64>, usize) {
+        if count == 0 {
+            return (Vec::new(), HAWKES_STATIONARY_BURN_IN);
+        }
         let mut out = Vec::with_capacity(count);
         let mut r_intensity = 0.0f64;
         let mut draw_idx = 0u64;
         let mut burned_in = 0usize;
-        while burned_in < HAWKES_STATIONARY_BURN_IN {
+        let relax_s = (64.0 / (beta_hz - alpha_hz).max(1.0)).max(1.0);
+        let mut horizon_s = relax_s;
+        let mut t_burn = 0.0f64;
+        loop {
             let lambda_bar = mu_hz + alpha_hz * r_intensity;
             let u1 = philox_uniform_open01(seed, 2, draw_idx);
             draw_idx += 1;
             let dt = -u1.ln() / lambda_bar;
+            if t_burn + dt >= horizon_s {
+                if burned_in >= HAWKES_STATIONARY_BURN_IN {
+                    let rem = horizon_s - t_burn;
+                    r_intensity *= (-beta_hz * rem).exp();
+                    break;
+                }
+                horizon_s += relax_s;
+            }
+            t_burn += dt;
             r_intensity *= (-beta_hz * dt).exp();
             let lambda_next = mu_hz + alpha_hz * r_intensity;
             let u2 = philox_uniform_open01(seed, 3, draw_idx);
@@ -1639,7 +1654,7 @@ mod v5_suites {
                 r_intensity += 1.0;
             }
         }
-        out
+        (out, burned_in)
     }
 
     fn fano_dispersion(arrivals_ns: &[u64], window_ns: u64) -> f64 {
@@ -2034,91 +2049,100 @@ mod v5_suites {
             } else {
                 &self.source_flights
             };
-            let client = self.client.clone();
-            let cache = Arc::clone(&self.cache);
-            let cpu_permits = Arc::clone(&self.cpu_permits);
             let boilerplate = self.parse_boilerplate;
             let max_words_per_chunk = self.max_words_per_chunk;
             let max_html_nodes = self.max_html_nodes;
-            flights
-                .call(source_key.clone(), || async move {
-                    let (fresh_hit, stale_cand) = cache.lookup(&source_key, need_links);
-                    if let Some(hit) = fresh_hit {
-                        return Ok((*hit).cached_hit());
-                    }
-                    let mut req = client.get(fetch_url.clone());
-                    if let Some(cand) = &stale_cand
-                        && let Some(etag) = &cand.etag
-                    {
-                        req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
-                    }
-                    let resp = req.send().await.map_err(|e| format!("http: {e}"))?;
-                    let status = resp.status().as_u16();
-                    let etag = resp
-                        .headers()
-                        .get(reqwest::header::ETAG)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    self.origin_fetches.fetch_add(1, Ordering::SeqCst);
-                    if is_upgrade {
-                        self.upgraded_fetches.fetch_add(1, Ordering::SeqCst);
-                    }
-                    if status == 304
-                        && let Some(refreshed) = cache.record_revalidated(&source_key, etag.clone())
-                    {
-                        return Ok((*refreshed).cached_hit());
-                    }
-                    let bytes = resp.bytes().await.map_err(|e| format!("body: {e}"))?;
-                    let bytes_downloaded = bytes.len();
-                    let html_owned = std::str::from_utf8(&bytes)
-                        .map_err(|_| "utf8".to_string())?
-                        .to_owned();
-                    let permit = cpu_permits
-                        .acquire_owned()
+            for _ in 0..16 {
+                let client = self.client.clone();
+                let cache = Arc::clone(&self.cache);
+                let cpu_permits = Arc::clone(&self.cpu_permits);
+                let source_key = source_key.clone();
+                let fetch_url = fetch_url.clone();
+                match flights
+                    .call(source_key.clone(), || async move {
+                        let (fresh_hit, stale_cand) = cache.lookup(&source_key, need_links);
+                        if let Some(hit) = fresh_hit {
+                            return Ok((*hit).cached_hit());
+                        }
+                        let mut req = client.get(fetch_url.clone());
+                        if let Some(cand) = &stale_cand
+                            && let Some(etag) = &cand.etag
+                        {
+                            req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+                        }
+                        let resp = req.send().await.map_err(|e| format!("http: {e}"))?;
+                        let status = resp.status().as_u16();
+                        let etag = resp
+                            .headers()
+                            .get(reqwest::header::ETAG)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        self.origin_fetches.fetch_add(1, Ordering::SeqCst);
+                        if is_upgrade {
+                            self.upgraded_fetches.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if status == 304
+                            && let Some(refreshed) =
+                                cache.record_revalidated(&source_key, etag.clone())
+                        {
+                            return Ok((*refreshed).cached_hit());
+                        }
+                        let bytes = resp.bytes().await.map_err(|e| format!("body: {e}"))?;
+                        let bytes_downloaded = bytes.len();
+                        let html_owned = std::str::from_utf8(&bytes)
+                            .map_err(|_| "utf8".to_string())?
+                            .to_owned();
+                        let permit = cpu_permits
+                            .acquire_owned()
+                            .await
+                            .map_err(|e| format!("cpu_permit: {e}"))?;
+                        let url_for_parse = fetch_url.clone();
+                        let page = tokio::task::spawn_blocking(move || {
+                            let _permit_guard = permit;
+                            projection::parse_html_with_limits(
+                                &html_owned,
+                                &url_for_parse,
+                                ParseLimits {
+                                    include_links: need_links,
+                                    boilerplate,
+                                    max_words_per_chunk,
+                                    max_nodes: max_html_nodes,
+                                    max_parser_nodes: max_html_nodes,
+                                    ..ParseLimits::default()
+                                },
+                            )
+                        })
                         .await
-                        .map_err(|e| format!("cpu_permit: {e}"))?;
-                    let url_for_parse = fetch_url.clone();
-                    let page = tokio::task::spawn_blocking(move || {
-                        let _permit_guard = permit;
-                        projection::parse_html_with_limits(
-                            &html_owned,
-                            &url_for_parse,
-                            ParseLimits {
-                                include_links: need_links,
-                                boilerplate,
-                                max_words_per_chunk,
-                                max_nodes: max_html_nodes,
-                                max_parser_nodes: max_html_nodes,
-                                ..ParseLimits::default()
-                            },
-                        )
+                        .map_err(|e| format!("parse join: {e}"))?
+                        .map_err(|e| e.to_string())?;
+                        let approx_bytes =
+                            bytes_downloaded.saturating_add(projection_retained_bytes(&page));
+                        let content = Arc::new(MirrorSourceContent {
+                            page: Arc::new(page),
+                            prepared_rank: Arc::new(OnceLock::new()),
+                            query_evaluations: Arc::new(AtomicUsize::new(0)),
+                            etag,
+                            links_extracted: need_links,
+                            status,
+                            bytes_downloaded,
+                            observed_at_ms: 1_700_000_000_000,
+                            approx_bytes,
+                        });
+                        cache.insert(source_key, Arc::clone(&content));
+                        let mut fresh = (*content).cached_hit();
+                        fresh.bytes_downloaded = bytes_downloaded;
+                        Ok(fresh)
                     })
                     .await
-                    .map_err(|e| format!("parse join: {e}"))?
-                    .map_err(|e| e.to_string())?;
-                    let approx_bytes =
-                        bytes_downloaded.saturating_add(projection_retained_bytes(&page));
-                    let content = Arc::new(MirrorSourceContent {
-                        page: Arc::new(page),
-                        prepared_rank: Arc::new(OnceLock::new()),
-                        query_evaluations: Arc::new(AtomicUsize::new(0)),
-                        etag,
-                        links_extracted: need_links,
-                        status,
-                        bytes_downloaded,
-                        observed_at_ms: 1_700_000_000_000,
-                        approx_bytes,
-                    });
-                    cache.insert(source_key, Arc::clone(&content));
-                    let mut fresh = (*content).cached_hit();
-                    fresh.bytes_downloaded = bytes_downloaded;
-                    Ok(fresh)
-                })
-                .await
-                .map_err(|e| match e {
-                    FlightError::Fetch(err) => (*err).clone(),
-                    FlightError::Cancelled => "cancelled".to_string(),
-                })
+                {
+                    Ok(content) => return Ok(content),
+                    Err(FlightError::Fetch(err)) => return Err((*err).clone()),
+                    Err(FlightError::Cancelled) => {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+            Err("cancelled".to_string())
         }
 
         async fn retrieve_aae(
@@ -2245,9 +2269,9 @@ mod v5_suites {
                         break;
                     }
                     let diff = sched - now;
-                    if diff > Duration::from_millis(12) {
+                    if diff > Duration::from_millis(15) {
                         std::thread::sleep(Duration::from_millis(1));
-                    } else if diff > Duration::from_micros(250) {
+                    } else if diff > Duration::from_millis(2) {
                         std::thread::yield_now();
                     } else {
                         std::hint::spin_loop();
@@ -2451,8 +2475,13 @@ mod v5_suites {
         let alpha_hz = beta_hz * branching_ratio;
 
         let poisson = generate_poisson_arrivals_ns(seed, n_each, lambda_hz);
-        let hawkes =
-            generate_hawkes_arrivals_ns(seed ^ 0x55AA_55AA, n_each, mu_hz, alpha_hz, beta_hz);
+        let (hawkes, hawkes_burned_in) = generate_hawkes_arrivals_with_burn_in(
+            seed ^ 0x55AA_55AA,
+            n_each,
+            mu_hz,
+            alpha_hz,
+            beta_hz,
+        );
         let poisson_fano = fano_dispersion(&poisson, 10_000_000);
         let hawkes_fano = fano_dispersion(&hawkes, 10_000_000);
 
@@ -2509,7 +2538,7 @@ mod v5_suites {
             "max_inflight_concurrency": max_inflight_concurrency,
             "runtime_worker_threads": runtime_worker_threads,
             "post_hoc_stretching": false,
-            "hawkes_stationary_burn_in": HAWKES_STATIONARY_BURN_IN,
+            "hawkes_stationary_burn_in": hawkes_burned_in,
             "hawkes_branching_ratio": branching_ratio,
             "arrivals_per_family": n_each,
             "total_arrivals_generated": poisson.len() + hawkes.len(),
@@ -3955,6 +3984,10 @@ mod v5_suites {
         let in_flight_revokable = Arc::new(AtomicUsize::new(0));
         let all_revokable_in_flight = Arc::new(Notify::new());
 
+        let notified = all_revokable_in_flight.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         let sem = Arc::new(Semaphore::new(128));
         let mut tasks = Vec::with_capacity(128);
         for tenant_id in 0..128usize {
@@ -3981,7 +4014,7 @@ mod v5_suites {
                     }
                 }
                 let url = if tenant_id < 64 {
-                    format!("https://origin.athena.test/tenant/{tenant_id}?delay_ms=65")
+                    format!("https://origin.athena.test/tenant/{tenant_id}?delay_ms=110")
                 } else {
                     format!("https://origin.athena.test/tenant/{tenant_id}")
                 };
@@ -3991,7 +4024,7 @@ mod v5_suites {
                     policy: pkey,
                 };
                 if tenant_id < 64 && inflight.fetch_add(1, Ordering::SeqCst) + 1 == 64 {
-                    notify.notify_waiters();
+                    notify.notify_one();
                 }
                 routed.fetch_add(1, Ordering::SeqCst);
                 let Ok((jsonl, _)) = eng.retrieve_aae(skey, "alpha beta", LinkMode::None).await
@@ -4018,7 +4051,6 @@ mod v5_suites {
             }));
         }
 
-        let notified = all_revokable_in_flight.notified();
         if in_flight_revokable.load(Ordering::SeqCst) < 64 {
             let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
         }
@@ -4035,17 +4067,25 @@ mod v5_suites {
 
         let hits_before_epoch2 = engine.cache.stats().hits;
         let fetches_before_epoch2 = engine.origin_fetches.load(Ordering::SeqCst);
-        let mut epoch2_revalidated_ok = 0usize;
+        let mut e2_tasks = Vec::with_capacity(8);
         for revoked_tid in 0..8usize {
-            let skey_e2 = MirrorSourceKey {
-                url: format!("https://origin.athena.test/tenant/{revoked_tid}?delay_ms=65"),
-                tenant_partition: format!("tenant-{revoked_tid}:epoch-2"),
-                policy: Arc::clone(&policy_key),
-            };
-            let (jsonl_e2, _) = engine
-                .retrieve_aae(skey_e2, "alpha beta", LinkMode::None)
-                .await?;
-            if jsonl_e2.contains(&format!("/tenant/{revoked_tid}")) {
+            let eng_e2 = Arc::clone(&engine);
+            let pkey_e2 = Arc::clone(&policy_key);
+            e2_tasks.push(tokio::spawn(async move {
+                let skey_e2 = MirrorSourceKey {
+                    url: format!("https://origin.athena.test/tenant/{revoked_tid}?delay_ms=110"),
+                    tenant_partition: format!("tenant-{revoked_tid}:epoch-2"),
+                    policy: pkey_e2,
+                };
+                let (jsonl_e2, _) = eng_e2
+                    .retrieve_aae(skey_e2, "alpha beta", LinkMode::None)
+                    .await?;
+                Ok::<bool, String>(jsonl_e2.contains(&format!("/tenant/{revoked_tid}")))
+            }));
+        }
+        let mut epoch2_revalidated_ok = 0usize;
+        for et in e2_tasks {
+            if et.await.map_err(|e| e.to_string())?? {
                 epoch2_revalidated_ok += 1;
             }
         }
@@ -4209,19 +4249,33 @@ mod v5_suites {
         Finished,
     }
 
-    struct StreamingGzipBoundedDecoder {
+    fn gzip_crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+            }
+        }
+        !crc
+    }
+
+    pub(crate) struct StreamingGzipBoundedDecoder {
         wire_buf: Vec<u8>,
         byte_pos: usize,
         bit_buf: u64,
         bit_count: u8,
         state: StreamGzipState,
-        out: BoundedOutputBuf,
+        max_body_bytes: usize,
+        completed_out: BoundedOutputBuf,
+        member_out: BoundedOutputBuf,
         fixed_lit: Arc<StreamHuffTree>,
         fixed_dist: Arc<StreamHuffTree>,
     }
 
     impl StreamingGzipBoundedDecoder {
-        fn new(max_body_bytes: usize) -> Result<Self, FetchError> {
+        pub(crate) fn new(max_body_bytes: usize) -> Result<Self, FetchError> {
             let (fixed_lit, fixed_dist) = StreamHuffTree::fixed_pair()?;
             Ok(Self {
                 wire_buf: Vec::with_capacity(8_192),
@@ -4229,14 +4283,18 @@ mod v5_suites {
                 bit_buf: 0,
                 bit_count: 0,
                 state: StreamGzipState::GzipHeader,
-                out: BoundedOutputBuf::new(max_body_bytes),
+                max_body_bytes,
+                completed_out: BoundedOutputBuf::new(max_body_bytes),
+                member_out: BoundedOutputBuf::new(max_body_bytes),
                 fixed_lit: Arc::new(fixed_lit),
                 fixed_dist: Arc::new(fixed_dist),
             })
         }
 
-        fn inflated_len(&self) -> usize {
-            self.out.len()
+        pub(crate) fn inflated_len(&self) -> usize {
+            self.completed_out
+                .len()
+                .saturating_add(self.member_out.len())
         }
 
         fn checkpoint(&self) -> (usize, u64, u8) {
@@ -4384,7 +4442,25 @@ mod v5_suites {
     }
 
     impl StreamingGzipBoundedDecoder {
-        fn feed_chunk(&mut self, part: &[u8]) -> Result<(), FetchError> {
+        pub(crate) fn feed_chunk(&mut self, part: &[u8]) -> Result<(), FetchError> {
+            for sub in part.chunks(4096) {
+                self.feed_subchunk(sub)?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn finish(mut self) -> Result<bytes::Bytes, FetchError> {
+            self.feed_subchunk(&[])?;
+            if !matches!(self.state, StreamGzipState::Finished)
+                || self.byte_pos != self.wire_buf.len()
+                || self.bit_count >= 8
+            {
+                return Err(FetchError::UnsupportedContentEncoding);
+            }
+            Ok(self.completed_out.freeze())
+        }
+
+        fn feed_subchunk(&mut self, part: &[u8]) -> Result<(), FetchError> {
             const LENGTH_BASE: [u16; 29] = [
                 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83,
                 99, 115, 131, 163, 195, 227, 258,
@@ -4410,8 +4486,15 @@ mod v5_suites {
                     self.byte_pos -= safe_drop;
                 }
             }
-            if self.wire_buf.len().saturating_add(part.len()) > 262_144 {
-                return Err(FetchError::TooLarge);
+            let max_pending_header = self.max_body_bytes.max(65_536);
+            if self
+                .wire_buf
+                .len()
+                .saturating_sub(self.byte_pos)
+                .saturating_add(part.len())
+                > max_pending_header
+            {
+                return Err(FetchError::UnsupportedContentEncoding);
             }
             self.wire_buf.extend_from_slice(part);
 
@@ -4529,7 +4612,7 @@ mod v5_suites {
                         let avail = (*rem).min(self.wire_buf.len().saturating_sub(self.byte_pos));
                         if avail > 0 {
                             let slice = &self.wire_buf[self.byte_pos..self.byte_pos + avail];
-                            self.out.push_slice(slice)?;
+                            self.member_out.push_slice(slice)?;
                             self.byte_pos += avail;
                             *rem -= avail;
                         }
@@ -4562,7 +4645,7 @@ mod v5_suites {
                                 Err(StreamStepErr::Fatal(e)) => return Err(e),
                             };
                             if sym < 256 {
-                                self.out.push_byte(sym as u8)?;
+                                self.member_out.push_byte(sym as u8)?;
                             } else if sym == 256 {
                                 self.state = if fin {
                                     StreamGzipState::GzipTrailer
@@ -4601,7 +4684,7 @@ mod v5_suites {
                                 };
                                 let length = usize::from(LENGTH_BASE[lidx]) + lextra;
                                 let distance = usize::from(DIST_BASE[dsym]) + dextra;
-                                self.out.copy_backref(distance, length)?;
+                                self.member_out.copy_backref(distance, length)?;
                             } else {
                                 return Err(FetchError::UnsupportedContentEncoding);
                             }
@@ -4612,7 +4695,22 @@ mod v5_suites {
                         if self.wire_buf.len().saturating_sub(self.byte_pos) < 8 {
                             return Ok(());
                         }
+                        let tr = &self.wire_buf[self.byte_pos..self.byte_pos + 8];
+                        let expected_crc = u32::from_le_bytes([tr[0], tr[1], tr[2], tr[3]]);
+                        let expected_isize = u32::from_le_bytes([tr[4], tr[5], tr[6], tr[7]]);
                         self.byte_pos += 8;
+                        let member_bytes =
+                            std::mem::replace(&mut self.member_out, BoundedOutputBuf::new(0))
+                                .freeze();
+                        let actual_crc = gzip_crc32_ieee(&member_bytes);
+                        let actual_isize = member_bytes.len() as u32;
+                        if actual_crc != expected_crc || actual_isize != expected_isize {
+                            return Err(FetchError::UnsupportedContentEncoding);
+                        }
+                        self.completed_out.push_slice(&member_bytes)?;
+                        let rem_budget =
+                            self.max_body_bytes.saturating_sub(self.completed_out.len());
+                        self.member_out = BoundedOutputBuf::new(rem_budget);
                         if self.byte_pos < self.wire_buf.len() {
                             self.state = StreamGzipState::GzipHeader;
                         } else {
@@ -4632,12 +4730,30 @@ mod v5_suites {
         }
     }
 
+    async fn fetch_origin_high_ratio_resets(client: &Client) -> u64 {
+        let Ok(resp) = client
+            .get("https://origin.athena.test/__metrics")
+            .send()
+            .await
+        else {
+            return 0;
+        };
+        let Ok(bytes) = resp.bytes().await else {
+            return 0;
+        };
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v["high_ratio_stream_resets"].as_u64())
+            .unwrap_or(0)
+    }
+
     async fn probe_streamed_zip_bomb(
         client: &Client,
         max_body_bytes: usize,
     ) -> Result<Value, String> {
+        let resets_before = fetch_origin_high_ratio_resets(client).await;
         let mut resp = client
-            .get("https://origin.athena.test/zip_bomb?target_bytes=4194304&chunk_bytes=1024&pace_ms=2")
+            .get("https://origin.athena.test/zip_bomb?target_bytes=4194304&chunk_bytes=1024&pace_ms=15")
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -4676,8 +4792,19 @@ mod v5_suites {
             }
         }
         let inflated_at_abort = decoder.inflated_len();
+        if !rejected_too_large {
+            let _ = decoder
+                .finish()
+                .map_err(|e| format!("incomplete/corrupt zip_bomb stream: {e:?}"))?;
+        }
         drop(resp);
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        let reset_deadline = StdInstant::now() + Duration::from_millis(350);
+        while StdInstant::now() < reset_deadline {
+            if fetch_origin_high_ratio_resets(client).await > resets_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
 
         let aborted_mid_stream = rejected_too_large && wire_consumed < total_wire_bytes;
         let full_ratio = (target_inflated_bytes as f64) / (total_wire_bytes.max(1) as f64);
@@ -4885,42 +5012,64 @@ mod v5_suites {
             .await;
 
         let mut flood_outcomes = serde_json::Map::new();
-        for (flood_key, sni_host) in [
-            ("settings_flood", "settings-flood.origin.athena.test"),
-            ("ping_flood", "ping-flood.origin.athena.test"),
+        for (flood_key, sni_host, metric_field) in [
+            (
+                "settings_flood",
+                "settings-flood.origin.athena.test",
+                "settings_frames_sent",
+            ),
+            (
+                "ping_flood",
+                "ping-flood.origin.athena.test",
+                "ping_frames_sent",
+            ),
             (
                 "continuation_flood",
                 "continuation-flood.origin.athena.test",
+                "continuation_frames_sent",
             ),
         ] {
-            let c_raw =
-                build_h2_origin_client(addr, ca_path, Duration::from_millis(350), sni_host)?;
-            let f_t0 = StdInstant::now();
-            let f_res = tokio::time::timeout(
-                Duration::from_millis(450),
-                c_raw.get(format!("https://{sni_host}/probe")).send(),
-            )
-            .await;
-            let f_elapsed_ms = f_t0.elapsed().as_millis() as u64;
-            let (rejected_or_bounded_abort, unexpected_200, outcome_kind) = match f_res {
-                Err(_) => (true, false, "outer_deadline_bounded_abort"),
-                Ok(Err(e)) if e.is_timeout() => (true, false, "client_timeout_bounded_abort"),
-                Ok(Err(_)) => (true, false, "h2_protocol_or_connection_rejected"),
-                Ok(Ok(resp)) => {
-                    let is_200 = resp.status().is_success();
-                    (!is_200, is_200, "unexpected_http_response")
-                }
-            };
-            flood_outcomes.insert(
-                flood_key.to_owned(),
-                json!({
+            let mut last_outcome = json!(null);
+            for attempt in 0..3usize {
+                let c_raw =
+                    build_h2_origin_client(addr, ca_path, Duration::from_millis(400), sni_host)?;
+                let f_t0 = StdInstant::now();
+                let f_res = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    c_raw.get(format!("https://{sni_host}/probe")).send(),
+                )
+                .await;
+                let f_elapsed_ms = f_t0.elapsed().as_millis() as u64;
+                let (rejected_or_bounded_abort, unexpected_200, outcome_kind) = match f_res {
+                    Err(_) => (true, false, "outer_deadline_bounded_abort"),
+                    Ok(Err(e)) if e.is_timeout() => (true, false, "client_timeout_bounded_abort"),
+                    Ok(Err(_)) => (true, false, "h2_protocol_or_connection_rejected"),
+                    Ok(Ok(resp)) => {
+                        let is_200 = resp.status().is_success();
+                        (!is_200, is_200, "unexpected_http_response")
+                    }
+                };
+                last_outcome = json!({
                     "sni_host": sni_host,
                     "rejected_or_bounded_abort": rejected_or_bounded_abort,
                     "unexpected_http_200": unexpected_200,
                     "outcome_kind": outcome_kind,
                     "elapsed_ms": f_elapsed_ms,
-                }),
-            );
+                });
+                if attempt < 2
+                    && let Ok(mr) = c_metrics
+                        .get("https://origin.athena.test/__metrics")
+                        .send()
+                        .await
+                    && let Ok(mb) = mr.bytes().await
+                    && let Ok(mv) = serde_json::from_slice::<Value>(&mb)
+                    && mv[metric_field].as_u64().unwrap_or(0) == 0
+                {
+                    continue;
+                }
+                break;
+            }
+            flood_outcomes.insert(flood_key.to_owned(), last_outcome);
         }
 
         let c_tarpit = build_h2_origin_client(
@@ -6043,20 +6192,26 @@ mod v5_suites {
             .unwrap_or(32)
             .max(1) as usize;
 
+        const POISON_STATE_RUNNING: u8 = 0;
+        const POISON_STATE_COMPLETED: u8 = 1;
+        const POISON_STATE_QUARANTINED: u8 = 2;
+
         let pool_sem = Arc::new(Semaphore::new(p_cores));
+        let quarantine_cap_sem = Arc::new(Semaphore::new((p_cores * 2).max(8)));
         let control_base = Url::parse("https://example.org/control").map_err(|e| e.to_string())?;
         let active_poison = Arc::new(AtomicUsize::new(0));
         let peak_poison = Arc::new(AtomicUsize::new(0));
-        let start_barrier = Arc::new(std::sync::Barrier::new(poison_count.min(p_cores) + 1));
+        let first_wave = poison_count.min(p_cores);
+        let start_barrier = Arc::new(std::sync::Barrier::new(first_wave + 1));
 
         let mut poison_joins = Vec::with_capacity(poison_count);
-        let mut done_rxs = Vec::with_capacity(poison_count);
-        let mut reclaimed_flags = Vec::with_capacity(poison_count);
+        let mut wave1_done_rxs = Vec::with_capacity(first_wave);
+        let mut wave1_states = Vec::with_capacity(first_wave);
 
-        for pill_idx in 0..poison_count {
+        for pill_idx in 0..first_wave {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(f64, usize)>();
-            let reclaimed = Arc::new(AtomicBool::new(false));
-            let rec_c = Arc::clone(&reclaimed);
+            let state = Arc::new(AtomicU8::new(POISON_STATE_RUNNING));
+            let state_c = Arc::clone(&state);
             let act_c = Arc::clone(&active_poison);
             let peak_c = Arc::clone(&peak_poison);
             let doc_i = if pill_idx == 0 {
@@ -6068,65 +6223,48 @@ mod v5_suites {
                 "https://en.wikipedia.org/wiki/Eddy_County,_New_Mexico?pill={pill_idx}"
             ))
             .map_err(|e| e.to_string())?;
-
-            if pill_idx < p_cores {
-                let permit = Arc::clone(&pool_sem)
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let bar_c = Arc::clone(&start_barrier);
-                poison_joins.push(std::thread::spawn(move || {
-                    let cur = act_c.fetch_add(1, Ordering::AcqRel) + 1;
-                    peak_c.fetch_max(cur, Ordering::AcqRel);
-                    bar_c.wait();
-                    let t0 = StdInstant::now();
-                    let lim = ParseLimits {
-                        boilerplate: BoilerplatePolicy::CetdEntropyV1,
-                        ..ParseLimits::default()
-                    };
-                    let chunks = projection::parse_html_with_limits(&doc_i, &base_i, lim)
-                        .map(|p| p.chunks.len())
-                        .unwrap_or(0);
-                    let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    act_c.fetch_sub(1, Ordering::AcqRel);
-                    if rec_c.load(Ordering::Acquire) {
-                        permit.forget();
-                    } else {
-                        drop(permit);
-                    }
-                    let _ = done_tx.send((full_ms, chunks));
-                    (full_ms, chunks)
-                }));
-            } else {
-                let sem_c = Arc::clone(&pool_sem);
-                let rt_h = tokio::runtime::Handle::current();
-                poison_joins.push(std::thread::spawn(move || {
-                    let Ok(permit) = rt_h.block_on(sem_c.acquire_owned()) else {
-                        return (0.0, 0);
-                    };
-                    let cur = act_c.fetch_add(1, Ordering::AcqRel) + 1;
-                    peak_c.fetch_max(cur, Ordering::AcqRel);
-                    let t0 = StdInstant::now();
-                    let lim = ParseLimits {
-                        boilerplate: BoilerplatePolicy::CetdEntropyV1,
-                        ..ParseLimits::default()
-                    };
-                    let chunks = projection::parse_html_with_limits(&doc_i, &base_i, lim)
-                        .map(|p| p.chunks.len())
-                        .unwrap_or(0);
-                    let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    act_c.fetch_sub(1, Ordering::AcqRel);
-                    if rec_c.load(Ordering::Acquire) {
-                        permit.forget();
-                    } else {
-                        drop(permit);
-                    }
-                    let _ = done_tx.send((full_ms, chunks));
-                    (full_ms, chunks)
-                }));
-            }
-            done_rxs.push(done_rx);
-            reclaimed_flags.push(reclaimed);
+            let q_permit = Arc::clone(&quarantine_cap_sem)
+                .acquire_owned()
+                .await
+                .map_err(|e| e.to_string())?;
+            let permit = Arc::clone(&pool_sem)
+                .acquire_owned()
+                .await
+                .map_err(|e| e.to_string())?;
+            let bar_c = Arc::clone(&start_barrier);
+            poison_joins.push(std::thread::spawn(move || {
+                let _q_guard = q_permit;
+                let cur = act_c.fetch_add(1, Ordering::AcqRel) + 1;
+                peak_c.fetch_max(cur, Ordering::AcqRel);
+                bar_c.wait();
+                let t0 = StdInstant::now();
+                let lim = ParseLimits {
+                    boilerplate: BoilerplatePolicy::CetdEntropyV1,
+                    ..ParseLimits::default()
+                };
+                let chunks = projection::parse_html_with_limits(&doc_i, &base_i, lim)
+                    .map(|p| p.chunks.len())
+                    .unwrap_or(0);
+                let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                act_c.fetch_sub(1, Ordering::AcqRel);
+                if state_c
+                    .compare_exchange(
+                        POISON_STATE_RUNNING,
+                        POISON_STATE_COMPLETED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    drop(permit);
+                } else {
+                    permit.forget();
+                }
+                let _ = done_tx.send((full_ms, chunks));
+                (full_ms, chunks)
+            }));
+            wave1_done_rxs.push(done_rx);
+            wave1_states.push(state);
         }
 
         let available_at_onset = pool_sem.available_permits();
@@ -6156,33 +6294,132 @@ mod v5_suites {
             }));
         }
 
-        tokio::time::sleep(Duration::from_millis(watchdog_ms)).await;
+        let mut wave1_sup = Vec::with_capacity(first_wave);
+        for (mut rx, st) in wave1_done_rxs.into_iter().zip(wave1_states) {
+            let sem_w = Arc::clone(&pool_sem);
+            wave1_sup.push(tokio::spawn(async move {
+                match tokio::time::timeout(Duration::from_millis(watchdog_ms), &mut rx).await {
+                    Ok(_) => (false, t_dispatch.elapsed().as_secs_f64() * 1000.0),
+                    Err(_) => {
+                        let won = st
+                            .compare_exchange(
+                                POISON_STATE_RUNNING,
+                                POISON_STATE_QUARANTINED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok();
+                        if won {
+                            sem_w.add_permits(1);
+                        }
+                        (won, t_dispatch.elapsed().as_secs_f64() * 1000.0)
+                    }
+                }
+            }));
+        }
+
         let mut quarantined_count = 0usize;
-        for (pill_idx, rx) in done_rxs.iter_mut().enumerate() {
-            if rx.try_recv().is_err() {
+        let mut max_quarantine_ms = 0.0f64;
+        for sup in wave1_sup {
+            let (q_won, q_ms) = sup.await.map_err(|e| e.to_string())?;
+            if q_won {
                 quarantined_count += 1;
-                if pill_idx < p_cores
-                    && reclaimed_flags[pill_idx]
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    pool_sem.add_permits(1);
+            }
+            max_quarantine_ms = max_quarantine_ms.max(q_ms);
+        }
+
+        if poison_count > first_wave {
+            let extra_count = poison_count - first_wave;
+            let mut extra_sup = Vec::with_capacity(extra_count);
+            for pill_idx in first_wave..poison_count {
+                let sem_e = Arc::clone(&pool_sem);
+                let qsem_e = Arc::clone(&quarantine_cap_sem);
+                let act_c = Arc::clone(&active_poison);
+                let peak_c = Arc::clone(&peak_poison);
+                let doc_i = format!("<!-- poison-instance-{pill_idx} -->{poison_html}");
+                let base_i = Url::parse(&format!(
+                    "https://en.wikipedia.org/wiki/Eddy_County,_New_Mexico?pill={pill_idx}"
+                ))
+                .map_err(|e| e.to_string())?;
+                extra_sup.push(tokio::spawn(async move {
+                    let q_permit = qsem_e.acquire_owned().await.map_err(|e| e.to_string())?;
+                    let permit = sem_e
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let t_job = StdInstant::now();
+                    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<(f64, usize)>();
+                    let state = Arc::new(AtomicU8::new(POISON_STATE_RUNNING));
+                    let state_c = Arc::clone(&state);
+                    let jh = std::thread::spawn(move || {
+                        let _q_guard = q_permit;
+                        let cur = act_c.fetch_add(1, Ordering::AcqRel) + 1;
+                        peak_c.fetch_max(cur, Ordering::AcqRel);
+                        let t0 = StdInstant::now();
+                        let lim = ParseLimits {
+                            boilerplate: BoilerplatePolicy::CetdEntropyV1,
+                            ..ParseLimits::default()
+                        };
+                        let chunks = projection::parse_html_with_limits(&doc_i, &base_i, lim)
+                            .map(|p| p.chunks.len())
+                            .unwrap_or(0);
+                        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        act_c.fetch_sub(1, Ordering::AcqRel);
+                        if state_c
+                            .compare_exchange(
+                                POISON_STATE_RUNNING,
+                                POISON_STATE_COMPLETED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            drop(permit);
+                        } else {
+                            permit.forget();
+                        }
+                        let _ = done_tx.send((full_ms, chunks));
+                        (full_ms, chunks)
+                    });
+                    let q_won = match tokio::time::timeout(
+                        Duration::from_millis(watchdog_ms),
+                        &mut done_rx,
+                    )
+                    .await
+                    {
+                        Ok(_) => false,
+                        Err(_) => {
+                            let won = state
+                                .compare_exchange(
+                                    POISON_STATE_RUNNING,
+                                    POISON_STATE_QUARANTINED,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok();
+                            if won {
+                                sem_e.add_permits(1);
+                            }
+                            won
+                        }
+                    };
+                    let q_ms = t_job.elapsed().as_secs_f64() * 1000.0;
+                    Ok::<(std::thread::JoinHandle<(f64, usize)>, bool, f64), String>((
+                        jh, q_won, q_ms,
+                    ))
+                }));
+            }
+            for es in extra_sup {
+                let (jh, q_won, q_ms) = es.await.map_err(|e| e.to_string())??;
+                poison_joins.push(jh);
+                if q_won {
+                    quarantined_count += 1;
                 }
+                max_quarantine_ms = max_quarantine_ms.max(q_ms);
             }
         }
-        if poison_count > p_cores {
-            tokio::time::sleep(Duration::from_millis(watchdog_ms)).await;
-            for pill_idx in p_cores..poison_count {
-                if done_rxs[pill_idx].try_recv().is_err()
-                    && reclaimed_flags[pill_idx]
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    pool_sem.add_permits(1);
-                }
-            }
-        }
-        let quarantine_ms = t_dispatch.elapsed().as_secs_f64() * 1000.0;
+        let quarantine_ms = max_quarantine_ms;
         let poison_status = if quarantined_count == poison_count {
             "PAGE_QUARANTINED"
         } else {
@@ -6304,15 +6541,21 @@ mod v5_suites {
         Ok(())
     }
 
-    async fn wait_tcp_eof(stream: &tokio::net::TcpStream) {
-        let mut scratch = [0u8; 64];
+    async fn wait_tcp_eof(stream: &tokio::net::TcpStream, pending_buf: &mut Vec<u8>) {
+        let mut scratch = [0u8; 512];
         loop {
             if stream.readable().await.is_err() {
                 return;
             }
             match stream.try_read(&mut scratch) {
                 Ok(0) => return,
-                Ok(_) => continue,
+                Ok(n) => {
+                    if pending_buf.len().saturating_add(n) > 65_536 {
+                        pending_buf.clear();
+                        return;
+                    }
+                    pending_buf.extend_from_slice(&scratch[..n]);
+                }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(_) => return,
             }
@@ -6462,7 +6705,10 @@ mod v5_suites {
             };
 
             let url = if slow_origin_ms > 0 {
-                let safe_id: String = req_id
+                let slug_src = query
+                    .strip_prefix("c7-shared-slow:")
+                    .unwrap_or(req_id.as_str());
+                let safe_id: String = slug_src
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                     .take(64)
@@ -6495,7 +6741,7 @@ mod v5_suites {
                 tokio::select! {
                     res = retrieve_fut => C7RetrieveOutcome::Completed(res),
                     _ = notify.notified() => C7RetrieveOutcome::CancelledRpc,
-                    _ = wait_tcp_eof(&stream) => C7RetrieveOutcome::CancelledPeerEof,
+                    _ = wait_tcp_eof(&stream, &mut buf) => C7RetrieveOutcome::CancelledPeerEof,
                 }
             };
             drop(_slot_guard);
@@ -6570,7 +6816,7 @@ mod v5_suites {
                         break;
                     }
                 }
-                shutdown_stdin.notify_waiters();
+                shutdown_stdin.notify_one();
             });
             loop {
                 tokio::select! {
@@ -6613,5 +6859,128 @@ mod v5_suites {
                 other => Err(format!("unknown v5 suite '{other}'")),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::v5_suites::{StreamingGzipBoundedDecoder, generate_hawkes_arrivals_with_burn_in};
+    use athena_core_v2::network::{ContentEncodingMode, FetchError, decode_content_encoding};
+
+    fn make_stored_gzip_member(payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 65_535);
+        let mut out = Vec::with_capacity(10 + 5 + payload.len() + 8);
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+        out.push(0x01);
+        let len = payload.len() as u16;
+        let nlen = !len;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(payload);
+        let mut crc = 0xffff_ffffu32;
+        for &b in payload {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+            }
+        }
+        crc = !crc;
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn streaming_gzip_verifies_crc_isize_truncation_and_multi_member_large_chunks() {
+        let mut multi_wire = Vec::new();
+        let mut expected_plain = Vec::new();
+        for idx in 0..6usize {
+            let segment = vec![b'A' + (idx as u8); 50_000];
+            multi_wire.extend_from_slice(&make_stored_gzip_member(&segment));
+            expected_plain.extend_from_slice(&segment);
+        }
+        assert!(multi_wire.len() > 262_144);
+        let oracle =
+            decode_content_encoding(&multi_wire, ContentEncodingMode::Gzip, 512_000).unwrap();
+        assert_eq!(oracle.as_ref(), expected_plain.as_slice());
+
+        let mut dec_full = StreamingGzipBoundedDecoder::new(512_000).unwrap();
+        dec_full.feed_chunk(&multi_wire).unwrap();
+        assert_eq!(
+            dec_full.finish().unwrap().as_ref(),
+            expected_plain.as_slice()
+        );
+
+        let small_wire = make_stored_gzip_member(b"streaming-rfc1952-boundary-oracle");
+        let mut dec_prime = StreamingGzipBoundedDecoder::new(1024).unwrap();
+        for ch in small_wire.chunks(7) {
+            dec_prime.feed_chunk(ch).unwrap();
+        }
+        assert_eq!(
+            dec_prime.finish().unwrap().as_ref(),
+            b"streaming-rfc1952-boundary-oracle"
+        );
+
+        let mut bad_crc = small_wire.clone();
+        let crc_idx = bad_crc.len() - 8;
+        bad_crc[crc_idx] ^= 0x5a;
+        let mut dec_bad_crc = StreamingGzipBoundedDecoder::new(1024).unwrap();
+        assert!(matches!(
+            dec_bad_crc.feed_chunk(&bad_crc),
+            Err(FetchError::UnsupportedContentEncoding)
+        ));
+
+        let mut bad_isize = small_wire.clone();
+        let isize_idx = bad_isize.len() - 4;
+        bad_isize[isize_idx] = bad_isize[isize_idx].wrapping_add(1);
+        let mut dec_bad_isize = StreamingGzipBoundedDecoder::new(1024).unwrap();
+        assert!(matches!(
+            dec_bad_isize.feed_chunk(&bad_isize),
+            Err(FetchError::UnsupportedContentEncoding)
+        ));
+
+        for cut in [5usize, small_wire.len() - 1, small_wire.len() - 9] {
+            let mut dec_trunc = StreamingGzipBoundedDecoder::new(1024).unwrap();
+            dec_trunc.feed_chunk(&small_wire[..cut]).unwrap();
+            assert!(matches!(
+                dec_trunc.finish(),
+                Err(FetchError::UnsupportedContentEncoding)
+            ));
+        }
+
+        let mut dec_cap = StreamingGzipBoundedDecoder::new(65_536).unwrap();
+        let mut hit_too_large = false;
+        for ch in multi_wire.chunks(4096) {
+            if matches!(dec_cap.feed_chunk(ch), Err(FetchError::TooLarge)) {
+                hit_too_large = true;
+                break;
+            }
+        }
+        assert!(hit_too_large);
+        assert!(dec_cap.inflated_len() <= 65_536);
+    }
+
+    #[test]
+    fn hawkes_time_horizon_burn_in_eliminates_palm_origin_spike() {
+        let lambda_hz = 40_000.0;
+        let eta = 0.92;
+        let mu_hz = lambda_hz * (1.0 - eta);
+        let beta_hz = 8_000.0;
+        let alpha_hz = beta_hz * eta;
+        let window_s = 0.002;
+        let seeds = 64u64;
+        let mut total_early = 0usize;
+        for s in 0..seeds {
+            let (arr, burned) =
+                generate_hawkes_arrivals_with_burn_in(10_000 + s, 512, mu_hz, alpha_hz, beta_hz);
+            assert!(burned >= 4_096);
+            total_early += arr.iter().take_while(|&&t| t < 2_000_000).count();
+        }
+        let empirical_origin_hz = (total_early as f64) / ((seeds as f64) * window_s);
+        assert!(
+            (28_000.0..=54_000.0).contains(&empirical_origin_hz),
+            "unexpected initial rate {empirical_origin_hz} Hz vs stationary {lambda_hz} Hz"
+        );
     }
 }

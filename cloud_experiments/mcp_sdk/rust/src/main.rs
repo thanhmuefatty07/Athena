@@ -637,9 +637,55 @@ fn parse_strict_port(port_str: &str) -> Option<u16> {
     (port > 0).then_some(port)
 }
 
+fn canonicalize_authority_host(raw_authority: &str) -> Option<String> {
+    if raw_authority.is_empty()
+        || raw_authority.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')
+        })
+    {
+        return None;
+    }
+    if let Some(rest) = raw_authority.strip_prefix('[') {
+        let close_idx = rest.find(']')?;
+        let ipv6_str = &rest[..close_idx];
+        if ipv6_str.is_empty() {
+            return None;
+        }
+        let ipv6: std::net::Ipv6Addr = ipv6_str.parse().ok()?;
+        let after = &rest[close_idx + 1..];
+        if !after.is_empty() {
+            parse_strict_port(after.strip_prefix(':')?)?;
+        }
+        Some(ipv6.to_string())
+    } else {
+        let host_part = match raw_authority.rsplit_once(':') {
+            Some((h, port_str)) => {
+                parse_strict_port(port_str)?;
+                h
+            }
+            None => raw_authority,
+        };
+        if host_part.is_empty()
+            || host_part.contains(':')
+            || !host_part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        {
+            return None;
+        }
+        match host_part.parse::<std::net::Ipv4Addr>() {
+            Ok(ipv4) => Some(ipv4.to_string()),
+            Err(_) => Some(host_part.to_ascii_lowercase()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct OriginPolicy {
     allowed: std::collections::HashSet<CanonicalOrigin>,
+    allowed_hosts: std::collections::BTreeSet<String>,
     allow_missing_origin: bool,
 }
 
@@ -673,6 +719,14 @@ impl OriginPolicy {
             if port == 0 {
                 return Err("resolved listener port must be non-zero".into());
             }
+            let bound_raw = match bind_ip {
+                std::net::IpAddr::V4(v4) => format!("http://{v4}:{port}"),
+                std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
+            };
+            allowed.insert(
+                CanonicalOrigin::parse(&bound_raw)
+                    .ok_or_else(|| format!("invalid bound origin {bound_raw}"))?,
+            );
             if bind_ip.is_loopback() {
                 for host in ["127.0.0.1", "localhost", "[::1]"] {
                     let raw = format!("http://{host}:{port}");
@@ -681,19 +735,23 @@ impl OriginPolicy {
                             .ok_or_else(|| format!("invalid loopback origin {raw}"))?,
                     );
                 }
-            } else {
-                let raw = match bind_ip {
-                    std::net::IpAddr::V4(v4) => format!("http://{v4}:{port}"),
-                    std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
-                };
-                allowed.insert(
-                    CanonicalOrigin::parse(&raw)
-                        .ok_or_else(|| format!("invalid bound origin {raw}"))?,
-                );
             }
+        }
+        let mut allowed_hosts = std::collections::BTreeSet::new();
+        if bind_ip.is_loopback() {
+            allowed_hosts.insert("127.0.0.1".to_owned());
+            allowed_hosts.insert("localhost".to_owned());
+            allowed_hosts.insert("::1".to_owned());
+            allowed_hosts.insert(bind_ip.to_string());
+        } else if !bind_ip.is_unspecified() {
+            allowed_hosts.insert(bind_ip.to_string());
+        }
+        for orig in &allowed {
+            allowed_hosts.insert(orig.bare_host());
         }
         Ok(Self {
             allowed,
+            allowed_hosts,
             allow_missing_origin: !require_origin,
         })
     }
@@ -706,7 +764,28 @@ impl OriginPolicy {
         Self::for_bind_and_config(bind_ip, port, configured.as_deref(), require_origin)
     }
 
+    fn verify_host_header(&self, request: &Request<Body>) -> Result<(), StatusCode> {
+        let headers = request.headers();
+        let mut host_iter = headers.get_all(axum::http::header::HOST).iter();
+        let norm_host = if let Some(first_host) = host_iter.next() {
+            if host_iter.next().is_some() {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let raw_host = first_host.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+            canonicalize_authority_host(raw_host).ok_or(StatusCode::BAD_REQUEST)?
+        } else if let Some(auth) = request.uri().authority() {
+            canonicalize_authority_host(auth.as_str()).ok_or(StatusCode::BAD_REQUEST)?
+        } else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        if !self.allowed_hosts.contains(&norm_host) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
+
     fn verify_and_normalize_request(&self, request: &mut Request<Body>) -> Result<(), StatusCode> {
+        self.verify_host_header(request)?;
         let headers = request.headers();
         let mut iter = headers.get_all(axum::http::header::ORIGIN).iter();
         let Some(first) = iter.next() else {
@@ -746,19 +825,8 @@ impl OriginPolicy {
         out
     }
 
-    fn rmcp_allowed_hosts(&self, bind_ip: std::net::IpAddr) -> Vec<String> {
-        let mut hosts = std::collections::BTreeSet::new();
-        if bind_ip.is_loopback() {
-            hosts.insert("127.0.0.1".to_owned());
-            hosts.insert("localhost".to_owned());
-            hosts.insert("::1".to_owned());
-        } else if !bind_ip.is_unspecified() {
-            hosts.insert(bind_ip.to_string());
-        }
-        for orig in &self.allowed {
-            hosts.insert(orig.bare_host());
-        }
-        hosts.into_iter().collect()
+    fn rmcp_allowed_hosts(&self, _bind_ip: std::net::IpAddr) -> Vec<String> {
+        self.allowed_hosts.iter().cloned().collect()
     }
 }
 
@@ -1602,6 +1670,16 @@ mod tests {
         );
         assert_eq!(raw_http_status(addr, &diag_no_origin).await, 200);
 
+        let diag_rebind_host = format!(
+            "GET /mcp/diagnostics HTTP/1.1\r\nHost: evil-rebind.attacker.invalid:{port}\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(raw_http_status(addr, &diag_rebind_host).await, 403);
+
+        let diag_dup_host = format!(
+            "GET /mcp/diagnostics HTTP/1.1\r\nHost: localhost:{port}\r\nHost: attacker.invalid:{port}\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(raw_http_status(addr, &diag_dup_host).await, 403);
+
         for allowed_origin in [
             format!("http://localhost:{port}"),
             format!("HTTP://LOCALHOST:{port}"),
@@ -1684,7 +1762,29 @@ mod tests {
             discover_body.len()
         );
         assert_eq!(raw_http_status(custom_addr, &custom_allowed).await, 200);
+
+        let custom_default_port_origin = format!(
+            "POST /mcp HTTP/1.1\r\nHost: console.athena.example\r\nOrigin: https://console.athena.example\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Method: server/discover\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{discover_body}",
+            discover_body.len()
+        );
+        assert_eq!(
+            raw_http_status(custom_addr, &custom_default_port_origin).await,
+            200
+        );
+
+        let custom_rebind_diag = "GET /mcp/diagnostics HTTP/1.1\r\nHost: evil-rebind.attacker.invalid\r\nOrigin: https://console.athena.example\r\nConnection: close\r\n\r\n".to_string();
+        assert_eq!(raw_http_status(custom_addr, &custom_rebind_diag).await, 403);
         srv_custom.abort();
+
+        let alt_loopback: std::net::IpAddr = "127.0.0.2".parse().expect("127.0.0.2");
+        let alt_policy = OriginPolicy::for_bind_and_config(alt_loopback, 19080, None, false)
+            .expect("127.0.0.2 loopback policy");
+        assert!(
+            alt_policy
+                .allowed
+                .contains(&CanonicalOrigin::parse("http://127.0.0.2:19080").unwrap())
+        );
+        assert!(alt_policy.allowed_hosts.contains("127.0.0.2"));
 
         assert!(
             OriginPolicy::for_bind_and_config(

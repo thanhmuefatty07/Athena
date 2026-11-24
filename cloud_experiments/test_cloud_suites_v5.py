@@ -529,6 +529,7 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertTrue(sec["unauthorized_401"])
         self.assertTrue(sec["bad_origin_mcp_403"])
         self.assertTrue(sec["bad_origin_diagnostics_403"])
+        self.assertTrue(sec["dns_rebind_host_diagnostics_403"])
         self.assertTrue(sec["null_origin_mcp_403"])
         self.assertTrue(sec["wrong_port_origin_mcp_403"])
         self.assertTrue(sec["wrong_scheme_origin_mcp_403"])
@@ -552,8 +553,8 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertGreaterEqual(diag["cross_tenant_cancel_rejections"], 1)
         eng_st = diag["engine_cache_stats"]
         self.assertIsNotNone(eng_st)
-        self.assertEqual(eng_st["entries"], 32)
-        self.assertEqual(eng_st["origin_fetches"], 32)
+        self.assertEqual(eng_st["entries"], 33)
+        self.assertEqual(eng_st["origin_fetches"], 33)
         self.assertGreaterEqual(eng_st["hits"], 497)
 
         gw_cancel = gw["cancellation"]
@@ -563,7 +564,8 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertTrue(gw_cancel["retrieve_aae_notification_cancelled_cleanly"])
         self.assertLess(gw_cancel["retrieve_aae_notification_cancel_ms"], 50.0)
         self.assertLess(gw_cancel["retrieve_aae_disconnect_cancel_ms"], 50.0)
-        self.assertGreaterEqual(gw_cancel["origin_paced_aborts_observed"], 2)
+        self.assertGreaterEqual(gw_cancel["origin_paced_aborts_observed"], 3)
+        self.assertTrue(gw_cancel["singleflight_follower_survived_leader_cancel"])
         self.assertTrue(gw_cancel["cross_tenant_cancel_isolated"])
         self.assertTrue(gw_cancel["colliding_id_cancelled_cleanly"])
         self.assertLess(gw_cancel["colliding_id_cancel_ms"], 50.0)
@@ -685,6 +687,39 @@ class CloudSuitesV5Tests(unittest.TestCase):
         c2_single = v5.run_suite_c2(arrivals_per_family=1)
         self.assertEqual(c2_single["open_loop_200k"]["total_arrivals_generated"], 2)
         self.assertEqual(c2_single["open_loop_200k"]["real_requests_executed"], 2)
+        with tempfile.TemporaryDirectory() as td_c8:
+            td_path = Path(td_c8)
+            u256 = td_path / "u256.html"
+            w256 = td_path / "w256.html"
+            slow_p = td_path / "slow3072.html"
+            u256.write_text(v5.generate_linked_table_html(256, inside_main=False), encoding="utf-8")
+            w256.write_text(v5.generate_linked_table_html(256, inside_main=True), encoding="utf-8")
+            slow_p.write_text(v5.generate_linked_table_html(3072, inside_main=False), encoding="utf-8")
+            c8_multi = v5.invoke_service_probe_v5({
+                "suite": "C8",
+                "params": {
+                    "scaling_pairs": [
+                        {"rows": 256, "unwrapped_path": str(u256), "wrapped_path": str(w256)},
+                        {"rows": 512, "unwrapped_path": str(u256), "wrapped_path": str(w256)},
+                    ],
+                    "minimized_reproducer_path": str(
+                        v5.POISON_PILLS_DIR / "minimized_non_main_linked_table_4096rows.html"
+                    ),
+                    "poison_html_path": str(slow_p),
+                    "p_cores": 4,
+                    "poison_count": 9,
+                    "watchdog_ms": 40,
+                    "benign_count": 8,
+                },
+            })
+            wd_m = c8_multi["poison_pill_watchdog"]
+            self.assertEqual(wd_m["status"], "PAGE_QUARANTINED")
+            self.assertEqual(wd_m["poison_pills_quarantined"], 9)
+            self.assertLess(wd_m["quarantine_latency_ms"], 100.0)
+            self.assertLess(wd_m["queued_at_onset_benign_p99_ms"], 100.0)
+            self.assertTrue(wd_m["pool_permits_conserved"])
+            self.assertEqual(wd_m["pool_permits_after_join"], 4)
+            self.assertLessEqual(wd_m["peak_simultaneous_poison_threads"], 8)
         with self.assertRaises(RuntimeError):
             v5.invoke_service_probe_v5({"suite": "UNKNOWN"})
         with v5.running_h2_torture_origin() as b_bad:
