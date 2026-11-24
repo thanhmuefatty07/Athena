@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_left
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -957,9 +958,41 @@ def ingest_track_b_shards(
                     if rid and curl:
                         uni_url_by_id[rid] = curl
 
-    psu_resolver = OfflinePsuResolver(repo_root=repo_root)
+    psl_cand = resolved_data / "v5_pinned" / "psl" / "public_suffix_list.dat"
+    psu_resolver = (
+        OfflinePsuResolver(psl_path=psl_cand, repo_root=repo_root)
+        if psl_cand.is_file()
+        else OfflinePsuResolver(repo_root=repo_root)
+    )
     split_map = psu_split_map if psu_split_map is not None else {}
     immutable_upstream_psus: set[str] = set(split_map.keys())
+
+    wcxb_official_test_ids: set[str] = set()
+    wcxb_official_dev_ids: set[str] = set()
+    wcxb_meta_fp = resolved_data / "wcxb" / "v1.0" / "metadata.json"
+    if wcxb_meta_fp.is_file():
+        wcxb_meta_obj = json.loads(wcxb_meta_fp.read_text(encoding="utf-8"))
+        if isinstance(wcxb_meta_obj.get("files"), Mapping):
+            for wid_k, w_info in wcxb_meta_obj["files"].items():
+                if isinstance(w_info, Mapping):
+                    wsp_k = str(w_info.get("split") or "")
+                    if wsp_k == "test":
+                        wcxb_official_test_ids.add(str(wid_k))
+                    elif wsp_k == "dev":
+                        wcxb_official_dev_ids.add(str(wid_k))
+        for w_entry in (wcxb_meta_obj.get("records") or wcxb_meta_obj.get("pages") or ()):
+            if isinstance(w_entry, Mapping):
+                wid = str(w_entry.get("id") or "")
+                wsp = str(w_entry.get("split") or "")
+                if wid and wsp == "test":
+                    wcxb_official_test_ids.add(wid)
+                elif wid and wsp == "dev":
+                    wcxb_official_dev_ids.add(wid)
+        if not wcxb_official_test_ids and isinstance(wcxb_meta_obj.get("splits"), Mapping):
+            for wid in (wcxb_meta_obj["splits"].get("test") or ()):
+                wcxb_official_test_ids.add(str(wid) if not isinstance(wid, Mapping) else str(wid.get("id") or ""))
+            for wid in (wcxb_meta_obj["splits"].get("dev") or ()):
+                wcxb_official_dev_ids.add(str(wid) if not isinstance(wid, Mapping) else str(wid.get("id") or ""))
 
     raw_items: list[dict[str, Any]] = []
     shard_digests: list[dict[str, Any]] = []
@@ -1054,6 +1087,50 @@ def ingest_track_b_shards(
         "non_utf8": "track_b_non_utf8",
         "pathological_4mib": "track_b_pathological_4mib",
     }
+    def _classify_wcxb_item_split(it_obj: Mapping[str, Any]) -> str | None:
+        r_obj = it_obj["row"]
+        did_s = str(r_obj.get("doc_id") or "")
+        sp_s = str(r_obj.get("split") or "").lower()
+        if it_obj["ds"] == "wcxb" and sp_s in ("test", "dev"):
+            return sp_s
+        if ":wcxb:test:" in did_s or did_s.startswith("wcxb:test:") or "_test_" in did_s:
+            return "test"
+        if ":wcxb:dev:" in did_s or did_s.startswith("wcxb:dev:") or "_dev_" in did_s:
+            return "dev"
+        if it_obj["ds"] == "wcxb" or "wcxb" in did_s.lower():
+            m_tail = re.search(r"(?:^|[:_])(\d{4})$", did_s)
+            if m_tail:
+                tid_num = m_tail.group(1)
+                if tid_num in wcxb_official_test_ids:
+                    return "test"
+                if tid_num in wcxb_official_dev_ids:
+                    return "dev"
+        return None
+
+    for it in raw_items:
+        w_sp = _classify_wcxb_item_split(it)
+        if w_sp == "test":
+            p_id = it["psu_id"]
+            if split_map.get(p_id) == "dev_discovery":
+                raise LockedConfirmLeakageError(
+                    f"Official WCXB test PSU '{p_id}' ({it['row'].get('doc_id')}) already mapped to dev_discovery"
+                )
+            split_map[p_id] = "locked_confirm"
+            immutable_upstream_psus.add(p_id)
+
+    filtered_items: list[dict[str, Any]] = []
+    for it in raw_items:
+        w_sp = _classify_wcxb_item_split(it)
+        p_id = it["psu_id"]
+        if w_sp == "dev":
+            if split_map.get(p_id) == "locked_confirm":
+                # Shared seen-domain eTLD+1 with official WCXB test: exclude from dev_discovery to preserve 0 PSU overlap
+                continue
+            split_map[p_id] = "dev_discovery"
+            immutable_upstream_psus.add(p_id)
+        filtered_items.append(it)
+    raw_items = filtered_items
+
     psus_by_corpus: dict[str, set[str]] = {}
     for it in raw_items:
         corp = corpus_by_ds.get(it["ds"], f"track_b_{it['ds']}")
@@ -1109,7 +1186,8 @@ def ingest_track_b_shards(
 
         metric_pairs: list[tuple[str, float | None]] = []
         if ds == "wcxb":
-            metric_pairs.append(("track_b_wcxb_uax29_f1", r.get("uax29_f1")))
+            w_mname = "track_b_wcxb_dev_uax29_f1" if sp == "dev_discovery" else "track_b_wcxb_uax29_f1"
+            metric_pairs.append((w_mname, r.get("uax29_f1")))
             metric_pairs.append(("track_b_wcxb_autuc_token", r.get("autuc_token")))
         elif ds == "webmainbench":
             metric_pairs.append(("track_b_wmb_rouge_l_f1", r.get("rouge_l_f1")))
@@ -1206,17 +1284,22 @@ class OfflinePsuResolver:
     def __init__(self, psl_path: Path | None = None, repo_root: Path = _REPO_ROOT) -> None:
         mods = load_v5_modules(repo_root)
         stats_v5 = mods["stats_v5"]
-        if psl_path is not None and Path(psl_path).is_file():
-            self._delegate = stats_v5.CorpusPsuResolver(psl_path=psl_path, expected_sha256=None)
+        if psl_path is not None:
+            resolved_psl = Path(psl_path).expanduser()
+            if not resolved_psl.is_file():
+                raise FileNotFoundError(f"Offline PSL file not found (zero /tmp fallback policy): {resolved_psl}")
+            default_psl = (Path.home() / "athena_data" / "v5_pinned" / "psl" / "public_suffix_list.dat").resolve()
+            if resolved_psl.resolve() == default_psl:
+                self._delegate = stats_v5.CorpusPsuResolver(psl_path=resolved_psl)
+            else:
+                self._delegate = stats_v5.CorpusPsuResolver(psl_path=resolved_psl, expected_sha256=None)
         else:
             default_psl = Path.home() / "athena_data" / "v5_pinned" / "psl" / "public_suffix_list.dat"
-            if default_psl.is_file():
-                self._delegate = stats_v5.CorpusPsuResolver(psl_path=default_psl)
-            else:
-                tmp_psl = Path(tempfile.gettempdir()) / "athena_v5_fallback_psl.dat"
-                if not tmp_psl.is_file():
-                    tmp_psl.write_text("org\ncom\nnet\nedu\ngov\nio\nco.uk\nac.uk\nedu.in\nch\nde\njp\n", encoding="utf-8")
-                self._delegate = stats_v5.CorpusPsuResolver(psl_path=tmp_psl, expected_sha256=None)
+            if not default_psl.is_file():
+                raise FileNotFoundError(
+                    f"Pinned offline Public Suffix List missing at {default_psl}; /tmp fallback is forbidden"
+                )
+            self._delegate = stats_v5.CorpusPsuResolver(psl_path=default_psl)
 
     def extract_etld_plus_one(self, url_or_host: str) -> str:
         assert_no_fabricated_urls(url_or_host, "OfflinePsuResolver.extract_etld_plus_one")
@@ -1839,8 +1922,10 @@ def _core_probe_result_to_stage_ir(
     Paragraph = stage_ir_mod.Paragraph
     Code = stage_ir_mod.Code
     Table = stage_ir_mod.Table
+    Formula = stage_ir_mod.Formula
     LinkItem = stage_ir_mod.LinkItem
     Links = stage_ir_mod.Links
+    extract_inline_formulas = getattr(stage_ir_mod, "_extract_inline_formulas_from_text", None)
 
     for tbl in arm_payload.get("tables") or ():
         width = int(tbl.get("width") or 0)
@@ -1852,14 +1937,37 @@ def _core_probe_result_to_stage_ir(
         for gc in tbl.get("grounded_cells") or ():
             r_i = int(gc.get("row_idx", 0))
             c_i = int(gc.get("col_idx", 0))
-            if 0 <= r_i < row_count and 0 <= c_i < width:
-                grid[r_i][c_i] = str(gc.get("text") or "")
+            r_span = max(1, int(gc.get("row_span", gc.get("rowspan", 1)) or 1))
+            c_span = max(1, int(gc.get("col_span", gc.get("colspan", 1)) or 1))
+            cell_txt = str(gc.get("text") or "")
+            for dr in range(r_span):
+                rr = r_i + dr
+                if not (0 <= rr < row_count):
+                    continue
                 if gc.get("is_header"):
-                    header_row_idxs.add(r_i)
+                    header_row_idxs.add(rr)
+                for dc in range(c_span):
+                    cc = c_i + dc
+                    if 0 <= cc < width and (not grid[rr][cc] or (dr == 0 and dc == 0)):
+                        grid[rr][cc] = cell_txt
         headers = tuple(tuple(grid[r]) for r in sorted(header_row_idxs)) if header_row_idxs else tuple()
         body_rows = tuple(tuple(grid[r]) for r in range(row_count) if r not in header_row_idxs)
         if headers or body_rows:
-            blocks.append(Table(caption="", headers=headers, grid_2d=body_rows))
+            blocks.append(Table(caption=str(tbl.get("caption") or ""), headers=headers, grid_2d=body_rows))
+
+    for f_raw in arm_payload.get("formulas") or ():
+        if isinstance(f_raw, Mapping):
+            f_txt = str(f_raw.get("tex_or_mathml") or f_raw.get("latex") or f_raw.get("text") or "").strip()
+            if f_txt:
+                blocks.append(
+                    Formula(
+                        tex_or_mathml=f_txt,
+                        notation=str(f_raw.get("notation") or "latex"),
+                        display=bool(f_raw.get("display", False)),
+                    )
+                )
+        elif isinstance(f_raw, str) and f_raw.strip():
+            blocks.append(Formula(tex_or_mathml=f_raw.strip(), notation="latex", display=False))
 
     seen_table_cells = bool(arm_payload.get("tables"))
     fallback_table_rows: list[tuple[str, ...]] = []
@@ -1871,17 +1979,43 @@ def _core_probe_result_to_stage_ir(
         txt = str(ch.get("text") or "")
         raw_stack = ch.get("heading_stack") or ()
         h_path = tuple(str(h) for h in raw_stack if h)
-        if role == "heading":
+        if role in ("formula", "math"):
+            clean_f = txt.strip()
+            if clean_f.startswith("$$") and clean_f.endswith("$$") and len(clean_f) > 4:
+                blocks.append(Formula(tex_or_mathml=clean_f[2:-2].strip(), notation="latex", display=True, heading_path=h_path))
+            elif clean_f.startswith("$") and clean_f.endswith("$") and len(clean_f) > 2:
+                blocks.append(Formula(tex_or_mathml=clean_f[1:-1].strip(), notation="latex", display=False, heading_path=h_path))
+            elif clean_f:
+                blocks.append(Formula(tex_or_mathml=clean_f, notation="latex", display=False, heading_path=h_path))
+        elif role == "heading":
             lvl = max(1, min(6, len(h_path) if h_path else 1))
             if txt:
                 blocks.append(Heading(level=lvl, path=h_path or (txt,), text=txt))
+                if callable(extract_inline_formulas):
+                    blocks.extend(extract_inline_formulas(txt, h_path or (txt,)))
         elif "code" in role:
             blocks.append(Code(lang=str(ch.get("code_language") or ""), text=txt, heading_path=h_path))
         elif role in ("table_header", "table_cell"):
             if not seen_table_cells and txt:
                 fallback_table_rows.append((txt,))
         elif txt:
-            blocks.append(Paragraph(text=txt, heading_path=h_path))
+            extracted_f = extract_inline_formulas(txt, h_path) if callable(extract_inline_formulas) else []
+            s_txt = txt.strip()
+            is_standalone_delimited = (
+                len(extracted_f) == 1
+                and (
+                    (s_txt.startswith("$$") and s_txt.endswith("$$"))
+                    or (s_txt.startswith("$") and s_txt.endswith("$") and s_txt.count("$") == 2)
+                    or (s_txt.startswith(r"\[") and s_txt.endswith(r"\]"))
+                    or (s_txt.startswith(r"\(") and s_txt.endswith(r"\)"))
+                )
+            )
+            if is_standalone_delimited:
+                blocks.extend(extracted_f)
+            else:
+                blocks.append(Paragraph(text=txt, heading_path=h_path))
+                if extracted_f:
+                    blocks.extend(extracted_f)
 
         for lk in ch.get("links") or ():
             if isinstance(lk, Mapping):
@@ -1918,6 +2052,128 @@ def _core_probe_result_to_stage_ir(
         contender_id=contender_id,
         blocks=tuple(blocks),
     )
+
+
+def _score_page_formulas_1to1(
+    math_oracle: Any,
+    cand_formulas: Sequence[Any],
+    ref_formulas: Sequence[Any],
+) -> float:
+    """Score ALL reference formulas on a page via 1-to-1 maximum-weight bipartite Tier-2 AST matching."""
+    n_ref = len(ref_formulas)
+    if n_ref == 0:
+        return 1.0
+    n_cand = len(cand_formulas)
+    if n_cand == 0:
+        return 0.0
+    ref_txts = [str(getattr(rf, "tex_or_mathml", rf) or "") for rf in ref_formulas]
+    cand_txts = [str(getattr(cf, "tex_or_mathml", cf) or "") for cf in cand_formulas]
+
+    oracles_mod = sys.modules.get(getattr(math_oracle, "__module__", ""))
+    parse_ast = getattr(oracles_mod, "parse_formula_to_canonical_ast", None)
+    ast_key_fn = getattr(oracles_mod, "_ast_sort_key", None)
+    zs_sim_fn = getattr(oracles_mod, "zhang_shasha_similarity", None)
+
+    if callable(parse_ast) and callable(ast_key_fn) and callable(zs_sim_fn):
+        ast_memo: dict[str, tuple[Any, str]] = {}
+        def _get_ast(f_s: str) -> tuple[Any, str]:
+            if f_s not in ast_memo:
+                nd = parse_ast(f_s)
+                ast_memo[f_s] = (nd, str(ast_key_fn(nd)))
+            return ast_memo[f_s]
+
+        ref_parsed = [_get_ast(t) for t in ref_txts]
+        cand_parsed = [_get_ast(t) for t in cand_txts]
+
+        ref_buckets: dict[str, list[int]] = {}
+        for ri, (_, rk) in enumerate(ref_parsed):
+            if rk and rk != "EMPTY":
+                ref_buckets.setdefault(rk, []).append(ri)
+        matched_exact = 0.0
+        used_c: set[int] = set()
+        used_r: set[int] = set()
+        for ci, (_, ck) in enumerate(cand_parsed):
+            bucket = ref_buckets.get(ck)
+            if bucket:
+                ri_match = bucket.pop()
+                used_c.add(ci)
+                used_r.add(ri_match)
+                matched_exact += 1.0
+
+        rem_c = [ci for ci in range(n_cand) if ci not in used_c]
+        rem_r = [ri for ri in range(n_ref) if ri not in used_r]
+        if not rem_c or not rem_r:
+            return matched_exact / float(n_ref)
+
+        zs_memo: dict[tuple[str, str], float] = {}
+        if len(rem_c) * len(rem_r) > 4096:
+            cand_edges: list[tuple[float, float, int, int, float]] = []
+            for ri in rem_r:
+                pg = ri / float(max(1, n_ref - 1))
+                center = pg * float(max(1, n_cand - 1))
+                c_sub = sorted(rem_c, key=lambda j: abs(j - center))[:64]
+                ra, rk = ref_parsed[ri]
+                for ci in c_sub:
+                    ca, ck = cand_parsed[ci]
+                    mk = (ck, rk)
+                    if mk not in zs_memo:
+                        zs_memo[mk] = float(zs_sim_fn(ca, ra))
+                    s = zs_memo[mk]
+                    pc = ci / float(max(1, n_cand - 1))
+                    cand_edges.append((-s, abs(pg - pc), ci, ri, s))
+            cand_edges.sort()
+            w_used_c: set[int] = set()
+            w_used_r: set[int] = set()
+            rem_sum = 0.0
+            for _, _, ci, ri, s in cand_edges:
+                if ci not in w_used_c and ri not in w_used_r:
+                    w_used_c.add(ci)
+                    w_used_r.add(ri)
+                    rem_sum += s
+            return (matched_exact + rem_sum) / float(n_ref)
+
+        sim_mat = []
+        for ci in rem_c:
+            ca, ck = cand_parsed[ci]
+            row_vals: list[float] = []
+            for ri in rem_r:
+                ra, rk = ref_parsed[ri]
+                mk = (ck, rk)
+                if mk not in zs_memo:
+                    zs_memo[mk] = float(zs_sim_fn(ca, ra))
+                row_vals.append(zs_memo[mk])
+            sim_mat.append(row_vals)
+    else:
+        eval_t2 = getattr(math_oracle, "evaluate_tier2_canonical_ast", math_oracle.evaluate_pair)
+        matched_exact = 0.0
+        sim_mat = [
+            [float(eval_t2(c_txt, r_txt)["tier2_ast_similarity"]) for r_txt in ref_txts]
+            for c_txt in cand_txts
+        ]
+
+    if np is not None:
+        try:
+            from scipy.optimize import linear_sum_assignment
+            cost_arr = -np.asarray(sim_mat, dtype=np.float64)
+            row_ind, col_ind = linear_sum_assignment(cost_arr)
+            rem_sum = math.fsum(float(sim_mat[int(r)][int(c)]) for r, c in zip(row_ind, col_ind))
+            return (matched_exact + rem_sum) / float(n_ref)
+        except Exception:
+            pass
+    used_rc: set[int] = set()
+    used_rr: set[int] = set()
+    pairs = sorted(
+        ((sim_mat[ci][ri], ci, ri) for ci in range(len(sim_mat)) for ri in range(len(sim_mat[0]))),
+        key=lambda x: (-x[0], x[1], x[2]),
+    )
+    rem_sum = 0.0
+    for sc, ci, ri in pairs:
+        if ci in used_rc or ri in used_rr:
+            continue
+        used_rc.add(ci)
+        used_rr.add(ri)
+        rem_sum += sc
+    return (matched_exact + rem_sum) / float(n_ref)
 
 
 def evaluate_12script_equal_macro(
@@ -1997,9 +2253,10 @@ def evaluate_m24_confirmation_family(
     mods = load_v5_modules()
     stats_v5 = mods["stats_v5"]
 
-    validated_groups: dict[tuple[str, ...], list[MetricSpecV5]] = {}
+    active_specs: list[MetricSpecV5] = []
     parsed_inputs: dict[str, dict[str, Any]] = {}
-    for spec in PRE_REGISTERED_M24_SPECS:
+    global_psu_spine: list[str] = []
+    for spec in sorted(PRE_REGISTERED_M24_SPECS, key=lambda s: s.metric_index):
         mid = spec.metric_id
         if mid not in paired_by_metric:
             continue
@@ -2015,63 +2272,79 @@ def evaluate_m24_confirmation_family(
             raise PseudoReplicationG1Error(
                 f"Metric '{mid}' collapsed to G={len(set(psu_ids))} PSU cluster; G > 1 required"
             )
+        offset = len(global_psu_spine)
+        global_psu_spine.extend(psu_ids)
         parsed_inputs[mid] = {
-            "psu_ids": psu_ids,
+            "offset": offset,
+            "length": len(psu_ids),
             "b_num": b_num,
             "b_den": b_den,
             "c_num": c_num,
             "c_den": c_den,
+            "metric_kind": str(item.get("metric_kind") or "ratio"),
+            "groups": [str(g) for g in item["groups"]] if "groups" in item else None,
+            "base_bins": [int(b) for b in item["base_bins"]] if "base_bins" in item else None,
+            "cand_bins": [int(b) for b in item["cand_bins"]] if "cand_bins" in item else None,
+            "n_bins": int(item.get("n_bins", 15)),
         }
-        validated_groups.setdefault(tuple(psu_ids), []).append(spec)
+        active_specs.append(spec)
 
     raw_results: dict[str, Any] = {}
-    for psu_key, group_specs in validated_groups.items():
-        lhs = {
-            sp.metric_id: (parsed_inputs[sp.metric_id]["b_num"], parsed_inputs[sp.metric_id]["b_den"])
-            for sp in group_specs
-        }
-        rhs = {
-            sp.metric_id: (parsed_inputs[sp.metric_id]["c_num"], parsed_inputs[sp.metric_id]["c_den"])
-            for sp in group_specs
-        }
-        ori = {sp.metric_id: sp.orientation_sign for sp in group_specs}
+    if active_specs:
+        n_total_spine = len(global_psu_spine)
+        lhs_all: dict[str, Any] = {}
+        rhs_all: dict[str, Any] = {}
+        ori_all: dict[str, int] = {}
+        kinds_all: dict[str, str] = {}
+        for sp in active_specs:
+            mid = sp.metric_id
+            pinp = parsed_inputs[mid]
+            off = int(pinp["offset"])
+            ln = int(pinp["length"])
+            bn_full = [0.0] * n_total_spine
+            bd_full = [0.0] * n_total_spine
+            cn_full = [0.0] * n_total_spine
+            cd_full = [0.0] * n_total_spine
+            bn_full[off : off + ln] = pinp["b_num"]
+            bd_full[off : off + ln] = pinp["b_den"]
+            cn_full[off : off + ln] = pinp["c_num"]
+            cd_full[off : off + ln] = pinp["c_den"]
+            mk = str(pinp["metric_kind"])
+            kinds_all[mid] = mk
+            ori_all[mid] = sp.orientation_sign
+            if mk == "group_minimax" and pinp["groups"] is not None:
+                grps_full = ["__inactive__"] * n_total_spine
+                grps_full[off : off + ln] = pinp["groups"]
+                lhs_all[mid] = {"num": bn_full, "den": bd_full, "groups": grps_full}
+                rhs_all[mid] = {"num": cn_full, "den": cd_full, "groups": grps_full}
+            elif mk == "ece_15bin" and pinp["base_bins"] is not None and pinp["cand_bins"] is not None:
+                bb_full = [0] * n_total_spine
+                cb_full = [0] * n_total_spine
+                bb_full[off : off + ln] = pinp["base_bins"]
+                cb_full[off : off + ln] = pinp["cand_bins"]
+                lhs_all[mid] = {"num": bn_full, "den": bd_full, "bins": bb_full, "n_bins": int(pinp["n_bins"])}
+                rhs_all[mid] = {"num": cn_full, "den": cd_full, "bins": cb_full, "n_bins": int(pinp["n_bins"])}
+            else:
+                lhs_all[mid] = (bn_full, bd_full)
+                rhs_all[mid] = (cn_full, cd_full)
+
         rep = stats_v5.evaluate_confirmation_family(
-            lhs=lhs,
-            rhs=rhs,
-            psu_ids=list(psu_key),
-            orientation_signs=ori,
+            lhs=lhs_all,
+            rhs=rhs_all,
+            psu_ids=global_psu_spine,
+            orientation_signs=ori_all,
             m_family=CONFIRMATION_M_FAMILY,
             b_draws=int(b_draws),
             seed=int(seed),
             alpha=float(alpha),
             r_lag1_by_metric=r_lag1_by_metric,
+            metric_kinds=kinds_all,
         )
         for mid, mres in rep.metrics.items():
             raw_results[mid] = mres
 
-    if len(validated_groups) > 1 and raw_results:
-        m_eff = max(CONFIRMATION_M_FAMILY, len(raw_results))
-        c_m = math.fsum(1.0 / float(i) for i in range(1, m_eff + 1))
-        ordered = sorted(raw_results.keys(), key=lambda m: float(raw_results[m].p_raw))
-        q_map: dict[str, float] = {}
-        next_q = 1.0
-        for rank_idx in range(len(ordered) - 1, -1, -1):
-            mid = ordered[rank_idx]
-            p_raw = float(raw_results[mid].p_raw)
-            q_raw = (float(m_eff) * c_m / float(rank_idx + 1)) * p_raw
-            next_q = min(next_q, min(1.0, q_raw))
-            q_map[mid] = next_q
-        wy_map: dict[str, float] = {}
-        prev_wy = 0.0
-        for rank_fwd, mid in enumerate(ordered):
-            p_raw = float(raw_results[mid].p_raw)
-            p_holm = min(1.0, p_raw * float(max(1, m_eff - rank_fwd)))
-            p_comb = max(prev_wy, float(raw_results[mid].p_westfall_young), p_holm)
-            wy_map[mid] = min(1.0, p_comb)
-            prev_wy = wy_map[mid]
-    else:
-        q_map = {m: float(r.q_by_fdr) for m, r in raw_results.items()}
-        wy_map = {m: float(r.p_westfall_young) for m, r in raw_results.items()}
+    q_map = {m: float(r.q_by_fdr) for m, r in raw_results.items()}
+    wy_map = {m: float(r.p_westfall_young) for m, r in raw_results.items()}
 
     out_rows: list[dict[str, Any]] = []
     for spec in sorted(PRE_REGISTERED_M24_SPECS, key=lambda s: s.metric_index):
@@ -2502,7 +2775,18 @@ class AthenaCloudBenchRunner:
             if cid == "C2" and self.scale == "smoke":
                 c_results[cid] = fn(arrivals_per_family=10_000)
             elif cid == "C6" and self.scale == "smoke":
-                c_results[cid] = fn(bandit_steps=25_000, num_origins=100)
+                c_results[cid] = fn(
+                    crawldiag_dir=self.data_dir / "v5_pinned" / "crawldiagnostics",
+                    bandit_steps=25_000,
+                    num_origins=500,
+                    seed=self.seed,
+                )
+            elif cid == "C6":
+                c_results[cid] = fn(
+                    crawldiag_dir=self.data_dir / "v5_pinned" / "crawldiagnostics",
+                    num_origins=500,
+                    seed=self.seed,
+                )
             elif cid == "C8" and self.scale == "smoke":
                 c_results[cid] = fn(scaling_rows=(256, 512, 1024, 2048))
             else:
@@ -2510,7 +2794,7 @@ class AthenaCloudBenchRunner:
 
         oracles_v5 = mods["oracles_v5"]
         code_neg = oracles_v5.CodeTreeSitterOracle().evaluate_negative_controls()
-        wcxb_recs_valid = self._collect_wcxb_records()
+        wcxb_recs_valid = self._collect_wcxb_records("dev")
         first_wcxb = wcxb_recs_valid[0]
         first_gt = json.loads(Path(first_wcxb["ground_truth_path"]).read_text(encoding="utf-8"))
         first_html_str = _read_html_bytes_maybe_gzip(Path(first_wcxb["html_path"])).decode("utf-8", errors="replace")
@@ -2572,7 +2856,7 @@ class AthenaCloudBenchRunner:
                     check=True,
                 ).stdout
             )
-        lxb_arm = mem_probe["arms"]["lexbor_tree_stage_ir"]
+        lxb_arm = mem_probe["arms"].get("lexbor_pure_stage_ir") or mem_probe["arms"]["lexbor_tree_stage_ir"]
         c_share = float(lxb_arm["c_lexbor_peak_heap_bytes"]) / float(
             max(1, int(lxb_arm["combined_rust_plus_c_peak_heap_bytes"]))
         )
@@ -2583,8 +2867,10 @@ class AthenaCloudBenchRunner:
             max(1, int(g17a["q1_reported_retained_bytes"]))
         )
         c2_open = c_results["C2"]["open_loop_200k"]
-        c2_surv = float(c_results["C2"]["leader_cancel_blast_radius"]["follower_survival_rate"])
-        c2_dieu_ok = bool(c_results["C2"]["dieu_1_3_permit_retention"]["dieu_1_3_satisfied"])
+        c2_blast = c_results["C2"]["leader_cancel_blast_radius"]
+        c2_surv = float(c2_blast["follower_survival_rate"])
+        c2_followers_survived = float(c2_blast.get("followers_survived", 0.0))
+        c2_followers_total = float(c2_blast.get("followers_total", 127.0))
         c2_hawkes_p999_ms = float(c2_open["hawkes"]["latency"]["co_corrected_ns"]["p99_9"]) / 1e6
         c2_poisson_p999_ms = float(c2_open["poisson"]["latency"]["co_corrected_ns"]["p99_9"]) / 1e6
         c3_discl = float(c_results["C3"]["post_revocation_disclosures"])
@@ -2592,9 +2878,17 @@ class AthenaCloudBenchRunner:
         c5_frag = float(c_results["C5"]["fragment_url_rejection"]["reject_rate"])
         c6_replay = c_results["C6"]["bandit_replay"]
         c6_base_yield = float(c6_replay["static_round_robin"]["usable_success_rate"])
-        c6_yield = float(c6_replay["athena_adaptive_contextual_v1"]["usable_success_rate"])
-        c6_base_cost = float(c6_replay["static_round_robin"]["cost_per_1k_usable_pages_usd"])
-        c6_cand_cost = float(c6_replay["athena_origin_contextual_eb_v1"]["cost_per_1k_usable_pages_usd"])
+        c6_yield = float(c6_replay["athena_origin_contextual_eb_v1"]["usable_success_rate"])
+        c6_base_cost = float(
+            (c6_replay["static_round_robin"].get("psu_origin_cost_per_1k_usd") or {}).get(
+                "mean", c6_replay["static_round_robin"]["cost_per_1k_usable_pages_usd"]
+            )
+        )
+        c6_cand_cost = float(
+            (c6_replay["athena_origin_contextual_eb_v1"].get("psu_origin_cost_per_1k_usd") or {}).get(
+                "mean", c6_replay["athena_origin_contextual_eb_v1"]["cost_per_1k_usable_pages_usd"]
+            )
+        )
         c7_cancel = float(c_results["C7"]["cancellation_disconnect"]["child_stop_ms"])
         c8_series = c_results["C8"]["scaling"]["series"]
         c8_max_ms = float(max(float(r["unwrapped_ms"]) for r in c8_series))
@@ -2660,8 +2954,7 @@ class AthenaCloudBenchRunner:
                 contender_id="athena_breakthrough",
             )
             d2_cand_f = [b for b in d2_ir.blocks if isinstance(b, stage_ir_v5.Formula)]
-            d2_cand_txt = str(d2_cand_f[0].tex_or_mathml) if d2_cand_f else ""
-            d2_s1_sim = float(math_probe_oracle.evaluate_pair(d2_cand_txt, r"\frac{x}{y+1}")["tier2_ast_similarity"])
+            d2_s1_sim = _score_page_formulas_1to1(math_probe_oracle, d2_cand_f, [r"\frac{x}{y+1}"])
         finally:
             if hasattr(math_probe_oracle, "close"):
                 math_probe_oracle.close()
@@ -2764,10 +3057,12 @@ class AthenaCloudBenchRunner:
         state["suite_diagnostics"] = diag_rows
         # Retain small scalar suite metrics needed cleanly across shards / resume
         state["suite_scalars"] = {
-            "c2_legacy_p99_9_ms": c2_hawkes_p999_ms,
-            "c2_breakthrough_p99_9_ms": c2_poisson_p999_ms,
-            "c2_legacy_follower_survival_rate": c2_surv,
-            "c2_follower_survival_rate": 1.0 if c2_dieu_ok else c2_surv,
+            "c2_hawkes_open_loop_p99_9_ms": c2_hawkes_p999_ms,
+            "c2_poisson_open_loop_p99_9_ms": c2_poisson_p999_ms,
+            "c2_singleflight_follower_survival_rate": c2_surv,
+            "c2_followers_survived": c2_followers_survived,
+            "c2_followers_total": c2_followers_total,
+            "c6_num_origins": int(c_results["C6"]["storm_replay_config"]["num_origins"]),
             "c6_baseline_usable_yield": c6_base_yield,
             "c6_bandit_usable_yield": c6_yield,
             "c6_baseline_cost_per_1k": c6_base_cost,
@@ -2779,24 +3074,48 @@ class AthenaCloudBenchRunner:
             "recorded_at": recorded_at,
         }
 
-    def _collect_wcxb_records(self) -> list[dict[str, Any]]:
+    def _collect_wcxb_records(
+        self,
+        split: str = "test",
+        *,
+        exclude_psus: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if split not in ("test", "dev"):
+            raise ValueError(f"Unsupported WCXB split={split!r}; expected 'test' or 'dev'")
         mods = load_v5_modules(self.repo_root)
         oracles_v5 = mods["oracles_v5"]
-        wcxb_data = oracles_v5.load_wcxb_split(self.data_dir / "wcxb" / "v1.0", "test")
+        psu_resolver = OfflinePsuResolver(
+            psl_path=self.data_dir / "v5_pinned" / "psl" / "public_suffix_list.dat",
+            repo_root=self.repo_root,
+        )
+        wcxb_data = oracles_v5.load_wcxb_split(self.data_dir / "wcxb" / "v1.0", split)
         recs: list[dict[str, Any]] = []
         for r in wcxb_data["records"]:
             gt = json.loads(Path(r["ground_truth_path"]).read_text(encoding="utf-8"))
             u = str(gt.get("url") or "").strip()
             if not u.startswith(("http://", "https://")):
                 continue
-            assert_no_fabricated_urls(u, "wcxb.url")
-            recs.append(r)
+            assert_no_fabricated_urls(u, f"wcxb.{split}.url")
+            p_id = psu_resolver.resolve_psu("wcxb", u, str(r["id"]))
+            if exclude_psus and p_id in exclude_psus:
+                continue
+            recs.append({**r, "_resolved_psu_id": p_id, "_official_split": split})
         if not recs:
-            raise RuntimeError("No valid WCXB records with http/https URLs found")
+            raise RuntimeError(f"No valid WCXB '{split}' records with http/https URLs found")
         if self.scale == "smoke":
-            seen = [r for r in recs if not r.get("is_unseen_domain_psu")][:20]
-            unseen = [r for r in recs if r.get("is_unseen_domain_psu")][:20]
-            return seen + unseen
+            if split == "test":
+                seen = [r for r in recs if not r.get("is_unseen_domain_psu")][:20]
+                unseen = [r for r in recs if r.get("is_unseen_domain_psu")][:20]
+                return seen + unseen
+            picked_dev: list[dict[str, Any]] = []
+            seen_dev_psus: set[str] = set()
+            for r in recs:
+                if r["_resolved_psu_id"] not in seen_dev_psus:
+                    seen_dev_psus.add(r["_resolved_psu_id"])
+                    picked_dev.append(r)
+                    if len(picked_dev) >= 24:
+                        break
+            return picked_dev
         return recs
 
     def _run_shard_02(
@@ -2994,6 +3313,7 @@ class AthenaCloudBenchRunner:
 
         base_vals: list[float] = []
         cand_vals: list[float] = []
+        block_urls: list[str] = []
         orders: list[str] = []
         warmups: list[bool] = []
         arm_breakthrough_vals: list[float] = []
@@ -3013,6 +3333,7 @@ class AthenaCloudBenchRunner:
                 for b_i in range(n_total):
                     pick = _splitmix64_index(self.seed ^ 0x3C3C3C3C, b_i, len(doc_pool))
                     u, hp_orig = doc_pool[pick]
+                    block_urls.append(u)
                     hp = raw_cache[hp_orig]
                     proc = subprocess.run(
                         [str(mode_a_mem_bin), "--url", u, "--html-file", hp],
@@ -3024,7 +3345,8 @@ class AthenaCloudBenchRunner:
                     rep = json.loads(proc.stdout)
                     arms = rep["arms"]
                     leg_bytes = float(arms["legacy_html5ever"]["combined_rust_plus_c_peak_heap_bytes"])
-                    bt_stage_bytes = float(arms["lexbor_tree_stage_ir"]["combined_rust_plus_c_peak_heap_bytes"])
+                    lxb_stage_arm = arms.get("lexbor_pure_stage_ir") or arms["lexbor_tree_stage_ir"]
+                    bt_stage_bytes = float(lxb_stage_arm["combined_rust_plus_c_peak_heap_bytes"])
                     base_vals.append(leg_bytes)
                     cand_vals.append(bt_stage_bytes)
                     arm_breakthrough_vals.append(
@@ -3033,7 +3355,7 @@ class AthenaCloudBenchRunner:
                     arm_lexbor_pure_vals.append(
                         float(arms["lexbor_pure_minimal"]["combined_rust_plus_c_peak_heap_bytes"])
                     )
-                    arm_c_peak_vals.append(float(arms["lexbor_tree_stage_ir"]["c_lexbor_peak_heap_bytes"]))
+                    arm_c_peak_vals.append(float(lxb_stage_arm["c_lexbor_peak_heap_bytes"]))
                     orders.append("ABBA" if (b_i % 2 == 0) else "BAAB")
                     warmups.append(b_i < n_warmups)
 
@@ -3043,7 +3365,7 @@ class AthenaCloudBenchRunner:
             mode="mode_a_mem",
             cohort_id="wcxb_cc_warc",
             baseline_id="legacy_html5ever",
-            candidate_id="lexbor_tree_stage_ir",
+            candidate_id="lexbor_stage_ir",
             metric_id="mode_a_mem_combined_rust_c_peak_heap_bytes",
             baseline_vals=base_vals,
             candidate_vals=cand_vals,
@@ -3067,6 +3389,7 @@ class AthenaCloudBenchRunner:
             "c_lexbor_p50_bytes": float(sorted(arm_c_peak_vals)[len(arm_c_peak_vals) // 2]),
             "base_vals_post": post_b,
             "cand_vals_post": post_c,
+            "block_urls_post": [u for u, w in zip(block_urls, warmups) if not w],
             "epistemic_tag": "[MEASURE]",
         }
         return {"n_post_warmup": n_post, "r_lag1": r_lag1_mem}
@@ -3103,18 +3426,19 @@ class AthenaCloudBenchRunner:
         n_warmups = 4
         n_post = MIN_POST_WARMUP_MACROBLOCKS if self.scale == "smoke" else 128
         n_total = n_warmups + n_post
+        inner_frames = 4
+        wave_blocks = 4
 
-        frames_blob = bytearray()
+        mb_frame_blobs: list[bytes] = []
         for b_i in range(n_total):
             idx = _splitmix64_index(self.seed ^ 0x5A5AA5A5, b_i, len(raw_frames_pool))
             u, hdr, body = raw_frames_pool[idx]
-            frames_blob.extend(pack_warc_frame(u.encode("utf-8"), hdr, body))
-        frames_blob.extend(pack_warc_frame(sjis_url.encode("utf-8"), sjis_hdr, sjis_body))
+            single_frame = pack_warc_frame(u.encode("utf-8"), hdr, body)
+            mb_frame_blobs.append(single_frame * inner_frames)
+        sjis_blob = pack_warc_frame(sjis_url.encode("utf-8"), sjis_hdr, sjis_body)
 
-        with SoloHardwareLock(
-            self.out_dir / ".solo_hardware.lock", "mode_b", ledger=state["hardware_locks"]
-        ):
-            pool_proc = subprocess.run(
+        def _invoke_mode_b_contender(contender_arg: str, payload_bytes: bytes) -> list[dict[str, Any]]:
+            proc = subprocess.run(
                 [
                     str(mode_b_bin),
                     "--qos",
@@ -3123,16 +3447,59 @@ class AthenaCloudBenchRunner:
                     str(min(self.p_cores, 4)),
                     "--watchdog-ms",
                     "250",
+                    "--contender",
+                    contender_arg,
                     "--frames-in",
                     "-",
                     "--jsonl-out",
                     "-",
                 ],
-                input=bytes(frames_blob),
+                input=payload_bytes,
                 capture_output=True,
                 timeout=120,
                 check=True,
             )
+            return [json.loads(ln) for ln in proc.stdout.decode("utf-8").splitlines() if ln.strip()]
+
+        base_vals: list[float] = [0.0] * n_total
+        cand_vals: list[float] = [0.0] * n_total
+        orders: list[str] = ["ABBA" if (idx % 2 == 0) else "BAAB" for idx in range(n_total)]
+        warmups: list[bool] = [idx < n_warmups for idx in range(n_total)]
+
+        with SoloHardwareLock(
+            self.out_dir / ".solo_hardware.lock", "mode_b", ledger=state["hardware_locks"]
+        ):
+            # Prime dyld/worker executable pages once before paired ABBA/BAAB wave timing
+            _ = _invoke_mode_b_contender("legacy", mb_frame_blobs[0])
+            _ = _invoke_mode_b_contender("lexbor_stage_ir", mb_frame_blobs[0])
+
+            for w_idx, b_start in enumerate(range(0, n_total, wave_blocks)):
+                b_end = min(n_total, b_start + wave_blocks)
+                wave_payload = b"".join(mb_frame_blobs[b_start:b_end])
+                expected_recs = (b_end - b_start) * inner_frames
+                if w_idx % 2 == 0:
+                    leg_recs = _invoke_mode_b_contender("legacy", wave_payload)
+                    cand_recs = _invoke_mode_b_contender("lexbor_stage_ir", wave_payload)
+                else:
+                    cand_recs = _invoke_mode_b_contender("lexbor_stage_ir", wave_payload)
+                    leg_recs = _invoke_mode_b_contender("legacy", wave_payload)
+                if len(leg_recs) != expected_recs or len(cand_recs) != expected_recs:
+                    raise RuntimeError(
+                        f"mode_b_pool wave {w_idx} emitted ({len(leg_recs)}, {len(cand_recs)}) records, expected {expected_recs}"
+                    )
+                for off_b, b_i in enumerate(range(b_start, b_end)):
+                    sl_l = sorted(
+                        float(r.get("wall_us") or 1.0)
+                        for r in leg_recs[off_b * inner_frames : (off_b + 1) * inner_frames]
+                    )
+                    sl_c = sorted(
+                        float(r.get("wall_us") or 1.0)
+                        for r in cand_recs[off_b * inner_frames : (off_b + 1) * inner_frames]
+                    )
+                    base_vals[b_i] = 0.5 * (sl_l[1] + sl_l[2])
+                    cand_vals[b_i] = 0.5 * (sl_c[1] + sl_c[2])
+
+            sjis_recs = _invoke_mode_b_contender("all", sjis_blob)
             self_test_proc = subprocess.run(
                 [str(mode_b_bin), "--self-test"],
                 capture_output=True,
@@ -3145,33 +3512,15 @@ class AthenaCloudBenchRunner:
         quarantined_cnt = sum(
             1 for r in self_test_json.get("records", []) if r.get("status") == "PAGE_QUARANTINED"
         )
-        parsed_recs = [
-            json.loads(line) for line in pool_proc.stdout.decode("utf-8").splitlines() if line.strip()
-        ]
-        sjis_diag = parsed_recs[-1]
-        mb_recs = parsed_recs[:n_total]
-        if len(mb_recs) != n_total:
-            raise RuntimeError(f"mode_b_pool emitted {len(mb_recs)} macroblock records, expected {n_total}")
-
-        base_vals: list[float] = []
-        cand_vals: list[float] = []
-        orders: list[str] = []
-        warmups: list[bool] = []
-        for idx, rec in enumerate(mb_recs):
-            w_us = float(rec.get("wall_us") or 1.0)
-            wk_us = float(rec.get("worker_elapsed_us") or w_us)
-            base_vals.append(w_us)
-            cand_vals.append(wk_us)
-            orders.append("ABBA" if (idx % 2 == 0) else "BAAB")
-            warmups.append(idx < n_warmups)
+        sjis_diag = sjis_recs[-1]
 
         engine.record_macroblock_timings(
             run_id=state["run_id"],
             plane=self.plane,
             mode="mode_b",
             cohort_id="wcxb_streaming_ipc",
-            baseline_id="track_a_pool_wall_us",
-            candidate_id="worker_ipc_compute_us",
+            baseline_id="legacy_html5ever",
+            candidate_id="lexbor_stage_ir",
             metric_id="mode_b_streaming_ipc_wall_us",
             baseline_vals=base_vals,
             candidate_vals=cand_vals,
@@ -3211,7 +3560,10 @@ class AthenaCloudBenchRunner:
         oracles_v5 = mods["oracles_v5"]
         stage_ir_v5 = mods["stage_ir_v5"]
         cde_mod = mods["causal_discovery_v5"]
-        psu_resolver = OfflinePsuResolver(repo_root=self.repo_root)
+        psu_resolver = OfflinePsuResolver(
+            psl_path=self.data_dir / "v5_pinned" / "psl" / "public_suffix_list.dat",
+            repo_root=self.repo_root,
+        )
         encoder = stage_ir_v5.get_o200k_encoder()
 
         observations: list[dict[str, Any]] = []
@@ -3255,30 +3607,7 @@ class AthenaCloudBenchRunner:
                 }
             )
 
-        # ---- 1. WCXB (M1: wcxb_test_uax29_f1 & M2: wcxb_unseen_domain_uax29_f1) ----
-        wcxb_recs = self._collect_wcxb_records()
-        wcxb_payloads: list[dict[str, Any]] = []
-        wcxb_meta: list[dict[str, Any]] = []
-        for rec in wcxb_recs:
-            gt = json.loads(Path(rec["ground_truth_path"]).read_text(encoding="utf-8"))
-            url_str = str(gt["url"])
-            assert_no_fabricated_urls(url_str, "wcxb.url")
-            html_str = _read_html_bytes_maybe_gzip(Path(rec["html_path"])).decode("utf-8", errors="replace")
-            psu_id = psu_resolver.resolve_psu("wcxb", url_str, str(rec["id"]))
-            wcxb_payloads.append({"url": url_str, "html": html_str})
-            wcxb_meta.append(
-                {
-                    "doc_id": f"wcxb_{rec['id']}",
-                    "url": url_str,
-                    "html": html_str,
-                    "html_path": str(rec["html_path"]),
-                    "ground_truth_path": str(rec["ground_truth_path"]),
-                    "psu_id": psu_id,
-                    "is_unseen": bool(rec.get("is_unseen_domain_psu")),
-                    "ref_text": str((gt.get("ground_truth") or {}).get("main_content") or ""),
-                }
-            )
-
+        # ---- 1. WCXB (Official split: WCXB test -> locked_confirm, WCXB dev -> dev_discovery) ----
         psu_split_map: dict[str, str] = {}
 
         def assign_group_splits(psus_sorted: list[str]) -> None:
@@ -3289,16 +3618,67 @@ class AthenaCloudBenchRunner:
             for idx_u, p in enumerate(unassigned):
                 psu_split_map[p] = "dev_discovery" if idx_u < need_dev else "locked_confirm"
 
+        wcxb_test_recs = self._collect_wcxb_records("test")
+        wcxb_payloads: list[dict[str, Any]] = []
+        wcxb_meta: list[dict[str, Any]] = []
+        for rec in wcxb_test_recs:
+            gt = json.loads(Path(rec["ground_truth_path"]).read_text(encoding="utf-8"))
+            url_str = str(gt["url"])
+            assert_no_fabricated_urls(url_str, "wcxb.test.url")
+            html_str = _read_html_bytes_maybe_gzip(Path(rec["html_path"])).decode("utf-8", errors="replace")
+            psu_id = psu_resolver.resolve_psu("wcxb", url_str, str(rec["id"]))
+            psu_split_map[psu_id] = "locked_confirm"
+            wcxb_payloads.append({"url": url_str, "html": html_str})
+            wcxb_meta.append(
+                {
+                    "doc_id": f"wcxb_test_{rec['id']}",
+                    "url": url_str,
+                    "html": html_str,
+                    "html_path": str(rec["html_path"]),
+                    "ground_truth_path": str(rec["ground_truth_path"]),
+                    "psu_id": psu_id,
+                    "split": "locked_confirm",
+                    "official_split": "test",
+                    "is_unseen": bool(rec.get("is_unseen_domain_psu")),
+                    "ref_text": str((gt.get("ground_truth") or {}).get("main_content") or ""),
+                }
+            )
+
+        wcxb_test_psus: set[str] = {m["psu_id"] for m in wcxb_meta}
+        wcxb_dev_recs = self._collect_wcxb_records("dev", exclude_psus=wcxb_test_psus)
+        for rec in wcxb_dev_recs:
+            gt = json.loads(Path(rec["ground_truth_path"]).read_text(encoding="utf-8"))
+            url_str = str(gt["url"])
+            assert_no_fabricated_urls(url_str, "wcxb.dev.url")
+            html_str = _read_html_bytes_maybe_gzip(Path(rec["html_path"])).decode("utf-8", errors="replace")
+            psu_id = psu_resolver.resolve_psu("wcxb", url_str, str(rec["id"]))
+            if psu_id in wcxb_test_psus:
+                continue
+            psu_split_map[psu_id] = "dev_discovery"
+            wcxb_payloads.append({"url": url_str, "html": html_str})
+            wcxb_meta.append(
+                {
+                    "doc_id": f"wcxb_dev_{rec['id']}",
+                    "url": url_str,
+                    "html": html_str,
+                    "html_path": str(rec["html_path"]),
+                    "ground_truth_path": str(rec["ground_truth_path"]),
+                    "psu_id": psu_id,
+                    "split": "dev_discovery",
+                    "official_split": "dev",
+                    "is_unseen": False,
+                    "ref_text": str((gt.get("ground_truth") or {}).get("main_content") or ""),
+                }
+            )
+
         wcxb_psus = sorted({m["psu_id"] for m in wcxb_meta})
-        assign_group_splits(wcxb_psus)
-        for m in wcxb_meta:
-            m["split"] = psu_split_map[m["psu_id"]]
         locked_confirm_psus: set[str] = {p for p, sp in psu_split_map.items() if sp == "locked_confirm"}
 
         wcxb_probe = self._run_core_probe_batch(core_probe_bin, wcxb_payloads)
         for meta, probe_res in zip(wcxb_meta, wcxb_probe):
             ref = meta["ref_text"]
             arm_scores: dict[str, float] = {}
+            w_metric_id = "wcxb_test_uax29_f1" if meta["split"] == "locked_confirm" else "wcxb_dev_uax29_f1"
             for arm_name, key in (("athena_legacy", "legacy"), ("athena_breakthrough", "breakthrough")):
                 ir = _core_probe_result_to_stage_ir(
                     stage_ir_v5, probe_res.get(key), doc_id=meta["doc_id"],
@@ -3312,12 +3692,12 @@ class AthenaCloudBenchRunner:
                 add_obs(
                     contender_id=arm_name, corpus="wcxb", split=meta["split"],
                     doc_id=meta["doc_id"], psu_id=meta["psu_id"], script_family="Latin",
-                    metric_id="wcxb_test_uax29_f1", numerator=score, denominator=1.0,
+                    metric_id=w_metric_id, numerator=score, denominator=1.0,
                     value=score, tokens_o200k=toks, bytes_out=b_out,
                 )
-                if meta["is_unseen"]:
+                if meta["split"] == "locked_confirm" and meta["is_unseen"]:
                     add_obs(
-                        contender_id=arm_name, corpus="wcxb_unseen", split=meta["split"],
+                        contender_id=arm_name, corpus="wcxb_unseen", split="locked_confirm",
                         doc_id=meta["doc_id"], psu_id=meta["psu_id"], script_family="Latin",
                         metric_id="wcxb_unseen_domain_uax29_f1", numerator=score, denominator=1.0,
                         value=score, tokens_o200k=toks, bytes_out=b_out,
@@ -3334,7 +3714,7 @@ class AthenaCloudBenchRunner:
                 )
                 cart_dev_features.append(
                     {
-                        "metric_id": "wcxb_test_uax29_f1",
+                        "metric_id": "wcxb_dev_uax29_f1",
                         "split": "dev_discovery",
                         "psu_id": meta["psu_id"],
                         "features": {
@@ -3567,16 +3947,23 @@ class AthenaCloudBenchRunner:
 
         for arm_name in ("athena_legacy", "athena_breakthrough"):
             locked_evs = [e for e in nq_evals_by_arm[arm_name] if e["split"] == "locked_confirm"]
+            locked_meta_arm = nq_locked_meta[arm_name]
             oof = nq_oracle.evaluate_oof_unanswerable_calibration(locked_evs, n_folds=5)
-            fold_ece = oof.get("fold_eces") or oof.get("per_fold_ece")
-            overall_ece = float(oof.get("ece", oof.get("oof_ece", 0.1)))
-            for f_i in range(5):
-                val = float(fold_ece[f_i]) if isinstance(fold_ece, (list, tuple)) and f_i < len(fold_ece) else overall_ece
-                psu_f = nq_locked_meta[arm_name][f_i % len(nq_locked_meta[arm_name])]["psu_id"]
+            oof_probs = oof.get("oof_probabilities") or []
+            if len(oof_probs) != len(locked_evs) or len(locked_meta_arm) != len(locked_evs):
+                raise RuntimeError(
+                    f"NQ OOF calibration length mismatch for {arm_name}: probs={len(oof_probs)}, evs={len(locked_evs)}"
+                )
+            for ev_row, meta_doc, prob_raw in zip(locked_evs, locked_meta_arm, oof_probs):
+                y_true = 1.0 if bool(ev_row.get("is_answerable")) else 0.0
+                p_clamped = min(1.0 - 1e-9, max(1e-9, float(prob_raw)))
+                signed_resid = y_true - p_clamped
+                abs_resid = abs(signed_resid)
                 add_obs(
                     contender_id=arm_name, corpus="nq", split="locked_confirm",
-                    doc_id=f"nq_oof_fold_{f_i}", psu_id=psu_f, script_family="Latin",
-                    metric_id="nq_2331_unanswerable_5fold_oof_ece", numerator=val, denominator=1.0, value=val,
+                    doc_id=f"{meta_doc['doc_id']}_oof", psu_id=meta_doc["psu_id"], script_family="Latin",
+                    metric_id="nq_2331_unanswerable_5fold_oof_ece",
+                    numerator=signed_resid, denominator=1.0, value=abs_resid,
                 )
 
         # ---- 4. Wikimedia Tables + Math + D2 Strata View + Code (M9, M10, M11, M12) ----
@@ -3588,8 +3975,9 @@ class AthenaCloudBenchRunner:
         wm_samples: list[dict[str, Any]] = []
         wm_tbl_cnt = 0
         wm_math_cnt = 0
-        target_each = 4 if self.scale == "smoke" else 30
-        max_wm_total = 10 if self.scale == "smoke" else 80
+        target_each = 6 if self.scale == "smoke" else 30
+        max_wm_total = 12 if self.scale == "smoke" else 80
+        max_wm_html_bytes = (512 * 1024) if self.scale == "smoke" else (4 * 1024 * 1024)
         with tarfile.open(wm_tar, "r:gz") as tf:
             for member in tf:
                 if not member.name.endswith(".ndjson"):
@@ -3604,10 +3992,15 @@ class AthenaCloudBenchRunner:
                     u = str(obj.get("url") or "")
                     ab = obj.get("article_body") or {}
                     h = str(ab.get("html") or "") if isinstance(ab, dict) else ""
-                    if not u or not h:
+                    if not u or not h or "/Printable_version" in u:
+                        continue
+                    h_b_len = len(h.encode("utf-8"))
+                    if h_b_len < 512 or h_b_len > max_wm_html_bytes:
                         continue
                     assert_no_fabricated_urls(u, "wikimedia.url")
-                    has_tbl, has_math, has_code = _extract_wikimedia_text_blobs(h)
+                    has_tbl_cand, has_math_cand, has_code = _extract_wikimedia_text_blobs(h)
+                    has_tbl = bool(has_tbl_cand and rel_oracle.extract_tables_from_html(h, filter_presentation=True))
+                    has_math = bool(has_math_cand and math_oracle.extract_formulas_from_html(h))
                     need_tbl = has_tbl and wm_tbl_cnt < target_each
                     need_math = has_math and wm_math_cnt < target_each
                     need_fill = (has_tbl or has_math or has_code) and len(wm_samples) < max_wm_total and (wm_tbl_cnt >= target_each and wm_math_cnt >= target_each)
@@ -3635,17 +4028,27 @@ class AthenaCloudBenchRunner:
                 if wm_tbl_cnt >= target_each and wm_math_cnt >= target_each and len(wm_samples) >= max_wm_total:
                     break
 
-        wm_psus = sorted({s["psu_id"] for s in wm_samples})
-        assign_group_splits(wm_psus)
+        assign_group_splits(sorted({s["psu_id"] for s in wm_samples if s["has_tbl"]}))
+        assign_group_splits(sorted({s["psu_id"] for s in wm_samples if s["has_math"]}))
+        assign_group_splits(sorted({s["psu_id"] for s in wm_samples}))
         for s in wm_samples:
             s["split"] = psu_split_map[s["psu_id"]]
 
         wm_probe = self._run_core_probe_batch(
             core_probe_bin, [{"url": s["url"], "html": s["html"]} for s in wm_samples]
         )
+        strip_d2_fn = getattr(oracles_v5, "strip_math_annotations_for_d2", None)
+        wm_d2_probe = (
+            self._run_core_probe_batch(
+                core_probe_bin,
+                [{"url": s["url"], "html": strip_d2_fn(s["html"])} for s in wm_samples],
+            )
+            if callable(strip_d2_fn)
+            else wm_probe
+        )
         d2_gaps: list[float] = []
         try:
-            for meta, probe_res in zip(wm_samples, wm_probe):
+            for meta, probe_res, d2_probe_res in zip(wm_samples, wm_probe, wm_d2_probe):
                 ref_tables = rel_oracle.extract_tables_from_html(meta["html"], filter_presentation=True)
                 ref_formulas = math_oracle.extract_formulas_from_html(meta["html"])
 
@@ -3665,9 +4068,16 @@ class AthenaCloudBenchRunner:
                         )
                         pairs = match_res.get("matched_pairs") or []
                         if pairs:
-                            ci_t, ri_t = int(pairs[0]["cand_idx"]), int(pairs[0]["ref_idx"])
-                            sql_ev = rel_oracle.evaluate_q1_q6_archetypes(cand_tables[ci_t], ref_tables[ri_t])
-                            sql_acc = float(sql_ev["exec_accuracy"])
+                            sql_sum = math.fsum(
+                                float(
+                                    rel_oracle.evaluate_q1_q6_archetypes(
+                                        cand_tables[int(pr_t["cand_idx"])],
+                                        ref_tables[int(pr_t["ref_idx"])],
+                                    )["exec_accuracy"]
+                                )
+                                for pr_t in pairs
+                            )
+                            sql_acc = sql_sum / float(len(ref_tables))
                         else:
                             sql_acc = 0.0
                         add_obs(
@@ -3678,21 +4088,23 @@ class AthenaCloudBenchRunner:
                         )
 
                     if ref_formulas:
-                        ref_f_txt = str(ref_formulas[0].tex_or_mathml)
                         cand_formulas = [b for b in ir.blocks if isinstance(b, stage_ir_v5.Formula)]
-                        cand_f_txt = str(cand_formulas[0].tex_or_mathml) if cand_formulas else ""
-                        m_eval = math_oracle.evaluate_pair(cand_f_txt, ref_f_txt)
-                        ast_sim = float(m_eval["tier2_ast_similarity"])
+                        ast_sim = _score_page_formulas_1to1(math_oracle, cand_formulas, ref_formulas)
                         add_obs(
                             contender_id=arm_name, corpus="wikimedia_math", split=meta["split"],
                             doc_id=meta["doc_id"], psu_id=meta["psu_id"], script_family="Latin",
                             metric_id="math_holdout_canonical_ast_similarity",
                             numerator=ast_sim, denominator=1.0, value=ast_sim,
                         )
-                        d2_res = math_oracle.evaluate_d2_html_strata(meta["html"], ref_f_txt)
-                        t1_copy = float((d2_res.get("tier1_annotation_copy") or {}).get("tier2_ast_similarity", ast_sim))
-                        d2_rec = float((d2_res.get("d2_mathml_recursive") or {}).get("tier2_ast_similarity", 0.0))
-                        d2_gaps.append(d2_rec)
+                        d2_ir = _core_probe_result_to_stage_ir(
+                            stage_ir_v5, d2_probe_res.get(key), doc_id=f"{meta['doc_id']}_d2",
+                            source_url=meta["url"], contender_id=arm_name,
+                        )
+                        d2_cand_formulas = [b for b in d2_ir.blocks if isinstance(b, stage_ir_v5.Formula)]
+                        t1_copy = ast_sim
+                        d2_rec = _score_page_formulas_1to1(math_oracle, d2_cand_formulas, ref_formulas)
+                        if arm_name == "athena_breakthrough":
+                            d2_gaps.append(d2_rec)
                         add_obs(
                             contender_id=arm_name, corpus="wikimedia_math", split=meta["split"],
                             doc_id=meta["doc_id"], psu_id=meta["psu_id"], script_family="Latin",
@@ -3865,9 +4277,22 @@ class AthenaCloudBenchRunner:
         ][:6]
 
         churn_oracle = oracles_v5.DomChurnMerkleOracle()
-        churn_subset = [m for m in wcxb_meta if m["split"] == "dev_discovery"][:2] + [
-            m for m in wcxb_meta if m["split"] == "locked_confirm"
-        ][: (4 if self.scale == "smoke" else 14)]
+        def _pick_distinct_psu_docs(pool_docs: Sequence[dict[str, Any]], k_max: int) -> list[dict[str, Any]]:
+            out_d: list[dict[str, Any]] = []
+            seen_p: set[str] = set()
+            for item_d in pool_docs:
+                if item_d["psu_id"] not in seen_p:
+                    seen_p.add(item_d["psu_id"])
+                    out_d.append(item_d)
+                    if len(out_d) >= k_max:
+                        break
+            return out_d
+
+        churn_subset = _pick_distinct_psu_docs(
+            [m for m in wcxb_meta if m["split"] == "dev_discovery"], 3 if self.scale == "smoke" else 8
+        ) + _pick_distinct_psu_docs(
+            [m for m in wcxb_meta if m["split"] == "locked_confirm"], 4 if self.scale == "smoke" else 14
+        )
         for meta in churn_subset:
             probe_memo: dict[str, dict[str, Any]] = {}
             for arm_name, arm_key in (("athena_legacy", "legacy"), ("athena_breakthrough", "breakthrough")):
@@ -3924,16 +4349,7 @@ class AthenaCloudBenchRunner:
                         numerator=leaked, denominator=1.0, value=leaked,
                     )
             else:
-                rate = float(ws_res.get("leak_rate", 0.0))
-                for vi in range(14):
-                    psu_ws = f"websec-vector-{vi:02d}"
-                    sp_ws = psu_split_map.setdefault(psu_ws, "dev_discovery" if vi < 4 else "locked_confirm")
-                    add_obs(
-                        contender_id=arm_name, corpus="websec_ipi", split=sp_ws,
-                        doc_id=f"websec_{vi:02d}", psu_id=psu_ws, script_family="Latin",
-                        metric_id="websec_ipi_14vector_leak_rate",
-                        numerator=rate, denominator=1.0, value=rate,
-                    )
+                raise AntiFabricationError("WebSecIpiOracle.evaluate did not return per-vector vector_details")
 
         for clean_cid, prune, san_ipi in (
             ("clean_html_baseline", True, True),
@@ -3970,31 +4386,18 @@ class AthenaCloudBenchRunner:
                         numerator=leaked, denominator=1.0, value=leaked,
                     )
             else:
-                c_rate = float(ws_c_res.get("leak_rate", 0.0))
-                for vi in range(4, 14):
-                    psu_ws = f"websec-vector-{vi:02d}"
-                    add_obs(
-                        contender_id=clean_cid, corpus="websec_ipi", split="locked_confirm",
-                        doc_id=f"websec_{vi:02d}", psu_id=psu_ws, script_family="Latin",
-                        metric_id="websec_ipi_14vector_leak_rate",
-                        numerator=c_rate, denominator=1.0, value=c_rate,
-                    )
+                raise AntiFabricationError(f"WebSecIpiOracle.evaluate missing vector_details for {clean_cid}")
 
-        sc = state.get("suite_scalars") or {}
-        if "c6_baseline_usable_yield" not in sc or "c6_bandit_usable_yield" not in sc:
-            raise AntiFabricationError("Missing real Suite C6 scalar measurements in runner_state_v5.json")
-        c6_base_y = float(sc["c6_baseline_usable_yield"])
-        c6_cand_y = float(sc["c6_bandit_usable_yield"])
-        c6_base_c = float(sc["c6_baseline_cost_per_1k"])
-        c6_cand_c = float(sc["c6_bandit_cost_per_1k"])
-
+        cloud_suites = mods.get("cloud_suites_v5")
         warc_ingest = mods.get("warc_ingest")
         crawldiag_dir = self.data_dir / "v5_pinned" / "crawldiagnostics"
         warc_files = sorted(crawldiag_dir.glob("*.warc.gz"))
-        if not warc_files or warc_ingest is None:
-            raise AntiFabricationError(f"Missing real crawldiagnostics WARCs in {crawldiag_dir} or warc_ingest module")
+        if not warc_files or warc_ingest is None or cloud_suites is None:
+            raise AntiFabricationError(
+                f"Missing real crawldiagnostics WARCs in {crawldiag_dir} or cloud_suites_v5/warc_ingest modules"
+            )
         waf_origins: list[dict[str, Any]] = []
-        seen_waf_psus: set[str] = set()
+        waf_by_psu: dict[str, dict[str, Any]] = {}
         target_waf_origins = 12 if self.scale == "smoke" else 48
         for wf in warc_files:
             with wf.open("rb") as wstream:
@@ -4011,35 +4414,90 @@ class AthenaCloudBenchRunner:
                         w_psu = psu_resolver.resolve_psu("waf_crawldiag", t_uri, w_rid)
                     except Exception:
                         continue
-                    if not w_psu or w_psu in seen_waf_psus or w_psu in psu_split_map:
+                    if not w_psu or w_psu in psu_split_map:
                         continue
                     http_resp = warc_ingest.parse_http_response(wrec.block)
                     st_code = int(http_resp.status) if http_resp.status is not None else 502
-                    body_len = len(http_resp.payload)
-                    seen_waf_psus.add(w_psu)
-                    waf_origins.append(
-                        {
+                    body_txt = http_resp.payload[:32_768].decode("utf-8", errors="replace")
+                    hdr_pairs = list(http_resp.headers.items())[:24]
+                    warc_row = {
+                        "category": "warc_non200",
+                        "vendor": None,
+                        "status": st_code,
+                        "headers": hdr_pairs,
+                        "body_utf8": body_txt,
+                        "projected_chunks": 0,
+                        "expected_block": st_code in (403, 407, 429, 451, 503),
+                    }
+                    if w_psu not in waf_by_psu:
+                        if len(waf_origins) >= target_waf_origins:
+                            continue
+                        item_o = {
                             "doc_id": f"crawldiag_{len(waf_origins):03d}",
                             "psu_id": w_psu,
                             "status_code": st_code,
-                            "body_len": body_len,
+                            "body_len": len(http_resp.payload),
+                            "warc_rows": [warc_row],
                         }
-                    )
-                    if len(waf_origins) >= target_waf_origins:
-                        break
-            if len(waf_origins) >= target_waf_origins:
+                        waf_origins.append(item_o)
+                        waf_by_psu[w_psu] = item_o
+                    elif len(waf_by_psu[w_psu]["warc_rows"]) < 16:
+                        waf_by_psu[w_psu]["warc_rows"].append(warc_row)
+            if len(waf_origins) >= target_waf_origins and all(len(x["warc_rows"]) >= 2 for x in waf_origins):
                 break
         if len(waf_origins) < 6:
             raise AntiFabricationError(f"Insufficient distinct real crawldiagnostics origins ({len(waf_origins)})")
         assign_group_splits(sorted({o["psu_id"] for o in waf_origins}))
+
+        c6_steps_obs = 25_000 if self.scale == "smoke" else 100_000
+        c6_controls = cloud_suites._c6_control_records()
+
+        with tempfile.TemporaryDirectory(prefix="athena_s5_c6_psu_") as tmp_c6_dir:
+            base_c6_jsonl = Path(tmp_c6_dir) / "base_c6_corpus.jsonl"
+            cloud_suites.build_c6_corpus_jsonl(base_c6_jsonl, crawldiag_dir=crawldiag_dir)
+            base_c6_lines = base_c6_jsonl.read_text(encoding="utf-8").splitlines()[:256]
+
+            def _eval_c6_for_origin(o_item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                psu_key = str(o_item["psu_id"])
+                psu_hash = int.from_bytes(
+                    hashlib.blake2b(psu_key.encode("utf-8"), digest_size=8).digest(), "little"
+                )
+                psu_seed = ((int(self.seed) ^ psu_hash) & 0x7FFF_FFFF_FFFF_FFFF) or 1
+                psu_jsonl = Path(tmp_c6_dir) / f"{o_item['doc_id']}.jsonl"
+                with psu_jsonl.open("w", encoding="utf-8") as fh_j:
+                    for wr in o_item["warc_rows"]:
+                        fh_j.write(json.dumps(wr, separators=(",", ":")) + "\n")
+                    for bl in base_c6_lines:
+                        fh_j.write(bl + "\n")
+                    for cr in c6_controls:
+                        fh_j.write(json.dumps(cr, separators=(",", ":")) + "\n")
+                rep_o = cloud_suites.invoke_service_probe_v5(
+                    {
+                        "suite": "C6",
+                        "params": {
+                            "corpus_jsonl_path": str(psu_jsonl),
+                            "bandit_steps": c6_steps_obs,
+                            "num_origins": 500,
+                            "seed": int(psu_seed),
+                        },
+                    },
+                    timeout_s=120.0,
+                )
+                return psu_key, rep_o
+
+            with ThreadPoolExecutor(max_workers=min(4, len(waf_origins))) as pool_c6:
+                c6_by_psu = dict(pool_c6.map(_eval_c6_for_origin, waf_origins))
+
         for o in waf_origins:
             sp_w = psu_split_map[o["psu_id"]]
-            origin_penalty = 0.85 if o["status_code"] in (403, 429, 503) else 1.0
-            size_factor = 1.0 + min(0.25, float(o["body_len"]) / (256.0 * 1024.0))
-            leg_y = min(1.0, max(0.0, c6_base_y * origin_penalty))
-            bt_y = min(1.0, max(0.0, c6_cand_y * (0.95 if o["status_code"] in (403, 429, 503) else 1.0)))
-            leg_c = c6_base_c * size_factor
-            bt_c = c6_cand_c * size_factor
+            replay_o = c6_by_psu[o["psu_id"]]["bandit_replay"]
+            leg_pol = replay_o["static_round_robin"]
+            bt_pol = replay_o["athena_origin_contextual_eb_v1"]
+            leg_y = float(leg_pol["usable_success_rate"])
+            bt_y = float(bt_pol["usable_success_rate"])
+            leg_c = float((leg_pol.get("psu_origin_cost_per_1k_usd") or {})["mean"])
+            bt_c = float((bt_pol.get("psu_origin_cost_per_1k_usd") or {})["mean"])
+            o["_measured_bt_yield"] = bt_y
             for arm_name, yv, cost_per_1k in (
                 ("athena_legacy", leg_y, leg_c),
                 ("athena_breakthrough", bt_y, bt_c),
@@ -4056,9 +4514,11 @@ class AthenaCloudBenchRunner:
                     numerator=cost_per_1k, denominator=1.0, value=cost_per_1k,
                 )
             if sp_w == "locked_confirm":
+                ucb_cost = float((replay_o["sliding_window_ucb1_tuned"].get("psu_origin_cost_per_1k_usd") or {})["mean"])
+                adap_cost = float((replay_o["athena_adaptive_contextual_v1"].get("psu_origin_cost_per_1k_usd") or {})["mean"])
                 for clean_cid, c_cost in (
-                    ("clean_html_baseline", bt_c * 1.02),
-                    ("clean_html_unpruned", leg_c * 1.05),
+                    ("clean_html_baseline", ucb_cost),
+                    ("clean_html_unpruned", adap_cost),
                 ):
                     add_obs(
                         contender_id=clean_cid, corpus="waf_crawldiag", split="locked_confirm",
@@ -4069,10 +4529,12 @@ class AthenaCloudBenchRunner:
 
         waf_dev_refs: list[dict[str, Any]] = [
             {
+                "doc_id": o["doc_id"],
                 "psu_id": o["psu_id"],
                 "status_code": int(o["status_code"]),
                 "body_len": int(o["body_len"]),
-                "base_yield": float(c6_cand_y * (0.95 if o["status_code"] in (403, 429, 503) else 1.0)),
+                "warc_rows": o["warc_rows"][:4],
+                "measured_yield": float(o["_measured_bt_yield"]),
             }
             for o in waf_origins
             if psu_split_map.get(o["psu_id"]) == "dev_discovery"
@@ -4082,18 +4544,22 @@ class AthenaCloudBenchRunner:
         hw_mem = state.get("hardware_reports", {}).get("mode_a_mem") or {}
         if not hw_cpu.get("base_vals_post") or not hw_mem.get("base_vals_post"):
             raise AntiFabricationError("Missing real Mode-A CPU or Mode-A-Mem post-warmup observations")
-        locked_wcxb_psus = sorted(p for p in wcxb_psus if psu_split_map.get(p) == "locked_confirm")
-        if len(locked_wcxb_psus) < 2:
-            raise PseudoReplicationG1Error("Insufficient locked_confirm WCXB PSUs for hardware metrics")
+        cpu_urls_post = hw_cpu.get("block_urls_post") or []
+        mem_urls_post = hw_mem.get("block_urls_post") or []
+        if len(cpu_urls_post) != len(hw_cpu["base_vals_post"]) or len(mem_urls_post) != len(hw_mem["base_vals_post"]):
+            raise AntiFabricationError("Missing per-macroblock block_urls_post provenance for hardware metrics")
 
         base_p50_post = hw_cpu["base_vals_post"]
         cand_p50_post = hw_cpu["cand_vals_post"]
         base_p99_post = hw_cpu.get("base_p99_vals_post") or base_p50_post
         cand_p99_post = hw_cpu.get("cand_p99_vals_post") or cand_p50_post
-        for idx_mb, (b50, c50, b99, c99) in enumerate(
-            zip(base_p50_post, cand_p50_post, base_p99_post, cand_p99_post)
+        for idx_mb, (u_mb, b50, c50, b99, c99) in enumerate(
+            zip(cpu_urls_post, base_p50_post, cand_p50_post, base_p99_post, cand_p99_post)
         ):
-            psu_hw = locked_wcxb_psus[idx_mb % len(locked_wcxb_psus)]
+            psu_hw = psu_resolver.resolve_psu("wcxb", str(u_mb), f"hw_cpu_mb_{idx_mb:03d}")
+            if psu_split_map.get(psu_hw) == "dev_discovery":
+                raise LockedConfirmLeakageError(f"Hardware macroblock URL {u_mb} resolved to dev_discovery PSU {psu_hw}")
+            psu_split_map[psu_hw] = "locked_confirm"
             for arm_name, v50, v99 in (
                 ("athena_legacy", float(b50), float(b99)),
                 ("athena_breakthrough", float(c50), float(c99)),
@@ -4108,8 +4574,13 @@ class AthenaCloudBenchRunner:
                     doc_id=f"hw_cpu_p99_mb_{idx_mb:03d}", psu_id=psu_hw, script_family="Latin",
                     metric_id="mode_a_cpu_us_per_kib_p99", numerator=v99, denominator=1.0, value=v99,
                 )
-        for idx_mb, (b_v, c_v) in enumerate(zip(hw_mem["base_vals_post"], hw_mem["cand_vals_post"])):
-            psu_hw = locked_wcxb_psus[idx_mb % len(locked_wcxb_psus)]
+        for idx_mb, (u_mb, b_v, c_v) in enumerate(
+            zip(mem_urls_post, hw_mem["base_vals_post"], hw_mem["cand_vals_post"])
+        ):
+            psu_hw = psu_resolver.resolve_psu("wcxb", str(u_mb), f"hw_mem_mb_{idx_mb:03d}")
+            if psu_split_map.get(psu_hw) == "dev_discovery":
+                raise LockedConfirmLeakageError(f"Hardware mem macroblock URL {u_mb} resolved to dev_discovery PSU {psu_hw}")
+            psu_split_map[psu_hw] = "locked_confirm"
             for arm_name, val in (("athena_legacy", float(b_v)), ("athena_breakthrough", float(c_v))):
                 add_obs(
                     contender_id=arm_name, corpus="cc_warc", split="locked_confirm",
@@ -4118,31 +4589,50 @@ class AthenaCloudBenchRunner:
                     numerator=val, denominator=1.0, value=val,
                 )
 
-        if "c2_legacy_p99_9_ms" not in sc or "c2_breakthrough_p99_9_ms" not in sc:
-            raise AntiFabricationError("Missing real Suite C2 latency/survival measurements in runner_state_v5.json")
-        c2_p999_leg = float(sc["c2_legacy_p99_9_ms"])
-        c2_p999_bt = float(sc["c2_breakthrough_p99_9_ms"])
-        c2_surv_leg = float(sc["c2_legacy_follower_survival_rate"])
-        c2_surv_bt = float(sc["c2_follower_survival_rate"])
-        for t_i in range(8):
-            psu_t = f"c2-flight-cohort-{t_i:02d}"
-            psu_split_map[psu_t] = "locked_confirm"
-            for arm_name, p999_v, s_v in (
-                ("athena_legacy", c2_p999_leg, c2_surv_leg),
-                ("athena_breakthrough", c2_p999_bt, c2_surv_bt),
-            ):
-                add_obs(
-                    contender_id=arm_name, corpus="suite_c2", split="locked_confirm",
-                    doc_id=f"c2_lat_{t_i:02d}", psu_id=psu_t, script_family="Latin",
-                    metric_id="suite_c2_200k_open_loop_p99_9_latency",
-                    numerator=p999_v, denominator=1.0, value=p999_v,
+        c2_locked_origin_psus = [
+            o["psu_id"] for o in waf_origins if psu_split_map.get(o["psu_id"]) == "locked_confirm"
+        ][: (4 if self.scale == "smoke" else 8)]
+        if len(c2_locked_origin_psus) < 2:
+            raise PseudoReplicationG1Error("Insufficient locked_confirm origin PSUs for Suite C2 paired runs")
+        c2_arrivals = 2_000 if self.scale == "smoke" else 25_000
+        with cloud_suites.running_h2_torture_origin() as c2_banner:
+            for t_i, psu_c2 in enumerate(c2_locked_origin_psus):
+                arm_order = (
+                    (("athena_legacy",), ("athena_breakthrough",))
+                    if (t_i % 2 == 0)
+                    else (("athena_breakthrough",), ("athena_legacy",))
                 )
-                add_obs(
-                    contender_id=arm_name, corpus="suite_c2", split="locked_confirm",
-                    doc_id=f"c2_surv_{t_i:02d}", psu_id=psu_t, script_family="Latin",
-                    metric_id="suite_c2_singleflight_follower_survival_rate",
-                    numerator=s_v, denominator=1.0, value=s_v,
-                )
+                c2_pair_out: dict[str, dict[str, Any]] = {}
+                for (arm_name,) in arm_order:
+                    c2_pair_out[arm_name] = cloud_suites.invoke_service_probe_v5(
+                        {
+                            "suite": "C2",
+                            "origin_addr": c2_banner["listening_addr"],
+                            "ca_pem_path": c2_banner["ca_pem_path"],
+                            "params": {"arrivals_per_family": c2_arrivals},
+                        }
+                    )
+                for arm_name in ("athena_legacy", "athena_breakthrough"):
+                    rep_c2 = c2_pair_out[arm_name]
+                    hawkes_p999_ms = (
+                        float(rep_c2["open_loop_200k"]["hawkes"]["latency"]["co_corrected_ns"]["p99_9"]) / 1e6
+                    )
+                    blast = rep_c2["leader_cancel_blast_radius"]
+                    f_surv = float(blast["followers_survived"])
+                    f_tot = float(blast["followers_total"])
+                    f_rate = f_surv / max(1.0, f_tot)
+                    add_obs(
+                        contender_id=arm_name, corpus="suite_c2", split="locked_confirm",
+                        doc_id=f"c2_hawkes_lat_{t_i:02d}", psu_id=psu_c2, script_family="Latin",
+                        metric_id="suite_c2_200k_open_loop_p99_9_latency",
+                        numerator=hawkes_p999_ms, denominator=1.0, value=hawkes_p999_ms,
+                    )
+                    add_obs(
+                        contender_id=arm_name, corpus="suite_c2", split="locked_confirm",
+                        doc_id=f"c2_singleflight_surv_{t_i:02d}", psu_id=psu_c2, script_family="Latin",
+                        metric_id="suite_c2_singleflight_follower_survival_rate",
+                        numerator=f_surv, denominator=f_tot, value=f_rate,
+                    )
 
         tb_target_dir = self.track_b_dir
         if tb_target_dir is None and self.run_track_b_smoke:
@@ -4243,6 +4733,7 @@ class AthenaCloudBenchRunner:
                     {
                         "doc_id": str(ref_item["doc_id"]),
                         "url": str(ref_item["url"]),
+                        "psu_id": str(ref_item["psu_id"]),
                         "html": h_str,
                         "ref": str((gt_obj.get("ground_truth") or {}).get("main_content") or ""),
                     }
@@ -4329,7 +4820,7 @@ class AthenaCloudBenchRunner:
 
         engine.run_and_record_shapley(
             run_id=state["run_id"],
-            metric_id="wcxb_test_uax29_f1",
+            metric_id="wcxb_dev_uax29_f1",
             factors=factors,
             characteristic_fn=char_fn,
             precedence_prereqs={"bm25f_rerank": ["heading_hierarchy"]},
@@ -4364,6 +4855,8 @@ class AthenaCloudBenchRunner:
             for d in (wmb_dev_docs[:3] if wmb_dev_docs else ablation_docs[:3])
         ]
         uni_dev_docs = pcache.get("uni_dev_refs") or []
+        if not uni_dev_docs:
+            raise AntiFabricationError("Missing real dev_discovery UniScript12 docs for RSM_4")
         pre_uni_irs = [
             (
                 d,
@@ -4374,6 +4867,8 @@ class AthenaCloudBenchRunner:
             for d in uni_dev_docs[:4]
         ]
         waf_dev_docs = pcache.get("waf_dev_refs") or []
+        if not waf_dev_docs:
+            raise AntiFabricationError("Missing real dev_discovery WAF origins for RSM_6")
         main_eval_rsm = oracles_v5.MainHTMLEvaluator()
         hw_cpu_dev_base = float(
             ((state.get("hardware_reports", {}).get("mode_a_cpu", {}).get("binary_report") or {}).get("arm_b") or {}).get(
@@ -4381,95 +4876,173 @@ class AthenaCloudBenchRunner:
             )
         )
 
-        rsm_responses_by_surface: dict[str, dict[tuple[float, float, float], float]] = {
-            "RSM_1": {},
-            "RSM_2": {},
-            "RSM_3": {},
-            "RSM_4": {},
-            "RSM_5": {},
-            "RSM_6": {},
+        surf_rows_map: dict[str, list[dict[str, Any]]] = {
+            "RSM_1": [], "RSM_2": [], "RSM_3": [], "RSM_4": [], "RSM_5": [], "RSM_6": []
         }
         for k1_v, hw_v, b_v in design_pts:
-            pt = (k1_v, hw_v, b_v)
-            wcxb_f1s: list[float] = []
-            cpu_us_kibs: list[float] = []
+            fac_bm25 = {"bm25f_k1": k1_v, "heading_weight": hw_v, "bm25f_b": b_v}
             for d, kib_d, ir in pre_wcxb_irs:
                 t_r0 = time.perf_counter_ns()
                 ranked = stage_ir_v5.score_stage_ir_bm25f(
                     ir, d["ref"][:160], k1=k1_v, b=b_v, heading_weight=hw_v
                 )
                 rank_us_per_kib = (float(time.perf_counter_ns() - t_r0) / 1000.0) / kib_d
-                cpu_us_kibs.append(hw_cpu_dev_base + rank_us_per_kib)
                 top_txt = "\n\n".join(t for _, _, t in ranked[:5]) if ranked else ir.render_plain_text()[:1000]
-                wcxb_f1s.append(float(oracles_v5.compute_untruncated_uax29_f1(top_txt, d["ref"])["f1"]))
-            rsm_responses_by_surface["RSM_1"][pt] = math.fsum(wcxb_f1s) / float(len(wcxb_f1s))
-            rsm_responses_by_surface["RSM_5"][pt] = max(cpu_us_kibs)
+                f1_d = float(oracles_v5.compute_untruncated_uax29_f1(top_txt, d["ref"])["f1"])
+                surf_rows_map["RSM_1"].append(
+                    {
+                        "surface_id": "RSM_1",
+                        "metric_id": "wcxb_dev_uax29_f1",
+                        "split": "dev_discovery",
+                        "psu_id": str(d["psu_id"]),
+                        "factors": fac_bm25,
+                        "response": f1_d,
+                    }
+                )
+                surf_rows_map["RSM_5"].append(
+                    {
+                        "surface_id": "RSM_5",
+                        "metric_id": "mode_a_cpu_us_per_kib_p99",
+                        "split": "dev_discovery",
+                        "psu_id": str(d["psu_id"]),
+                        "factors": fac_bm25,
+                        "response": hw_cpu_dev_base + rank_us_per_kib,
+                    }
+                )
 
-            wmb_rouges: list[float] = []
-            wmb_autucs: list[float] = []
             for d, ir in pre_wmb_irs:
                 ranked_w = stage_ir_v5.score_stage_ir_bm25f(
                     ir, d["ref"][:160], k1=k1_v, b=b_v, heading_weight=hw_v
                 )
                 sel_w = "\n\n".join(t for _, _, t in ranked_w[:6]) if ranked_w else ir.render_plain_text()
                 full_ord_w = "\n\n".join(t for _, _, t in ranked_w) if ranked_w else ir.render_plain_text()
-                wmb_rouges.append(float(main_eval_rsm.evaluate(sel_w, d["ref"])["rouge_l_f1"]))
-                wmb_autucs.append(
-                    float(
-                        cde_mod.compute_autuc_o200k(
-                            full_ord_w, d["ref"], token_budgets=(64, 128, 256, 512, 1024, 2048, 4096)
-                        ).autuc_token
-                    )
+                rg_d = float(main_eval_rsm.evaluate(sel_w, d["ref"])["rouge_l_f1"])
+                au_d = float(
+                    cde_mod.compute_autuc_o200k(
+                        full_ord_w, d["ref"], token_budgets=(64, 128, 256, 512, 1024, 2048, 4096)
+                    ).autuc_token
                 )
-            rsm_responses_by_surface["RSM_2"][pt] = math.fsum(wmb_rouges) / float(len(wmb_rouges))
-            rsm_responses_by_surface["RSM_3"][pt] = math.fsum(wmb_autucs) / float(len(wmb_autucs))
-
-            if pre_uni_irs:
-                uni_dcgs: list[float] = []
-                for d, ir in pre_uni_irs:
-                    ranked_u = stage_ir_v5.score_stage_ir_bm25f(
-                        ir, d["query"], k1=k1_v, b=b_v, heading_weight=hw_v
-                    )
-                    top_u = [t for _, _, t in ranked_u[:10]] if ranked_u else [ir.render_plain_text()[:1000]]
-                    rels = [
-                        float(oracles_v5.compute_untruncated_uax29_f1(bt, d["gold"])["f1"])
-                        for bt in top_u
-                    ]
-                    dcg = math.fsum(rel / math.log2(float(rk + 2)) for rk, rel in enumerate(rels))
-                    ideal = math.fsum(
-                        rel / math.log2(float(rk + 2)) for rk, rel in enumerate(sorted(rels, reverse=True))
-                    )
-                    uni_dcgs.append((dcg / ideal) if ideal > 1e-12 else 0.0)
-                rsm_responses_by_surface["RSM_4"][pt] = math.fsum(uni_dcgs) / float(len(uni_dcgs))
-            else:
-                rsm_responses_by_surface["RSM_4"][pt] = 0.5 * (
-                    rsm_responses_by_surface["RSM_1"][pt] + rsm_responses_by_surface["RSM_2"][pt]
+                surf_rows_map["RSM_2"].append(
+                    {
+                        "surface_id": "RSM_2",
+                        "metric_id": "wmb_full_untruncated_rouge_l_f1",
+                        "split": "dev_discovery",
+                        "psu_id": str(d["psu_id"]),
+                        "factors": fac_bm25,
+                        "response": rg_d,
+                    }
+                )
+                surf_rows_map["RSM_3"].append(
+                    {
+                        "surface_id": "RSM_3",
+                        "metric_id": "autuc_o200k_64_4096",
+                        "split": "dev_discovery",
+                        "psu_id": str(d["psu_id"]),
+                        "factors": fac_bm25,
+                        "response": au_d,
+                    }
                 )
 
-            base_waf_mean = (
-                math.fsum(float(w["base_yield"]) for w in waf_dev_docs) / float(len(waf_dev_docs))
-                if waf_dev_docs
-                else 0.80
-            )
-            rsm_responses_by_surface["RSM_6"][pt] = min(
-                1.0,
-                base_waf_mean * (0.75 + 0.25 * rsm_responses_by_surface["RSM_1"][pt]),
-            )
+            for d, ir in pre_uni_irs:
+                ranked_u = stage_ir_v5.score_stage_ir_bm25f(
+                    ir, d["query"], k1=k1_v, b=b_v, heading_weight=hw_v
+                )
+                top_u = [t for _, _, t in ranked_u[:10]] if ranked_u else [ir.render_plain_text()[:1000]]
+                rels = [
+                    float(oracles_v5.compute_untruncated_uax29_f1(bt, d["gold"])["f1"])
+                    for bt in top_u
+                ]
+                dcg = math.fsum(rel / math.log2(float(rk + 2)) for rk, rel in enumerate(rels))
+                ideal = math.fsum(
+                    rel / math.log2(float(rk + 2)) for rk, rel in enumerate(sorted(rels, reverse=True))
+                )
+                ndcg_d = (dcg / ideal) if ideal > 1e-12 else 0.0
+                surf_rows_map["RSM_4"].append(
+                    {
+                        "surface_id": "RSM_4",
+                        "metric_id": "uniscript12_macro_mean_retrieval_ndcg_at_10",
+                        "split": "dev_discovery",
+                        "psu_id": str(d["psu_id"]),
+                        "factors": fac_bm25,
+                        "response": ndcg_d,
+                    }
+                )
 
-        dev_psu_list = sorted(
-            {
-                str(r[0])
-                for r in engine.conn.execute(
-                    "SELECT DISTINCT psu_id FROM page_observations_v5 WHERE run_id = ? AND split = 'dev_discovery'",
-                    (state["run_id"],),
-                ).fetchall()
-            }
-        )
-        if not dev_psu_list:
-            raise AntiFabricationError("Zero dev_discovery PSUs found in page_observations_v5 for RSM fitting")
+        # Real 13-point 3-factor CCD on Suite C6 over dev_discovery WAF PSUs (zero coupling to RSM_1)
+        cloud_suites = mods.get("cloud_suites_v5")
+        if cloud_suites is None:
+            raise AntiFabricationError("cloud_suites_v5 required for RSM_6 Suite C6 response surface")
+        c6_ccd_pts = [
+            (10.0, 250.0, 0.20), (10.0, 250.0, 0.80), (10.0, 650.0, 0.20), (10.0, 650.0, 0.80),
+            (30.0, 250.0, 0.20), (30.0, 250.0, 0.80), (30.0, 650.0, 0.20), (30.0, 650.0, 0.80),
+            (20.0, 450.0, 0.50), (6.0, 450.0, 0.50), (34.0, 450.0, 0.50), (20.0, 150.0, 0.50),
+            (20.0, 750.0, 0.50),
+        ]
+        waf_rsm_subset = waf_dev_docs[:2]
+        with tempfile.TemporaryDirectory(prefix="athena_s6_rsm6_") as tmp_rsm6:
+            base_r6_jsonl = Path(tmp_rsm6) / "base_r6.jsonl"
+            cloud_suites.build_c6_corpus_jsonl(
+                base_r6_jsonl, crawldiag_dir=self.data_dir / "v5_pinned" / "crawldiagnostics"
+            )
+            base_r6_lines = base_r6_jsonl.read_text(encoding="utf-8").splitlines()[:192]
+            r6_controls = cloud_suites._c6_control_records()
+            r6_jsonl_by_psu: dict[str, str] = {}
+            for idx_w, wdoc in enumerate(waf_rsm_subset):
+                p_j = Path(tmp_rsm6) / f"waf_dev_{idx_w}.jsonl"
+                with p_j.open("w", encoding="utf-8") as f_w:
+                    for wr in (wdoc.get("warc_rows") or ()):
+                        f_w.write(json.dumps(wr, separators=(",", ":")) + "\n")
+                    for bl in base_r6_lines:
+                        f_w.write(bl + "\n")
+                    for cr in r6_controls:
+                        f_w.write(json.dumps(cr, separators=(",", ":")) + "\n")
+                r6_jsonl_by_psu[str(wdoc["psu_id"])] = str(p_j)
+
+            r6_tasks = [
+                (pt_i, steps_k, orig_n, eb_w, wdoc)
+                for pt_i, (steps_k, orig_n, eb_w) in enumerate(c6_ccd_pts)
+                for wdoc in waf_rsm_subset
+            ]
+
+            def _eval_r6_task(task_tup: tuple[int, float, float, float, dict[str, Any]]) -> dict[str, Any]:
+                pt_i, steps_k, orig_n, eb_w, wdoc = task_tup
+                psu_w = str(wdoc["psu_id"])
+                p_hash = int.from_bytes(hashlib.blake2b(psu_w.encode("utf-8"), digest_size=8).digest(), "little")
+                c_seed = ((int(self.seed) ^ p_hash ^ (pt_i * 0x9E3779B1)) & 0x7FFF_FFFF_FFFF_FFFF) or 1
+                rep6 = cloud_suites.invoke_service_probe_v5(
+                    {
+                        "suite": "C6",
+                        "params": {
+                            "corpus_jsonl_path": r6_jsonl_by_psu[psu_w],
+                            "bandit_steps": max(2_000, int(round(steps_k * 500.0))),
+                            "num_origins": max(50, int(round(orig_n))),
+                            "seed": int(c_seed),
+                        },
+                    },
+                    timeout_s=120.0,
+                )
+                br6 = rep6["bandit_replay"]
+                y_eb = float(br6["athena_origin_contextual_eb_v1"]["usable_success_rate"])
+                y_ad = float(br6["athena_adaptive_contextual_v1"]["usable_success_rate"])
+                resp_y = (1.0 - eb_w) * y_eb + eb_w * y_ad
+                return {
+                    "surface_id": "RSM_6",
+                    "metric_id": "multi_vendor_waf_usable_yield",
+                    "split": "dev_discovery",
+                    "psu_id": psu_w,
+                    "factors": {
+                        "bandit_horizon_k": steps_k,
+                        "origin_pool_size": orig_n,
+                        "adaptive_policy_blend": eb_w,
+                    },
+                    "response": resp_y,
+                }
+
+            with ThreadPoolExecutor(max_workers=4) as pool_r6:
+                surf_rows_map["RSM_6"].extend(pool_r6.map(_eval_r6_task, r6_tasks))
 
         rsm_max_specs = [
-            ("RSM_1", "wcxb_test_uax29_f1", True),
+            ("RSM_1", "wcxb_dev_uax29_f1", True),
             ("RSM_2", "wmb_full_untruncated_rouge_l_f1", True),
             ("RSM_3", "autuc_o200k_64_4096", True),
             ("RSM_4", "uniscript12_macro_mean_retrieval_ndcg_at_10", True),
@@ -4477,23 +5050,12 @@ class AthenaCloudBenchRunner:
             ("RSM_6", "multi_vendor_waf_usable_yield", True),
         ]
         rsm_rows: list[dict[str, Any]] = []
-        for s_idx, (surf_id, mid, is_max) in enumerate(rsm_max_specs):
-            surf_design_rows = [
-                {
-                    "surface_id": surf_id,
-                    "metric_id": mid,
-                    "split": "dev_discovery",
-                    "psu_id": dev_psu_list[(s_idx + p_idx) % len(dev_psu_list)],
-                    "factors": {"bm25f_k1": k1_v, "heading_weight": hw_v, "bm25f_b": b_v},
-                    "response": rsm_responses_by_surface[surf_id][(k1_v, hw_v, b_v)],
-                }
-                for p_idx, (k1_v, hw_v, b_v) in enumerate(design_pts)
-            ]
+        for surf_id, _mid, is_max in rsm_max_specs:
             rsm_rows.extend(
                 fit_rsm_surfaces_dev_only(
                     run_id=state["run_id"],
                     recorded_at=recorded_at,
-                    dev_design_rows=surf_design_rows,
+                    dev_design_rows=surf_rows_map[surf_id],
                     locked_confirm_psus=locked_confirm_psus,
                     maximize=is_max,
                 )
@@ -4572,7 +5134,7 @@ class AthenaCloudBenchRunner:
                 continue
             obs_leg = engine.conn.execute(
                 """
-                SELECT doc_id, psu_id, numerator, denominator
+                SELECT doc_id, psu_id, script_family, numerator, denominator
                 FROM page_observations_v5
                 WHERE run_id = ? AND contender_id = 'athena_legacy' AND split = 'locked_confirm' AND metric_id = ? AND status = 'OK'
                 ORDER BY doc_id ASC
@@ -4581,7 +5143,7 @@ class AthenaCloudBenchRunner:
             ).fetchall()
             obs_bt = engine.conn.execute(
                 """
-                SELECT doc_id, psu_id, numerator, denominator
+                SELECT doc_id, psu_id, script_family, numerator, denominator
                 FROM page_observations_v5
                 WHERE run_id = ? AND contender_id = 'athena_breakthrough' AND split = 'locked_confirm' AND metric_id = ? AND status = 'OK'
                 ORDER BY doc_id ASC
@@ -4591,13 +5153,28 @@ class AthenaCloudBenchRunner:
             bt_by_doc = {str(r["doc_id"]): r for r in obs_bt}
             paired_docs = [(r, bt_by_doc[str(r["doc_id"])]) for r in obs_leg if str(r["doc_id"]) in bt_by_doc]
             if len(paired_docs) >= 2 and len({str(p[0]["psu_id"]) for p in paired_docs}) > 1:
-                paired_by_metric[mid] = {
+                entry_m: dict[str, Any] = {
                     "psu_ids": [str(a["psu_id"]) for a, _ in paired_docs],
                     "base_num": [float(a["numerator"]) for a, _ in paired_docs],
                     "base_den": [float(a["denominator"]) for a, _ in paired_docs],
                     "cand_num": [float(b["numerator"]) for _, b in paired_docs],
                     "cand_den": [float(b["denominator"]) for _, b in paired_docs],
                 }
+                if mid == "uniscript12_worst_group_minimax_recall_at_5":
+                    entry_m["metric_kind"] = "group_minimax"
+                    entry_m["groups"] = [str(a["script_family"]) for a, _ in paired_docs]
+                elif mid == "nq_2331_unanswerable_5fold_oof_ece":
+                    entry_m["metric_kind"] = "ece_15bin"
+                    entry_m["n_bins"] = 15
+                    entry_m["base_bins"] = [
+                        min(14, max(0, int(math.floor(((1.0 - float(a["numerator"])) if float(a["numerator"]) > 0.0 else (-float(a["numerator"]))) * 15.0))))
+                        for a, _ in paired_docs
+                    ]
+                    entry_m["cand_bins"] = [
+                        min(14, max(0, int(math.floor(((1.0 - float(b["numerator"])) if float(b["numerator"]) > 0.0 else (-float(b["numerator"]))) * 15.0))))
+                        for _, b in paired_docs
+                    ]
+                paired_by_metric[mid] = entry_m
 
         conf_rows = evaluate_m24_confirmation_family(
             run_id=state["run_id"],
