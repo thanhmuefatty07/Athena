@@ -1173,7 +1173,7 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
         from collections import Counter
 
         # A. Exact BYTE_FRAME_BUDGETS and empty-empty / one-sided 0.0 invariants
-        self.assertEqual(causal_v5.BYTE_FRAME_BUDGETS, (512, 1024, 2048, 4096, 8192, 16384, 32768))
+        self.assertEqual(causal_v5.BYTE_FRAME_BUDGETS, (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536))
         self.assertEqual(causal_v5._multiset_prf([], Counter(), 0), (0.0, 0.0, 0.0))
         self.assertEqual(causal_v5._multiset_prf([1, 2], Counter(), 0), (0.0, 0.0, 0.0))
         self.assertEqual(causal_v5._multiset_prf([], Counter([1]), 1), (0.0, 0.0, 0.0))
@@ -1200,7 +1200,7 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
             ]
             for gold_txt, cand_txt in cases:
                 res = causal_v5.compute_autuc_o200k(cand_txt, gold_txt)
-                self.assertEqual(res.byte_budgets, (512, 1024, 2048, 4096, 8192, 16384, 32768))
+                self.assertEqual(res.byte_budgets, (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536))
                 for val in (
                     res.autuc_token,
                     res.autuc_byte,
@@ -1394,6 +1394,218 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
         ec = rep.metrics["nq_2331_unanswerable_5fold_oof_ece"]
         self.assertAlmostEqual(ec.baseline_est, oracles_v5._compute_binary_roc_pr_ece(y, pb)["oof_ece"], places=12)
         self.assertAlmostEqual(ec.candidate_est, oracles_v5._compute_binary_roc_pr_ece(y, pc)["oof_ece"], places=12)
+
+
+    def test_14_round2_autuc_full_gold_rsm56_minimize_psu_veto_offline_tiktoken_and_wy_canonical_psus(self) -> None:
+        """Athena-Council Round-2 regressions for causal_discovery_v5 and stats_v5."""
+        lead_part = " ".join(f"alpha_{i}_intro" for i in range(120))
+        salient_tail = " ".join(f"omega_{i}_theorem" for i in range(120))
+        gold_doc = f"\n{lead_part}\n{salient_tail}"
+        reordered_cand = f"\n{salient_tail}\n{lead_part}"
+        curve_reord = causal_v5.compute_autuc_o200k(reordered_cand, gold_doc)
+        self.assertEqual(curve_reord.byte_budgets[-1], 65536)
+        self.assertAlmostEqual(curve_reord.token_recall_curve[0], 1.0, places=12)
+        self.assertAlmostEqual(curve_reord.token_f1_curve[0], 1.0, places=12)
+        self.assertAlmostEqual(curve_reord.autuc_token, 1.0, places=12)
+
+        with tempfile.TemporaryDirectory() as empty_dir:
+            with mock.patch.object(socket, "socket", side_effect=AssertionError("Live network socket attempted!")):
+                with mock.patch.dict(os.environ, {"TIKTOKEN_CACHE_DIR": empty_dir}):
+                    with self.assertRaises((RuntimeError, FileNotFoundError)):
+                        causal_v5._get_offline_o200k_encoder()
+                with mock.patch.dict(os.environ, {"TIKTOKEN_CACHE_DIR": ""}):
+                    with self.assertRaises((RuntimeError, FileNotFoundError)):
+                        causal_v5._get_offline_o200k_encoder()
+                with self.assertRaises((RuntimeError, FileNotFoundError)):
+                    causal_v5._get_offline_o200k_encoder(cache_dir=Path(empty_dir) / "missing")
+
+        by_surf = {s.surface_id: s for s in causal_v5.RSM_6_SURFACES}
+        self.assertFalse(by_surf["RSM-5"].maximize)
+        self.assertFalse(by_surf["RSM-6"].maximize)
+        self.assertTrue(by_surf["RSM-1"].maximize)
+
+        rng = np.random.default_rng(20261125)
+        X_c = rng.uniform(-1.0, 1.0, size=(40, 3))
+        x_min = np.array([-0.30, 0.25, -0.15], dtype=np.float64)
+        y_cost = (
+            0.12
+            + 0.40 * (X_c[:, 0] - x_min[0]) ** 2
+            + 0.35 * (X_c[:, 1] - x_min[1]) ** 2
+            + 0.30 * (X_c[:, 2] - x_min[2]) ** 2
+        )
+        for sid, mid, fnames in (
+            ("RSM-5", "cloud_acquisition_cost_usd_per_1k_usable_pages", ("exp3_gamma", "cusum_threshold", "eb_prior_strength")),
+            ("RSM-6", "suite_c2_200k_open_loop_p99_9_latency", ("coalesce_window_ms", "shard_count_log2", "ttl_seconds")),
+        ):
+            fit_min = causal_v5.fit_rsm_quadratic_surface(
+                surface_id=sid,
+                split="dev_discovery",
+                metric_id=mid,
+                factor_names=fnames,
+                X=X_c,
+                y=y_cost,
+                bounds=[(-1.0, 1.0)] * 3,
+            )
+            self.assertFalse(fit_min.maximize)
+            self.assertAlmostEqual(fit_min.predicted_optimum, 0.12, places=4)
+            for j, fn in enumerate(fnames):
+                self.assertAlmostEqual(fit_min.stationary_point[fn], float(x_min[j]), places=4)
+            with self.assertRaises(ValueError):
+                causal_v5.fit_rsm_quadratic_surface(
+                    surface_id=sid,
+                    split="dev_discovery",
+                    metric_id=mid,
+                    factor_names=fnames,
+                    X=X_c,
+                    y=y_cost,
+                    maximize=True,
+                )
+
+        with self.assertRaises(ValueError):
+            causal_v5.fit_rsm_quadratic_surface(
+                surface_id="RSM-1",
+                split="dev_discovery",
+                metric_id="wcxb_test_uax29_f1",
+                factor_names=("a", "b", "c"),
+                X=X_c,
+                y=-y_cost,
+                psu_ids=["dev_1", "leak_psu_7"],
+                locked_confirm_psus={"leak_psu_7", "test_9"},
+            )
+        with tempfile.TemporaryDirectory() as td:
+            eng = causal_v5.CausalDiscoveryEngine(sqlite_path=Path(td) / "veto.sqlite")
+            try:
+                eng.register_run("r_dev", "mac", "aarch64", "abc1234", "TrackB", "ModeA", "dev_discovery", 1)
+                with self.assertRaises(ValueError):
+                    eng.run_and_record_shapley(
+                        run_id="r_dev",
+                        metric_id="m",
+                        factors=("f1", "f2"),
+                        characteristic_fn=lambda s: float(len(s)),
+                        psu_ids=["dev_1", "locked_psu_42"],
+                        locked_confirm_psus={"locked_psu_42"},
+                    )
+                with self.assertRaises(ValueError):
+                    eng.run_and_record_shapley(
+                        run_id="r_dev",
+                        metric_id="m",
+                        factors=("f1",),
+                        characteristic_fn=lambda s: float(len(s)),
+                        split="locked_confirm",
+                    )
+                with self.assertRaises(ValueError):
+                    eng.run_and_record_rsm(
+                        run_id="r_dev",
+                        surface_id="RSM-5",
+                        split="dev_discovery",
+                        metric_id="cloud_acquisition_cost_usd_per_1k_usable_pages",
+                        factor_names=("a", "b", "c"),
+                        X=X_c,
+                        y=y_cost,
+                        psu_ids=["locked_psu_42"],
+                        locked_confirm_psus={"locked_psu_42"},
+                    )
+            finally:
+                eng.close()
+
+        g_tot = 200
+        psu_canon = [f"canon_psu_{i:04d}" for i in range(g_tot)]
+        corp_canon = ["nq"] * g_tot
+        shock = rng.normal(0.0, 0.25, size=g_tot)
+        active_even = np.array([1.0 if (i % 2 == 0) else 0.0 for i in range(g_tot)], dtype=np.float64)
+        base_even = 0.50 * active_even
+        cand_even = (0.50 + 0.045 + shock) * active_even
+
+        draws_full = stats_v5.paired_cluster_bootstrap_draws(
+            base_num=base_even,
+            base_den=np.ones(g_tot, dtype=np.float64),
+            cand_num=cand_even,
+            cand_den=np.ones(g_tot, dtype=np.float64),
+            cluster_inv=np.arange(g_tot, dtype=np.int32),
+            n_clusters=g_tot,
+            orientation_sign=-1,
+            b_draws=2048,
+            seed=20261114,
+            substream=0,
+        )
+        draws_zero_padded = stats_v5.paired_cluster_bootstrap_draws(
+            base_num=base_even,
+            base_den=active_even,
+            cand_num=cand_even,
+            cand_den=active_even,
+            cluster_inv=np.arange(g_tot, dtype=np.int32),
+            n_clusters=g_tot,
+            orientation_sign=-1,
+            b_draws=2048,
+            seed=20261114,
+            substream=0,
+        )
+        corr_aligned = float(np.corrcoef(draws_full, draws_zero_padded)[0, 1])
+        self.assertGreater(corr_aligned, 0.96, f"Expected near-1.0 joint correlation across shared PSUs, got {corr_aligned}")
+
+        lhs_corr = {"m_all": (base_even, np.ones(g_tot))}
+        rhs_corr = {"m_all": (cand_even, np.ones(g_tot))}
+        signs_corr = {"m_all": -1}
+        for k in range(7):
+            mask_k = np.array([1.0 if (i % 2 == 0 or i % (k + 3) == 0) else 0.0 for i in range(g_tot)])
+            lhs_corr[f"m_sub_{k}"] = (0.50 * mask_k, mask_k)
+            rhs_corr[f"m_sub_{k}"] = ((0.50 + 0.045 + shock) * mask_k, mask_k)
+            signs_corr[f"m_sub_{k}"] = -1
+        rep_corr = stats_v5.evaluate_confirmation_family(
+            lhs=lhs_corr,
+            rhs=rhs_corr,
+            psu_ids=psu_canon,
+            orientation_signs=signs_corr,
+            corpus_ids=corp_canon,
+            m_family=8,
+            b_draws=8000,
+            seed=20261114,
+        )
+        m0 = rep_corr.metrics["m_sub_0"]
+        self.assertEqual(m0.n_clusters, int(sum(1 for i in range(g_tot) if (i % 2 == 0 or i % 3 == 0))))
+        self.assertLess(m0.p_westfall_young, min(1.0, 4.0 * m0.p_raw))
+
+        with tempfile.TemporaryDirectory() as td_gen:
+            eng2 = causal_v5.CausalDiscoveryEngine(sqlite_path=Path(td_gen) / "gen_veto.sqlite")
+            try:
+                eng2.register_run("r_dev_gen", "mac", "aarch64", "abc1234", "TrackB", "ModeA", "dev_discovery", 1)
+                att_ok = eng2.run_and_record_shapley(
+                    run_id="r_dev_gen",
+                    metric_id="m",
+                    factors=("f1", "f2"),
+                    characteristic_fn=lambda s: float(len(s)),
+                    psu_ids=(p for p in ("dev_a", "dev_b")),
+                    locked_confirm_psus=(p for p in ("lock_x", "lock_y")),
+                )
+                self.assertEqual(set(att_ok.keys()), {"f1", "f2"})
+                eng2.register_run("r_lock", "mac", "aarch64", "abc1234", "TrackB", "ModeA", "locked_confirm", 1)
+                with self.assertRaises(ValueError):
+                    eng2.run_and_record_cart(
+                        run_id="r_lock",
+                        metric_id="m",
+                        features={"x": [1.0, 2.0, 3.0, 4.0]},
+                        residual_regrets=[0.1, 0.2, 0.3, 0.4],
+                        min_samples_leaf=1,
+                    )
+            finally:
+                eng2.close()
+
+        real_cache = stats_v5.resolve_default_pinned_root() / "tiktoken_cache"
+        if real_cache.is_dir():
+            with tempfile.TemporaryDirectory() as td_tok:
+                import shutil
+                shutil.copy2(
+                    real_cache / causal_v5._O200K_CACHE_FILENAME,
+                    Path(td_tok) / causal_v5._O200K_CACHE_FILENAME,
+                )
+                saved_env = os.environ.pop("TIKTOKEN_CACHE_DIR", None)
+                try:
+                    causal_v5._O200K_ENCODER_BY_CACHE.clear()
+                    causal_v5._get_offline_o200k_encoder(cache_dir=td_tok)
+                    self.assertNotIn("TIKTOKEN_CACHE_DIR", os.environ)
+                finally:
+                    if saved_env is not None:
+                        os.environ["TIKTOKEN_CACHE_DIR"] = saved_env
 
 
 if __name__ == "__main__":

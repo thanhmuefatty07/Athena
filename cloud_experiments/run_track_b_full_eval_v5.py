@@ -180,8 +180,8 @@ def resolve_pinned_and_data_roots(
         data_root = pinned_root
     elif pinned_root.name == "v5_pinned" and pinned_root.parent.exists():
         data_root = pinned_root.parent
-    elif Path("/Users/ngohuy/athena_data").exists():
-        data_root = Path("/Users/ngohuy/athena_data")
+    elif (Path.home() / "athena_data").exists():
+        data_root = Path.home() / "athena_data"
     else:
         data_root = pinned_root
 
@@ -250,6 +250,7 @@ def inspect_contender_registry(
                 "stage": "cloud-024+html-table",
                 "boilerplate": "cetd_entropy_v1",
                 "mode": "default",
+                "adapter_rev": 2,
                 "version": f"core_probe:{core_meta['binary_sha256'][:16]}",
             }
             if core_probe_bin is not None
@@ -261,6 +262,7 @@ def inspect_contender_registry(
                 "stage": "cloud-024+html-table",
                 "boilerplate": "main_content_v1",
                 "mode": "default",
+                "adapter_rev": 2,
                 "version": f"core_probe:{core_meta['binary_sha256'][:16]}",
             }
             if core_probe_bin is not None
@@ -272,6 +274,7 @@ def inspect_contender_registry(
                 "stage": "cloud-024+html-table",
                 "boilerplate": "full_dom",
                 "mode": "favor_recall",
+                "adapter_rev": 2,
                 "version": f"core_probe:{core_meta['binary_sha256'][:16]}",
             }
             if core_probe_bin is not None
@@ -281,6 +284,7 @@ def inspect_contender_registry(
             {
                 "version": _pkg_ver("trafilatura", "trafilatura"),
                 "adapter": "stage_ir_v5.adapt_trafilatura",
+                "adapter_rev": 2,
                 "mode": "default",
                 "include_tables": True,
             }
@@ -291,6 +295,7 @@ def inspect_contender_registry(
             {
                 "version": _pkg_ver("trafilatura", "trafilatura"),
                 "adapter": "stage_ir_v5.adapt_trafilatura",
+                "adapter_rev": 2,
                 "mode": "favor_recall",
                 "include_tables": True,
             }
@@ -301,6 +306,7 @@ def inspect_contender_registry(
             {
                 "version": _pkg_ver("readability-lxml", "readability"),
                 "adapter": "stage_ir_v5.adapt_readability",
+                "adapter_rev": 2,
                 "mode": "default",
             }
             if _pkg_ver("readability-lxml", "readability") is not None
@@ -310,6 +316,7 @@ def inspect_contender_registry(
             {
                 "version": _pkg_ver("jusText", "justext"),
                 "adapter": "stage_ir_v5.adapt_justext",
+                "adapter_rev": 2,
                 "mode": "default",
                 "script_aware_stoplist": True,
             }
@@ -320,6 +327,7 @@ def inspect_contender_registry(
             {
                 "version": _pkg_ver("Resiliparse", "resiliparse"),
                 "adapter": "stage_ir_v5.adapt_resiliparse",
+                "adapter_rev": 2,
                 "mode": "default",
                 "preserve_formatting": "minimal_html",
             }
@@ -329,6 +337,7 @@ def inspect_contender_registry(
         "clean_html": {
             "version": f"lxml:{_pkg_ver('lxml', 'lxml') or 'unknown'}",
             "adapter": "stage_ir_v5.adapt_clean_html",
+            "adapter_rev": 2,
             "mode": "default",
             "role": "internal_dom_reference",
         },
@@ -390,8 +399,22 @@ def _sandboxed_probe_runner(argv: Sequence[str], payload: bytes, timeout: float)
         return 124, b"", b"timeout"
 
 
+def _classify_probe_failure(returncode: int, stderr_bytes: bytes) -> tuple[str, str]:
+    err_full = (stderr_bytes or b"").decode("utf-8", "replace")
+    err_tail = err_full[-300:]
+    if (
+        "panicked at" in err_full
+        or "thread 'main' panicked" in err_full
+        or returncode in (-6, -11, 101)
+    ):
+        return "FAILED_PANIC", err_tail
+    if any(s in err_full for s in warc_ingest._ADMISSION_CAP_SNIPPETS):
+        return "NOT_ADMITTED_HTML_CAP", err_tail
+    return "FAILED_EXIT", err_tail
+
+
 def _cloud024_and_tables_to_stage_ir(
-    html_str: str,
+    html_str: str | bytes,
     *,
     core_probe_bin: Path,
     doc_id: str,
@@ -402,22 +425,24 @@ def _cloud024_and_tables_to_stage_ir(
     query: str = "main content",
     extract_tables: bool = True,
     timeout: float = 30.0,
-) -> tuple[stage_ir_v5.AthenaStageIR, str, str]:
-    """Run pinned `core_probe cloud-024` (and `html-table` when tables exist) into `AthenaStageIR`."""
-    raw_bytes = (html_str or "").encode("utf-8", errors="replace")
-    if len(raw_bytes) > CORE_HTML_BYTES:
-        return (
-            stage_ir_v5.AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=contender_id, mode=mode, blocks=()),
-            "NOT_ADMITTED_HTML_CAP",
-            f"html_bytes={len(raw_bytes)} > {CORE_HTML_BYTES}",
-        )
+) -> tuple[stage_ir_v5.AthenaStageIR, str, str, float]:
+    """Run pinned `core_probe cloud-024` (and `html-table` when tables exist) on raw HTML without charset scrubbing."""
+    empty_ir = stage_ir_v5.AthenaStageIR(
+        doc_id=doc_id, source_url=source_url, contender_id=contender_id, mode=mode, blocks=()
+    )
+    if isinstance(html_str, (bytes, bytearray)):
+        try:
+            raw_html = bytes(html_str).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            return empty_ir, "NOT_ADMITTED_NON_UTF8", f"UnicodeDecodeError: {exc}"[:300], 0.0
+    else:
+        raw_html = html_str or ""
 
-    sanitized_html = warc_ingest.sanitize_html_for_probe(html_str or "")
     if not (source_url or "").strip():
         raise RuntimeError(f"Missing real source_url for doc_id={doc_id!r}")
     norm_url = warc_ingest.normalize_probe_url(source_url)
     fixture = {
-        "html": sanitized_html,
+        "html": raw_html,
         "url": norm_url,
         "archetype": "multihop_ir_contrastive_aae2",
         "query": (query or "main content")[:512],
@@ -425,13 +450,8 @@ def _cloud024_and_tables_to_stage_ir(
         "link_mode": "none",
     }
     payload = json.dumps(fixture, ensure_ascii=False).encode("utf-8")
-    if len(payload) > FIXTURE_JSON_BYTES:
-        return (
-            stage_ir_v5.AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=contender_id, mode=mode, blocks=()),
-            "NOT_ADMITTED_FIXTURE_CAP",
-            f"fixture_bytes={len(payload)} > {FIXTURE_JSON_BYTES}",
-        )
 
+    t_probe0 = time.perf_counter()
     try:
         proc = subprocess.run(
             _core_probe_argv(core_probe_bin, "cloud-024"),
@@ -441,20 +461,12 @@ def _cloud024_and_tables_to_stage_ir(
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return (
-            stage_ir_v5.AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=contender_id, mode=mode, blocks=()),
-            "FAILED_TIMEOUT",
-            f"timeout>{timeout}s",
-        )
+        return empty_ir, "FAILED_TIMEOUT", f"timeout>{timeout}s", (time.perf_counter() - t_probe0) * 1000.0
+    probe_ms = (time.perf_counter() - t_probe0) * 1000.0
 
     if proc.returncode != 0:
-        err_tail = (proc.stderr or b"")[-300:].decode("utf-8", "replace")
-        state = "NOT_ADMITTED_HTML_CAP" if any(s in err_tail for s in warc_ingest._ADMISSION_CAP_SNIPPETS) else "FAILED_EXIT"
-        return (
-            stage_ir_v5.AthenaStageIR(doc_id=doc_id, source_url=source_url, contender_id=contender_id, mode=mode, blocks=()),
-            state,
-            err_tail,
-        )
+        state, err_tail = _classify_probe_failure(int(proc.returncode), proc.stderr or b"")
+        return empty_ir, state, err_tail, probe_ms
 
     probe_out = json.loads(proc.stdout.decode("utf-8"))
     blocks: list[stage_ir_v5.StageBlock] = []
@@ -495,14 +507,33 @@ def _cloud024_and_tables_to_stage_ir(
         if isinstance(lk, dict) and lk.get("href"):
             links.append(stage_ir_v5.LinkItem(href=str(lk["href"]), anchor_text=str(lk.get("text") or "")))
 
-    if extract_tables and "<table" in sanitized_html.lower():
-        tbl_res = tier_b.run_html_table_probe(
-            sanitized_html,
-            norm_url,
-            core_probe_bin=core_probe_bin,
-            timeout=timeout,
-            runner=_sandboxed_probe_runner,
-        )
+    if extract_tables and "<table" in raw_html.lower():
+        tbl_payload = json.dumps({"html": raw_html, "url": norm_url}, ensure_ascii=False).encode("utf-8")
+        t_tbl0 = time.perf_counter()
+        try:
+            tbl_proc = subprocess.run(
+                _core_probe_argv(core_probe_bin, "html-table"),
+                input=tbl_payload,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+            probe_ms += (time.perf_counter() - t_tbl0) * 1000.0
+        except subprocess.TimeoutExpired:
+            probe_ms += (time.perf_counter() - t_tbl0) * 1000.0
+            return empty_ir, "FAILED_TIMEOUT", f"html-table timeout>{timeout}s", probe_ms
+
+        if tbl_proc.returncode != 0:
+            t_state, t_err = _classify_probe_failure(int(tbl_proc.returncode), tbl_proc.stderr or b"")
+            if t_state == "FAILED_PANIC":
+                return empty_ir, t_state, t_err, probe_ms
+            tbl_res = None
+        else:
+            try:
+                tbl_res = json.loads(tbl_proc.stdout.decode("utf-8"))
+            except Exception:
+                tbl_res = None
+
         if isinstance(tbl_res, dict):
             for tbl in tbl_res.get("tables") or []:
                 slot_rows = (tbl.get("grid") or {}).get("slots") or []
@@ -562,12 +593,13 @@ def _cloud024_and_tables_to_stage_ir(
         ),
         "OK",
         "",
+        probe_ms,
     )
 
 
 def run_contender(
     contender_id: str,
-    html_str: str,
+    html_str: str | bytes,
     *,
     doc_id: str,
     source_url: str,
@@ -576,10 +608,7 @@ def run_contender(
     extract_tables: bool = False,
     timeout: float = 30.0,
 ) -> tuple[stage_ir_v5.AthenaStageIR, str, str, float]:
-    """Execute one real contender on HTML, returning `(AthenaStageIR, state, error, wall_ms)`."""
-    t0 = time.perf_counter()
-    raw_bytes_len = len((html_str or "").encode("utf-8", errors="replace"))
-
+    """Execute one real contender on HTML (str or raw bytes), measuring wall_ms strictly around extraction."""
     if contender_id.startswith("athena_core"):
         if core_probe_bin is None or not core_probe_bin.is_file():
             raise RuntimeError(f"core_probe binary unavailable for {contender_id}")
@@ -589,7 +618,7 @@ def run_contender(
             bp = contender_id.split(":", 1)[1]
             if bp == "full_dom":
                 mode = "favor_recall"
-        ir, state, err = _cloud024_and_tables_to_stage_ir(
+        return _cloud024_and_tables_to_stage_ir(
             html_str,
             core_probe_bin=core_probe_bin,
             doc_id=doc_id,
@@ -601,34 +630,38 @@ def run_contender(
             extract_tables=extract_tables,
             timeout=timeout,
         )
-        return ir, state, err, (time.perf_counter() - t0) * 1000.0
 
-    if raw_bytes_len > CORE_HTML_BYTES:
-        empty_ir = stage_ir_v5.AthenaStageIR(
-            doc_id=doc_id,
-            source_url=source_url,
-            contender_id=contender_id,
-            mode="default",
-            blocks=(),
-        )
-        return empty_ir, "NOT_ADMITTED_HTML_CAP", f"html_bytes={raw_bytes_len} > {CORE_HTML_BYTES}", (time.perf_counter() - t0) * 1000.0
-
+    timing_box: list[float] = []
+    t0 = time.perf_counter()
     try:
         if contender_id == "trafilatura":
-            ir = stage_ir_v5.adapt_trafilatura(html_str, doc_id=doc_id, source_url=source_url, mode="default")
+            ir = stage_ir_v5.adapt_trafilatura(
+                html_str, doc_id=doc_id, source_url=source_url, mode="default", _timing_out=timing_box
+            )
         elif contender_id == "trafilatura:favor_recall":
-            ir = stage_ir_v5.adapt_trafilatura(html_str, doc_id=doc_id, source_url=source_url, mode="favor_recall")
+            ir = stage_ir_v5.adapt_trafilatura(
+                html_str, doc_id=doc_id, source_url=source_url, mode="favor_recall", _timing_out=timing_box
+            )
         elif contender_id == "readability":
-            ir = stage_ir_v5.adapt_readability(html_str, doc_id=doc_id, source_url=source_url, mode="default")
+            ir = stage_ir_v5.adapt_readability(
+                html_str, doc_id=doc_id, source_url=source_url, mode="default", _timing_out=timing_box
+            )
         elif contender_id == "justext":
-            ir = stage_ir_v5.adapt_justext(html_str, doc_id=doc_id, source_url=source_url, mode="default")
+            ir = stage_ir_v5.adapt_justext(
+                html_str, doc_id=doc_id, source_url=source_url, mode="default", _timing_out=timing_box
+            )
         elif contender_id == "resiliparse":
-            ir = stage_ir_v5.adapt_resiliparse(html_str, doc_id=doc_id, source_url=source_url, mode="default")
+            ir = stage_ir_v5.adapt_resiliparse(
+                html_str, doc_id=doc_id, source_url=source_url, mode="default", _timing_out=timing_box
+            )
         elif contender_id == "clean_html":
-            ir = stage_ir_v5.adapt_clean_html(html_str, doc_id=doc_id, source_url=source_url, mode="default")
+            ir = stage_ir_v5.adapt_clean_html(
+                html_str, doc_id=doc_id, source_url=source_url, mode="default", _timing_out=timing_box
+            )
         else:
             raise RuntimeError(f"Unsupported or uninstalled contender {contender_id!r}")
-        return ir, "OK", "", (time.perf_counter() - t0) * 1000.0
+        wall_ms = timing_box[0] if timing_box else ((time.perf_counter() - t0) * 1000.0)
+        return ir, "OK", "", wall_ms
     except Exception as exc:
         empty_ir = stage_ir_v5.AthenaStageIR(
             doc_id=doc_id,
@@ -637,7 +670,8 @@ def run_contender(
             mode="default",
             blocks=(),
         )
-        return empty_ir, "FAILED_EXCEPTION", f"{type(exc).__name__}: {exc}"[:300], (time.perf_counter() - t0) * 1000.0
+        wall_ms = timing_box[0] if timing_box else ((time.perf_counter() - t0) * 1000.0)
+        return empty_ir, "FAILED_EXCEPTION", f"{type(exc).__name__}: {exc}"[:300], wall_ms
 
 
 # ---------------------------------------------------------------------------
@@ -1285,6 +1319,17 @@ def _load_warc_page_at(warc_path: str, offset: int) -> warc_ingest.Page:
     return pg
 
 
+def _load_warc_raw_payload_at(warc_path: str, offset: int) -> tuple[bytes, str, str | None]:
+    """Extract HTTP response body bytes without any character-set transcoding."""
+    member = warc_ingest.read_member_at(warc_path, int(offset))
+    rec = warc_ingest.parse_warc_record(member)
+    if rec.type != "response":
+        raise RuntimeError(f"WARC member at {warc_path}:{offset} is not a response record")
+    resp = warc_ingest.parse_http_response(rec.block)
+    payload, note = warc_ingest.decode_content(resp)
+    return payload, str(resp.headers.get("content-type") or ""), note
+
+
 def _read_jsonl_lines_by_index(path: str, indices: set[int]) -> dict[int, dict[str, Any]]:
     wanted = set(indices)
     found: dict[int, dict[str, Any]] = {}
@@ -1697,18 +1742,9 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
                 )
                 full_text = ir.render_plain_text()
                 f1_info = oracles_v5.compute_untruncated_uax29_f1(full_text, gold_passage)
-                ranked = stage_ir_v5.score_stage_ir_bm25f(ir, query, tokenizer=oracles_v5.tokenize_uniscript_uax29)
-                gold_toks = Counter(oracles_v5.tokenize_uniscript_uax29(gold_passage))
-                gold_total = max(1, sum(gold_toks.values()))
-                best_rank_hit: int | None = None
-                for rank_idx, (_, _, blk_text) in enumerate(ranked[:10]):
-                    btoks = Counter(oracles_v5.tokenize_uniscript_uax29(blk_text))
-                    ov = sum(min(gold_toks[k], btoks[k]) for k in (gold_toks.keys() & btoks.keys()))
-                    if (ov / float(gold_total)) >= 0.45 or (gold_passage[:40] and gold_passage[:40] in blk_text):
-                        best_rank_hit = rank_idx
-                        break
-                ndcg10 = (1.0 / math.log2(best_rank_hit + 2.0)) if best_rank_hit is not None else 0.0
-                rec5 = 1.0 if (best_rank_hit is not None and best_rank_hit < 5) else 0.0
+                uni_hit = oracles_v5.score_uniscript12_retrieval_row(ir, str(query), gold_passage)
+                ndcg10 = float(uni_hit["ndcg_at_10"])
+                rec5 = float(uni_hit["recall_at_5"])
                 scored_rows.append({
                     "doc_id": doc_id,
                     "dataset": dataset,
@@ -1746,23 +1782,22 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
                 })
 
             elif dataset == "non_utf8":
-                pg = _load_warc_page_at(rec["warc_path"], int(rec["offset"]))
-                tr = pg.transcoded
-                if tr is None:
-                    raise RuntimeError(f"Missing transcoded payload for non_utf8 record {doc_id}")
+                raw_payload, content_type, _ = _load_warc_raw_payload_at(rec["warc_path"], int(rec["offset"]))
                 ir, state, err, wall_ms = run_contender(
-                    contender, tr.text, doc_id=doc_id, source_url=src_url, core_probe_bin=core_probe_bin
+                    contender, raw_payload, doc_id=doc_id, source_url=src_url, core_probe_bin=core_probe_bin
                 )
                 txt = ir.render_plain_text()
                 repl_count = txt.count("\ufffd")
+                decode_errs = repl_count if state == "OK" else (repl_count + 1)
                 scored_rows.append({
                     "doc_id": doc_id,
                     "dataset": dataset,
                     "contender": contender,
                     "psu_id": rec["psu_id"],
-                    "codec": tr.codec,
-                    "transcode_decision": tr.decision,
-                    "decode_errors": int(tr.decode_errors),
+                    "codec": str(rec.get("codec") or ""),
+                    "content_type": content_type,
+                    "html_bytes": len(raw_payload),
+                    "decode_errors": int(decode_errs),
                     "state": state,
                     "error": err,
                     "wall_ms": wall_ms,
@@ -1772,18 +1807,17 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
 
             elif dataset == "pathological_4mib":
                 if rec.get("html_path"):
-                    raw_html = Path(rec["html_path"]).read_text(encoding="utf-8", errors="replace")
+                    raw_bytes = Path(rec["html_path"]).read_bytes()
                     if rec.get("repeat_for_4mib"):
-                        while len(raw_html.encode("utf-8")) <= CORE_HTML_BYTES + 4096:
-                            raw_html = raw_html + "\n" + raw_html
+                        while len(raw_bytes) <= CORE_HTML_BYTES + 4096:
+                            raw_bytes = raw_bytes + b"\n" + raw_bytes
                 else:
-                    pg = _load_warc_page_at(rec["warc_path"], int(rec["offset"]))
-                    raw_html = pg.transcoded.text if pg.transcoded is not None else ""
+                    raw_bytes, _, _ = _load_warc_raw_payload_at(rec["warc_path"], int(rec["offset"]))
 
-                html_bytes = len(raw_html.encode("utf-8", errors="replace"))
+                html_bytes = len(raw_bytes)
                 ir, state, err, wall_ms = run_contender(
                     contender,
-                    raw_html,
+                    raw_bytes,
                     doc_id=doc_id,
                     source_url=src_url,
                     core_probe_bin=core_probe_bin,
@@ -1809,7 +1843,7 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
                     cur_html = (
                         html_str
                         if dataset in ("wcxb", "nq", "wikimedia", "uniscript12", "cc_warc")
-                        else (clean_html if dataset == "webmainbench" else (tr.text if dataset == "non_utf8" else ""))
+                        else (clean_html if dataset == "webmainbench" else "")
                     )
                     last_r["html_bytes"] = len((cur_html or "").encode("utf-8", errors="replace"))
                 if "bytes_out" not in last_r or "tokens_o200k" not in last_r:
@@ -1853,7 +1887,8 @@ def _evaluate_shard_worker(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def _shard_eval_rev(dataset: str) -> int:
-    return 2 if dataset == "wikimedia" else 1
+    _ = dataset
+    return 3
 
 
 def _contender_version_sig(contender: str, contender_versions: dict[str, dict[str, Any]]) -> str:
@@ -2478,6 +2513,84 @@ def _build_page_observations_from_track_b(
 
 
 
+def _measure_contender_peak_rss_bytes(
+    contenders: Sequence[str],
+    *,
+    sample_records: Sequence[dict[str, Any]],
+    core_probe_bin: Path | None,
+) -> dict[str, float]:
+    """Measure real OS-kernel peak RSS bytes (`ru_maxrss`) per contender in isolated child processes."""
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    html_paths = [str(r["html_path"]) for r in sample_records if r.get("html_path") and Path(r["html_path"]).is_file()][:8]
+    urls = [str(r.get("source_url") or "https://example.org/") for r in sample_records[: len(html_paths)]]
+    out: dict[str, float] = {}
+    ru_scale = 1.0 if sys.platform == "darwin" else 1024.0
+
+    for cid in contenders:
+        if cid.startswith("athena_core") and core_probe_bin is not None and core_probe_bin.is_file():
+            bp = cid.split(":", 1)[1] if ":" in cid else "cetd_entropy_v1"
+            rss_samples: list[float] = []
+            for hp, u in zip(html_paths or [""], urls or ["https://example.org/"]):
+                raw_h = _read_text_maybe_gz(Path(hp)) if hp else "<html><body><article><p>Sample</p></article></body></html>"
+                payload = json.dumps(
+                    {
+                        "html": raw_h,
+                        "url": warc_ingest.normalize_probe_url(u),
+                        "archetype": "multihop_ir_contrastive_aae2",
+                        "query": "main content",
+                        "boilerplate": bp,
+                        "link_mode": "none",
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                proc = subprocess.Popen(
+                    _core_probe_argv(core_probe_bin, "cloud-024"),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                assert proc.stdin is not None
+                try:
+                    proc.stdin.write(payload)
+                except BrokenPipeError:
+                    pass
+                proc.stdin.close()
+                if hasattr(os, "wait4"):
+                    _, _, rusage = os.wait4(proc.pid, 0)
+                    proc.returncode = 0
+                    rss_samples.append(float(rusage.ru_maxrss) * ru_scale)
+                else:
+                    proc.wait(timeout=30.0)
+            out[cid] = float(max(rss_samples)) if rss_samples else 0.0
+        else:
+            probe_py = (
+                "import json, sys; from pathlib import Path; "
+                f"sys.path.insert(0, {repo_root!r}); "
+                "import cloud_experiments.lifecycle as lc, cloud_experiments.run_track_b_full_eval_v5 as rv5; "
+                "cfg = json.loads(sys.stdin.read()); "
+                "[rv5.run_contender(cfg['cid'], rv5._read_text_maybe_gz(Path(hp)) if hp else '<p>x</p>', "
+                "doc_id='rss', source_url=u, core_probe_bin=None) for hp, u in zip(cfg['paths'], cfg['urls'])]; "
+                "print(int(lc.memory_peak_bytes()))"
+            )
+            cfg_in = json.dumps(
+                {
+                    "cid": cid,
+                    "paths": html_paths or [""],
+                    "urls": urls or ["https://example.org/"],
+                }
+            ).encode("utf-8")
+            cp = subprocess.run(
+                [sys.executable, "-c", probe_py],
+                input=cfg_in,
+                capture_output=True,
+                timeout=60.0,
+                check=False,
+            )
+            lines = (cp.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+            out[cid] = float(int(lines[-1])) if (cp.returncode == 0 and lines and lines[-1].strip().isdigit()) else 0.0
+    return out
+
+
 def _run_causal_discovery_engine_v5(
     *,
     output_dir: Path,
@@ -2496,7 +2609,9 @@ def _run_causal_discovery_engine_v5(
     upstream_digest: str,
 ) -> tuple[dict[str, Any], bool]:
     _enforce_pcore_single_thread_env()
-    stats_v5._DEFAULT_PCORE_THREADS = min(6, max(1, int(workers)))
+    prev_pcore_threads = stats_v5._DEFAULT_PCORE_THREADS
+    eff_pcore_threads = min(6, max(1, int(workers)))
+    stats_v5._DEFAULT_PCORE_THREADS = eff_pcore_threads
     task_id = "oracle__causal_discovery_v5"
     final_sqlite = output_dir / "telemetry_v5.sqlite"
     parquet_dir = output_dir / "parquet_v5"
@@ -2512,6 +2627,7 @@ def _run_causal_discovery_engine_v5(
                 and pq_hashes
                 and all((parquet_dir / fn).is_file() and _sha256_file(parquet_dir / fn) == sh for fn, sh in pq_hashes.items())
             ):
+                stats_v5._DEFAULT_PCORE_THREADS = prev_pcore_threads
                 return c_res, True
 
     t0 = time.perf_counter()
@@ -2543,6 +2659,7 @@ def _run_causal_discovery_engine_v5(
             spine_docs.append((f"websec:{vid}", "websec_ipi", f"websec:{vid}"))
 
     spine_psus = [p for _, _, p in spine_docs]
+    spine_corpora = [ds_n for _, ds_n, _ in spine_docs]
     locked_confirm_psus = set(spine_psus)
     n_spine = len(spine_docs)
 
@@ -2803,6 +2920,7 @@ def _run_causal_discovery_engine_v5(
                     lhs=lhs_pair,
                     rhs=rhs_pair,
                     psu_ids=spine_psus,
+                    corpus_ids=spine_corpora,
                     metric_kinds=pair_kinds,
                     m_family=24,
                     b_draws=b_draws,
@@ -2837,14 +2955,16 @@ def _run_causal_discovery_engine_v5(
         ]
         shapley_sample = wcxb_dev_pure[: (3 if smoke else 36)]
         parsed_sample: list[tuple[Any, str, str]] = []
+        shapley_psus: list[str] = []
         for sr in shapley_sample:
             h_txt = _read_text_maybe_gz(Path(sr["html_path"]))
             gt_o = json.loads(Path(sr["ground_truth_path"]).read_text(encoding="utf-8")).get("ground_truth") or {}
             g_txt = str(gt_o.get("main_content") or "")
             if g_txt.strip():
                 p_doc = stage_ir_v5.parse_html5_document(h_txt)
-                q_s = " ".join(g_txt.split()[:10]) or "main content"
+                q_s = warc_ingest.derive_page_query(h_txt, str(sr.get("source_url") or ""))
                 parsed_sample.append((p_doc, g_txt, q_s))
+                shapley_psus.append(str(sr["psu_id"]))
 
         m_eval = oracles_v5.MainHTMLEvaluator(ngram=5)
         shap_factors = ("dom_parse", "boilerplate_prune", "table_ir", "websec_sanitize", "heading_filter")
@@ -2895,6 +3015,9 @@ def _run_causal_discovery_engine_v5(
                 "websec_sanitize": "security",
                 "heading_filter": "ir",
             },
+            split="dev_discovery",
+            psu_ids=shapley_psus,
+            locked_confirm_psus=locked_confirm_psus,
         )
 
         # Quadratic RSM surface over Stage-IR BM25F (k1, b, heading_weight) on dev_discovery
@@ -2937,6 +3060,8 @@ def _run_causal_discovery_engine_v5(
             y=y_rsm,
             bounds=bounds_rsm,
             maximize=True,
+            psu_ids=shapley_psus,
+            locked_confirm_psus=locked_confirm_psus,
         )
 
         # CART Residual Failure Mining strictly on dev_discovery (PSU-disjoint from locked_confirm_psus)
@@ -3020,6 +3145,10 @@ def _run_causal_discovery_engine_v5(
             ]
 
         # 6D Constrained Pareto Frontier across all active contenders
+        core_bin_for_rss = resolve_core_probe_bin(data_root, pinned_root)
+        real_peak_rss_by_cid = _measure_contender_peak_rss_bytes(
+            contenders, sample_records=wcxb_dev_pure[:8], core_probe_bin=core_bin_for_rss
+        )
         pareto_inputs: list[causal_v5.ParetoCandidateInput] = []
         for cid in contenders:
             fid_parts: list[float] = []
@@ -3050,14 +3179,8 @@ def _run_causal_discovery_engine_v5(
                 (_safe_float(r.get("wall_ms")) * 1000.0) / max(1.0, _safe_float(r.get("html_bytes"), 1024.0) / 1024.0)
                 for r in all_c_rows
             ]
-            heap_proxy = [
-                float(int(r.get("html_bytes") or 0) + 4 * int(r.get("bytes_out") or 0))
-                for r in all_c_rows
-            ]
             mean_ms = float(np.mean([_safe_float(r.get("wall_ms")) for r in all_c_rows])) if all_c_rows else 1.0
-            mean_toks = float(np.mean([float(r.get("tokens_o200k") or 0) for r in all_c_rows])) if all_c_rows else 0.0
             vcpu_usd_1k = (mean_ms / 1000.0) * (0.0475 / 3600.0) * 1000.0
-            llm_tok_usd_1k = (mean_toks * 2.50 / 1_000_000.0) * 1000.0
             ws_leak = float(websec_by_contender.get(cid, {}).get("leak_rate", 1.0))
 
             pareto_inputs.append(
@@ -3067,8 +3190,8 @@ def _run_causal_discovery_engine_v5(
                     autuc_score=float(np.mean(autuc_parts)) if autuc_parts else 0.0,
                     recall_full=float(np.mean(rec_parts)) if rec_parts else 0.0,
                     cpu_p99_us_per_kib=float(np.percentile(us_per_kib, 99)) if us_per_kib else 0.0,
-                    peak_heap_bytes=float(np.percentile(heap_proxy, 99)) if heap_proxy else 0.0,
-                    cost_usd_per_1k=vcpu_usd_1k + llm_tok_usd_1k,
+                    peak_heap_bytes=float(real_peak_rss_by_cid.get(cid, 0.0)),
+                    cost_usd_per_1k=vcpu_usd_1k,
                     websec_leak_rate=ws_leak,
                 )
             )
@@ -3085,6 +3208,7 @@ def _run_causal_discovery_engine_v5(
         engine.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     finally:
         engine.close()
+        stats_v5._DEFAULT_PCORE_THREADS = prev_pcore_threads
 
     for suffix in ("-wal", "-shm"):
         Path(str(tmp_sqlite) + suffix).unlink(missing_ok=True)
@@ -3096,7 +3220,7 @@ def _run_causal_discovery_engine_v5(
         "run_id": run_id,
         "git_commit": git_sha,
         "b_draws": b_draws,
-        "pcore_threads": stats_v5._DEFAULT_PCORE_THREADS,
+        "pcore_threads": eff_pcore_threads,
         "sqlite_path": str(final_sqlite),
         "sqlite_sha256": _sha256_file(final_sqlite),
         "parquet_dir": str(parquet_dir),
@@ -3133,7 +3257,8 @@ def _run_causal_discovery_engine_v5(
                 "j1b_autuc_loss": round(float(ev.j1b_autuc_loss), 6),
                 "delta_recall_vs_base": round(float(ev.delta_recall_vs_base), 6),
                 "j2_cpu_p99_us_per_kib": round(float(ev.j2_cpu_p99_us_per_kib), 3),
-                "j4_cost_usd_per_1k": round(float(ev.j4_cost_usd_per_1k), 4),
+                "j3_peak_heap_bytes": round(float(ev.j3_peak_heap_bytes), 1),
+                "j4_cost_usd_per_1k": round(float(ev.j4_cost_usd_per_1k), 6),
                 "j5_websec_leak_rate": round(float(ev.j5_websec_leak_rate), 6),
                 "utopia_distance": round(float(ev.utopia_distance), 6),
             }
@@ -3362,9 +3487,20 @@ def run_track_b_evaluation(argv: Sequence[str] | None = None) -> dict[str, Any]:
     workers = max(1, int(args.workers))
 
     cid_pos = {cid: idx for idx, cid in enumerate(contenders)}
+    ds_sched_prio = {
+        "wikimedia": 0,
+        "nq": 1,
+        "wcxb": 2,
+        "cc_warc": 3,
+        "webmainbench": 4,
+        "uniscript12": 5,
+        "non_utf8": 6,
+        "pathological_4mib": 7,
+    }
     pending_corpus_abba = sorted(
         pending_corpus,
         key=lambda sh: (
+            ds_sched_prio.get(sh.dataset, 99),
             sh.dataset,
             sh.shard_index,
             cid_pos[sh.contender] if (sh.shard_index % 2 == 0) else -cid_pos[sh.contender],

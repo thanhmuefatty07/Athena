@@ -79,7 +79,7 @@
   "dataset_manifest": {
     "artifact_count": 71,
     "byte_size": 28815,
-    "path": "/Users/ngohuy/athena_data/v5_pinned/DATASET_MANIFEST_V5.json",
+    "path": "../../athena_data/v5_pinned/DATASET_MANIFEST_V5.json",
     "sha256": "83a4152ecb876e298a04cd4cf8c3c5651f906f4255089752ad8718a061d8680a",
     "zero_en_vi_favoritism": true
   },
@@ -103,7 +103,7 @@
   "venv_lock": {
     "byte_size": 12107,
     "package_count": 53,
-    "path": "/Users/ngohuy/athena_data/v5_pinned/venv_lock_v5.json",
+    "path": "../../athena_data/v5_pinned/venv_lock_v5.json",
     "python_version": "3.12.16",
     "sha256": "8473f420f6f2b8f4a1628543d89ca8a82cb5ca226dbdf2e820fef9a98954ab28"
   }

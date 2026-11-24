@@ -39,14 +39,54 @@ import pyarrow.parquet as pq
 from scipy import optimize as sp_optimize
 import tiktoken
 
-from cloud_experiments.stats_v5 import ConfirmationReport, DEFAULT_PINNED_ROOT
+import hashlib
+from cloud_experiments.stats_v5 import ConfirmationReport, DEFAULT_PINNED_ROOT, resolve_default_pinned_root
 
 
 SCHEMA_SQL_PATH = Path(__file__).resolve().with_name("telemetry_schema_v5.sql")
 DEFAULT_TIKTOKEN_CACHE_DIR = DEFAULT_PINNED_ROOT / "tiktoken_cache"
 
 TOKEN_BUDGETS_O200K: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
-BYTE_FRAME_BUDGETS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 16384, 32768)
+BYTE_FRAME_BUDGETS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
+
+_O200K_CACHE_FILENAME = "fb374d419588a4632f3f557e76b4b70aebbca790"
+_O200K_CACHE_SHA256 = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
+
+
+class OfflineTiktokenCacheError(RuntimeError, FileNotFoundError):
+    """Raised when the pinned offline o200k_base tiktoken cache is missing or corrupted."""
+
+
+def _enforce_dev_discovery_and_disjoint_psus(
+    caller: str,
+    split: str,
+    psu_ids: Iterable[Any] | None = None,
+    locked_confirm_psus: Iterable[Any] | None = None,
+    splits: Sequence[str] | None = None,
+) -> None:
+    if not isinstance(split, str) or split.strip() != "dev_discovery":
+        raise ValueError(
+            f"Constitutional Zero-Leakage Veto: {caller} is strictly forbidden on split={split!r}; "
+            "only 'dev_discovery' is permitted."
+        )
+    if splits is not None:
+        for row_idx, row_split in enumerate(splits):
+            if not isinstance(row_split, str) or row_split.strip() != "dev_discovery":
+                raise ValueError(
+                    f"Constitutional Zero-Leakage Veto: {caller} row {row_idx} has split={row_split!r}; "
+                    "only 'dev_discovery' is permitted."
+                )
+    if psu_ids is not None:
+        psu_set = {str(p) for p in psu_ids}
+        if locked_confirm_psus is not None:
+            locked_set = {str(p) for p in locked_confirm_psus}
+            overlap = psu_set & locked_set
+            if overlap:
+                sample = sorted(overlap)[:5]
+                raise ValueError(
+                    f"Constitutional Zero-Leakage Veto: {caller} psu_ids overlap locked_confirm_psus "
+                    f"({len(overlap)} leaked PSUs: {sample})."
+                )
 
 
 @dataclass(frozen=True)
@@ -107,8 +147,15 @@ def compute_myerson_owen_shapley(
     characteristic_fn: Callable[[frozenset[str]], float],
     precedence_prereqs: Mapping[str, Sequence[str]] | None = None,
     union_groups: Mapping[str, str] | None = None,
+    *,
+    split: str = "dev_discovery",
+    psu_ids: Iterable[str] | None = None,
+    locked_confirm_psus: Iterable[str] | None = None,
 ) -> dict[str, ShapleyAttribution]:
     """Compute exact Precedence-Restricted Shapley, Grabisch-Roubens interactions, and Owen coalition values."""
+    _enforce_dev_discovery_and_disjoint_psus(
+        "Shapley attribution", split=split, psu_ids=psu_ids, locked_confirm_psus=locked_confirm_psus
+    )
     factor_tup = tuple(factors)
     k = len(factor_tup)
     if k == 0 or k > 16:
@@ -363,46 +410,19 @@ class RsmSurfaceSpec:
     title: str
     default_factors: tuple[str, ...]
     target_metric_id: str
+    maximize: bool = True
 
 
 RSM_6_SURFACES: tuple[RsmSurfaceSpec, ...] = (
-    RsmSurfaceSpec(
-        "RSM-1",
-        "DOM Density & Link-Ratio Boilerplate Pruning Surface",
-        ("dom_density_floor", "link_density_cap", "min_block_tokens"),
-        "wcxb_test_uax29_f1",
-    ),
-    RsmSurfaceSpec(
-        "RSM-2",
-        "BM25F Structural Field & Heading Path Boost Surface",
-        ("bm25_k1", "bm25_b", "heading_boost", "table_anchor_boost"),
-        "nq_tier1_long_hit_at_5",
-    ),
-    RsmSurfaceSpec(
-        "RSM-3",
-        "WHATWG Table Header/Footer & Colspan Normalization Surface",
-        ("header_entropy_floor", "tfoot_agg_penalty", "span_carry_cap"),
-        "reltable_sql_q1_q6_exec_accuracy",
-    ),
-    RsmSurfaceSpec(
-        "RSM-4",
-        "Token & Byte-Frame Budget Allocation Surface",
-        ("prose_budget_share", "table_budget_share", "code_math_reserve"),
-        "autuc_o200k_64_4096",
-    ),
-    RsmSurfaceSpec(
-        "RSM-5",
-        "Empirical-Bayes Bandit Exploration & CUSUM Drift Surface",
-        ("exp3_gamma", "cusum_threshold", "eb_prior_strength"),
-        "cloud_acquisition_cost_usd_per_1k_usable_pages",
-    ),
-    RsmSurfaceSpec(
-        "RSM-6",
-        "SingleFlight Coalescing Window & SourceCache Sharding Surface",
-        ("coalesce_window_ms", "shard_count_log2", "ttl_seconds"),
-        "suite_c2_200k_open_loop_p99_9_latency",
-    ),
+    RsmSurfaceSpec("RSM-1", "DOM Density & Link-Ratio Boilerplate Pruning Surface", ("dom_density_floor", "link_density_cap", "min_block_tokens"), "wcxb_test_uax29_f1", maximize=True),
+    RsmSurfaceSpec("RSM-2", "BM25F Structural Field & Heading Path Boost Surface", ("bm25_k1", "bm25_b", "heading_boost", "table_anchor_boost"), "nq_tier1_long_hit_at_5", maximize=True),
+    RsmSurfaceSpec("RSM-3", "WHATWG Table Header/Footer & Colspan Normalization Surface", ("header_entropy_floor", "tfoot_agg_penalty", "span_carry_cap"), "reltable_sql_q1_q6_exec_accuracy", maximize=True),
+    RsmSurfaceSpec("RSM-4", "Token & Byte-Frame Budget Allocation Surface", ("prose_budget_share", "table_budget_share", "code_math_reserve"), "autuc_o200k_64_4096", maximize=True),
+    RsmSurfaceSpec("RSM-5", "Empirical-Bayes Bandit Exploration & CUSUM Drift Surface", ("exp3_gamma", "cusum_threshold", "eb_prior_strength"), "cloud_acquisition_cost_usd_per_1k_usable_pages", maximize=False),
+    RsmSurfaceSpec("RSM-6", "SingleFlight Coalescing Window & SourceCache Sharding Surface", ("coalesce_window_ms", "shard_count_log2", "ttl_seconds"), "suite_c2_200k_open_loop_p99_9_latency", maximize=False),
 )
+
+_RSM_SPEC_BY_ID: dict[str, RsmSurfaceSpec] = {s.surface_id: s for s in RSM_6_SURFACES}
 
 
 @dataclass(frozen=True)
@@ -417,6 +437,7 @@ class RsmSurfaceFit:
     r2_adj: float
     stationary_point: dict[str, float]
     predicted_optimum: float
+    maximize: bool = True
 
 
 def fit_rsm_quadratic_surface(
@@ -427,14 +448,26 @@ def fit_rsm_quadratic_surface(
     X: np.ndarray,
     y: np.ndarray,
     bounds: Sequence[tuple[float, float]] | None = None,
-    maximize: bool = True,
+    maximize: bool | None = None,
+    *,
+    psu_ids: Iterable[str] | None = None,
+    locked_confirm_psus: Iterable[str] | None = None,
+    splits: Sequence[str] | None = None,
 ) -> RsmSurfaceFit:
     """Fit a full second-order response surface strictly on `dev_discovery`."""
-    if split.strip().lower() != "dev_discovery":
-        raise ValueError(
-            f"Constitutional Zero-Leakage Veto: RSM fitting is strictly forbidden on split={split!r}; "
-            "only 'dev_discovery' is permitted."
-        )
+    _enforce_dev_discovery_and_disjoint_psus(
+        "RSM fitting", split=split, psu_ids=psu_ids, locked_confirm_psus=locked_confirm_psus, splits=splits
+    )
+    spec = _RSM_SPEC_BY_ID.get(surface_id)
+    if maximize is None:
+        maximize = spec.maximize if spec is not None else True
+    else:
+        maximize = bool(maximize)
+        if spec is not None and maximize != spec.maximize:
+            raise ValueError(
+                f"Pre-registered surface {surface_id!r} ({spec.target_metric_id}) requires "
+                f"maximize={spec.maximize}, got maximize={maximize}"
+            )
     names = tuple(factor_names)
     d = len(names)
     X_arr = np.asarray(X, dtype=np.float64)
@@ -543,6 +576,7 @@ def fit_rsm_quadratic_surface(
         r2_adj=float(r2_adj),
         stationary_point={names[i]: float(best_x[i]) for i in range(d)},
         predicted_optimum=float(best_val),
+        maximize=bool(maximize),
     )
 
 
@@ -806,16 +840,54 @@ def mine_cart_residual_failures(
 
 
 _O200K_ENCODER: Any | None = None
+_O200K_ENCODER_BY_CACHE: dict[str, Any] = {}
 
 
-def _get_offline_o200k_encoder() -> Any:
+def _get_offline_o200k_encoder(cache_dir: Path | str | None = None) -> Any:
     global _O200K_ENCODER
-    if _O200K_ENCODER is not None:
-        return _O200K_ENCODER
-    if "TIKTOKEN_CACHE_DIR" not in os.environ and DEFAULT_TIKTOKEN_CACHE_DIR.is_dir():
-        os.environ["TIKTOKEN_CACHE_DIR"] = str(DEFAULT_TIKTOKEN_CACHE_DIR)
-    _O200K_ENCODER = tiktoken.get_encoding("o200k_base")
-    return _O200K_ENCODER
+    if cache_dir is not None:
+        eff_dir = Path(cache_dir).expanduser()
+    elif "TIKTOKEN_CACHE_DIR" in os.environ:
+        raw_env = os.environ["TIKTOKEN_CACHE_DIR"].strip()
+        if not raw_env:
+            raise OfflineTiktokenCacheError(
+                "TIKTOKEN_CACHE_DIR is empty; refusing live network download of o200k_base."
+            )
+        eff_dir = Path(raw_env).expanduser()
+    else:
+        eff_dir = resolve_default_pinned_root() / "tiktoken_cache"
+
+    cache_file = eff_dir / _O200K_CACHE_FILENAME
+    if not cache_file.is_file():
+        raise OfflineTiktokenCacheError(
+            f"Offline tiktoken o200k_base cache missing at {cache_file}; live network download is forbidden."
+        )
+
+    cache_key = str(cache_file.resolve())
+    cached_enc = _O200K_ENCODER_BY_CACHE.get(cache_key)
+    if cached_enc is not None:
+        return cached_enc
+
+    actual_sha = hashlib.sha256(cache_file.read_bytes()).hexdigest()
+    if actual_sha != _O200K_CACHE_SHA256:
+        raise OfflineTiktokenCacheError(
+            f"Offline tiktoken o200k_base SHA-256 mismatch at {cache_file}: "
+            f"expected {_O200K_CACHE_SHA256}, got {actual_sha}"
+        )
+
+    prev_env = os.environ.get("TIKTOKEN_CACHE_DIR")
+    os.environ["TIKTOKEN_CACHE_DIR"] = str(eff_dir)
+    try:
+        enc = tiktoken.get_encoding("o200k_base")
+    finally:
+        if cache_dir is not None:
+            if prev_env is None:
+                os.environ.pop("TIKTOKEN_CACHE_DIR", None)
+            else:
+                os.environ["TIKTOKEN_CACHE_DIR"] = prev_env
+    _O200K_ENCODER_BY_CACHE[cache_key] = enc
+    _O200K_ENCODER = enc
+    return enc
 
 
 @dataclass(frozen=True)
@@ -832,13 +904,13 @@ class AutucCurveResult:
     full_f1: float
 
 
-def _multiset_prf(cand_tokens: Sequence[int], gold_counter: Counter[int], gold_total: int) -> tuple[float, float, float]:
-    if gold_total <= 0 or not cand_tokens:
+def _multiset_prf(cand_tokens: Sequence[int], gold_counter: Counter[int], recall_denom: int) -> tuple[float, float, float]:
+    if recall_denom <= 0 or not cand_tokens:
         return (0.0, 0.0, 0.0)
     c_cnt = Counter(cand_tokens)
     overlap = sum(min(cnt, gold_counter[tok]) for tok, cnt in c_cnt.items() if tok in gold_counter)
     prec = min(1.0, max(0.0, float(overlap) / float(len(cand_tokens))))
-    rec = min(1.0, max(0.0, float(overlap) / float(gold_total)))
+    rec = min(1.0, max(0.0, float(overlap) / float(recall_denom)))
     f1 = min(1.0, max(0.0, (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0))
     return prec, rec, f1
 
@@ -849,7 +921,7 @@ def compute_autuc_o200k(
     token_budgets: Sequence[int] = TOKEN_BUDGETS_O200K,
     byte_budgets: Sequence[int] = BYTE_FRAME_BUDGETS,
 ) -> AutucCurveResult:
-    """Compute airgapped `o200k_base` Area Under Token/Byte Utility Curve across 64..4096 tokens & 512..32768 bytes."""
+    """Compute airgapped `o200k_base` Area Under Token/Byte Utility Curve across 64..4096 tokens & 512..65536 bytes."""
     enc = _get_offline_o200k_encoder()
     gold_toks = enc.encode_ordinary(gold_text)
     cand_toks = enc.encode_ordinary(candidate_text)
@@ -862,8 +934,8 @@ def compute_autuc_o200k(
     for b_tok in t_budgets:
         b_tok_lim = max(0, int(b_tok))
         cand_pref_t = cand_toks[:b_tok_lim]
-        gold_pref_t = gold_toks[:b_tok_lim]
-        _, r_b, f1_b = _multiset_prf(cand_pref_t, Counter(gold_pref_t), len(gold_pref_t))
+        denom_t = min(gold_total, b_tok_lim)
+        _, r_b, f1_b = _multiset_prf(cand_pref_t, gold_counter, denom_t)
         t_f1.append(f1_b)
         t_rec.append(r_b)
 
@@ -875,17 +947,22 @@ def compute_autuc_o200k(
             cum.append(acc)
         return cum
 
-    gold_cum_bytes = _cum_token_byte_lengths(gold_toks)
+    gold_sorted_lens = sorted(len(enc.decode_single_token_bytes(tok)) for tok in gold_toks)
+    gold_min_cum_bytes = [0]
+    acc_g = 0
+    for gl_b in gold_sorted_lens:
+        acc_g += gl_b
+        gold_min_cum_bytes.append(acc_g)
+
     cand_cum_bytes = _cum_token_byte_lengths(cand_toks)
     b_budgets = tuple(int(b) for b in byte_budgets)
     b_f1: list[float] = []
     for b_lim in b_budgets:
         b_lim_int = max(0, int(b_lim))
         k_cand = max(0, bisect_right(cand_cum_bytes, b_lim_int) - 1)
-        k_gold = max(0, bisect_right(gold_cum_bytes, b_lim_int) - 1)
+        denom_b = max(0, bisect_right(gold_min_cum_bytes, b_lim_int) - 1)
         cand_pref_b = cand_toks[:k_cand]
-        gold_pref_b = gold_toks[:k_gold]
-        _, _, f1_b = _multiset_prf(cand_pref_b, Counter(gold_pref_b), len(gold_pref_b))
+        _, _, f1_b = _multiset_prf(cand_pref_b, gold_counter, denom_b)
         b_f1.append(f1_b)
 
     if len(t_budgets) >= 2:
@@ -1278,6 +1355,13 @@ class CausalDiscoveryEngine:
             )
         return len(rows)
 
+    def _assert_run_not_locked_confirm(self, run_id: str, caller: str) -> None:
+        row = self.conn.execute("SELECT split FROM runs_v5 WHERE run_id = ?", (str(run_id),)).fetchone()
+        if row is not None and str(row[0]).strip() == "locked_confirm":
+            raise ValueError(
+                f"Constitutional Zero-Leakage Veto: {caller} forbidden on run_id={run_id!r} registered with split='locked_confirm'."
+            )
+
     def run_and_record_shapley(
         self,
         run_id: str,
@@ -1287,13 +1371,26 @@ class CausalDiscoveryEngine:
         precedence_prereqs: Mapping[str, Sequence[str]] | None = None,
         union_groups: Mapping[str, str] | None = None,
         recorded_at: str | None = None,
+        *,
+        split: str = "dev_discovery",
+        psu_ids: Iterable[str] | None = None,
+        locked_confirm_psus: Iterable[str] | None = None,
     ) -> dict[str, ShapleyAttribution]:
+        self._assert_run_not_locked_confirm(run_id, "run_and_record_shapley")
+        psu_seq = tuple(psu_ids) if psu_ids is not None else None
+        locked_seq = tuple(locked_confirm_psus) if locked_confirm_psus is not None else None
+        _enforce_dev_discovery_and_disjoint_psus(
+            "run_and_record_shapley", split=split, psu_ids=psu_seq, locked_confirm_psus=locked_seq
+        )
         ts = recorded_at or _utc_now_iso()
         attributions = compute_myerson_owen_shapley(
             factors=factors,
             characteristic_fn=characteristic_fn,
             precedence_prereqs=precedence_prereqs,
             union_groups=union_groups,
+            split=split,
+            psu_ids=psu_seq,
+            locked_confirm_psus=locked_seq,
         )
         rows = []
         for a in attributions.values():
@@ -1335,9 +1432,14 @@ class CausalDiscoveryEngine:
         X: np.ndarray,
         y: np.ndarray,
         bounds: Sequence[tuple[float, float]] | None = None,
-        maximize: bool = True,
+        maximize: bool | None = None,
         recorded_at: str | None = None,
+        *,
+        psu_ids: Iterable[str] | None = None,
+        locked_confirm_psus: Iterable[str] | None = None,
+        splits: Sequence[str] | None = None,
     ) -> RsmSurfaceFit:
+        self._assert_run_not_locked_confirm(run_id, "run_and_record_rsm")
         ts = recorded_at or _utc_now_iso()
         fit = fit_rsm_quadratic_surface(
             surface_id=surface_id,
@@ -1348,6 +1450,9 @@ class CausalDiscoveryEngine:
             y=y,
             bounds=bounds,
             maximize=maximize,
+            psu_ids=psu_ids,
+            locked_confirm_psus=locked_confirm_psus,
+            splits=splits,
         )
         with self.conn:
             self.conn.execute(
@@ -1390,6 +1495,7 @@ class CausalDiscoveryEngine:
         psu_ids: Sequence[str] | None = None,
         locked_confirm_psus: Iterable[str] | None = None,
     ) -> list[CartFailureRule]:
+        self._assert_run_not_locked_confirm(run_id, "run_and_record_cart")
         ts = recorded_at or _utc_now_iso()
         rules = mine_cart_residual_failures(
             features=features,

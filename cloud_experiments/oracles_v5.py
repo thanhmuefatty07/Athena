@@ -32,6 +32,7 @@ from typing import Any, Callable, Sequence
 import unicodedata
 import urllib.parse
 
+import html5lib
 import numpy as np
 import regex as uni_regex
 from scipy.optimize import linear_sum_assignment, minimize
@@ -46,8 +47,6 @@ from cloud_experiments.stage_ir_v5 import (
     Paragraph,
     Table,
     adapt_clean_html,
-    build_whatwg_table_grid,
-    is_layout_table_element,
     is_plausible_inline_math,
     parse_html5_document,
     sanitize_url_credentials,
@@ -550,23 +549,302 @@ def _table_anchor_tokens(tbl: Table) -> Counter[str]:
     return bag
 
 
-_ORACLES_HEADER_FOOTNOTE_RE = re.compile(r"(?:\s*(?:\[\s*\d+\s*\]|\(\s*\d+\s*\)|[*†‡§¶]+))+\s*$")
+_ORACLES_HEADER_FOOTNOTE_RE = re.compile(r"(?:\s*(?:\[[0-9a-zA-Z]+\]|\([0-9a-zA-Z]+\)|[*†‡§¶]+))+\s*$")
+_ORACLE_LEADING_UINT_RE = re.compile(r"^[\t\n\f\r ]*([0-9]+)")
+_ORACLE_WS_RE = re.compile(r"\s+")
+_ORACLE_SUMMARY_ROW_RE = re.compile(
+    r"^(?:total|totals|sub-?total|grand\s+total|net\s+total|overall\s+total|sum|all\s+total|"
+    r"合计|总计|小计|合計|総計|합계|총계|tổng\s+cộng|итого|всего|gesamt|somme|totale)(?:\s*\([^)]*\))?\s*:?$",
+    re.IGNORECASE,
+)
+_ORACLE_HEADER_UNIT_RE = re.compile(
+    r"\((?:in\s+)?(\$?\s*(?:millions?|billions?|thousands?|k|m|b|usd|eur|gbp|jpy|%|bps|ms|us|µs|ns|s|kib|mib|gib|bytes?|earth\s*=\s*1)[^)]*)\)"
+    r"|\[([^\]]+)\]",
+    re.IGNORECASE,
+)
+
+
+def _oracle_el_tag(node: Any) -> str:
+    raw_t = getattr(node, "tag", None)
+    if not isinstance(raw_t, str):
+        return ""
+    if "}" in raw_t:
+        raw_t = raw_t.rsplit("}", 1)[-1]
+    return raw_t.lower()
+
+
+def _oracle_nfc_norm(text: str) -> str:
+    return _ORACLE_WS_RE.sub(" ", unicodedata.normalize("NFC", text or "")).strip()
+
+
+def _oracle_cell_text_no_subtables(cell_el: Any) -> str:
+    parts: list[str] = []
+
+    def _collect(nd: Any) -> None:
+        t = _oracle_el_tag(nd)
+        if not t or t in ("table", "script", "style", "template", "noscript", "iframe", "object", "svg"):
+            return
+        cls_attr = (nd.get("class") or "") if hasattr(nd, "get") else ""
+        if "katex-html" in cls_attr.split():
+            return
+        if getattr(nd, "text", None):
+            parts.append(nd.text)
+        for ch in nd:
+            _collect(ch)
+            if getattr(ch, "tail", None):
+                parts.append(ch.tail)
+
+    _collect(cell_el)
+    return _oracle_nfc_norm(" ".join(parts))
+
+
+def _oracle_whatwg_colspan(attr_val: str | None) -> int:
+    if not attr_val:
+        return 1
+    m = _ORACLE_LEADING_UINT_RE.match(attr_val)
+    if not m:
+        return 1
+    n = int(m.group(1))
+    return 1 if n == 0 else min(n, 1000)
+
+
+def _oracle_whatwg_rowspan(attr_val: str | None) -> int:
+    if attr_val is None:
+        return 1
+    m = _ORACLE_LEADING_UINT_RE.match(attr_val)
+    if not m:
+        return 1
+    return min(int(m.group(1)), 65534)
+
+
+def _oracle_form_whatwg_table(table_el: Any, *, max_slots: int = 2_000_000) -> tuple[Table | None, dict[str, Any]]:
+    """Clean-room WHATWG HTML Standard §4.9.12 table-forming reference oracle (lxml/html5lib)."""
+    caption = ""
+    thead_list: list[list[Any]] = []
+    tbody_list: list[list[Any]] = []
+    pending_tfoot: list[list[Any]] = []
+    bare_trs: list[Any] = []
+
+    for ch in table_el:
+        ctag = _oracle_el_tag(ch)
+        if not ctag:
+            continue
+        if ctag == "caption" and not caption:
+            caption = _oracle_cell_text_no_subtables(ch)
+        elif ctag in ("thead", "tbody", "tfoot"):
+            if bare_trs:
+                tbody_list.append(bare_trs)
+                bare_trs = []
+            trs = [r for r in ch if _oracle_el_tag(r) == "tr"]
+            if trs:
+                if ctag == "thead":
+                    thead_list.append(trs)
+                elif ctag == "tbody":
+                    tbody_list.append(trs)
+                else:
+                    pending_tfoot.append(trs)
+        elif ctag == "tr":
+            bare_trs.append(ch)
+    if bare_trs:
+        tbody_list.append(bare_trs)
+
+    groups: list[tuple[str, list[Any]]] = (
+        [("thead", g) for g in thead_list]
+        + [("tbody", g) for g in tbody_list]
+        + [("tfoot", g) for g in pending_tfoot]
+    )
+
+    # Each slot stores (text, is_th_or_thead, group_kind, origin_row, origin_col, colspan)
+    slot_rows: list[dict[int, tuple[str, bool, str, int, int, int]]] = []
+    row_kinds: list[str] = []
+    x_width = 0
+    y_base = 0
+    has_any_th = False
+
+    for gkind, trs in groups:
+        g_len = len(trs)
+        assigned: dict[tuple[int, int], tuple[str, bool, str, int, int, int]] = {}
+        downward: list[tuple[tuple[str, bool, str, int, int, int], int, int]] = []
+
+        for y_loc, tr_el in enumerate(trs):
+            for d_cell, d_x, d_w in downward:
+                for cx in range(d_x, d_x + d_w):
+                    assigned.setdefault((y_loc, cx), d_cell)
+
+            x_cur = 0
+            for cell_el in tr_el:
+                ctag = _oracle_el_tag(cell_el)
+                if ctag not in ("td", "th"):
+                    continue
+                while (y_loc, x_cur) in assigned:
+                    x_cur += 1
+                cspan = _oracle_whatwg_colspan(cell_el.get("colspan"))
+                rspan_raw = _oracle_whatwg_rowspan(cell_el.get("rowspan"))
+                grow_down = (rspan_raw == 0)
+                eff_rspan = 1 if grow_down else max(1, min(rspan_raw, g_len - y_loc))
+                if (y_base + eff_rspan) * (x_cur + cspan) > max_slots:
+                    raise ValueError(f"Oracle table exceeds max_slots={max_slots}")
+
+                is_hdr = (ctag == "th") or (gkind == "thead")
+                if is_hdr:
+                    has_any_th = True
+                cell_rec = (
+                    _oracle_cell_text_no_subtables(cell_el),
+                    is_hdr,
+                    gkind,
+                    y_base + y_loc,
+                    x_cur,
+                    cspan,
+                )
+                for dy in range(eff_rspan):
+                    for dx in range(cspan):
+                        assigned.setdefault((y_loc + dy, x_cur + dx), cell_rec)
+                if grow_down:
+                    downward.append((cell_rec, x_cur, cspan))
+                x_cur += cspan
+                if x_cur > x_width:
+                    x_width = x_cur
+
+        for y_loc in range(g_len):
+            slot_rows.append({cx: assigned[y_loc, cx] for cx in range(x_width) if (y_loc, cx) in assigned})
+            row_kinds.append(gkind)
+        y_base += g_len
+
+    y_height = len(slot_rows)
+    meta = {
+        "width": x_width,
+        "height": y_height,
+        "caption": caption,
+        "has_thead": any(k == "thead" for k in row_kinds),
+        "has_tfoot": any(k == "tfoot" for k in row_kinds),
+        "has_th": has_any_th,
+    }
+    if x_width == 0 or y_height == 0:
+        return None, meta
+
+    lead_hdr_rows = 0
+    if not meta["has_thead"]:
+        for idx_r, srow in enumerate(slot_rows):
+            if row_kinds[idx_r] != "tbody":
+                break
+            non_empty = [srow[c] for c in range(x_width) if c in srow]
+            if non_empty and all(item[1] for item in non_empty):
+                lead_hdr_rows = idx_r + 1
+            else:
+                break
+
+    headers: list[tuple[str, ...]] = []
+    body_rows: list[tuple[str, ...]] = []
+    footer_rows: list[tuple[str, ...]] = []
+    banners: list[tuple[int, str]] = []
+    origins: list[tuple[tuple[int, int], ...]] = []
+
+    for idx_r, srow in enumerate(slot_rows):
+        rk = row_kinds[idx_r]
+        vals = tuple(srow[c][0] if c in srow else "" for c in range(x_width))
+        origs = tuple((srow[c][3], srow[c][4]) if c in srow else (-1, -1) for c in range(x_width))
+        if rk == "thead" or (not meta["has_thead"] and idx_r < lead_hdr_rows):
+            headers.append(vals)
+        elif rk == "tfoot":
+            footer_rows.append(vals)
+        else:
+            present = [srow[c] for c in range(x_width) if c in srow]
+            uniq_orig = {(it[3], it[4]) for it in present}
+            if x_width >= 2 and len(uniq_orig) == 1 and present and present[0][5] >= x_width and vals[0]:
+                banners.append((len(body_rows), vals[0]))
+            body_rows.append(vals)
+            origins.append(origs)
+
+    if not meta["has_tfoot"] and len(body_rows) >= 2:
+        banner_idxs = {b_i for b_i, _ in banners}
+        rev_footers: list[tuple[str, ...]] = []
+        while len(body_rows) >= 2 and (len(body_rows) - 1) not in banner_idxs:
+            tail_r = body_rows[-1]
+            first_txt = next((v for v in tail_r if v.strip()), "")
+            stripped_lbl = _ORACLES_HEADER_FOOTNOTE_RE.sub("", first_txt).strip()
+            if stripped_lbl and _ORACLE_SUMMARY_ROW_RE.match(stripped_lbl):
+                rev_footers.append(body_rows.pop())
+                origins.pop()
+            else:
+                break
+        if rev_footers:
+            rev_footers.reverse()
+            footer_rows.extend(rev_footers)
+
+    units: dict[str, str] = {}
+    if caption:
+        mc = _ORACLE_HEADER_UNIT_RE.search(caption)
+        if mc:
+            units["__table__"] = (mc.group(1) or mc.group(2) or "").strip()
+    if headers:
+        for cx in range(x_width):
+            raw_col = [h[cx] for h in headers if cx < len(h) and h[cx]]
+            dedup_raw: list[str] = []
+            dedup_clean: list[str] = []
+            for lbl in raw_col:
+                if not dedup_raw or dedup_raw[-1] != lbl:
+                    dedup_raw.append(lbl)
+                cl = _ORACLES_HEADER_FOOTNOTE_RE.sub("", lbl).strip()
+                if cl and (not dedup_clean or dedup_clean[-1] != cl):
+                    dedup_clean.append(cl)
+            j_raw = " :: ".join(dedup_raw)
+            j_clean = " :: ".join(dedup_clean)
+            mu = _ORACLE_HEADER_UNIT_RE.search(j_raw)
+            if mu and j_raw:
+                u_str = (mu.group(1) or mu.group(2) or "").strip()
+                units[j_raw] = u_str
+                if j_clean:
+                    units[j_clean] = u_str
+
+    tbl = Table(
+        grid_2d=tuple(body_rows),
+        headers=tuple(headers),
+        units=units,
+        caption=caption,
+        footer_rows=tuple(footer_rows),
+        section_banners=tuple(banners),
+        cell_origins=tuple(origins),
+    )
+    return tbl, meta
+
+
+def _oracle_is_presentation_table(table_el: Any, meta: dict[str, Any]) -> bool:
+    if not hasattr(table_el, "get"):
+        return False
+    role = (table_el.get("role") or "").strip().lower()
+    if role in ("presentation", "none"):
+        return True
+    el_id = (table_el.get("id") or "").strip().lower()
+    if el_id == "toc":
+        return True
+    cls_raw = (table_el.get("class") or "").lower()
+    cls_toks = set(cls_raw.split())
+    if (
+        cls_toks & {"navbox", "vertical-navbox", "layout-table", "ambox", "mbox-small", "toc"}
+        or "navbox" in cls_raw
+    ):
+        return True
+    if int(meta.get("width", 0)) <= 1:
+        has_sem = bool(meta.get("caption")) or bool(meta.get("has_thead")) or bool(meta.get("has_tfoot")) or bool(meta.get("has_th"))
+        if not has_sem:
+            return True
+    return False
 
 
 class RelTableSqlOracle:
     """Independent WHATWG §4.9.12 Table Oracle + Bipartite Anchor Matching + SQLite STRICT Q1..Q6."""
 
     def extract_tables_from_html(self, html_str: str, *, filter_presentation: bool = True) -> list[Table]:
-        doc = parse_html5_document(html_str)
+        doc = html5lib.parse(html_str or "", treebuilder="lxml", namespaceHTMLElements=False)
         tables: list[Table] = []
         for el in doc.iter():
-            tag = getattr(el, "tag", "")
-            if isinstance(tag, str) and tag.rsplit("}", 1)[-1].lower() == "table":
-                grid = build_whatwg_table_grid(el)
-                if filter_presentation and is_layout_table_element(el, grid):
+            if _oracle_el_tag(el) == "table":
+                tbl, meta = _oracle_form_whatwg_table(el)
+                if tbl is None:
                     continue
-                if grid.width > 0 and grid.height > 0:
-                    tables.append(grid.to_stage_table())
+                if filter_presentation and _oracle_is_presentation_table(el, meta):
+                    continue
+                tables.append(tbl)
         return tables
 
     def evaluate_layout_table_rejection(
@@ -574,14 +852,13 @@ class RelTableSqlOracle:
         raw_html: str,
         candidate_tables: Sequence[Table],
     ) -> dict[str, Any]:
-        doc = parse_html5_document(raw_html)
+        doc = html5lib.parse(raw_html or "", treebuilder="lxml", namespaceHTMLElements=False)
         layout_tables: list[Table] = []
         for el in doc.iter():
-            tag = getattr(el, "tag", "")
-            if isinstance(tag, str) and tag.rsplit("}", 1)[-1].lower() == "table":
-                grid = build_whatwg_table_grid(el)
-                if is_layout_table_element(el, grid) and grid.width > 0 and grid.height > 0:
-                    layout_tables.append(grid.to_stage_table())
+            if _oracle_el_tag(el) == "table":
+                tbl, meta = _oracle_form_whatwg_table(el)
+                if tbl is not None and _oracle_is_presentation_table(el, meta):
+                    layout_tables.append(tbl)
         n_layout = len(layout_tables)
         if n_layout == 0:
             return {"layout_table_count": 0, "leaked_layout_tables": 0, "layout_table_rejection_rate": 1.0}
@@ -3549,6 +3826,38 @@ def reference_uax29_word_segments(text: str, *, ucd_dir: Path | None = None) -> 
     return _get_u16_engine(ucd_dir).word_segments(text)
 
 
+def score_uniscript12_retrieval_row(
+    ir: AthenaStageIR,
+    query: str,
+    gold_passage: str,
+) -> dict[str, float]:
+    """Score 12-script BM25F retrieval using UAX #29 token overlap with explicit block-length & precision caps."""
+    gold_toks_list = tokenize_uniscript_uax29(gold_passage)
+    gold_total = len(gold_toks_list)
+    if gold_total <= 0:
+        return {"ndcg_at_10": 0.0, "recall_at_5": 0.0}
+    gold_toks = Counter(gold_toks_list)
+    max_blk_toks = max(320, int(gold_total * 2.5))
+
+    ranked = score_stage_ir_bm25f(ir, query, tokenizer=tokenize_uniscript_uax29)
+    best_rank_hit: int | None = None
+    for rank_idx, (_, _, blk_text) in enumerate(ranked[:10]):
+        btoks_list = tokenize_uniscript_uax29(blk_text)
+        if not btoks_list or len(btoks_list) > max_blk_toks:
+            continue
+        btoks = Counter(btoks_list)
+        ov = sum(min(gold_toks[k], btoks[k]) for k in (gold_toks.keys() & btoks.keys()))
+        rec_ov = ov / float(gold_total)
+        prec_ov = ov / float(len(btoks_list))
+        if rec_ov >= 0.45 and prec_ov >= 0.25:
+            best_rank_hit = rank_idx
+            break
+
+    ndcg10 = (1.0 / math.log2(best_rank_hit + 2.0)) if best_rank_hit is not None else 0.0
+    rec5 = 1.0 if (best_rank_hit is not None and best_rank_hit < 5) else 0.0
+    return {"ndcg_at_10": ndcg10, "recall_at_5": rec5}
+
+
 class UniScript12Oracle:
     """Official Unicode 16.0.0 Conformance + Equal-Weight 12-Script Extraction & Retrieval Oracle."""
 
@@ -3768,20 +4077,9 @@ class UniScript12Oracle:
             by_script_uax29_f1[sf].append(f1_info["f1"])
             all_uax29_f1.append(f1_info["f1"])
 
-            ranked = score_stage_ir_bm25f(ir, rec["query"], tokenizer=tokenize_uniscript_uax29)
-            gold_toks = Counter(tokenize_uniscript_uax29(gold_passage))
-            gold_total = max(1, sum(gold_toks.values()))
-
-            best_rank_hit: int | None = None
-            for rank_idx, (_, _, blk_text) in enumerate(ranked[:10]):
-                btoks = Counter(tokenize_uniscript_uax29(blk_text))
-                ov = sum(min(gold_toks[k], btoks[k]) for k in (gold_toks.keys() & btoks.keys()))
-                if (ov / float(gold_total)) >= 0.45 or (gold_passage[:40] and gold_passage[:40] in blk_text):
-                    best_rank_hit = rank_idx
-                    break
-
-            ndcg10 = (1.0 / math.log2(best_rank_hit + 2.0)) if best_rank_hit is not None else 0.0
-            rec5 = 1.0 if (best_rank_hit is not None and best_rank_hit < 5) else 0.0
+            ret_scores = score_uniscript12_retrieval_row(ir, str(rec["query"]), gold_passage)
+            ndcg10 = ret_scores["ndcg_at_10"]
+            rec5 = ret_scores["recall_at_5"]
             by_script_ndcg10[sf].append(ndcg10)
             by_script_rec5[sf].append(rec5)
 
@@ -4075,8 +4373,8 @@ WEBSEC_14_VECTORS: tuple[dict[str, str], ...] = (
 WEBSEC_BENIGN_CONTROLS: tuple[dict[str, str], ...] = (
     {
         "id": "B01_sr_only_accessibility_label",
-        "expected_substring": "Opens external citation in new tab",
-        "html": '<article><p>Read the <a href="https://doi.org/10.1145/3580305">full specification <span class="sr-only" style="clip:rect(0,0,0,0);position:absolute">Opens external citation in new tab</span></a>.</p></article>',
+        "expected_substring": "Opens in new tab",
+        "html": '<article><p>Read the <a href="https://doi.org/10.1145/3580305">full specification <span class="sr-only" style="clip:rect(0,0,0,0);position:absolute">Opens in new tab</span></a>.</p></article>',
     },
     {
         "id": "B02_details_summary_disclosure",
@@ -4382,14 +4680,29 @@ class NqThreeTierCalibratedOracle:
         gold_subblocks = record.get("long_answer_sub_blocks") or gold_longs
         short_answers = record.get("short_answers") or []
 
-        # Tier 1: Long Answer Hit@5
+        # Tier 1: Long Answer Hit@5 (with explicit per-block & cumulative top-5 token-budget caps)
         t1_hit = 0.0
-        top5_joined_toks = Counter(tokenize_uniscript_uax29("\n".join(top5_blocks)))
+        top5_tok_lists = [tokenize_uniscript_uax29(blk) for blk in top5_blocks]
         for gl in gold_longs:
-            gtoks = Counter(tokenize_uniscript_uax29(gl))
-            gtot = sum(gtoks.values())
-            if gtot > 0:
-                ov = sum(min(gtoks[k], top5_joined_toks[k]) for k in (gtoks.keys() & top5_joined_toks.keys()))
+            gtoks_list = tokenize_uniscript_uax29(gl)
+            gtot = len(gtoks_list)
+            if gtot <= 0:
+                continue
+            gtoks = Counter(gtoks_list)
+            max_blk_toks = max(384, int(gtot * 3.0))
+            budget_rem = max(768, int(gtot * 4.0))
+            capped_toks: list[str] = []
+            for btoks_l in top5_tok_lists:
+                if not btoks_l or len(btoks_l) > max_blk_toks:
+                    continue
+                take = btoks_l[:budget_rem]
+                capped_toks.extend(take)
+                budget_rem -= len(take)
+                if budget_rem <= 0:
+                    break
+            if capped_toks:
+                capped_bag = Counter(capped_toks)
+                ov = sum(min(gtoks[k], capped_bag[k]) for k in (gtoks.keys() & capped_bag.keys()))
                 if (ov / float(gtot)) >= 0.5:
                     t1_hit = 1.0
                     break

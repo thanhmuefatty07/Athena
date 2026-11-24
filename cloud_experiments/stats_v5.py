@@ -33,6 +33,7 @@ from pathlib import Path
 import platform
 import re
 import subprocess
+import zlib
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -1308,6 +1309,7 @@ def evaluate_confirmation_family(
     alpha: float = 0.05,
     r_lag1_by_metric: Mapping[str, float | None] | None = None,
     metric_kinds: Mapping[str, str] | None = None,
+    corpus_ids: Sequence[Any] | np.ndarray | None = None,
 ) -> ConfirmationReport:
     """Evaluate a family of paired metrics under the Athena v5 Constitutional Statistical Contract."""
     kinds_map = dict(metric_kinds) if metric_kinds is not None else {}
@@ -1323,11 +1325,21 @@ def evaluate_confirmation_family(
     counts_full = np.bincount(cluster_inv_full, minlength=n_clusters_full).astype(np.float64)
     n_eff_design_cap_full = (float(n_obs_full) ** 2) / max(1.0, float(np.dot(counts_full, counts_full)))
 
+    corpus_str_arr: np.ndarray | None = None
+    distinct_corpora_total = 1
+    if corpus_ids is not None:
+        raw_c_arr = np.asarray(corpus_ids)
+        if raw_c_arr.ndim != 1 or int(raw_c_arr.shape[0]) != n_obs_full:
+            raise ValueError(f"corpus_ids length mismatch: expected {n_obs_full}, got {raw_c_arr.shape}")
+        corpus_str_arr = np.asarray([str(c) for c in raw_c_arr], dtype=object)
+        distinct_corpora_total = len(set(corpus_str_arr.tolist()))
+    canon_corpus_cache: dict[tuple[str, ...], tuple[np.ndarray, np.ndarray, int, int]] = {}
+
     m_eff_family = max(int(m_family), len(metric_ids))
     alpha_tail = float(alpha) / (2.0 * float(m_eff_family))
 
     raw_entries: list[dict[str, Any]] = []
-    # Use common substream=0 across synchronous paired metrics so Westfall-Young preserves exact joint correlation!
+    # Preserve canonical per-corpus PSU indices (zero-padding inactive PSUs) so draw b resamples identical PSUs!
     for idx_pos, mid in enumerate(metric_ids):
         spec = M24_BY_ID.get(mid)
         if orientation_signs is not None and mid in orientation_signs:
@@ -1391,7 +1403,23 @@ def evaluate_confirmation_family(
             )
             continue
 
-        cg_quads: np.ndarray | None = None
+        if corpus_str_arr is not None:
+            act_corps = tuple(sorted(set(corpus_str_arr[active_mask].tolist())))
+            if act_corps not in canon_corpus_cache:
+                c_mask = np.isin(corpus_str_arr, act_corps)
+                c_inv, c_n = _encode_psu_ids(psu_arr[c_mask])
+                c_sub = 0 if distinct_corpora_total <= 1 else (zlib.crc32(":".join(act_corps).encode("utf-8")) & 0x7FFFFFFF)
+                canon_corpus_cache[act_corps] = (c_mask, c_inv, c_n, c_sub)
+            boot_corpus_mask, boot_corpus_inv, boot_n_clusters, boot_substream = canon_corpus_cache[act_corps]
+            boot_active_inv = boot_corpus_inv if bool(np.all(active_mask[boot_corpus_mask])) else boot_corpus_inv[active_mask[boot_corpus_mask]]
+        else:
+            boot_corpus_mask = None
+            boot_corpus_inv = cluster_inv_full
+            boot_n_clusters = n_clusters_full
+            boot_substream = 0
+            boot_active_inv = cluster_inv_full if bool(np.all(active_mask)) else cluster_inv_full[active_mask]
+
+        cg_quads_boot: np.ndarray | None = None
         if m_kind == "group_minimax":
             if not isinstance(lhs[mid], Mapping) or "groups" not in lhs[mid]:
                 raise ValueError(f"group_minimax metric {mid!r} requires Mapping with 'groups'")
@@ -1405,12 +1433,20 @@ def evaluate_confirmation_family(
             n_grps = all_inv
             gb_inv = all_g[:m_n_obs]
             gc_inv = all_g[m_n_obs:]
-            cg_quads = np.zeros((m_n_clusters, n_grps, 4), dtype=np.float64)
-            np.add.at(cg_quads[:, :, 0], (m_cluster_inv, gb_inv), b_num)
-            np.add.at(cg_quads[:, :, 1], (m_cluster_inv, gb_inv), b_den)
-            np.add.at(cg_quads[:, :, 2], (m_cluster_inv, gc_inv), c_num)
-            np.add.at(cg_quads[:, :, 3], (m_cluster_inv, gc_inv), c_den)
-            base_est, cand_est, jk_var = _compute_grouped_point_and_jackknife(cg_quads, sign, "group_minimax")
+            cg_quads_active = np.zeros((m_n_clusters, n_grps, 4), dtype=np.float64)
+            np.add.at(cg_quads_active[:, :, 0], (m_cluster_inv, gb_inv), b_num)
+            np.add.at(cg_quads_active[:, :, 1], (m_cluster_inv, gb_inv), b_den)
+            np.add.at(cg_quads_active[:, :, 2], (m_cluster_inv, gc_inv), c_num)
+            np.add.at(cg_quads_active[:, :, 3], (m_cluster_inv, gc_inv), c_den)
+            base_est, cand_est, jk_var = _compute_grouped_point_and_jackknife(cg_quads_active, sign, "group_minimax")
+            if boot_n_clusters == m_n_clusters and np.array_equal(boot_active_inv, m_cluster_inv):
+                cg_quads_boot = cg_quads_active
+            else:
+                cg_quads_boot = np.zeros((boot_n_clusters, n_grps, 4), dtype=np.float64)
+                np.add.at(cg_quads_boot[:, :, 0], (boot_active_inv, gb_inv), b_num)
+                np.add.at(cg_quads_boot[:, :, 1], (boot_active_inv, gb_inv), b_den)
+                np.add.at(cg_quads_boot[:, :, 2], (boot_active_inv, gc_inv), c_num)
+                np.add.at(cg_quads_boot[:, :, 3], (boot_active_inv, gc_inv), c_den)
             regret_delta = float(sign) * (cand_est - base_est)
             obs_b = np.divide(b_num, b_den, out=np.zeros_like(b_num), where=(b_den > 0.0))
             obs_c = np.divide(c_num, c_den, out=np.zeros_like(c_num), where=(c_den > 0.0))
@@ -1424,12 +1460,20 @@ def evaluate_confirmation_family(
             n_bins_ece = int(lhs[mid].get("n_bins", 15))
             act_bb = np.clip(raw_bb[active_mask] if not bool(np.all(active_mask)) else raw_bb, 0, n_bins_ece - 1)
             act_bc = np.clip(raw_bc[active_mask] if not bool(np.all(active_mask)) else raw_bc, 0, n_bins_ece - 1)
-            cg_quads = np.zeros((m_n_clusters, n_bins_ece, 4), dtype=np.float64)
-            np.add.at(cg_quads[:, :, 0], (m_cluster_inv, act_bb), b_num)
-            np.add.at(cg_quads[:, 0, 1], m_cluster_inv, b_den)
-            np.add.at(cg_quads[:, :, 2], (m_cluster_inv, act_bc), c_num)
-            np.add.at(cg_quads[:, 0, 3], m_cluster_inv, c_den)
-            base_est, cand_est, jk_var = _compute_grouped_point_and_jackknife(cg_quads, sign, "ece_15bin")
+            cg_quads_active = np.zeros((m_n_clusters, n_bins_ece, 4), dtype=np.float64)
+            np.add.at(cg_quads_active[:, :, 0], (m_cluster_inv, act_bb), b_num)
+            np.add.at(cg_quads_active[:, 0, 1], m_cluster_inv, b_den)
+            np.add.at(cg_quads_active[:, :, 2], (m_cluster_inv, act_bc), c_num)
+            np.add.at(cg_quads_active[:, 0, 3], m_cluster_inv, c_den)
+            base_est, cand_est, jk_var = _compute_grouped_point_and_jackknife(cg_quads_active, sign, "ece_15bin")
+            if boot_n_clusters == m_n_clusters and np.array_equal(boot_active_inv, m_cluster_inv):
+                cg_quads_boot = cg_quads_active
+            else:
+                cg_quads_boot = np.zeros((boot_n_clusters, n_bins_ece, 4), dtype=np.float64)
+                np.add.at(cg_quads_boot[:, :, 0], (boot_active_inv, act_bb), b_num)
+                np.add.at(cg_quads_boot[:, 0, 1], boot_active_inv, b_den)
+                np.add.at(cg_quads_boot[:, :, 2], (boot_active_inv, act_bc), c_num)
+                np.add.at(cg_quads_boot[:, 0, 3], boot_active_inv, c_den)
             regret_delta = float(sign) * (cand_est - base_est)
             obs_b = np.divide(np.abs(b_num), b_den, out=np.zeros_like(b_num), where=(b_den > 0.0))
             obs_c = np.divide(np.abs(c_num), c_den, out=np.zeros_like(c_num), where=(c_den > 0.0))
@@ -1507,28 +1551,38 @@ def evaluate_confirmation_family(
                 t_obs = float(sp_stats.norm.isf(max(1e-300, 0.5 * p_exact)))
                 p_raw = float(p_exact)
         else:
-            if cg_quads is not None:
+            if cg_quads_boot is not None:
                 draws = paired_cluster_bootstrap_grouped_draws(
-                    cg_quads=cg_quads,
+                    cg_quads=cg_quads_boot,
                     orientation_sign=sign,
                     reduce_mode=m_kind,
                     b_draws=b_draws,
                     seed=seed,
-                    substream=0,
+                    substream=boot_substream,
                     backend="auto",
                 )
             else:
+                if boot_corpus_mask is not None:
+                    boot_bn = b_num_raw[boot_corpus_mask]
+                    boot_bd = b_den_raw[boot_corpus_mask]
+                    boot_cn = c_num_raw[boot_corpus_mask]
+                    boot_cd = c_den_raw[boot_corpus_mask]
+                else:
+                    boot_bn = b_num_raw
+                    boot_bd = b_den_raw
+                    boot_cn = c_num_raw
+                    boot_cd = c_den_raw
                 draws = paired_cluster_bootstrap_draws(
-                    base_num=b_num,
-                    base_den=b_den,
-                    cand_num=c_num,
-                    cand_den=c_den,
-                    cluster_inv=m_cluster_inv,
-                    n_clusters=m_n_clusters,
+                    base_num=boot_bn,
+                    base_den=boot_bd,
+                    cand_num=boot_cn,
+                    cand_den=boot_cd,
+                    cluster_inv=boot_corpus_inv,
+                    n_clusters=boot_n_clusters,
                     orientation_sign=sign,
                     b_draws=b_draws,
                     seed=seed,
-                    substream=0,
+                    substream=boot_substream,
                     backend="auto",
                 )
             q_pair = np.quantile(draws, [alpha_tail, 1.0 - alpha_tail])
