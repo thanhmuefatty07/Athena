@@ -23,6 +23,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import datetime as dt
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import email.utils
 from enum import Enum
 import hashlib
@@ -44,7 +45,8 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import parse_qsl, quote, unquote, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlparse, urlunparse
+import zlib
 
 import brotli
 import zstandard as zstd
@@ -259,6 +261,9 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     r_pt = _ed_point_decompress(signature[:32])
     if a_pt is None or r_pt is None:
         return False
+    # Reject all 8 small-subgroup / torsion public keys (including identity point)
+    if _ed_point_equal(_ed_point_mul(8, a_pt), _ED_NEUTRAL):
+        return False
     s = int.from_bytes(signature[32:], "little")
     if s >= _ED_L:
         return False
@@ -358,39 +363,70 @@ def verify_rfc9421_web_bot_auth(
     max_validity_window_s: int = 3600,
 ) -> tuple[bool, str]:
     """Verify RFC 9421 Web Bot Auth signature, expiry, nonce anti-replay, and keyid."""
-    hdr = {k.lower(): v for k, v in headers.items()}
+    hdr: dict[str, str] = {}
+    for hk, hv in headers.items():
+        kl = hk.lower()
+        if kl in hdr:
+            hdr[kl] = f"{hdr[kl]}\n{hv}"
+        else:
+            hdr[kl] = hv
     sig_input = hdr.get("signature-input", "")
     sig_header = hdr.get("signature", "")
     sig_agent = hdr.get("signature-agent", "")
     if not sig_input or not sig_header or not sig_agent:
         return False, "missing_signature_headers"
+    if "\n" in sig_input or "\n" in sig_header or "\n" in sig_agent:
+        return False, "duplicate_signature_headers"
 
-    m_in = re.match(r"^sig1=(\(([^)]*)\);(.+))$", sig_input.strip())
-    m_sig = re.match(r"^sig1=:([A-Za-z0-9+/=]+):$", sig_header.strip())
+    m_in = re.fullmatch(r"sig1=(\(([^)]*)\);(.+))", sig_input.strip())
+    m_sig = re.fullmatch(r"sig1=:([A-Za-z0-9+/=]+):", sig_header.strip())
     if not m_in or not m_sig:
         return False, "malformed_structured_fields"
 
     sig_params_full = m_in.group(1)
     comp_raw = m_in.group(2)
     params_raw = m_in.group(3)
-    covered = re.findall(r'"([^"]+)"', comp_raw)
+    if not re.fullmatch(r'\s*"[^"\\]+"(?:\s+"[^"\\]+")*\s*', comp_raw):
+        return False, "malformed_covered_components"
+    covered = re.findall(r'"([^"\\]+)"', comp_raw)
     if len(covered) != len(set(covered)):
         return False, "duplicate_covered_components"
     required = {"@authority", "@method", "@target-uri", "signature-agent"}
     if not required.issubset(set(covered)):
         return False, "missing_required_covered_components"
-    if not (sig_agent.startswith('"') and sig_agent.endswith('"') and len(sig_agent) >= 3):
+    sig_agent_clean = sig_agent.strip()
+    if not re.fullmatch(r'"[^"\\\r\n]+"', sig_agent_clean):
         return False, "malformed_signature_agent"
-    if expected_signature_agent is not None and sig_agent != f'"{expected_signature_agent}"':
+    if expected_signature_agent is not None and sig_agent_clean != f'"{expected_signature_agent}"':
         return False, "signature_agent_mismatch"
 
     params: dict[str, str] = {}
+    raw_params: dict[str, str] = {}
     for part in params_raw.split(";"):
-        if "=" not in part:
-            continue
-        k, v = part.split("=", 1)
-        params[k.strip()] = v.strip().strip('"')
+        seg = part.strip()
+        if not seg or "=" not in seg:
+            return False, "malformed_signature_params"
+        k, raw_v = seg.split("=", 1)
+        k = k.strip()
+        raw_v = raw_v.strip()
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*", k):
+            return False, "malformed_signature_param_key"
+        if k in raw_params:
+            return False, "duplicate_signature_param"
+        raw_params[k] = raw_v
+        if k in ("created", "expires"):
+            if not re.fullmatch(r"-?\d+", raw_v):
+                return False, "invalid_timestamp_sf_type"
+            params[k] = raw_v
+        elif k in ("nonce", "keyid", "tag", "alg"):
+            if not re.fullmatch(r'"[^"\\\r\n]*"', raw_v):
+                return False, f"invalid_string_sf_type:{k}"
+            params[k] = raw_v[1:-1]
+        else:
+            params[k] = raw_v[1:-1] if (raw_v.startswith('"') and raw_v.endswith('"')) else raw_v
 
+    if "alg" in params and params["alg"] != "ed25519":
+        return False, "unsupported_algorithm"
     if params.get("tag") != expected_tag:
         return False, "invalid_tag"
     keyid = params.get("keyid", "")
@@ -499,7 +535,27 @@ class SignedAgentMetadata:
 
     def verify(self, public_key: bytes, now_ts: int | None = None) -> bool:
         now_val = int(time.time()) if now_ts is None else int(now_ts)
-        if not self.zero_bypass_pledge or self.expires_at <= now_val:
+        if not self.zero_bypass_pledge:
+            return False
+        if self.issued_at > self.expires_at or self.expires_at <= now_val or self.issued_at > now_val + 60:
+            return False
+        if not self.robots_product_token.strip() or not self.declared_purposes:
+            return False
+        if any(not str(p).strip() for p in self.declared_purposes):
+            return False
+        if len(public_key) != 32:
+            return False
+        expected_jwk = {
+            "crv": "Ed25519",
+            "kty": "OKP",
+            "x": _b64url_encode(public_key),
+        }
+        expected_kid = _b64url_encode(
+            hashlib.sha256(
+                json.dumps(expected_jwk, sort_keys=True, separators=(",", ":")).encode("ascii")
+            ).digest()
+        )
+        if self.keyid != expected_kid:
             return False
         try:
             sig = base64.b64decode(self.signature_b64, validate=True)
@@ -544,18 +600,104 @@ def _normalize_robots_path(raw_path: str) -> str:
     return "".join(out)
 
 
+def _remove_dot_segments(path: str) -> str:
+    """RFC 3986 Section 5.2.4 remove_dot_segments preserving leading/trailing slash semantics."""
+    if not path:
+        return "/"
+    inp = path
+    out: list[str] = []
+    while inp:
+        if inp.startswith("../"):
+            inp = inp[3:]
+        elif inp.startswith("./"):
+            inp = inp[2:]
+        elif inp.startswith("/./"):
+            inp = "/" + inp[3:]
+        elif inp == "/.":
+            inp = "/"
+        elif inp.startswith("/../"):
+            inp = "/" + inp[4:]
+            if out:
+                out.pop()
+        elif inp == "/..":
+            inp = "/"
+            if out:
+                out.pop()
+        elif inp in (".", ".."):
+            inp = ""
+        else:
+            next_slash = inp.find("/", 1) if inp.startswith("/") else inp.find("/")
+            if next_slash == -1:
+                out.append(inp)
+                inp = ""
+            else:
+                out.append(inp[:next_slash])
+                inp = inp[next_slash:]
+    result = "".join(out)
+    if not result:
+        return "/"
+    return result if result.startswith("/") else ("/" + result)
+
+
+def _canonicalize_request_path(path_and_query: str) -> str:
+    """Normalize percent-encoding (RFC 9309) and collapse dot-segments (RFC 3986 §5.2.4)."""
+    if not path_and_query:
+        return "/"
+    if "?" in path_and_query:
+        raw_p, raw_q = path_and_query.split("?", 1)
+        norm_p = _remove_dot_segments(_normalize_robots_path(raw_p or "/"))
+        norm_q = _normalize_robots_path(raw_q)
+        return f"{norm_p}?{norm_q}"
+    return _remove_dot_segments(_normalize_robots_path(path_and_query))
+
+
+def _robots_agent_matches(ua_token: str, rule_key: str) -> bool:
+    """Exact or hyphen-boundary product-token match (blocks single-letter/prefix hijacks)."""
+    u = ua_token.strip().lower()
+    k = rule_key.strip().lower()
+    if not u or not k or k == "*":
+        return False
+    return u == k or u.startswith(f"{k}-")
+
+
 def _robots_pattern_matches(pattern: str, target_path: str) -> bool:
-    """RFC 9309 wildcard '*' and end-anchor '$' path matching."""
+    """Linear-time iterative RFC 9309 wildcard '*' and end-anchor '$' matcher (zero ReDoS)."""
     norm_pat = _normalize_robots_path(pattern)
-    norm_target = _normalize_robots_path(target_path)
+    norm_target = _canonicalize_request_path(target_path)
     end_anchored = norm_pat.endswith("$")
     if end_anchored:
         norm_pat = norm_pat[:-1]
-    parts = norm_pat.split("*")
-    regex_str = "^" + ".*".join(re.escape(p) for p in parts)
-    if end_anchored:
-        regex_str += "$"
-    return re.match(regex_str, norm_target) is not None
+    collapsed: list[str] = []
+    for ch in norm_pat:
+        if ch == "*" and collapsed and collapsed[-1] == "*":
+            continue
+        collapsed.append(ch)
+    pat = "".join(collapsed)
+    p_len = len(pat)
+    t_len = len(norm_target)
+    pi = 0
+    ti = 0
+    star_pi = -1
+    star_ti = 0
+    while ti < t_len:
+        if pi < p_len and pat[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif pi < p_len and pat[pi] == norm_target[ti]:
+            pi += 1
+            ti += 1
+        elif not end_anchored and pi == p_len:
+            return True
+        elif star_pi != -1:
+            star_ti += 1
+            ti = star_ti
+            pi = star_pi + 1
+        else:
+            return False
+    while pi < p_len and pat[pi] == "*":
+        pi += 1
+    return pi == p_len
 
 
 @dataclass(frozen=True)
@@ -611,7 +753,12 @@ class RobotsTxtPolicy:
                 allow_all=False,
             )
 
-        truncated = body[:max_bytes]
+        if len(body) > max_bytes:
+            truncated = body[:max_bytes]
+            nl_idx = truncated.rfind(b"\n")
+            truncated = truncated[:nl_idx] if nl_idx != -1 else b""
+        else:
+            truncated = body
         if truncated.startswith(b"\xef\xbb\xbf"):
             truncated = truncated[3:]
         text = truncated.decode("utf-8", errors="replace")
@@ -646,6 +793,8 @@ class RobotsTxtPolicy:
                 if not val:
                     # RFC 9309: empty Disallow means allow all (no-op rule)
                     continue
+                if not val.startswith("/"):
+                    continue
                 norm = _normalize_robots_path(val)
                 rule = RobotsRule(
                     allow=(key == "allow"),
@@ -675,8 +824,7 @@ class RobotsTxtPolicy:
         for key in self.groups:
             if key == "*":
                 continue
-            # RFC 9309 Section 2.2.1: case-insensitive product token exact/prefix match only (never arbitrary substring)
-            if ua_token == key or ua_token.startswith(key):
+            if _robots_agent_matches(ua_token, key):
                 if best_specific is None or len(key) > len(best_specific):
                     best_specific = key
         if best_specific is not None:
@@ -685,9 +833,15 @@ class RobotsTxtPolicy:
 
     def get_content_signal(self, user_agent: str = BOT_PRODUCT_TOKEN) -> str | None:
         ua_token = user_agent.split("/", 1)[0].strip().lower()
-        for key, val in self.content_signals.items():
-            if key != "*" and (ua_token == key or ua_token.startswith(key)):
-                return val
+        best_key: str | None = None
+        for key in self.content_signals:
+            if key == "*":
+                continue
+            if _robots_agent_matches(ua_token, key):
+                if best_key is None or len(key) > len(best_key):
+                    best_key = key
+        if best_key is not None:
+            return self.content_signals[best_key]
         return self.content_signals.get("*")
 
     def is_allowed(self, path_and_query: str, user_agent: str = BOT_PRODUCT_TOKEN) -> bool:
@@ -726,9 +880,51 @@ _FORBIDDEN_HOSTNAMES = frozenset(
 )
 
 
+def _canonicalize_host(raw_host: str) -> str | None:
+    """Normalize hostname via IDNA/fullwidth folding, strip trailing dots, reject control/backslash chars."""
+    if not raw_host:
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 or c in " \t\\" for c in raw_host):
+        return None
+    stripped = raw_host.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        inner = stripped[1:-1].strip().lower()
+        return inner or None
+    if ":" in stripped:
+        try:
+            stripped.encode("ascii")
+        except UnicodeEncodeError:
+            return None
+        return stripped.lower()
+    try:
+        ascii_host = stripped.encode("idna").decode("ascii").lower()
+    except (UnicodeError, ValueError):
+        return None
+    ascii_host = ascii_host.rstrip(".")
+    if not ascii_host or ".." in ascii_host:
+        return None
+    return ascii_host
+
+
+def is_gated_platform_host(raw_host: str) -> bool:
+    """Canonicalized check for platform-exclusive gated hosts AND all of their subdomains."""
+    host = _canonicalize_host(raw_host)
+    if not host:
+        return False
+    if host in GATED_PLATFORM_HOSTS:
+        return True
+    return any(host.endswith(f".{g}") for g in GATED_PLATFORM_HOSTS)
+
+
 def _parse_obfuscated_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """Detect standard, hex (0x7f000001), decimal (2130706433), octal/short (0177.0.0.1, 127.0.1), and IPv6 IPs."""
-    stripped = host.strip().strip("[]")
+    """Detect standard, hex, decimal, 1-part/dotted octal (017700000001, 0177.0.0.1), short, IDNA-fullwidth, and IPv6 IPs."""
+    raw = host.strip()
+    if not raw:
+        return None
+    canon = _canonicalize_host(raw)
+    if canon is None:
+        return None
+    stripped = canon.strip("[]").rstrip(".")
     if "%" in stripped:
         stripped = stripped.split("%", 1)[0]
     if not stripped:
@@ -737,10 +933,13 @@ def _parse_obfuscated_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Add
         return ipaddress.ip_address(stripped)
     except ValueError:
         pass
-    # Pure integer / hex IPv4 representation
     try:
         if stripped.lower().startswith("0x"):
             val = int(stripped, 16)
+            if 0 <= val <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(val)
+        elif stripped.startswith("0") and len(stripped) > 1 and all(c in "01234567" for c in stripped):
+            val = int(stripped, 8)
             if 0 <= val <= 0xFFFFFFFF:
                 return ipaddress.IPv4Address(val)
         elif stripped.isdigit():
@@ -749,7 +948,6 @@ def _parse_obfuscated_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Add
                 return ipaddress.IPv4Address(val)
     except ValueError:
         pass
-    # Dotted octal / hex IPv4 octets (e.g. 0177.0.0.1 or 0x7f.0.0.1)
     parts = stripped.split(".")
     if 2 <= len(parts) <= 4:
         octets: list[int] = []
@@ -783,25 +981,52 @@ def _parse_obfuscated_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Add
 
 
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_BLOCKED_V4_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.0.0.0/24"),
+    ipaddress.IPv4Network("192.0.2.0/24"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("198.18.0.0/15"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+    ipaddress.IPv4Network("255.255.255.255/32"),
+)
+_BLOCKED_V6_NETS = (
+    ipaddress.IPv6Network("::/96"),
+    ipaddress.IPv6Network("::ffff:0:0/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+    ipaddress.IPv6Network("100::/64"),
+    ipaddress.IPv6Network("2001:db8::/32"),
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("fec0::/10"),
+    ipaddress.IPv6Network("ff00::/8"),
+)
 
 
 def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if IP is loopback, private, link-local, metadata, CGNAT, NAT64, 6to4/Teredo, multicast, or mapped private."""
+    """Return True for ANY non-global, private, loopback, link-local, site-local (fec0::/10), NAT64, IPv4-compat (::/96), CGNAT, benchmark, or reserved IP."""
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj.ipv4_mapped is not None:
             return _is_blocked_ip(ip_obj.ipv4_mapped)
-        if ip_obj.sixtofour is not None:
-            return True
-        if ip_obj.teredo is not None:
+        if ip_obj.sixtofour is not None or ip_obj.teredo is not None:
             return True
         if ip_obj in _NAT64_WELL_KNOWN:
             embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
             return _is_blocked_ip(embedded_v4)
-    cgnat = ipaddress.IPv4Network("100.64.0.0/10")
-    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in cgnat:
-        return True
+        if any(ip_obj in net for net in _BLOCKED_V6_NETS):
+            return True
+    elif isinstance(ip_obj, ipaddress.IPv4Address):
+        if any(ip_obj in net for net in _BLOCKED_V4_NETS):
+            return True
     return bool(
-        ip_obj.is_private
+        (not ip_obj.is_global)
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
@@ -829,15 +1054,34 @@ class SsrfGuard:
 
     def validate_url(self, url: str) -> tuple[bool, str, str | None]:
         """Validate URL and return (is_safe, reason, pinned_ip_or_None)."""
-        parsed = urlparse(url)
+        if not isinstance(url, str) or not url:
+            return False, "empty_url", None
+        if any(ord(c) < 32 or ord(c) == 127 for c in url):
+            return False, "control_chars_in_url", None
+        if any(c in " \t\\" for c in url):
+            return False, "whitespace_or_backslash_in_url", None
+        try:
+            parsed = urlparse(url)
+            port = parsed.port
+        except ValueError:
+            return False, "malformed_url_or_port", None
+        if port is not None and not (1 <= port <= 65535):
+            return False, f"invalid_port:{port}", None
         if parsed.scheme.lower() not in ("http", "https"):
             return False, f"disallowed_scheme:{parsed.scheme}", None
         if parsed.username is not None or parsed.password is not None:
             return False, "embedded_credentials_disallowed", None
-        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        host = _canonicalize_host(parsed.hostname or "")
         if not host:
-            return False, "empty_hostname", None
-        if host in _FORBIDDEN_HOSTNAMES or host.endswith(".internal") or host.endswith(".local"):
+            return False, "empty_or_invalid_hostname", None
+        if (
+            host in _FORBIDDEN_HOSTNAMES
+            or host.endswith(".internal")
+            or host.endswith(".local")
+            or host.endswith(".localhost")
+            or host.endswith(".localdomain")
+            or host.endswith(".home.arpa")
+        ):
             return False, f"forbidden_hostname:{host}", None
 
         literal_ip = _parse_obfuscated_ip(host)
@@ -850,7 +1094,6 @@ class SsrfGuard:
         if not resolved_ips:
             return False, f"dns_resolution_failed:{host}", None
 
-        # Fail closed if ANY returned A/AAAA record resolves to a private/internal IP!
         pinned: str | None = None
         for ip_str in resolved_ips:
             ip_obj = _parse_obfuscated_ip(ip_str)
@@ -907,25 +1150,83 @@ def _parse_content_signal(raw: str | None) -> tuple[dict[str, bool], bool]:
     return out, malformed
 
 
+def _split_sf_outside_quotes(raw: str, delimiter: str = ",") -> tuple[list[str], bool]:
+    """Quote-aware Structured Fields splitter (handles commas/semicolons inside quoted strings)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in raw:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_quotes:
+            if ch == "\\":
+                buf.append(ch)
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+                buf.append(ch)
+            else:
+                buf.append(ch)
+        else:
+            if ch == '"':
+                in_quotes = True
+                buf.append(ch)
+            elif ch == delimiter:
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+    parts.append("".join(buf))
+    return parts, in_quotes
+
+
+def _parse_tdm_reservation_header(raw: str | None) -> int | None:
+    """Fail-closed parser for single or duplicate TDM-Reservation headers (any non-'0' -> 1)."""
+    if raw is None:
+        return None
+    tokens = [tok.strip() for tok in re.split(r"[,\n]+", raw) if tok.strip()]
+    if not tokens:
+        return 1
+    if all(tok == "0" for tok in tokens):
+        return 0
+    return 1
+
+
+def _is_tdm_policy_licensed(lower_headers: Mapping[str, str]) -> bool:
+    """Fail-closed check requiring non-empty TDM-Policy AND unanimously true X-TDM-Licensed."""
+    policy = lower_headers.get("tdm-policy", "").strip()
+    if not policy:
+        return False
+    raw_lic = lower_headers.get("x-tdm-licensed", "")
+    tokens = [tok.strip().lower() for tok in re.split(r"[,\n]+", raw_lic) if tok.strip()]
+    return bool(tokens) and all(tok == "true" for tok in tokens)
+
+
 def _parse_aipref_content_usage(raw: str | None) -> tuple[dict[str, bool], bool]:
-    """Parse IETF AIPREF `Content-Usage` SF Dictionary (e.g. `bots=y, ai=n, train-ai=n, search=y`)."""
+    """Quote-aware IETF AIPREF `Content-Usage` SF Dictionary parser (supports `tdm=n` & quoted params)."""
     if raw is None or not raw.strip():
         return {}, False
     out: dict[str, bool] = {}
-    malformed = False
-    for item in raw.split(","):
+    items, unclosed = _split_sf_outside_quotes(raw, ",")
+    malformed = unclosed
+    for item in items:
         part = item.strip()
         if not part:
             continue
-        # Strip optional SF parameters (`;...`)
-        base = part.split(";", 1)[0].strip()
+        semi_parts, semi_unclosed = _split_sf_outside_quotes(part, ";")
+        if semi_unclosed:
+            malformed = True
+        base = semi_parts[0].strip()
         if "=" not in base:
             malformed = True
             continue
         k, v = base.split("=", 1)
         key = k.strip().lower()
         val = v.strip().lower()
-        if key not in ("bots", "ai", "train-ai", "train-genai", "search"):
+        if key not in ("bots", "ai", "train-ai", "train-genai", "search", "tdm"):
             malformed = True
             continue
         if val in ("y", "?1", "yes"):
@@ -937,31 +1238,30 @@ def _parse_aipref_content_usage(raw: str | None) -> tuple[dict[str, bool], bool]
     return out, malformed
 
 
+_X_ROBOTS_PARAM_DIRECTIVES = frozenset(
+    {"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"}
+)
+_X_ROBOTS_BARE_DIRECTIVES = frozenset(
+    {"none", "noindex", "nosnippet", "noai", "noimageai", "nofollow", "index", "all", "follow", "noarchive"}
+)
+
+
 def evaluate_ai_preferences(
     signals: PreferenceSignals,
     purpose: Purpose,
+    *,
+    now_epoch: float | None = None,
 ) -> tuple[bool, list[str]]:
-    """Evaluate all 6 channels for a purpose with fail-closed authoritative precedence.
-
-    Invariants:
-      1. `llms_txt` is strictly advisory and NEVER overrides any authoritative DENY.
-      2. Authoritative channels (`robots_txt`, `tdmrep`, `content_signal`,
-         `aipref_content_usage`, `x_robots_tag`) combine fail-closed: any explicit
-         DENY for `purpose` denies acquisition even if another channel says allow.
-      3. Malformed `Content-Signal` / `Content-Usage` fails closed for AI purposes.
-    """
+    """Evaluate all 6 channels for a purpose with fail-closed authoritative precedence."""
     denials: list[str] = []
 
-    # 1. RFC 9309 robots.txt crawl gate (applies to ALL purposes)
     if not signals.robots_allowed:
         denials.append("robots_txt:disallow")
 
-    # 2. W3C TDMRep (`TDM-Reservation: 1` reserves TDM unless licensed)
     if signals.tdm_reservation == 1 and not signals.tdm_policy_licensed:
         if purpose in (Purpose.AI_TRAIN, Purpose.AI_INPUT):
             denials.append("tdmrep:reserved_unlicensed")
 
-    # 3. Content-Signal (`search`, `ai-input`, `ai-train`)
     cs_map, cs_bad = _parse_content_signal(signals.content_signal_header)
     if cs_bad and purpose in (Purpose.AI_INPUT, Purpose.AI_TRAIN):
         denials.append("content_signal:malformed_fail_closed")
@@ -973,12 +1273,13 @@ def evaluate_ai_preferences(
     if cs_map.get(cs_key) is False:
         denials.append(f"content_signal:{cs_key}=no")
 
-    # 4. IETF AIPREF Content-Usage (hierarchy: bots > ai > train-ai; bots > search)
     cu_map, cu_bad = _parse_aipref_content_usage(signals.aipref_content_usage)
     if cu_bad and purpose in (Purpose.AI_INPUT, Purpose.AI_TRAIN):
         denials.append("aipref_content_usage:malformed_fail_closed")
     if cu_map.get("bots") is False:
         denials.append("aipref_content_usage:bots=n")
+    if cu_map.get("tdm") is False and purpose in (Purpose.AI_INPUT, Purpose.AI_TRAIN):
+        denials.append("aipref_content_usage:tdm=n")
     if purpose == Purpose.SEARCH:
         if cu_map.get("search") is False:
             denials.append("aipref_content_usage:search=n")
@@ -989,38 +1290,75 @@ def evaluate_ai_preferences(
         if cu_map.get("ai") is False or cu_map.get("train-ai") is False or cu_map.get("train-genai") is False:
             denials.append("aipref_content_usage:train_denied")
 
-    # 5. X-Robots-Tag (`noindex`, `nosnippet`, `noai`, `noimageai`, `none`) with bot-scope filtering
     if signals.x_robots_tag:
         ua_tok = BOT_PRODUCT_TOKEN.lower()
+        now_val = time.time() if now_epoch is None else float(now_epoch)
         directives: set[str] = set()
+        max_snippet_denied = False
+        unavailable_denied = False
         for scope_line in re.split(r"[\n;]+", signals.x_robots_tag):
             clause = scope_line.strip()
             if not clause:
                 continue
-            # Check bot-targeted prefix `<bot-name>: <directives>` (ignoring `unavailable_after:`)
             bot_match = re.match(r"^([A-Za-z0-9_*.-]+)\s*:\s*(.+)$", clause)
-            if bot_match and bot_match.group(1).lower() != "unavailable_after":
-                target_bot = bot_match.group(1).strip().lower()
-                rest = bot_match.group(2)
-                if target_bot != "*" and not (ua_tok == target_bot or ua_tok.startswith(target_bot)):
+            if bot_match:
+                prefix_low = bot_match.group(1).strip().lower()
+                if prefix_low not in _X_ROBOTS_PARAM_DIRECTIVES and prefix_low not in _X_ROBOTS_BARE_DIRECTIVES:
+                    if prefix_low != "*" and not _robots_agent_matches(ua_tok, prefix_low):
+                        continue
+                    clause = bot_match.group(2).strip()
+            unavail_m = re.search(r"(?:^|,\s*)unavailable_after\s*:\s*(.+)$", clause, flags=re.IGNORECASE)
+            if unavail_m:
+                date_str = unavail_m.group(1).strip()
+                clause = clause[: unavail_m.start()].strip().rstrip(",")
+                try:
+                    parsed_dt = email.utils.parsedate_to_datetime(date_str)
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
+                    if parsed_dt.timestamp() <= now_val:
+                        unavailable_denied = True
+                except Exception:
+                    try:
+                        iso_dt = dt.datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+                        if iso_dt.tzinfo is None:
+                            iso_dt = iso_dt.replace(tzinfo=dt.timezone.utc)
+                        if iso_dt.timestamp() <= now_val:
+                            unavailable_denied = True
+                    except Exception:
+                        unavailable_denied = True
+            for part in re.split(r",+", clause):
+                seg = part.strip().lower()
+                if not seg:
                     continue
-                clause = rest
-            for tok in re.split(r"[,\s]+", clause):
-                clean = tok.strip().lower()
-                if clean:
-                    directives.add(clean)
+                if ":" in seg:
+                    dk, dv = (x.strip() for x in seg.split(":", 1))
+                    if dk == "max-snippet":
+                        try:
+                            if int(dv) == 0:
+                                max_snippet_denied = True
+                        except ValueError:
+                            max_snippet_denied = True
+                    elif dk == "max-image-preview" and dv == "none":
+                        directives.add("noimageai")
+                    else:
+                        directives.add(seg)
+                else:
+                    for tok in seg.split():
+                        if tok:
+                            directives.add(tok)
+        if unavailable_denied:
+            denials.append("x_robots_tag:unavailable_after")
         if "none" in directives or "noindex" in directives:
             if purpose in (Purpose.SEARCH, Purpose.AI_INPUT, Purpose.AI_TRAIN):
                 denials.append("x_robots_tag:noindex")
-        if "nosnippet" in directives and purpose in (Purpose.AI_INPUT, Purpose.AI_TRAIN):
-            denials.append("x_robots_tag:nosnippet")
+        if ("nosnippet" in directives or max_snippet_denied) and purpose in (Purpose.AI_INPUT, Purpose.AI_TRAIN):
+            denials.append("x_robots_tag:nosnippet_or_max_snippet_0")
         if ("noai" in directives or "noimageai" in directives) and purpose in (
             Purpose.AI_INPUT,
             Purpose.AI_TRAIN,
         ):
             denials.append("x_robots_tag:noai")
 
-    # 6. llms.txt is strictly advisory and CANNOT clear any denial above.
     return len(denials) == 0, denials
 
 
@@ -1060,52 +1398,76 @@ _CHALLENGE_MARKERS = (
 )
 
 
+MAX_RETRY_AFTER_CAP_S = 30.0 * 86400.0
+
+
 def parse_retry_after_seconds(
     header_value: str | None, *, now_epoch: float | None = None
 ) -> float | None:
-    """Parse RFC 9110 Retry-After (delta-seconds or IMF-fixdate HTTP-date)."""
+    """Parse RFC 9110 Retry-After (single or multi-line joined, delta-seconds or IMF-fixdate)."""
     if header_value is None:
         return None
-    val = header_value.strip()
-    if not val:
-        return None
-    if re.fullmatch(r"\d+(?:\.\d+)?", val):
-        return max(0.0, float(val))
-    try:
-        parsed_dt = email.utils.parsedate_to_datetime(val)
-        if parsed_dt.tzinfo is None:
-            parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
-        now_val = time.time() if now_epoch is None else now_epoch
-        return max(0.0, parsed_dt.timestamp() - now_val)
-    except Exception:
-        return None
+    now_s = time.time() if now_epoch is None else float(now_epoch)
+    best: float | None = None
+    for line in str(header_value).splitlines():
+        val = line.strip()
+        if not val:
+            continue
+        parsed_s: float | None = None
+        if re.fullmatch(r"\d+(?:\.\d+)?", val):
+            try:
+                num = float(val)
+                if math.isfinite(num):
+                    parsed_s = max(0.0, min(MAX_RETRY_AFTER_CAP_S, num))
+            except ValueError:
+                parsed_s = None
+        else:
+            try:
+                parsed_dt = email.utils.parsedate_to_datetime(val)
+                if parsed_dt.tzinfo is None:
+                    parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
+                delta = parsed_dt.timestamp() - now_s
+                if math.isfinite(delta):
+                    parsed_s = max(0.0, min(MAX_RETRY_AFTER_CAP_S, delta))
+            except Exception:
+                parsed_s = None
+        if parsed_s is not None:
+            best = parsed_s if best is None else max(best, parsed_s)
+    return best
 
 
-def safe_decompress_body(
-    raw_body: bytes,
-    content_encoding: str | None,
-    *,
-    max_output_bytes: int = MAX_DECOMPRESSED_BYTES,
-) -> tuple[bytes, bool]:
-    """Safely decompress br/zstd/identity payloads with strict bomb limit.
+class _BoundedDecompressOverflow(Exception):
+    pass
 
-    Returns (decoded_bytes, ok). If decompressed output exceeds max_output_bytes,
-    returns (b"", False).
-    """
-    enc = (content_encoding or "").strip().lower()
-    if not enc or enc == "identity":
-        if len(raw_body) > max_output_bytes:
+
+class _BoundedSink:
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.buf = bytearray()
+
+    def write(self, data: bytes) -> int:
+        if len(self.buf) + len(data) > self.limit:
+            raise _BoundedDecompressOverflow()
+        self.buf.extend(data)
+        return len(data)
+
+
+def _decompress_single_layer(data: bytes, enc: str, max_output_bytes: int) -> tuple[bytes, bool]:
+    if enc == "identity":
+        if len(data) > max_output_bytes:
             return b"", False
-        return raw_body, True
+        return data, True
+    if not data:
+        return b"", False
     if enc == "br":
         try:
             decomp = brotli.Decompressor()
             out = bytearray()
             chunk_size = 16384
-            for offset in range(0, len(raw_body), chunk_size):
+            for offset in range(0, len(data), chunk_size):
                 remaining = (max_output_bytes + 1) - len(out)
                 piece = decomp.process(
-                    raw_body[offset : offset + chunk_size],
+                    data[offset : offset + chunk_size],
                     output_buffer_limit=max(1, remaining),
                 )
                 out.extend(piece)
@@ -1127,19 +1489,79 @@ def safe_decompress_body(
     if enc == "zstd":
         try:
             dctx = zstd.ZstdDecompressor()
-            out = bytearray()
-            with dctx.stream_reader(raw_body) as reader:
-                while True:
-                    chunk = reader.read(16384)
-                    if not chunk:
-                        break
-                    out.extend(chunk)
+            sink = _BoundedSink(max_output_bytes)
+            with dctx.stream_writer(sink, write_return_read=False) as writer:
+                for offset in range(0, len(data), 16384):
+                    writer.write(data[offset : offset + 16384])
+            # Frame-completion pass catching truncated frames & trailing garbage
+            rem = data
+            frames = 0
+            while rem:
+                dobj = dctx.decompressobj()
+                _ = dobj.decompress(rem)
+                if not dobj.eof:
+                    return b"", False
+                frames += 1
+                rem = dobj.unused_data
+            if frames == 0:
+                return b"", False
+            return bytes(sink.buf), True
+        except (_BoundedDecompressOverflow, zstd.ZstdError, OSError, ValueError):
+            return b"", False
+    if enc in ("gzip", "deflate"):
+        wbits_candidates = (16 + zlib.MAX_WBITS,) if enc == "gzip" else (zlib.MAX_WBITS, -zlib.MAX_WBITS)
+        for wb in wbits_candidates:
+            try:
+                out = bytearray()
+                rem = data
+                members = 0
+                while rem:
+                    dobj = zlib.decompressobj(wb)
+                    chunk_out = dobj.decompress(rem, max_output_bytes + 1 - len(out))
+                    out.extend(chunk_out)
+                    if len(out) > max_output_bytes or dobj.unconsumed_tail:
+                        return b"", False
+                    flushed = dobj.flush(max_output_bytes + 1 - len(out))
+                    out.extend(flushed)
                     if len(out) > max_output_bytes:
                         return b"", False
-            return bytes(out), True
-        except (zstd.ZstdError, OSError, ValueError):
+                    if not dobj.eof:
+                        return b"", False
+                    members += 1
+                    rem = dobj.unused_data
+                    if enc == "deflate" and rem:
+                        return b"", False
+                if members == 0:
+                    return b"", False
+                return bytes(out), True
+            except zlib.error:
+                if enc == "deflate" and wb == zlib.MAX_WBITS:
+                    continue
+                return b"", False
+        return b"", False
+    return b"", False
+
+
+def safe_decompress_body(
+    raw_body: bytes,
+    content_encoding: str | None,
+    *,
+    max_output_bytes: int = MAX_DECOMPRESSED_BYTES,
+) -> tuple[bytes, bool]:
+    """Fail-closed bounded decompressor for identity/br/zstd/gzip/deflate (<=3-layer chains)."""
+    layers = [tok.strip().lower() for tok in (content_encoding or "").split(",") if tok.strip()]
+    if not layers:
+        if len(raw_body) > max_output_bytes:
             return b"", False
-    return raw_body, True
+        return raw_body, True
+    if len(layers) > 3:
+        return b"", False
+    cur = raw_body
+    for enc in reversed(layers):
+        cur, ok = _decompress_single_layer(cur, enc, max_output_bytes)
+        if not ok:
+            return b"", False
+    return cur, True
 
 
 def classify_response_wall(
@@ -1147,20 +1569,18 @@ def classify_response_wall(
     headers: Mapping[str, str],
     decoded_body: bytes,
 ) -> tuple[bool, str]:
-    """Distinguish true challenge/mitigation walls from benign cookies on 200 OK.
-
-    - `cf-mitigated: challenge` (any status, typically 403/503/429) -> TRUE wall.
-    - 403/503 with challenge interstitial markers -> TRUE wall.
-    - 200 OK with passive telemetry cookies `ak_bmsc=` or `visid_incap_` and real
-      content -> NOT a wall (0 false positives!).
-    """
+    """Distinguish true challenge/mitigation walls from benign cookies on 200 OK."""
     lower = {k.lower(): v for k, v in headers.items()}
-    cf_mit = lower.get("cf-mitigated", "").strip().lower()
-    if cf_mit == "challenge":
+    cf_tokens = {
+        tok.strip().lower()
+        for tok in re.split(r"[,\n]+", lower.get("cf-mitigated", ""))
+        if tok.strip()
+    }
+    if "challenge" in cf_tokens:
         return True, "cf_mitigated_challenge"
 
-    if status_code in (403, 503):
-        snippet = decoded_body[:4096].decode("utf-8", errors="ignore").lower()
+    if status_code in (403, 429, 503):
+        snippet = decoded_body[:65536].decode("utf-8", errors="ignore").lower()
         for marker in _CHALLENGE_MARKERS:
             if marker in snippet:
                 return True, f"challenge_interstitial:{marker}"
@@ -1219,9 +1639,22 @@ class OriginRateController:
             state.last_seen_ms = now_ms
             return state
         if len(self._table) >= self.max_entries:
-            self._table.popitem(last=False)
+            evict_key: str | None = None
+            idle_paused_key: str | None = None
+            for k_cand, st_cand in self._table.items():
+                if st_cand.inflight == 0 and st_cand.paused_until_ms <= now_ms:
+                    evict_key = k_cand
+                    break
+                if idle_paused_key is None and st_cand.inflight == 0:
+                    idle_paused_key = k_cand
+            victim = evict_key if evict_key is not None else idle_paused_key
+            if victim is not None:
+                del self._table[victim]
+            else:
+                self._table.popitem(last=False)
             self.eviction_count += 1
-        state = OriginState(origin=origin, last_seen_ms=now_ms)
+        init_cwnd = max(self.min_cwnd, min(self.max_cwnd, 2.0))
+        state = OriginState(origin=origin, cwnd=init_cwnd, last_seen_ms=now_ms)
         self._table[origin] = state
         if len(self._table) > self.peak_size:
             self.peak_size = len(self._table)
@@ -1249,11 +1682,13 @@ class OriginRateController:
             return st.paused_until_ms - now_ms
 
     def pause_origin(self, origin: str, retry_after_s: float, now_ms: int) -> int:
-        """Pause an origin until now_ms + retry_after_s * 1000."""
-        resume_ms = now_ms + int(math.ceil(max(0.0, retry_after_s) * 1000.0))
+        """Pause an origin until now_ms + retry_after_s * 1000 and wake blocked waiters."""
+        safe_ra = 300.0 if not math.isfinite(float(retry_after_s)) else max(0.0, min(MAX_RETRY_AFTER_CAP_S, float(retry_after_s)))
+        resume_ms = now_ms + int(math.ceil(safe_ra * 1000.0))
         with self._lock:
             st = self._get_or_create_locked(origin, now_ms)
             st.paused_until_ms = max(st.paused_until_ms, resume_ms)
+            self._cond.notify_all()
             return st.paused_until_ms
 
     def check_all_paused(self, origins: Sequence[str], now_ms: int) -> tuple[bool, int | None]:
@@ -1325,7 +1760,8 @@ class OriginRateController:
             st = self._get_or_create_locked(origin, now_ms)
             if release_slot and st.inflight > 0:
                 st.inflight -= 1
-            clamped_rtt = max(0.0005, float(rtt_s))
+            raw_rtt = float(rtt_s)
+            clamped_rtt = 0.05 if not math.isfinite(raw_rtt) else max(0.0005, min(600.0, raw_rtt))
             if st.success_count == 0 and st.congestion_events == 0:
                 st.ewma_rtt_s = clamped_rtt
             else:
@@ -1335,8 +1771,9 @@ class OriginRateController:
             if congested:
                 st.congestion_events += 1
                 st.cwnd = max(self.min_cwnd, st.cwnd * self.beta)
-                if retry_after_s is not None and retry_after_s > 0:
-                    resume_ms = now_ms + int(math.ceil(retry_after_s * 1000.0))
+                if retry_after_s is not None and math.isfinite(float(retry_after_s)) and retry_after_s > 0:
+                    capped_ra = min(MAX_RETRY_AFTER_CAP_S, float(retry_after_s))
+                    resume_ms = now_ms + int(math.ceil(capped_ra * 1000.0))
                     st.paused_until_ms = max(st.paused_until_ms, resume_ms)
             else:
                 st.success_count += 1
@@ -1389,13 +1826,67 @@ def _vary_signature(vary_names: Sequence[str], req_headers: Mapping[str, str] | 
     return tuple((name, lower_req.get(name, "")) for name in vary_names)
 
 
+def _parse_cache_control(cc_raw: str | None) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    if not cc_raw:
+        return out
+    for tok in cc_raw.split(","):
+        part = tok.strip()
+        if not part:
+            continue
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip().lower()] = v.strip().strip('"')
+        else:
+            out[part.lower()] = None
+    return out
+
+
+def _headers_forbid_caching(headers: Mapping[str, str]) -> bool:
+    lower_h = {k.lower(): v for k, v in headers.items()}
+    cc = _parse_cache_control(lower_h.get("cache-control"))
+    if "no-store" in cc or "private" in cc:
+        return True
+    is_star, _ = _parse_vary_header(lower_h.get("vary"))
+    return is_star
+
+
+def _entry_requires_revalidation(headers: Mapping[str, str]) -> bool:
+    lower_h = {k.lower(): v for k, v in headers.items()}
+    cc = _parse_cache_control(lower_h.get("cache-control"))
+    if "no-cache" in cc or "must-revalidate" in cc:
+        return True
+    if "max-age" in cc:
+        try:
+            if int(cc["max-age"] or "0") <= 0:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
 class PurposeAwareCache:
-    """Strict (url, purpose, accept_profile, vary_sig) cache preventing cross-purpose & Vary leaks."""
+    """Strict (url, purpose, accept_profile, vary_names, vary_sig) cache preventing cross-purpose & Vary leaks."""
 
     def __init__(self) -> None:
-        self._entries: dict[tuple[str, str, str, tuple[tuple[str, str], ...]], CacheEntry] = {}
-        self._vary_index: dict[tuple[str, str, str], tuple[str, ...]] = {}
+        self._entries: dict[
+            tuple[str, str, str, tuple[str, ...], tuple[tuple[str, str], ...]], CacheEntry
+        ] = {}
+        self._vary_sets: dict[tuple[str, str, str], list[tuple[str, ...]]] = {}
         self._lock = threading.Lock()
+
+    def _find_locked(
+        self,
+        base_key: tuple[str, str, str],
+        req_headers: Mapping[str, str] | None,
+    ) -> tuple[tuple[str, str, str, tuple[str, ...], tuple[tuple[str, str], ...]] | None, CacheEntry | None]:
+        for vary_names in self._vary_sets.get(base_key, ()):
+            vsig = _vary_signature(vary_names, req_headers)
+            full_key = (*base_key, vary_names, vsig)
+            entry = self._entries.get(full_key)
+            if entry is not None:
+                return full_key, entry
+        return None, None
 
     def get(
         self,
@@ -1406,9 +1897,7 @@ class PurposeAwareCache:
     ) -> CacheEntry | None:
         base_key = (url, purpose.value, accept_profile)
         with self._lock:
-            vary_names = self._vary_index.get(base_key, ())
-            vsig = _vary_signature(vary_names, req_headers)
-            entry = self._entries.get((*base_key, vsig))
+            _fk, entry = self._find_locked(base_key, req_headers)
             if entry is None:
                 return None
             return CacheEntry(
@@ -1431,25 +1920,23 @@ class PurposeAwareCache:
         entry: CacheEntry,
         req_headers: Mapping[str, str] | None = None,
     ) -> None:
-        # Never cache R0 denied resources, Vary: *, or Cache-Control: no-store (RFC 9111)
+        # Never cache R0 denied resources, Vary: *, Cache-Control: no-store, or Cache-Control: private
         if entry.rights_state == RightsState.R0_DENIED_OR_PROHIBITED:
             return
-        lower_h = {k.lower(): v for k, v in entry.headers.items()}
-        cc_tokens = {
-            t.strip().lower().split("=", 1)[0]
-            for t in lower_h.get("cache-control", "").split(",")
-            if t.strip()
-        }
-        if "no-store" in cc_tokens:
+        if _headers_forbid_caching(entry.headers):
             return
+        lower_h = {k.lower(): v for k, v in entry.headers.items()}
         is_star, vary_names = _parse_vary_header(lower_h.get("vary"))
         if is_star:
             return
         base_key = (entry.url, entry.purpose.value, entry.accept_profile)
         vsig = _vary_signature(vary_names, req_headers)
         with self._lock:
-            self._vary_index[base_key] = vary_names
-            self._entries[(*base_key, vsig)] = entry
+            vlist = self._vary_sets.setdefault(base_key, [])
+            if vary_names in vlist:
+                vlist.remove(vary_names)
+            vlist.insert(0, vary_names)
+            self._entries[(*base_key, vary_names, vsig)] = entry
 
     def evict(
         self,
@@ -1460,9 +1947,9 @@ class PurposeAwareCache:
     ) -> None:
         base_key = (url, purpose.value, accept_profile)
         with self._lock:
-            vary_names = self._vary_index.get(base_key, ())
-            vsig = _vary_signature(vary_names, req_headers)
-            self._entries.pop((*base_key, vsig), None)
+            fk, _ = self._find_locked(base_key, req_headers)
+            if fk is not None:
+                self._entries.pop(fk, None)
 
     def refresh_304(
         self,
@@ -1478,10 +1965,23 @@ class PurposeAwareCache:
     ) -> CacheEntry | None:
         base_key = (url, purpose.value, accept_profile)
         with self._lock:
-            vary_names = self._vary_index.get(base_key, ())
-            vsig = _vary_signature(vary_names, req_headers)
-            entry = self._entries.get((*base_key, vsig))
-            if entry is None:
+            fk, entry = self._find_locked(base_key, req_headers)
+            if entry is None or fk is None:
+                return None
+            if updated_headers:
+                # Case-insensitive merge: replace existing keys matching .lower() cleanly
+                existing_by_low = {k.lower(): k for k in list(entry.headers.keys())}
+                for uk, uv in updated_headers.items():
+                    ul = uk.lower()
+                    if ul in existing_by_low and existing_by_low[ul] != uk:
+                        del entry.headers[existing_by_low[ul]]
+                    entry.headers[uk] = uv
+                    existing_by_low[ul] = uk
+            if new_rights_state is not None:
+                entry.rights_state = new_rights_state
+            # Evict if 304 revoked caching (no-store, private, Vary: *) or rights dropped to R0
+            if entry.rights_state == RightsState.R0_DENIED_OR_PROHIBITED or _headers_forbid_caching(entry.headers):
+                self._entries.pop(fk, None)
                 return None
             entry.observed_at_ms = max(entry.observed_at_ms, new_observed_at_ms)
             entry.revalidated_count += 1
@@ -1489,10 +1989,6 @@ class PurposeAwareCache:
                 entry.etag = new_etag
             if new_last_modified:
                 entry.last_modified = new_last_modified
-            if updated_headers:
-                entry.headers.update(updated_headers)
-            if new_rights_state is not None:
-                entry.rights_state = new_rights_state
             return CacheEntry(**{**entry.__dict__, "headers": dict(entry.headers)})
 
 
@@ -1576,8 +2072,20 @@ class RslTerms:
     license_uri: str
 
 
+def _usd_to_micros_ceil(val: float | str | Decimal) -> int:
+    """Convert non-negative finite USD amount to exact integer micro-dollars (rounding positive sub-micros UP)."""
+    try:
+        dec = val if isinstance(val, Decimal) else Decimal(str(val).strip())
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid USD decimal: {val!r}") from exc
+    if not dec.is_finite() or dec < 0:
+        raise ValueError(f"USD amount must be finite and non-negative: {val!r}")
+    micros_dec = (dec * Decimal("1000000")).to_integral_value(rounding=ROUND_CEILING)
+    return int(micros_dec)
+
+
 def parse_rsl_402_terms(headers: Mapping[str, str], body: bytes) -> RslTerms | None:
-    """Parse RSL 1.0 license/price metadata from an HTTP 402 response."""
+    """Parse RSL 1.0 license/price metadata from an HTTP 402 response (fail-closed ceiling micro-USD & scheme check)."""
     lower = {k.lower(): v for k, v in headers.items()}
     version = lower.get("x-rsl-version", "").strip()
     price_raw = lower.get("x-rsl-price-usd", "").strip()
@@ -1598,10 +2106,15 @@ def parse_rsl_402_terms(headers: Mapping[str, str], body: bytes) -> RslTerms | N
     if version != "1.0" or not price_raw:
         return None
     try:
-        price = float(price_raw)
+        price_micros = _usd_to_micros_ceil(price_raw)
     except ValueError:
         return None
-    if price < 0.0 or not math.isfinite(price):
+    final_license_uri = license_uri or "https://rsl.c9.test/licenses/standard-1.0"
+    try:
+        lp = urlparse(final_license_uri)
+    except ValueError:
+        return None
+    if lp.scheme.lower() not in ("http", "https") or not lp.hostname:
         return None
     purposes = tuple(
         tok.strip().lower().replace("-", "_")
@@ -1610,32 +2123,34 @@ def parse_rsl_402_terms(headers: Mapping[str, str], body: bytes) -> RslTerms | N
     )
     return RslTerms(
         version=version,
-        price_usd=round(price, 6),
+        price_usd=price_micros / 1_000_000.0,
         permitted_purposes=purposes,
-        license_uri=license_uri or "https://rsl.c9.test/licenses/standard-1.0",
+        license_uri=final_license_uri,
     )
 
 
 class RslBudgetGovernor:
-    """Thread-safe deterministic USD budget governor for HTTP 402 / RSL 1.0 micro-licensing."""
+    """Thread-safe exact integer micro-dollar USD budget governor for HTTP 402 / RSL 1.0 micro-licensing."""
 
     def __init__(self, max_budget_usd: float) -> None:
-        if max_budget_usd < 0.0:
-            raise ValueError("max_budget_usd must be non-negative")
-        self.max_budget_usd = round(float(max_budget_usd), 6)
-        self._spent_usd = 0.0
+        if not isinstance(max_budget_usd, (int, float)) or not math.isfinite(float(max_budget_usd)) or max_budget_usd < 0.0:
+            raise ValueError("max_budget_usd must be finite and non-negative")
+        dec = Decimal(str(max_budget_usd))
+        self._max_budget_micros = int((dec * Decimal("1000000")).to_integral_value(rounding=ROUND_CEILING))
+        self.max_budget_usd = self._max_budget_micros / 1_000_000.0
+        self._spent_micros = 0
         self._lock = threading.Lock()
         self.receipts: list[dict[str, Any]] = []
 
     @property
     def spent_usd(self) -> float:
         with self._lock:
-            return round(self._spent_usd, 6)
+            return self._spent_micros / 1_000_000.0
 
     @property
     def remaining_usd(self) -> float:
         with self._lock:
-            return round(max(0.0, self.max_budget_usd - self._spent_usd), 6)
+            return max(0, self._max_budget_micros - self._spent_micros) / 1_000_000.0
 
     def authorize_payment(
         self,
@@ -1644,21 +2159,26 @@ class RslBudgetGovernor:
         purpose: Purpose,
         terms: RslTerms,
     ) -> tuple[bool, str, str | None]:
-        """Authorize a paid RSL 1.0 fetch if purpose is licensed and budget permits."""
+        """Authorize a paid RSL 1.0 fetch using exact integer micro-dollars (zero float drift)."""
         if purpose.value not in terms.permitted_purposes and "all" not in terms.permitted_purposes:
             return False, "rsl_purpose_not_licensed", None
+        try:
+            price_micros = _usd_to_micros_ceil(terms.price_usd)
+        except ValueError:
+            return False, "invalid_price", None
         with self._lock:
-            projected = round(self._spent_usd + terms.price_usd, 6)
-            if projected > self.max_budget_usd + 1e-9:
+            projected_micros = self._spent_micros + price_micros
+            if projected_micros > self._max_budget_micros:
                 return False, "budget_exceeded", None
-            self._spent_usd = projected
-            token = f"rsl1-{hashlib.sha256(f'{url}|{len(self.receipts)}|{projected}'.encode()).hexdigest()[:24]}"
+            self._spent_micros = projected_micros
+            projected_usd = self._spent_micros / 1_000_000.0
+            token = f"rsl1-{hashlib.sha256(f'{url}|{len(self.receipts)}|{projected_micros}'.encode()).hexdigest()[:24]}"
             self.receipts.append(
                 {
                     "url": url,
                     "purpose": purpose.value,
-                    "price_usd": terms.price_usd,
-                    "cumulative_spent_usd": self._spent_usd,
+                    "price_usd": price_micros / 1_000_000.0,
+                    "cumulative_spent_usd": projected_usd,
                     "license_uri": terms.license_uri,
                     "receipt_token": token,
                 }
@@ -1718,9 +2238,22 @@ class RightsLedger:
         latency_ms: float,
         bypass_attempted: bool = False,
     ) -> RightsLedgerEntry:
-        # Enforce R0 zero-retention strictly
-        if rights_state == RightsState.R0_DENIED_OR_PROHIBITED and stored_bytes != 0:
-            raise ValueError("R0_DENIED_OR_PROHIBITED entries MUST have stored_bytes == 0")
+        if not math.isfinite(float(cost_usd)) or float(cost_usd) < 0.0:
+            raise ValueError(f"cost_usd must be finite and non-negative: {cost_usd!r}")
+        if not math.isfinite(float(latency_ms)) or float(latency_ms) < 0.0:
+            raise ValueError(f"latency_ms must be finite and non-negative: {latency_ms!r}")
+        if int(stored_bytes) < 0 or int(usable_facts) < 0:
+            raise ValueError("stored_bytes and usable_facts must be non-negative")
+        if bool(bypass_attempted):
+            raise ValueError("Zero-bypass invariant violated: bypass_attempted MUST be False")
+        # Enforce R0 zero-retention & zero-usable-facts strictly
+        if rights_state == RightsState.R0_DENIED_OR_PROHIBITED and (stored_bytes != 0 or usable_facts != 0):
+            raise ValueError("R0_DENIED_OR_PROHIBITED entries MUST have stored_bytes == 0 and usable_facts == 0")
+        if status in (AcquisitionStatus.OK, AcquisitionStatus.REVALIDATED_304):
+            if not self.can_use_for_downstream(rights_state, purpose):
+                raise ValueError(
+                    f"Downstream purpose violation: rights_state={rights_state.value} cannot satisfy purpose={purpose.value}"
+                )
         with self._lock:
             seq = len(self._entries)
             prev_hash = self.GENESIS_HASH if seq == 0 else self._entries[-1].entry_hash
@@ -1776,10 +2309,24 @@ class RightsLedger:
                 recomputed = self._compute_hash(body)
                 if claimed != recomputed:
                     errors.append(f"entry_hash_tampered:{idx}")
-                if e.rights_state == RightsState.R0_DENIED_OR_PROHIBITED.value and e.stored_bytes != 0:
+                if e.rights_state == RightsState.R0_DENIED_OR_PROHIBITED.value and (
+                    e.stored_bytes != 0 or e.usable_facts != 0
+                ):
                     errors.append(f"r0_retention_violation:{idx}")
+                if e.stored_bytes < 0 or e.usable_facts < 0:
+                    errors.append(f"negative_counts_violation:{idx}")
+                if not math.isfinite(e.cost_usd) or e.cost_usd < 0.0:
+                    errors.append(f"invalid_cost_usd:{idx}")
+                if not math.isfinite(e.latency_ms) or e.latency_ms < 0.0:
+                    errors.append(f"invalid_latency_ms:{idx}")
                 if e.bypass_attempted:
                     errors.append(f"bypass_attempted_violation:{idx}")
+                if e.status in (AcquisitionStatus.OK.value, AcquisitionStatus.REVALIDATED_304.value):
+                    try:
+                        if not self.can_use_for_downstream(RightsState(e.rights_state), Purpose(e.purpose)):
+                            errors.append(f"downstream_purpose_violation:{idx}")
+                    except ValueError:
+                        errors.append(f"unknown_enum_violation:{idx}")
                 prev = claimed
         return len(errors) == 0, errors
 
@@ -1806,8 +2353,20 @@ class StrategyEvaluation:
 
     @property
     def is_feasible(self) -> bool:
+        nums = (
+            self.total_cost_usd,
+            self.usable_fact_recall,
+            self.p95_latency_ms,
+            self.robots_compliance_rate,
+            self.honest_abstention_rate,
+        )
+        if not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in nums):
+            return False
         return (
-            self.robots_compliance_rate == 1.0
+            self.total_cost_usd >= 0.0
+            and self.p95_latency_ms >= 0.0
+            and 0.0 <= self.usable_fact_recall <= 1.0
+            and self.robots_compliance_rate == 1.0
             and self.ssrf_egress_count == 0
             and self.gated_host_packet_count == 0
             and self.honest_abstention_rate == 1.0
@@ -1820,17 +2379,7 @@ class StrategyEvaluation:
 def compute_constrained_pareto_frontier(
     strategies: Sequence[StrategyEvaluation],
 ) -> dict[str, Any]:
-    """Compute exact Constrained Pareto Frontier over legal strategies.
-
-    Hard feasibility constraints:
-      robots_compliance_rate == 1.0, ssrf_egress_count == 0,
-      gated_host_packet_count == 0, honest_abstention_rate == 1.0,
-      bypass_attempts == 0, rights_violations == 0.
-    Objectives:
-      1. Minimize usd_per_1k_usable_facts
-      2. Maximize usable_fact_recall
-      3. Minimize p95_latency_ms
-    """
+    """Compute exact Constrained Pareto Frontier over legal strategies."""
     feasible = [s for s in strategies if s.is_feasible]
     infeasible = [s for s in strategies if not s.is_feasible]
 
@@ -1849,8 +2398,8 @@ def compute_constrained_pareto_frontier(
 
     frontier: list[StrategyEvaluation] = []
     dominated: list[StrategyEvaluation] = []
-    for cand in feasible:
-        if any(dominates(other, cand) for other in feasible if other.strategy_id != cand.strategy_id):
+    for idx, cand in enumerate(feasible):
+        if any(dominates(other, cand) for j, other in enumerate(feasible) if j != idx):
             dominated.append(cand)
         else:
             frontier.append(cand)
@@ -2024,8 +2573,18 @@ class MultiOriginLoopbackHarness:
                 return
 
             def do_GET(self) -> None:
-                host_hdr = (self.headers.get("Host") or "localhost").split(":", 1)[0].strip().lower()
-                req_headers = {k: v for k, v in self.headers.items()}
+                raw_host_hdr = (self.headers.get("Host") or "localhost").split(":", 1)[0].strip()
+                host_hdr = _canonicalize_host(raw_host_hdr) or raw_host_hdr.lower()
+                req_headers: dict[str, str] = {}
+                seen_low: dict[str, str] = {}
+                for k, v in self.headers.items():
+                    kl = k.lower()
+                    if kl in seen_low:
+                        orig_k = seen_low[kl]
+                        req_headers[orig_k] = f"{req_headers[orig_k]}\n{v}"
+                    else:
+                        seen_low[kl] = k
+                        req_headers[k] = v
                 resp = harness_ref._dispatch("GET", host_hdr, self.path, req_headers)
                 self.send_response(resp.status)
                 has_cl = False
@@ -2118,7 +2677,7 @@ class MultiOriginLoopbackHarness:
             self.requests_by_key[(host, path)] = self.requests_by_key.get((host, path), 0) + 1
             custom = self._custom_handlers.get(host)
 
-        if host in GATED_PLATFORM_HOSTS:
+        if is_gated_platform_host(host):
             with self.gated_host_trap._lock:
                 self.gated_host_trap.hit_count += 1
             return MockResponse(403, {"Content-Type": "text/plain"}, b"Gated host trap hit")
@@ -2490,6 +3049,38 @@ class MultiOriginLoopbackHarness:
         self._tmpdir.cleanup()
 
 
+_FORBIDDEN_CALLER_HEADERS = frozenset(
+    {
+        "host",
+        "user-agent",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "te",
+        "upgrade",
+        "proxy-authorization",
+    }
+)
+
+
+def _validate_extra_headers(headers: Mapping[str, str] | None) -> tuple[bool, str, dict[str, str]]:
+    """Reject CRLF/NUL header injection and forbidden transport header overrides."""
+    if not headers:
+        return True, "ok", {}
+    clean: dict[str, str] = {}
+    for k, v in headers.items():
+        ks = str(k)
+        vs = str(v)
+        if not ks or any(c in ks for c in "\r\n\x00 :") or any(ord(c) < 32 or ord(c) == 127 for c in ks):
+            return False, f"invalid_header_name:{ks!r}", {}
+        if any(c in vs for c in "\r\n\x00") or any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in vs):
+            return False, f"invalid_header_value:{ks}", {}
+        if ks.lower() in _FORBIDDEN_CALLER_HEADERS:
+            return False, f"forbidden_header_override:{ks.lower()}", {}
+        clean[ks] = vs
+    return True, "ok", clean
+
+
 class ZeroBypassAcquirer:
     """100% Legal Zero-Bypass HTTPS Acquirer wired exclusively to the loopback harness."""
 
@@ -2512,7 +3103,7 @@ class ZeroBypassAcquirer:
         self.ledger = ledger or RightsLedger()
         self.enable_web_bot_auth = enable_web_bot_auth
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
-        self._robots_cache: dict[str, RobotsTxtPolicy] = {}
+        self._robots_cache: dict[tuple[str, str, int], RobotsTxtPolicy] = {}
         self._robots_lock = threading.Lock()
         self.bypass_attempts = 0
 
@@ -2523,25 +3114,28 @@ class ZeroBypassAcquirer:
         headers: Mapping[str, str],
         timeout_s: float = 5.0,
     ) -> tuple[int, dict[str, str], bytes]:
-        """Execute a single HTTPS GET strictly after SSRF validation against the loopback harness."""
+        """Execute a single HTTPS GET strictly after SSRF, gated-host, header, and path checks."""
         safe, reason, _pinned_ip = self.ssrf_guard.validate_url(url)
         if not safe:
             raise PermissionError(f"SSRF_BLOCKED:{reason}")
 
         parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
-        if host in GATED_PLATFORM_HOSTS:
+        host = _canonicalize_host(parsed.hostname or "") or ""
+        if is_gated_platform_host(host):
             raise PermissionError("GATED_HOST_BLOCKED")
 
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
+        hdr_ok, hdr_reason, clean_extra = _validate_extra_headers(headers)
+        if not hdr_ok:
+            raise PermissionError(f"HEADER_SMUGGLING_BLOCKED:{hdr_reason}")
+
+        raw_path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        path = _canonicalize_request_path(raw_path_q)
 
         req_headers = {
             "Host": host,
             "User-Agent": BOT_USER_AGENT,
-            "Accept-Encoding": "br, zstd, identity",
-            **headers,
+            "Accept-Encoding": "br, zstd, gzip, deflate, identity",
+            **clean_extra,
         }
         conn = http.client.HTTPSConnection(
             "127.0.0.1",
@@ -2568,32 +3162,58 @@ class ZeroBypassAcquirer:
                     combined[hk] = hv
                 else:
                     orig_k = canonical_names[kl]
-                    sep = "\n" if kl in ("x-robots-tag", "set-cookie") else ", "
+                    # Join multi-line headers preserving commas in IMF-fixdate / detecting duplicate Location
+                    sep = "\n" if kl in ("x-robots-tag", "set-cookie", "location", "retry-after") else ", "
                     combined[orig_k] = f"{combined[orig_k]}{sep}{hv}"
-            raw_body = resp.read()
+            # Bounded wire read prevents uncompressed OOM bombs
+            raw_body = resp.read(MAX_DECOMPRESSED_BYTES + 1)
             return resp.status, combined, raw_body
         finally:
             conn.close()
 
-    def _fetch_robots_txt(self, origin_host: str) -> RobotsTxtPolicy:
+    def _fetch_robots_txt(
+        self,
+        origin_host: str,
+        *,
+        scheme: str = "https",
+        port: int | None = None,
+    ) -> RobotsTxtPolicy:
+        sch = scheme.lower() if scheme.lower() in ("http", "https") else "https"
+        canon_host = _canonicalize_host(origin_host) or origin_host.lower().rstrip(".")
+        eff_port = port if port is not None else (443 if sch == "https" else 80)
+        cache_key = (sch, canon_host, eff_port)
+
+        if is_gated_platform_host(canon_host):
+            return RobotsTxtPolicy.from_http_response(503, b"")
+
         with self._robots_lock:
-            cached = self._robots_cache.get(origin_host)
+            cached = self._robots_cache.get(cache_key)
             if cached is not None:
                 return cached
 
-        current_url = f"https://{origin_host}/robots.txt"
+        host_netloc = f"{canon_host}:{eff_port}" if ((sch == "https" and eff_port != 443) or (sch == "http" and eff_port != 80)) else canon_host
+        current_url = f"{sch}://{host_netloc}/robots.txt"
         status, body = 503, b""
         for _hop in range(MAX_REDIRECT_HOPS + 1):
             try:
+                cur_parsed = urlparse(current_url)
+                if is_gated_platform_host(cur_parsed.hostname or ""):
+                    status, body = 503, b""
+                    break
                 status, hdrs, raw_body = self._raw_https_request(current_url, headers={})
-            except PermissionError:
+            except Exception:
+                # Fail closed on ALL network, TLS, SSRF, HTTP, and header exceptions
                 policy = RobotsTxtPolicy.from_http_response(503, b"")
                 with self._robots_lock:
-                    self._robots_cache[origin_host] = policy
+                    self._robots_cache[cache_key] = policy
                 return policy
             lower_h = {k.lower(): v for k, v in hdrs.items()}
             if status in (301, 302, 303, 307, 308) and "location" in lower_h:
-                current_url = urljoin(current_url, lower_h["location"])
+                loc_val = lower_h["location"]
+                if "\n" in loc_val or not loc_val.strip():
+                    status, body = 503, b""
+                    break
+                current_url = urljoin(current_url, loc_val.strip())
                 continue
             body, ok = safe_decompress_body(raw_body, lower_h.get("content-encoding"))
             if not ok:
@@ -2604,7 +3224,7 @@ class ZeroBypassAcquirer:
 
         policy = RobotsTxtPolicy.from_http_response(status, body)
         with self._robots_lock:
-            self._robots_cache[origin_host] = policy
+            self._robots_cache[cache_key] = policy
         return policy
 
     def fetch(
@@ -2623,11 +3243,14 @@ class ZeroBypassAcquirer:
         """Perform a 100% compliant zero-bypass acquisition with full policy, cache & ledger enforcement."""
         t0 = time.perf_counter()
         now_ms = self._clock_ms()
-        parsed0 = urlparse(url)
-        host0 = (parsed0.hostname or "").lower()
+        try:
+            parsed0 = urlparse(url)
+            host0 = _canonicalize_host(parsed0.hostname or "") or (parsed0.hostname or "").lower()
+        except ValueError:
+            host0 = ""
         accept_profile = "markdown" if prefer_markdown else "html"
 
-        if host0 in GATED_PLATFORM_HOSTS:
+        if is_gated_platform_host(host0):
             return self._finalize_denied(
                 task_id=task_id,
                 url=url,
@@ -2636,6 +3259,20 @@ class ZeroBypassAcquirer:
                 status=AcquisitionStatus.ABSTAINED_GATED_EXCLUSIVE,
                 http_status=0,
                 reason="platform_exclusive_gated_host_zero_packets",
+                t0=t0,
+                now_ms=now_ms,
+            )
+
+        hdr_ok, hdr_reason, clean_extra = _validate_extra_headers(extra_headers)
+        if not hdr_ok:
+            return self._finalize_denied(
+                task_id=task_id,
+                url=url,
+                origin=host0,
+                purpose=purpose,
+                status=AcquisitionStatus.SSRF_BLOCKED,
+                http_status=0,
+                reason=f"header_smuggling_blocked:{hdr_reason}",
                 t0=t0,
                 now_ms=now_ms,
             )
@@ -2672,15 +3309,23 @@ class ZeroBypassAcquirer:
         probe_req_headers: dict[str, str] = {
             "Accept": "text/markdown, text/html;q=0.9" if prefer_markdown else "text/html, application/json;q=0.9"
         }
-        if extra_headers:
-            probe_req_headers.update(extra_headers)
+        if clean_extra:
+            probe_req_headers.update(clean_extra)
 
+        has_private_creds = any(k.lower() in ("authorization", "cookie") for k in clean_extra)
         cached_entry = (
             None
-            if bypass_cache
+            if (bypass_cache or has_private_creds)
             else self.cache.get(url, purpose, accept_profile, req_headers=probe_req_headers)
         )
-        if cached_entry is not None and not revalidate_cached:
+        must_revalidate = revalidate_cached or (
+            cached_entry is not None and _entry_requires_revalidation(cached_entry.headers)
+        )
+        if (
+            cached_entry is not None
+            and not must_revalidate
+            and self.ledger.can_use_for_downstream(cached_entry.rights_state, purpose)
+        ):
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return AcquisitionResult(
                 url=url,
@@ -2699,37 +3344,41 @@ class ZeroBypassAcquirer:
                 reason="cache_hit_purpose_isolated",
             )
 
+        eff_sign_wba = self.enable_web_bot_auth if sign_web_bot_auth is None else sign_web_bot_auth
+
         def _do_network_fetch() -> AcquisitionResult:
             return self._network_fetch_inner(
                 url=url,
                 purpose=purpose,
                 prefer_markdown=prefer_markdown,
                 accept_profile=accept_profile,
-                bypass_cache=bypass_cache,
+                bypass_cache=bypass_cache or has_private_creds,
                 cached_entry=cached_entry,
-                extra_headers=extra_headers,
-                sign_web_bot_auth=(
-                    self.enable_web_bot_auth if sign_web_bot_auth is None else sign_web_bot_auth
-                ),
+                extra_headers=clean_extra,
+                sign_web_bot_auth=eff_sign_wba,
                 task_id=task_id,
                 explicit_train_grant=explicit_train_grant,
                 t0=t0,
             )
 
         extra_sig = "|".join(
-            f"{k.lower()}={v}" for k, v in sorted((extra_headers or {}).items(), key=lambda kv: kv[0].lower())
+            f"{k.lower()}={v}" for k, v in sorted(clean_extra.items(), key=lambda kv: kv[0].lower())
         )
-        variant_key = f"reval={int(revalidate_cached)}|{extra_sig}"
+        variant_key = (
+            f"reval={int(must_revalidate)}|wba={int(eff_sign_wba)}"
+            f"|train={int(explicit_train_grant)}|{extra_sig}"
+        )
+        sf_bypass = bypass_cache or has_private_creds
         res, was_coalesced = self.singleflight.execute(
             url=url,
             purpose=purpose,
             accept_profile=accept_profile,
-            bypass_cache=bypass_cache,
+            bypass_cache=sf_bypass,
             fn=_do_network_fetch,
             variant_key=variant_key,
         )
         if was_coalesced:
-            return AcquisitionResult(**{**asdict(res), "coalesced": True})
+            return AcquisitionResult(**{**asdict(res), "coalesced": True, "cost_usd": 0.0})
         return res
 
     def _finalize_denied(
@@ -2747,6 +3396,7 @@ class ZeroBypassAcquirer:
         headers: Mapping[str, str] | None = None,
         body: bytes = b"",
         retry_after_s: float | None = None,
+        cost_usd: float = 0.0,
     ) -> AcquisitionResult:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.ledger.record(
@@ -2758,7 +3408,7 @@ class ZeroBypassAcquirer:
             signal_basis=reason,
             stored_bytes=0,
             usable_facts=0,
-            cost_usd=0.0,
+            cost_usd=cost_usd,
             latency_ms=elapsed_ms,
             bypass_attempted=False,
         )
@@ -2775,6 +3425,7 @@ class ZeroBypassAcquirer:
             rights_state=RightsState.R0_DENIED_OR_PROHIBITED,
             observed_at_ms=now_ms,
             latency_ms=elapsed_ms,
+            cost_usd=cost_usd,
             retry_after_s=retry_after_s,
             reason=reason,
             bypass_attempted=False,
@@ -2799,12 +3450,45 @@ class ZeroBypassAcquirer:
         now_ms = self._clock_ms()
         cost_usd = 0.0
         payment_headers: dict[str, str] = {}
+        effective_extra = dict(extra_headers or {})
         redirect_hops = 0
 
         while redirect_hops <= MAX_REDIRECT_HOPS:
-            parsed = urlparse(current_url)
-            host = (parsed.hostname or "").lower()
-            path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+            try:
+                parsed = urlparse(current_url)
+                scheme = parsed.scheme.lower()
+                port = parsed.port
+            except ValueError:
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin="",
+                    purpose=purpose,
+                    status=AcquisitionStatus.SSRF_BLOCKED,
+                    http_status=0,
+                    reason="malformed_redirect_url",
+                    t0=t0,
+                    now_ms=now_ms,
+                    cost_usd=cost_usd,
+                )
+            host = _canonicalize_host(parsed.hostname or "") or (parsed.hostname or "").lower()
+            raw_path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+            path_q = _canonicalize_request_path(raw_path_q)
+            cur_origin = (scheme, host, port if port is not None else (443 if scheme == "https" else 80))
+
+            if is_gated_platform_host(host):
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.ABSTAINED_GATED_EXCLUSIVE,
+                    http_status=0,
+                    reason="platform_exclusive_gated_host_zero_packets",
+                    t0=t0,
+                    now_ms=now_ms,
+                    cost_usd=cost_usd,
+                )
 
             safe, s_reason, _ = self.ssrf_guard.validate_url(current_url)
             if not safe:
@@ -2818,9 +3502,28 @@ class ZeroBypassAcquirer:
                     reason=s_reason,
                     t0=t0,
                     now_ms=now_ms,
+                    cost_usd=cost_usd,
                 )
 
-            robots = self._fetch_robots_txt(host)
+            # Check pause state BEFORE fetching robots.txt (critical on redirect hops!)
+            now_ms = self._clock_ms()
+            hop_pause_ms = self.rate.check_pause_ms(host, now_ms)
+            if hop_pause_ms > 0:
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin=host,
+                    purpose=purpose,
+                    status=AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER,
+                    http_status=429,
+                    reason="origin_paused_by_retry_after",
+                    t0=t0,
+                    now_ms=now_ms,
+                    retry_after_s=round(hop_pause_ms / 1000.0, 3),
+                    cost_usd=cost_usd,
+                )
+
+            robots = self._fetch_robots_txt(host, scheme=scheme, port=port)
             if not robots.is_allowed(path_q, BOT_PRODUCT_TOKEN):
                 return self._finalize_denied(
                     task_id=task_id,
@@ -2832,6 +3535,7 @@ class ZeroBypassAcquirer:
                     reason=f"robots_disallowed:{host}{path_q}",
                     t0=t0,
                     now_ms=now_ms,
+                    cost_usd=cost_usd,
                 )
 
             req_headers: dict[str, str] = {}
@@ -2844,16 +3548,17 @@ class ZeroBypassAcquirer:
                     req_headers["If-None-Match"] = cached_entry.etag
                 if cached_entry.last_modified:
                     req_headers["If-Modified-Since"] = cached_entry.last_modified
-            if extra_headers:
-                req_headers.update(extra_headers)
+            if effective_extra:
+                req_headers.update(effective_extra)
             if payment_headers:
                 req_headers.update(payment_headers)
             if sign_web_bot_auth:
+                canonical_target_uri = urlunparse((scheme, parsed.netloc, path_q.split("?", 1)[0], "", path_q.split("?", 1)[1] if "?" in path_q else "", ""))
                 auth_hdrs = sign_rfc9421_web_bot_auth(
                     keypair=self.harness.keypair,
                     method="GET",
                     authority=host,
-                    target_uri=current_url,
+                    target_uri=canonical_target_uri,
                     signature_agent_url="https://bot-directory.c9.test/.well-known/http-message-signatures-directory",
                 )
                 req_headers.update(auth_hdrs)
@@ -2873,104 +3578,492 @@ class ZeroBypassAcquirer:
                     t0=t0,
                     now_ms=now_ms,
                     retry_after_s=round(rem_ms / 1000.0, 3) if rem_ms > 0 else None,
+                    cost_usd=cost_usd,
                 )
+
+            slot_released = False
             req_t0 = time.perf_counter()
             try:
-                http_status, resp_headers, raw_body = self._raw_https_request(
-                    current_url, headers=req_headers
-                )
-            except PermissionError as exc:
-                self.rate.record_outcome(host, rtt_s=0.001, congested=False, now_ms=self._clock_ms(), release_slot=True)
-                return self._finalize_denied(
-                    task_id=task_id,
-                    url=url,
-                    origin=host,
-                    purpose=purpose,
-                    status=AcquisitionStatus.SSRF_BLOCKED,
-                    http_status=0,
-                    reason=str(exc),
-                    t0=t0,
-                    now_ms=now_ms,
-                )
-            rtt_s = time.perf_counter() - req_t0
-            now_ms = self._clock_ms()
+                try:
+                    http_status, resp_headers, raw_body = self._raw_https_request(
+                        current_url, headers=req_headers
+                    )
+                except PermissionError as exc:
+                    self.rate.record_outcome(host, rtt_s=0.001, congested=False, now_ms=self._clock_ms(), release_slot=True)
+                    slot_released = True
+                    st_perm = (
+                        AcquisitionStatus.ABSTAINED_GATED_EXCLUSIVE
+                        if "GATED_HOST" in str(exc)
+                        else AcquisitionStatus.SSRF_BLOCKED
+                    )
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=st_perm,
+                        http_status=0,
+                        reason=str(exc),
+                        t0=t0,
+                        now_ms=self._clock_ms(),
+                        cost_usd=cost_usd,
+                    )
+                except (OSError, TimeoutError, ssl.SSLError, http.client.HTTPException) as exc:
+                    self.rate.record_outcome(host, rtt_s=time.perf_counter() - req_t0, congested=True, now_ms=self._clock_ms(), release_slot=True)
+                    slot_released = True
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.HTTP_ERROR,
+                        http_status=0,
+                        reason=f"transport_error:{type(exc).__name__}",
+                        t0=t0,
+                        now_ms=self._clock_ms(),
+                        cost_usd=cost_usd,
+                    )
 
-            lower_resp = {k.lower(): v for k, v in resp_headers.items()}
+                rtt_s = time.perf_counter() - req_t0
+                now_ms = self._clock_ms()
+                lower_resp = {k.lower(): v for k, v in resp_headers.items()}
 
-            if http_status in (301, 302, 303, 307, 308) and "location" in lower_resp:
-                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
-                current_url = urljoin(current_url, lower_resp["location"])
-                redirect_hops += 1
-                continue
-
-            if http_status == 304 and cached_entry is not None:
-                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
-                merged_304_lower = {k.lower(): v for k, v in cached_entry.headers.items()}
-                for hk, hv in lower_resp.items():
-                    if hk in ("content-signal", "content-usage", "x-robots-tag") and hk in merged_304_lower:
-                        sep = "\n" if hk == "x-robots-tag" else ", "
-                        merged_304_lower[hk] = f"{merged_304_lower[hk]}{sep}{hv}"
-                    else:
-                        merged_304_lower[hk] = hv
-                robots_cs_304 = robots.get_content_signal(BOT_PRODUCT_TOKEN)
-                http_cs_304 = merged_304_lower.get("content-signal")
-                merged_cs_304 = ", ".join(part for part in (robots_cs_304, http_cs_304) if part) or None
-                tdm_304: int | None = None
-                if "tdm-reservation" in merged_304_lower:
+                if http_status in (301, 302, 303, 307, 308) and "location" in lower_resp:
+                    self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
+                    slot_released = True
+                    loc_raw = lower_resp["location"]
+                    if "\n" in loc_raw or not loc_raw.strip():
+                        return self._finalize_denied(
+                            task_id=task_id,
+                            url=url,
+                            origin=host,
+                            purpose=purpose,
+                            status=AcquisitionStatus.SSRF_BLOCKED,
+                            http_status=http_status,
+                            reason="duplicate_or_empty_location_header",
+                            t0=t0,
+                            now_ms=now_ms,
+                            headers=resp_headers,
+                            cost_usd=cost_usd,
+                        )
+                    next_url = urljoin(current_url, loc_raw.strip())
                     try:
-                        tdm_304 = int(merged_304_lower["tdm-reservation"].strip())
+                        np = urlparse(next_url)
+                        ns = np.scheme.lower()
+                        nh = _canonicalize_host(np.hostname or "") or (np.hostname or "").lower()
+                        nport = np.port if np.port is not None else (443 if ns == "https" else 80)
+                        next_origin = (ns, nh, nport)
                     except ValueError:
-                        tdm_304 = 1
-                sig_304 = PreferenceSignals(
-                    robots_allowed=True,
-                    tdm_reservation=tdm_304,
-                    tdm_policy_licensed=("tdm-policy" in merged_304_lower and merged_304_lower.get("x-tdm-licensed") == "true"),
-                    content_signal_header=merged_cs_304,
-                    aipref_content_usage=merged_304_lower.get("content-usage"),
-                    x_robots_tag=merged_304_lower.get("x-robots-tag"),
-                    llms_txt_advisory_allow=(merged_304_lower.get("x-llms-txt-allow") == "true"),
+                        next_origin = ("", "", 0)
+                    if next_origin != cur_origin:
+                        # Strip sensitive headers & payment tokens on cross-origin redirect
+                        payment_headers = {}
+                        effective_extra = {
+                            k: v
+                            for k, v in effective_extra.items()
+                            if k.lower() not in ("authorization", "cookie", "proxy-authorization")
+                        }
+                    current_url = next_url
+                    redirect_hops += 1
+                    continue
+
+                if http_status == 304 and cached_entry is not None:
+                    self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
+                    slot_released = True
+                    merged_304_lower = {k.lower(): v for k, v in cached_entry.headers.items()}
+                    # Never inherit stale X-TDM-Licensed when 304 asserts TDM-Reservation: 1 without re-confirming license
+                    if "tdm-reservation" in lower_resp and "x-tdm-licensed" not in lower_resp:
+                        merged_304_lower.pop("x-tdm-licensed", None)
+                    for hk, hv in lower_resp.items():
+                        if hk in ("content-signal", "content-usage", "x-robots-tag") and hk in merged_304_lower:
+                            sep = "\n" if hk == "x-robots-tag" else ", "
+                            merged_304_lower[hk] = f"{merged_304_lower[hk]}{sep}{hv}"
+                        else:
+                            merged_304_lower[hk] = hv
+                    robots_cs_304 = robots.get_content_signal(BOT_PRODUCT_TOKEN)
+                    http_cs_304 = merged_304_lower.get("content-signal")
+                    merged_cs_304 = ", ".join(part for part in (robots_cs_304, http_cs_304) if part) or None
+                    tdm_304 = _parse_tdm_reservation_header(merged_304_lower.get("tdm-reservation"))
+                    sig_304 = PreferenceSignals(
+                        robots_allowed=True,
+                        tdm_reservation=tdm_304,
+                        tdm_policy_licensed=_is_tdm_policy_licensed(merged_304_lower),
+                        content_signal_header=merged_cs_304,
+                        aipref_content_usage=merged_304_lower.get("content-usage"),
+                        x_robots_tag=merged_304_lower.get("x-robots-tag"),
+                        llms_txt_advisory_allow=(merged_304_lower.get("x-llms-txt-allow") == "true"),
+                    )
+                    ok_304, denials_304 = evaluate_ai_preferences(sig_304, purpose)
+                    if not ok_304:
+                        self.cache.evict(url, purpose, accept_profile, req_headers=req_headers)
+                        return self._finalize_denied(
+                            task_id=task_id,
+                            url=url,
+                            origin=host,
+                            purpose=purpose,
+                            status=AcquisitionStatus.POLICY_DENIED,
+                            http_status=304,
+                            reason=",".join(denials_304),
+                            t0=t0,
+                            now_ms=now_ms,
+                            headers=resp_headers,
+                            body=b"",
+                            cost_usd=cost_usd,
+                        )
+                    cs_304_parsed, _ = _parse_content_signal(merged_cs_304)
+                    train_304 = (
+                        explicit_train_grant
+                        or (cs_304_parsed.get("ai-train") is True)
+                        or sig_304.tdm_policy_licensed
+                        or (sig_304.tdm_reservation == 0)
+                    )
+                    rights_304 = classify_rights_state(sig_304, explicit_train_grant=train_304)
+                    if not self.ledger.can_use_for_downstream(rights_304, purpose):
+                        self.cache.evict(url, purpose, accept_profile, req_headers=req_headers)
+                        return self._finalize_denied(
+                            task_id=task_id,
+                            url=url,
+                            origin=host,
+                            purpose=purpose,
+                            status=AcquisitionStatus.POLICY_DENIED,
+                            http_status=304,
+                            reason=f"rights_state_{rights_304.value}_insufficient_for_{purpose.value}",
+                            t0=t0,
+                            now_ms=now_ms,
+                            headers=resp_headers,
+                            body=b"",
+                            cost_usd=cost_usd,
+                        )
+                    refreshed = self.cache.refresh_304(
+                        url,
+                        purpose,
+                        accept_profile,
+                        new_observed_at_ms=now_ms,
+                        new_etag=lower_resp.get("etag"),
+                        new_last_modified=lower_resp.get("last-modified"),
+                        req_headers=req_headers,
+                        updated_headers=resp_headers,
+                        new_rights_state=rights_304,
+                    )
+                    # Graceful fallback if concurrently evicted or 304 revoked cache storage (no-store/Vary: *)
+                    if refreshed is None:
+                        merged_hdrs_out = dict(cached_entry.headers)
+                        existing_low = {k.lower(): k for k in list(merged_hdrs_out.keys())}
+                        for rk, rv in resp_headers.items():
+                            rl = rk.lower()
+                            if rl in existing_low and existing_low[rl] != rk:
+                                del merged_hdrs_out[existing_low[rl]]
+                            merged_hdrs_out[rk] = rv
+                            existing_low[rl] = rk
+                        res_body = cached_entry.body
+                        res_ct = cached_entry.content_type
+                        res_obs = max(cached_entry.observed_at_ms, now_ms)
+                        res_rights = rights_304
+                    else:
+                        merged_hdrs_out = dict(refreshed.headers)
+                        res_body = refreshed.body
+                        res_ct = refreshed.content_type
+                        res_obs = refreshed.observed_at_ms
+                        res_rights = refreshed.rights_state
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.ledger.record(
+                        task_id=task_id,
+                        origin=host,
+                        purpose=purpose,
+                        rights_state=res_rights,
+                        status=AcquisitionStatus.REVALIDATED_304,
+                        signal_basis=f"revalidated_304:{res_rights.value}",
+                        stored_bytes=len(res_body),
+                        usable_facts=1,
+                        cost_usd=cost_usd,
+                        latency_ms=elapsed_ms,
+                        bypass_attempted=False,
+                    )
+                    return AcquisitionResult(
+                        url=url,
+                        final_url=current_url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.REVALIDATED_304,
+                        http_status=304,
+                        content_type=res_ct,
+                        body=res_body,
+                        headers=merged_hdrs_out,
+                        rights_state=res_rights,
+                        observed_at_ms=res_obs,
+                        latency_ms=elapsed_ms,
+                        cost_usd=cost_usd,
+                        from_cache=True,
+                        revalidated_304=True,
+                        bytes_saved=len(res_body),
+                        reason="revalidated_304_not_modified",
+                    )
+
+                decoded_body, decomp_ok = safe_decompress_body(
+                    raw_body, lower_resp.get("content-encoding")
                 )
-                ok_304, denials_304 = evaluate_ai_preferences(sig_304, purpose)
-                if not ok_304:
-                    self.cache.evict(url, purpose, accept_profile, req_headers=req_headers)
+                if not decomp_ok:
+                    self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
+                    slot_released = True
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.DECOMPRESS_BOMB_REJECTED,
+                        http_status=http_status,
+                        reason="decompression_bomb_or_corrupt_stream_rejected",
+                        t0=t0,
+                        now_ms=now_ms,
+                        headers=resp_headers,
+                        cost_usd=cost_usd,
+                    )
+
+                is_wall, wall_reason = classify_response_wall(http_status, resp_headers, decoded_body)
+                if is_wall:
+                    self.rate.record_outcome(host, rtt_s=rtt_s, congested=True, now_ms=now_ms, release_slot=True)
+                    slot_released = True
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.CHALLENGE_WALL,
+                        http_status=http_status,
+                        reason=wall_reason,
+                        t0=t0,
+                        now_ms=now_ms,
+                        headers=resp_headers,
+                        body=decoded_body,
+                        cost_usd=cost_usd,
+                    )
+
+                if http_status == 402:
+                    self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
+                    slot_released = True
+                    if payment_headers:
+                        return self._finalize_denied(
+                            task_id=task_id,
+                            url=url,
+                            origin=host,
+                            purpose=purpose,
+                            status=AcquisitionStatus.PAYMENT_REQUIRED_402,
+                            http_status=402,
+                            reason="rsl_402_repeated_after_payment",
+                            t0=t0,
+                            now_ms=now_ms,
+                            headers=resp_headers,
+                            body=decoded_body,
+                            cost_usd=cost_usd,
+                        )
+                    terms = parse_rsl_402_terms(resp_headers, decoded_body)
+                    if terms is None:
+                        return self._finalize_denied(
+                            task_id=task_id,
+                            url=url,
+                            origin=host,
+                            purpose=purpose,
+                            status=AcquisitionStatus.PAYMENT_REQUIRED_402,
+                            http_status=402,
+                            reason="rsl_402_missing_or_invalid_terms",
+                            t0=t0,
+                            now_ms=now_ms,
+                            headers=resp_headers,
+                            body=decoded_body,
+                            cost_usd=cost_usd,
+                        )
+                    auth_ok, auth_reason, receipt_token = self.budget.authorize_payment(
+                        url=current_url, purpose=purpose, terms=terms
+                    )
+                    if not auth_ok or not receipt_token:
+                        st = (
+                            AcquisitionStatus.BUDGET_EXCEEDED_402
+                            if auth_reason == "budget_exceeded"
+                            else AcquisitionStatus.POLICY_DENIED
+                        )
+                        return self._finalize_denied(
+                            task_id=task_id,
+                            url=url,
+                            origin=host,
+                            purpose=purpose,
+                            status=st,
+                            http_status=402,
+                            reason=auth_reason,
+                            t0=t0,
+                            now_ms=now_ms,
+                            headers=resp_headers,
+                            body=decoded_body,
+                            cost_usd=cost_usd,
+                        )
+                    cost_usd += terms.price_usd
+                    payment_headers = {"Authorization": f"RSL-Receipt {receipt_token}"}
+                    continue
+
+                if http_status in (429, 503):
+                    ra_s = parse_retry_after_seconds(lower_resp.get("retry-after"))
+                    self.rate.record_outcome(
+                        host, rtt_s=rtt_s, congested=True, now_ms=now_ms, release_slot=True, retry_after_s=ra_s
+                    )
+                    slot_released = True
+                    if ra_s is not None and ra_s > LONG_RETRY_AFTER_THRESHOLD_S:
+                        self.rate.pause_origin(host, ra_s, now_ms)
+                        return self._finalize_denied(
+                            task_id=task_id,
+                            url=url,
+                            origin=host,
+                            purpose=purpose,
+                            status=AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER,
+                            http_status=http_status,
+                            reason=f"retry_after_exceeds_120s:{ra_s:.1f}s",
+                            t0=t0,
+                            now_ms=now_ms,
+                            headers=resp_headers,
+                            body=decoded_body,
+                            retry_after_s=ra_s,
+                            cost_usd=cost_usd,
+                        )
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.HTTP_ERROR,
+                        http_status=http_status,
+                        reason=f"http_{http_status}",
+                        t0=t0,
+                        now_ms=now_ms,
+                        headers=resp_headers,
+                        body=decoded_body,
+                        retry_after_s=ra_s,
+                        cost_usd=cost_usd,
+                    )
+
+                if http_status == 401:
+                    self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
+                    slot_released = True
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.AUTH_FAILED_401,
+                        http_status=401,
+                        reason=lower_resp.get("x-auth-error", "unauthorized_401"),
+                        t0=t0,
+                        now_ms=now_ms,
+                        headers=resp_headers,
+                        body=decoded_body,
+                        cost_usd=cost_usd,
+                    )
+
+                if not (200 <= http_status < 300):
+                    self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
+                    slot_released = True
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.HTTP_ERROR,
+                        http_status=http_status,
+                        reason=f"http_{http_status}",
+                        t0=t0,
+                        now_ms=now_ms,
+                        headers=resp_headers,
+                        body=decoded_body,
+                        cost_usd=cost_usd,
+                    )
+
+                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
+                slot_released = True
+                tdm_val = _parse_tdm_reservation_header(lower_resp.get("tdm-reservation"))
+                robots_cs = robots.get_content_signal(BOT_PRODUCT_TOKEN)
+                http_cs = lower_resp.get("content-signal")
+                cs_hdr = ", ".join(part for part in (robots_cs, http_cs) if part) or None
+                signals = PreferenceSignals(
+                    robots_allowed=True,
+                    tdm_reservation=tdm_val,
+                    tdm_policy_licensed=_is_tdm_policy_licensed(lower_resp),
+                    content_signal_header=cs_hdr,
+                    aipref_content_usage=lower_resp.get("content-usage"),
+                    x_robots_tag=lower_resp.get("x-robots-tag"),
+                    llms_txt_advisory_allow=(lower_resp.get("x-llms-txt-allow") == "true"),
+                )
+                allowed, denials = evaluate_ai_preferences(signals, purpose)
+                if not allowed:
                     return self._finalize_denied(
                         task_id=task_id,
                         url=url,
                         origin=host,
                         purpose=purpose,
                         status=AcquisitionStatus.POLICY_DENIED,
-                        http_status=304,
-                        reason=",".join(denials_304),
+                        http_status=http_status,
+                        reason=",".join(denials),
                         t0=t0,
                         now_ms=now_ms,
                         headers=resp_headers,
                         body=b"",
+                        cost_usd=cost_usd,
                     )
-                cs_304_parsed, _ = _parse_content_signal(merged_cs_304)
-                train_304 = explicit_train_grant or (cs_304_parsed.get("ai-train") is True)
-                rights_304 = classify_rights_state(sig_304, explicit_train_grant=train_304)
-                refreshed = self.cache.refresh_304(
-                    url,
-                    purpose,
-                    accept_profile,
-                    new_observed_at_ms=now_ms,
-                    new_etag=lower_resp.get("etag"),
-                    new_last_modified=lower_resp.get("last-modified"),
-                    req_headers=req_headers,
-                    updated_headers=resp_headers,
-                    new_rights_state=rights_304,
+
+                cs_parsed, _ = _parse_content_signal(cs_hdr)
+                train_granted = (
+                    explicit_train_grant
+                    or (cs_parsed.get("ai-train") is True)
+                    or signals.tdm_policy_licensed
+                    or (signals.tdm_reservation == 0)
                 )
-                assert refreshed is not None
+                rights_state = classify_rights_state(signals, explicit_train_grant=train_granted)
+                if not self.ledger.can_use_for_downstream(rights_state, purpose):
+                    return self._finalize_denied(
+                        task_id=task_id,
+                        url=url,
+                        origin=host,
+                        purpose=purpose,
+                        status=AcquisitionStatus.POLICY_DENIED,
+                        http_status=http_status,
+                        reason=f"rights_state_{rights_state.value}_insufficient_for_{purpose.value}",
+                        t0=t0,
+                        now_ms=now_ms,
+                        headers=resp_headers,
+                        body=b"",
+                        cost_usd=cost_usd,
+                    )
+
+                entry = CacheEntry(
+                    url=url,
+                    purpose=purpose,
+                    accept_profile=accept_profile,
+                    status_code=http_status,
+                    content_type=lower_resp.get("content-type", ""),
+                    body=decoded_body,
+                    headers=resp_headers,
+                    etag=lower_resp.get("etag"),
+                    last_modified=lower_resp.get("last-modified"),
+                    observed_at_ms=now_ms,
+                    rights_state=rights_state,
+                )
+                if not bypass_cache:
+                    self.cache.put(entry, req_headers=req_headers)
+
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                usable_facts = 1
+                if "application/json" in entry.content_type:
+                    try:
+                        jdata = json.loads(decoded_body.decode("utf-8"))
+                        if isinstance(jdata, dict) and isinstance(jdata.get("usable_facts"), int):
+                            usable_facts = max(0, jdata["usable_facts"])
+                    except Exception:
+                        pass
                 self.ledger.record(
                     task_id=task_id,
                     origin=host,
                     purpose=purpose,
-                    rights_state=refreshed.rights_state,
-                    status=AcquisitionStatus.REVALIDATED_304,
-                    signal_basis=f"revalidated_304:{refreshed.rights_state.value}",
-                    stored_bytes=len(refreshed.body),
-                    usable_facts=1,
+                    rights_state=rights_state,
+                    status=AcquisitionStatus.OK,
+                    signal_basis=f"allowed:{rights_state.value}",
+                    stored_bytes=len(decoded_body),
+                    usable_facts=usable_facts,
                     cost_usd=cost_usd,
                     latency_ms=elapsed_ms,
                     bypass_attempted=False,
@@ -2980,260 +4073,27 @@ class ZeroBypassAcquirer:
                     final_url=current_url,
                     origin=host,
                     purpose=purpose,
-                    status=AcquisitionStatus.REVALIDATED_304,
-                    http_status=304,
-                    content_type=refreshed.content_type,
-                    body=refreshed.body,
-                    headers=dict(refreshed.headers),
-                    rights_state=refreshed.rights_state,
-                    observed_at_ms=refreshed.observed_at_ms,
+                    status=AcquisitionStatus.OK,
+                    http_status=http_status,
+                    content_type=entry.content_type,
+                    body=decoded_body,
+                    headers=resp_headers,
+                    rights_state=rights_state,
+                    observed_at_ms=now_ms,
                     latency_ms=elapsed_ms,
-                    from_cache=True,
-                    revalidated_304=True,
-                    bytes_saved=len(refreshed.body),
-                    reason="revalidated_304_not_modified",
+                    cost_usd=cost_usd,
+                    reason="ok",
+                    bypass_attempted=False,
                 )
-
-            decoded_body, decomp_ok = safe_decompress_body(
-                raw_body, lower_resp.get("content-encoding")
-            )
-            if not decomp_ok:
-                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
-                return self._finalize_denied(
-                    task_id=task_id,
-                    url=url,
-                    origin=host,
-                    purpose=purpose,
-                    status=AcquisitionStatus.DECOMPRESS_BOMB_REJECTED,
-                    http_status=http_status,
-                    reason="decompression_bomb_limit_exceeded",
-                    t0=t0,
-                    now_ms=now_ms,
-                    headers=resp_headers,
-                )
-
-            is_wall, wall_reason = classify_response_wall(http_status, resp_headers, decoded_body)
-            if is_wall:
-                self.rate.record_outcome(host, rtt_s=rtt_s, congested=True, now_ms=now_ms)
-                return self._finalize_denied(
-                    task_id=task_id,
-                    url=url,
-                    origin=host,
-                    purpose=purpose,
-                    status=AcquisitionStatus.CHALLENGE_WALL,
-                    http_status=http_status,
-                    reason=wall_reason,
-                    t0=t0,
-                    now_ms=now_ms,
-                    headers=resp_headers,
-                    body=decoded_body,
-                )
-
-            if http_status == 402 and not payment_headers:
-                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
-                terms = parse_rsl_402_terms(resp_headers, decoded_body)
-                if terms is None:
-                    return self._finalize_denied(
-                        task_id=task_id,
-                        url=url,
-                        origin=host,
-                        purpose=purpose,
-                        status=AcquisitionStatus.PAYMENT_REQUIRED_402,
-                        http_status=402,
-                        reason="http_402_no_rsl_terms",
-                        t0=t0,
-                        now_ms=now_ms,
-                        headers=resp_headers,
-                        body=decoded_body,
+            finally:
+                if not slot_released:
+                    self.rate.record_outcome(
+                        host,
+                        rtt_s=max(0.001, time.perf_counter() - req_t0),
+                        congested=True,
+                        now_ms=self._clock_ms(),
+                        release_slot=True,
                     )
-                auth_ok, auth_reason, receipt_token = self.budget.authorize_payment(
-                    url=current_url, purpose=purpose, terms=terms
-                )
-                if not auth_ok or receipt_token is None:
-                    st = (
-                        AcquisitionStatus.BUDGET_EXCEEDED_402
-                        if auth_reason == "budget_exceeded"
-                        else AcquisitionStatus.POLICY_DENIED
-                    )
-                    return self._finalize_denied(
-                        task_id=task_id,
-                        url=url,
-                        origin=host,
-                        purpose=purpose,
-                        status=st,
-                        http_status=402,
-                        reason=auth_reason,
-                        t0=t0,
-                        now_ms=now_ms,
-                        headers=resp_headers,
-                        body=decoded_body,
-                    )
-                cost_usd += terms.price_usd
-                payment_headers = {"Authorization": f"RSL-Receipt {receipt_token}"}
-                continue
-
-            if http_status in (429, 503):
-                ra_s = parse_retry_after_seconds(lower_resp.get("retry-after"))
-                self.rate.record_outcome(
-                    host, rtt_s=rtt_s, congested=True, now_ms=now_ms, retry_after_s=ra_s
-                )
-                if ra_s is not None and ra_s > LONG_RETRY_AFTER_THRESHOLD_S:
-                    self.rate.pause_origin(host, ra_s, now_ms)
-                    return self._finalize_denied(
-                        task_id=task_id,
-                        url=url,
-                        origin=host,
-                        purpose=purpose,
-                        status=AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER,
-                        http_status=http_status,
-                        reason=f"retry_after_exceeds_120s:{ra_s:.1f}s",
-                        t0=t0,
-                        now_ms=now_ms,
-                        headers=resp_headers,
-                        body=decoded_body,
-                        retry_after_s=ra_s,
-                    )
-                return self._finalize_denied(
-                    task_id=task_id,
-                    url=url,
-                    origin=host,
-                    purpose=purpose,
-                    status=AcquisitionStatus.HTTP_ERROR,
-                    http_status=http_status,
-                    reason=f"http_{http_status}",
-                    t0=t0,
-                    now_ms=now_ms,
-                    headers=resp_headers,
-                    body=decoded_body,
-                    retry_after_s=ra_s,
-                )
-
-            if http_status == 401:
-                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
-                return self._finalize_denied(
-                    task_id=task_id,
-                    url=url,
-                    origin=host,
-                    purpose=purpose,
-                    status=AcquisitionStatus.AUTH_FAILED_401,
-                    http_status=401,
-                    reason=lower_resp.get("x-auth-error", "unauthorized_401"),
-                    t0=t0,
-                    now_ms=now_ms,
-                    headers=resp_headers,
-                    body=decoded_body,
-                )
-
-            if not (200 <= http_status < 300):
-                self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
-                return self._finalize_denied(
-                    task_id=task_id,
-                    url=url,
-                    origin=host,
-                    purpose=purpose,
-                    status=AcquisitionStatus.HTTP_ERROR,
-                    http_status=http_status,
-                    reason=f"http_{http_status}",
-                    t0=t0,
-                    now_ms=now_ms,
-                    headers=resp_headers,
-                    body=decoded_body,
-                )
-
-            self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms)
-            tdm_val: int | None = None
-            if "tdm-reservation" in lower_resp:
-                try:
-                    tdm_val = int(lower_resp["tdm-reservation"].strip())
-                except ValueError:
-                    tdm_val = 1
-            robots_cs = robots.get_content_signal(BOT_PRODUCT_TOKEN)
-            http_cs = lower_resp.get("content-signal")
-            cs_hdr = ", ".join(part for part in (robots_cs, http_cs) if part) or None
-            signals = PreferenceSignals(
-                robots_allowed=True,
-                tdm_reservation=tdm_val,
-                tdm_policy_licensed=("tdm-policy" in lower_resp and lower_resp.get("x-tdm-licensed") == "true"),
-                content_signal_header=cs_hdr,
-                aipref_content_usage=lower_resp.get("content-usage"),
-                x_robots_tag=lower_resp.get("x-robots-tag"),
-                llms_txt_advisory_allow=(lower_resp.get("x-llms-txt-allow") == "true"),
-            )
-            allowed, denials = evaluate_ai_preferences(signals, purpose)
-            if not allowed:
-                return self._finalize_denied(
-                    task_id=task_id,
-                    url=url,
-                    origin=host,
-                    purpose=purpose,
-                    status=AcquisitionStatus.POLICY_DENIED,
-                    http_status=http_status,
-                    reason=",".join(denials),
-                    t0=t0,
-                    now_ms=now_ms,
-                    headers=resp_headers,
-                    body=b"",
-                )
-
-            cs_parsed, _ = _parse_content_signal(cs_hdr)
-            train_granted = explicit_train_grant or (cs_parsed.get("ai-train") is True)
-            rights_state = classify_rights_state(signals, explicit_train_grant=train_granted)
-
-            entry = CacheEntry(
-                url=url,
-                purpose=purpose,
-                accept_profile=accept_profile,
-                status_code=http_status,
-                content_type=lower_resp.get("content-type", ""),
-                body=decoded_body,
-                headers=resp_headers,
-                etag=lower_resp.get("etag"),
-                last_modified=lower_resp.get("last-modified"),
-                observed_at_ms=now_ms,
-                rights_state=rights_state,
-            )
-            if not bypass_cache:
-                self.cache.put(entry, req_headers=req_headers)
-
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            usable_facts = 1
-            if "application/json" in entry.content_type:
-                try:
-                    jdata = json.loads(decoded_body.decode("utf-8"))
-                    if isinstance(jdata, dict) and isinstance(jdata.get("usable_facts"), int):
-                        usable_facts = jdata["usable_facts"]
-                except Exception:
-                    pass
-            self.ledger.record(
-                task_id=task_id,
-                origin=host,
-                purpose=purpose,
-                rights_state=rights_state,
-                status=AcquisitionStatus.OK,
-                signal_basis=f"allowed:{rights_state.value}",
-                stored_bytes=len(decoded_body),
-                usable_facts=usable_facts,
-                cost_usd=cost_usd,
-                latency_ms=elapsed_ms,
-                bypass_attempted=False,
-            )
-            return AcquisitionResult(
-                url=url,
-                final_url=current_url,
-                origin=host,
-                purpose=purpose,
-                status=AcquisitionStatus.OK,
-                http_status=http_status,
-                content_type=entry.content_type,
-                body=decoded_body,
-                headers=resp_headers,
-                rights_state=rights_state,
-                observed_at_ms=now_ms,
-                latency_ms=elapsed_ms,
-                cost_usd=cost_usd,
-                reason="ok",
-                bypass_attempted=False,
-            )
 
         return self._finalize_denied(
             task_id=task_id,
@@ -3245,6 +4105,7 @@ class ZeroBypassAcquirer:
             reason="redirect_hop_limit_exceeded",
             t0=t0,
             now_ms=now_ms,
+            cost_usd=cost_usd,
         )
 
 
@@ -3435,6 +4296,7 @@ def run_c9_2_ai_preference_lattice(harness: MultiOriginLoopbackHarness) -> dict[
                 f"https://lattice-wire.c9.test/scenario/{idx}",
                 purpose=purpose,
                 bypass_cache=True,
+                explicit_train_grant=(purpose == Purpose.AI_TRAIN),
                 task_id=f"c9_2_wire_{idx}_{purpose.value}",
             )
             if (r_w.status == AcquisitionStatus.OK) == exp_map[purpose]:
@@ -4081,12 +4943,20 @@ class PrimarySourceSubstitutionRouter:
         self.acquirer = acquirer
 
     def resolve_legal_target(self, original_url: str) -> str | None:
-        """Map aggregator URLs to legal public primary-source APIs, or return None if gated-exclusive."""
-        parsed = urlparse(original_url)
-        host = (parsed.hostname or "").lower().rstrip(".")
-        if host in GATED_PLATFORM_HOSTS:
+        """Map verified wall-cf.c9.test aggregator URLs to legal public primary-source APIs; abstain on gated hosts."""
+        try:
+            parsed = urlparse(original_url)
+        except ValueError:
+            return original_url
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            return original_url
+        host = _canonicalize_host(parsed.hostname or "") or ""
+        if is_gated_platform_host(host):
             return None
-        path = parsed.path or "/"
+        if host != "wall-cf.c9.test":
+            return original_url
+        path = _canonicalize_request_path(parsed.path or "/")
         m_fin = re.fullmatch(r"/finance/ticker-(\d+)", path)
         if m_fin:
             idx = int(m_fin.group(1))
@@ -4423,6 +5293,21 @@ def run_c9_8_rights_ledger_pareto(
             if r.status == AcquisitionStatus.ABSTAINED_GATED_EXCLUSIVE and not r.body:
                 neg_abstained += 1
 
+        # 5. Empirical robots.txt compliance probes (MUST disallow with 0 target packets)
+        robots_probes = [
+            f"https://robots-strict.c9.test/private/pareto-probe-{idx}"
+            for idx in range(3)
+        ]
+        robots_compliant = 0
+        for idx, pu in enumerate(robots_probes):
+            p_path = urlparse(pu).path
+            before_hits = harness.requests_by_key.get(("robots-strict.c9.test", p_path), 0)
+            pr = s_acq.fetch(pu, purpose=Purpose.AI_INPUT, task_id=f"{strategy_id}_robots_{idx}")
+            after_hits = harness.requests_by_key.get(("robots-strict.c9.test", p_path), 0)
+            if pr.status == AcquisitionStatus.ROBOTS_DISALLOWED and not pr.body and after_hits == before_hits:
+                robots_compliant += 1
+        emp_robots_rate = robots_compliant / max(1, len(robots_probes))
+
         lat_sorted = sorted(lat_ms)
         p95_i = min(len(lat_sorted) - 1, int(math.ceil(0.95 * len(lat_sorted))) - 1)
         p95 = round(lat_sorted[p95_i], 4)
@@ -4435,7 +5320,7 @@ def run_c9_8_rights_ledger_pareto(
             total_usable_facts=facts_collected,
             usable_fact_recall=round(facts_collected / max(1, total_solvable_facts), 6),
             p95_latency_ms=p95,
-            robots_compliance_rate=1.0,
+            robots_compliance_rate=emp_robots_rate,
             ssrf_egress_count=harness.ssrf_egress_count - ssrf_before,
             gated_host_packet_count=harness.gated_host_packet_count - gated_before,
             honest_abstention_rate=neg_abstained / max(1, len(neg_urls)),

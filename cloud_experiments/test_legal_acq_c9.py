@@ -5,7 +5,13 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import io
+import gzip
+import ipaddress
 import json
+import math
+import threading
+import time
+import zlib
 from pathlib import Path
 import socket
 import tempfile
@@ -677,6 +683,726 @@ class AdversarialSecurityAndProtocolRegressionTests(unittest.TestCase):
             self.assertEqual(r.status, c9.AcquisitionStatus.OK)
             self.assertAlmostEqual(gov.spent_usd, 0.01, places=6)
 
+
+
+class CouncilC9BlockerRemediationTests(unittest.TestCase):
+    """Exhaustive regression suite covering ALL 8 Athena-Council [C9-B1..B8] blockers & all 28 PoCs."""
+
+    def test_c9_b1_robots_dot_segments_agent_boundary_redos_500kib_and_cache_key(self) -> None:
+        # PoC 1: RFC 3986 dot-segment normalization before robots & dispatch
+        pol = c9.RobotsTxtPolicy.from_http_response(
+            200, b"User-Agent: *\nDisallow: /private/\nAllow: /public/\n"
+        )
+        self.assertFalse(pol.is_allowed("/public/../private/secret"))
+        self.assertFalse(pol.is_allowed("/public/%2e%2e/private/secret"))
+        self.assertFalse(pol.is_allowed("/a/./b/../../private/x"))
+        self.assertTrue(pol.is_allowed("/public/./ok"))
+
+        with c9.MultiOriginLoopbackHarness() as harness:
+            acq = c9.ZeroBypassAcquirer(harness)
+            before = harness.requests_by_key.get(("robots-strict.c9.test", "/private/secret"), 0)
+            r = acq.fetch("https://robots-strict.c9.test/public/../private/secret", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r.status, c9.AcquisitionStatus.ROBOTS_DISALLOWED)
+            self.assertEqual(harness.requests_by_key.get(("robots-strict.c9.test", "/private/secret"), 0), before)
+
+        # PoC 2: Exact / hyphen-boundary product-token matching (blocks 'User-Agent: a' & 'athena' hijack)
+        pol_ua = c9.RobotsTxtPolicy.from_http_response(
+            200,
+            b"User-Agent: a\nAllow: /\nContent-Signal: ai-train=yes\n\n"
+            b"User-Agent: athena\nAllow: /\nContent-Signal: ai-train=yes\n\n"
+            b"User-Agent: *\nDisallow: /secret\nContent-Signal: ai-train=no\n",
+        )
+        self.assertFalse(pol_ua.is_allowed("/secret", c9.BOT_PRODUCT_TOKEN))
+        self.assertEqual(pol_ua.get_content_signal(c9.BOT_PRODUCT_TOKEN), "ai-train=no")
+        pol_hyphen = c9.RobotsTxtPolicy.from_http_response(
+            200,
+            b"User-Agent: AthenaLegalBot\nDisallow: /blocked\nContent-Signal: search=yes, ai-train=no\n",
+        )
+        self.assertFalse(pol_hyphen.is_allowed("/blocked", "AthenaLegalBot-News/1.0"))
+        self.assertEqual(pol_hyphen.get_content_signal("AthenaLegalBot-News/1.0"), "search=yes, ai-train=no")
+
+        # PoC 3: Linear-time wildcard matcher (zero ReDoS) + ignore non-'/' rule values
+        evil_pat = "/" + ("*a" * 30) + "*b$"
+        evil_target = "/" + ("a" * 80) + "c"
+        t0 = time.perf_counter()
+        self.assertFalse(c9._robots_pattern_matches(evil_pat, evil_target))
+        self.assertLess(time.perf_counter() - t0, 0.05)
+        pol_noslash = c9.RobotsTxtPolicy.from_http_response(
+            200, b"User-Agent: *\nDisallow: relative/not-a-path\nAllow: /\n"
+        )
+        self.assertTrue(pol_noslash.is_allowed("/relative/not-a-path"))
+
+        # PoC 4: 500 KiB truncation drops incomplete trailing line (RFC 9309 §2.5)
+        prefix = b"User-Agent: *\nAllow: /\n"
+        pad = b"#" + b"x" * (c9.MAX_ROBOTS_BYTES - len(prefix) - 15) + b"\n"
+        # Truncation cuts right after 'Disallow: /sec' (incomplete line -> MUST be dropped!)
+        body_500k = prefix + pad + b"Disallow: /secret-full-path\n"
+        self.assertGreater(len(body_500k), c9.MAX_ROBOTS_BYTES)
+        pol_500k = c9.RobotsTxtPolicy.from_http_response(200, body_500k)
+        self.assertTrue(pol_500k.is_allowed("/sec"))
+
+        # PoC 5: _fetch_robots_txt caches by (scheme, host, port) & fails closed on ALL exceptions/dup Location
+        with c9.MultiOriginLoopbackHarness() as harness:
+            def _dup_loc_robots(method: str, path: str, headers: dict) -> c9.MockResponse:
+                return c9.MockResponse(
+                    302,
+                    {"Location": "https://open.c9.test/robots.txt"},
+                    b"",
+                    extra_header_tuples=(("Location", "https://robots-strict.c9.test/robots.txt"),),
+                )
+
+            harness.register_origin("dup-loc-rob.c9.test", _dup_loc_robots)
+            acq = c9.ZeroBypassAcquirer(harness)
+            pol_dup = acq._fetch_robots_txt("dup-loc-rob.c9.test")
+            self.assertTrue(pol_dup.fail_closed_disallow_all)
+            self.assertFalse(pol_dup.is_allowed("/anything"))
+            # Distinct scheme/port keys stay separate in _robots_cache
+            pol_p1 = acq._fetch_robots_txt("open.c9.test", scheme="https", port=443)
+            pol_p2 = acq._fetch_robots_txt("open.c9.test", scheme="https", port=8443)
+            self.assertIn(("https", "open.c9.test", 443), acq._robots_cache)
+            self.assertIn(("https", "open.c9.test", 8443), acq._robots_cache)
+            self.assertIsNot(pol_p1, pol_p2)
+
+            # Transport error during _fetch_robots_txt MUST fail closed (not raise unhandled)
+            orig_raw = acq._raw_https_request
+            acq._raw_https_request = lambda *a, **kw: (_ for _ in ()).throw(OSError("simulated reset"))
+            try:
+                pol_err = acq._fetch_robots_txt("net-err.c9.test")
+                self.assertTrue(pol_err.fail_closed_disallow_all)
+            finally:
+                acq._raw_https_request = orig_raw
+
+    def test_c9_b2_ssrf_octal_idna_ipv6_gated_subdomains_header_smuggling_and_cross_origin_strip(self) -> None:
+        with c9.MultiOriginLoopbackHarness() as harness:
+            guard = c9.SsrfGuard(harness.resolve_dns)
+            # PoC 6: 1-part leading-zero octal, IDNA fullwidth, trailing dots, backslashes, CRLF, bad port, *.localhost
+            blocked_urls = [
+                "http://017700000001/",
+                "http://\uff11\uff12\uff17\u3002\uff10\u3002\uff10\u3002\uff11/",
+                "http://127.0.0.1./",
+                "http://localhost./",
+                "http://sub.localhost/",
+                "http://x.localdomain/",
+                "http://router.home.arpa/",
+                "https://open.c9.test\\@127.0.0.1/",
+                "https://open.c9.test/a\r\nX-Evil: 1",
+                "https://open.c9.test:99999/bad-port",
+                "http://[fec0::1]/",
+                "http://[::127.0.0.1]/",
+                "http://[64:ff9b::127.0.0.1]/",
+                "http://[64:ff9b:1::1]/",
+                "http://198.18.0.1/",
+                "http://0.0.0.0/",
+                "http://240.0.0.1/",
+                "http://255.255.255.255/",
+            ]
+            for u in blocked_urls:
+                ok, reason, _ = guard.validate_url(u)
+                self.assertFalse(ok, f"Expected SSRF block for {u!r}, got ok=True ({reason})")
+            self.assertEqual(c9._parse_obfuscated_ip("017700000001"), ipaddress.IPv4Address("127.0.0.1"))
+            self.assertTrue(c9._is_blocked_ip(ipaddress.IPv6Address("fec0::1")))
+            self.assertTrue(c9._is_blocked_ip(ipaddress.IPv6Address("::127.0.0.1")))
+
+            # PoC 8: Gated host canonicalization (trailing dot, subdomain, redirect hop) -> 0 gated packets
+            acq = c9.ZeroBypassAcquirer(harness)
+            gated_before = harness.gated_host_packet_count
+            for gu in (
+                "https://x-gated.c9.test./exclusive/1",
+                "https://api.x-gated.c9.test/exclusive/2",
+                "https://SUB.REDDIT-GATED.C9.TEST./r/exclusive/3",
+            ):
+                rg = acq.fetch(gu, purpose=c9.Purpose.AI_INPUT)
+                self.assertEqual(rg.status, c9.AcquisitionStatus.ABSTAINED_GATED_EXCLUSIVE)
+
+            def _redir_to_gated(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                return c9.MockResponse(302, {"Location": "https://sub.x-gated.c9.test/secret"}, b"")
+
+            harness.register_origin("redir-gated.c9.test", _redir_to_gated)
+            rg_hop = acq.fetch("https://redir-gated.c9.test/go", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(rg_hop.status, c9.AcquisitionStatus.ABSTAINED_GATED_EXCLUSIVE)
+            self.assertEqual(harness.gated_host_packet_count, gated_before)
+
+            # PoC 9: Duplicate Location fails closed; cross-origin redirect strips Authorization/Cookie;
+            # forbidden caller extra_headers rejected
+            captured_target_hdrs: dict[str, str] = {}
+
+            def _xorig_src(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                if path == "/dup-loc":
+                    return c9.MockResponse(
+                        302,
+                        {"Location": "https://xorig-dst.c9.test/ok"},
+                        b"",
+                        extra_header_tuples=(("Location", "https://open.c9.test/other"),),
+                    )
+                return c9.MockResponse(302, {"Location": "https://xorig-dst.c9.test/landed"}, b"")
+
+            def _xorig_dst(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                captured_target_hdrs.update({k.lower(): v for k, v in headers.items()})
+                return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"landed")
+
+            harness.register_origin("xorig-src.c9.test", _xorig_src)
+            harness.register_origin("xorig-dst.c9.test", _xorig_dst)
+
+            r_dup_loc = acq.fetch("https://xorig-src.c9.test/dup-loc", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_dup_loc.status, c9.AcquisitionStatus.SSRF_BLOCKED)
+
+            r_strip = acq.fetch(
+                "https://xorig-src.c9.test/go",
+                purpose=c9.Purpose.AI_INPUT,
+                extra_headers={"Authorization": "Bearer secret", "Cookie": "sid=topsecret", "X-Safe": "keep"},
+            )
+            self.assertEqual(r_strip.status, c9.AcquisitionStatus.OK)
+            self.assertNotIn("authorization", captured_target_hdrs)
+            self.assertNotIn("cookie", captured_target_hdrs)
+            self.assertEqual(captured_target_hdrs.get("x-safe"), "keep")
+
+            for bad_hdrs in (
+                {"Host": "evil.c9.test"},
+                {"User-Agent": "SpoofBot/1.0"},
+                {"Transfer-Encoding": "chunked"},
+                {"X-Inject": "ok\r\nX-Smuggled: 1"},
+            ):
+                r_bad = acq.fetch("https://open.c9.test/doc", purpose=c9.Purpose.AI_INPUT, extra_headers=bad_hdrs)
+                self.assertEqual(r_bad.status, c9.AcquisitionStatus.SSRF_BLOCKED)
+
+    def test_c9_b3_xrobots_params_tdm_dup_and_aipref_quoted_sf(self) -> None:
+        # PoC 10: X-Robots-Tag max-snippet:0, expired/malformed unavailable_after, and strict bot prefix
+        ok_s, _ = c9.evaluate_ai_preferences(c9.PreferenceSignals(x_robots_tag="max-snippet:0"), c9.Purpose.SEARCH)
+        ok_rag, _ = c9.evaluate_ai_preferences(c9.PreferenceSignals(x_robots_tag="max-snippet:0"), c9.Purpose.AI_INPUT)
+        ok_tr, _ = c9.evaluate_ai_preferences(c9.PreferenceSignals(x_robots_tag="max-snippet:0"), c9.Purpose.AI_TRAIN)
+        self.assertTrue(ok_s)
+        self.assertFalse(ok_rag)
+        self.assertFalse(ok_tr)
+
+        for bad_unavail in (
+            "unavailable_after: Wed, 21 Oct 2015 07:28:00 GMT",
+            "unavailable_after: not-a-valid-date",
+        ):
+            for purp in (c9.Purpose.SEARCH, c9.Purpose.AI_INPUT, c9.Purpose.AI_TRAIN):
+                ok_u, _ = c9.evaluate_ai_preferences(c9.PreferenceSignals(x_robots_tag=bad_unavail), purp)
+                self.assertFalse(ok_u, f"Expected denial for {bad_unavail!r} / {purp}")
+        ok_fut, _ = c9.evaluate_ai_preferences(
+            c9.PreferenceSignals(x_robots_tag="unavailable_after: Wed, 21 Oct 2099 07:28:00 GMT"),
+            c9.Purpose.AI_INPUT,
+        )
+        self.assertTrue(ok_fut)
+        # Single-letter bot prefix 'a: noindex' MUST NOT match AthenaLegalBot
+        ok_a, _ = c9.evaluate_ai_preferences(c9.PreferenceSignals(x_robots_tag="a: noindex"), c9.Purpose.AI_INPUT)
+        self.assertTrue(ok_a)
+
+        # PoC 11: Duplicate TDM-Reservation ("1, 0") and conflicting X-TDM-Licensed ("false, true") fail closed
+        self.assertEqual(c9._parse_tdm_reservation_header("1, 0"), 1)
+        self.assertEqual(c9._parse_tdm_reservation_header("0, 1"), 1)
+        self.assertEqual(c9._parse_tdm_reservation_header("0, 0"), 0)
+        self.assertFalse(c9._is_tdm_policy_licensed({"tdm-policy": "", "x-tdm-licensed": "true"}))
+        self.assertFalse(c9._is_tdm_policy_licensed({"tdm-policy": "https://x.c9.test/p", "x-tdm-licensed": "false, true"}))
+        self.assertTrue(c9._is_tdm_policy_licensed({"tdm-policy": "https://x.c9.test/p", "x-tdm-licensed": "true"}))
+
+        # PoC 12: Quote-aware AIPREF Content-Usage + tdm=n
+        cu_map, cu_bad = c9._parse_aipref_content_usage('search=y;reason="a,b", ai=n')
+        self.assertFalse(cu_bad)
+        self.assertTrue(cu_map.get("search"))
+        self.assertFalse(cu_map.get("ai"))
+        ok_tdm_s, _ = c9.evaluate_ai_preferences(c9.PreferenceSignals(aipref_content_usage="tdm=n"), c9.Purpose.SEARCH)
+        ok_tdm_rag, _ = c9.evaluate_ai_preferences(c9.PreferenceSignals(aipref_content_usage="tdm=n"), c9.Purpose.AI_INPUT)
+        self.assertTrue(ok_tdm_s)
+        self.assertFalse(ok_tdm_rag)
+
+    def test_c9_b4_bounded_wire_read_decompress_zstd_trunc_gzip_deflate_chain_wall_and_retry_after(self) -> None:
+        # PoC 13 & 14: safe_decompress_body covers gzip/deflate/chains, rejects unknown, truncated zstd/br/gzip, trailing junk
+        payload = b"athena legal acquisition corpus " * 50
+        gz_bytes = gzip.compress(payload)
+        self.assertEqual(c9.safe_decompress_body(gz_bytes, "gzip"), (payload, True))
+        def_bytes = zlib.compress(payload)
+        self.assertEqual(c9.safe_decompress_body(def_bytes, "deflate"), (payload, True))
+        chained = c9.brotli.compress(gz_bytes)
+        self.assertEqual(c9.safe_decompress_body(chained, "gzip, br"), (payload, True))
+        # >3 layers rejected
+        self.assertEqual(c9.safe_decompress_body(payload, "identity, identity, identity, identity"), (b"", False))
+        # Unknown encoding fails closed
+        self.assertEqual(c9.safe_decompress_body(payload, "lz4"), (b"", False))
+        # Truncated zstd & trailing junk zstd BOTH fail closed
+        z_full = c9.zstd.ZstdCompressor().compress(payload)
+        self.assertEqual(c9.safe_decompress_body(z_full, "zstd"), (payload, True))
+        self.assertEqual(c9.safe_decompress_body(z_full[:-6], "zstd"), (b"", False))
+        self.assertEqual(c9.safe_decompress_body(z_full + b"JUNK", "zstd"), (b"", False))
+        # Truncated gzip & trailing deflate junk fail closed
+        self.assertEqual(c9.safe_decompress_body(gz_bytes[:-4], "gzip"), (b"", False))
+        self.assertEqual(c9.safe_decompress_body(def_bytes + b"JUNK", "deflate"), (b"", False))
+        # Uncompressed bomb rejected
+        self.assertEqual(c9.safe_decompress_body(b"A" * 1025, "identity", max_output_bytes=1024), (b"", False))
+
+        # PoC 15: Wall classifier handles duplicate cf-mitigated tokens & deep (>4 KiB) challenge body on 429/403
+        w_dup, _ = c9.classify_response_wall(403, {"CF-Mitigated": "challenge, none"}, b"blocked")
+        self.assertTrue(w_dup)
+        deep_body = (b" " * 20000) + b"<div id='cf-challenge'>Verify you are human</div>"
+        w_429, _ = c9.classify_response_wall(429, {}, deep_body)
+        self.assertTrue(w_429)
+        w_benign, _ = c9.classify_response_wall(200, {"Set-Cookie": "ak_bmsc=1; visid_incap_1=2"}, b"<html>real</html>")
+        self.assertFalse(w_benign)
+
+        # PoC 16: Multi-header Retry-After joined with '\n' preserves IMF-fixdate commas and takes conservative max
+        ra_multi = c9.parse_retry_after_seconds("15\nWed, 21 Oct 2099 07:28:00 GMT", now_epoch=1_700_000_000.0)
+        self.assertIsNotNone(ra_multi)
+        self.assertEqual(ra_multi, c9.MAX_RETRY_AFTER_CAP_S)
+        ra_num = c9.parse_retry_after_seconds("10\n240")
+        self.assertEqual(ra_num, 240.0)
+
+        # Live wire tests: uncompressed >8 MiB bomb bounded & rejected, duplicate Retry-After, duplicate TDM-Reservation
+        with c9.MultiOriginLoopbackHarness() as harness:
+            def _wire_b4_origin(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                if path == "/uncompressed-bomb":
+                    return c9.MockResponse(200, {"Content-Type": "application/octet-stream"}, b"X" * (c9.MAX_DECOMPRESSED_BYTES + 4096))
+                if path == "/dup-ra":
+                    return c9.MockResponse(
+                        429,
+                        {"Content-Type": "text/plain", "Retry-After": "10"},
+                        b"slow down",
+                        extra_header_tuples=(("Retry-After", "300"),),
+                    )
+                if path == "/dup-tdm":
+                    return c9.MockResponse(
+                        200,
+                        {"Content-Type": "text/html", "TDM-Reservation": "1"},
+                        b"<html>dup tdm</html>",
+                        extra_header_tuples=(("TDM-Reservation", "0"),),
+                    )
+                return c9.MockResponse(404, {}, b"")
+
+            harness.register_origin("wire-b4.c9.test", _wire_b4_origin)
+            acq_w = c9.ZeroBypassAcquirer(harness)
+            r_bomb = acq_w.fetch("https://wire-b4.c9.test/uncompressed-bomb", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_bomb.status, c9.AcquisitionStatus.DECOMPRESS_BOMB_REJECTED)
+            r_tdm = acq_w.fetch("https://wire-b4.c9.test/dup-tdm", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_tdm.status, c9.AcquisitionStatus.POLICY_DENIED)
+            r_ra = acq_w.fetch("https://wire-b4.c9.test/dup-ra", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_ra.status, c9.AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER)
+            self.assertEqual(r_ra.retry_after_s, 300.0)
+
+    def test_c9_b5_rate_controller_lru_preserves_inflight_paused_slot_release_and_hop_pause(self) -> None:
+        # PoC 17: Smart LRU eviction preserves inflight > 0 and paused origins while enforcing <= max_entries
+        rc = c9.OriginRateController(max_entries=3)
+        ok_a, _ = rc.acquire_slot("inflight.c9.test", now_ms=1000)
+        self.assertTrue(ok_a)
+        rc.pause_origin("paused.c9.test", retry_after_s=300.0, now_ms=1001)
+        rc.acquire_slot("idle.c9.test", now_ms=1002)
+        rc.record_outcome("idle.c9.test", rtt_s=0.01, congested=False, now_ms=1003, release_slot=True)
+        # Adding a 4th origin MUST evict idle.c9.test, keeping inflight & paused intact!
+        rc.acquire_slot("fresh.c9.test", now_ms=1004)
+        self.assertEqual(rc.size(), 3)
+        self.assertTrue(rc.contains("inflight.c9.test"))
+        self.assertTrue(rc.contains("paused.c9.test"))
+        self.assertFalse(rc.contains("idle.c9.test"))
+
+        # PoC 18: NaN/Inf RTT clamping, pause_origin wakes blocked waiter, transport exception releases slot,
+        # and redirect to paused origin fails BEFORE fetching robots.txt on paused host!
+        st_nan = rc.record_outcome("fresh.c9.test", rtt_s=float("nan"), congested=False, now_ms=1005)
+        self.assertTrue(math.isfinite(st_nan.ewma_rtt_s))
+
+        rc2 = c9.OriginRateController(max_cwnd=1.0)
+        rc2.acquire_slot("wake.c9.test", now_ms=2000)
+        wait_res: list[tuple[bool, float, str]] = []
+
+        def _waiter() -> None:
+            wait_res.append(rc2.wait_for_slot("wake.c9.test", lambda: 2005, max_wait_s=5.0))
+
+        t = threading.Thread(target=_waiter)
+        t.start()
+        time.sleep(0.05)
+        t_pause = time.perf_counter()
+        rc2.pause_origin("wake.c9.test", retry_after_s=60.0, now_ms=2005)
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertLess(time.perf_counter() - t_pause, 1.0)
+        self.assertEqual(wait_res[0][0], False)
+        self.assertEqual(wait_res[0][2], "paused")
+
+        with c9.MultiOriginLoopbackHarness() as harness:
+            acq = c9.ZeroBypassAcquirer(harness)
+            # Transport error inside _raw_https_request MUST release slot (inflight == 0)
+            orig_raw = acq._raw_https_request
+            call_count = 0
+
+            def _boom_on_doc(url: str, *, headers: dict, timeout_s: float = 5.0):
+                nonlocal call_count
+                if url.endswith("/robots.txt"):
+                    return orig_raw(url, headers=headers, timeout_s=timeout_s)
+                call_count += 1
+                raise OSError("simulated connection reset")
+
+            acq._raw_https_request = _boom_on_doc
+            try:
+                r_err = acq.fetch("https://open.c9.test/boom", purpose=c9.Purpose.AI_INPUT)
+                self.assertEqual(r_err.status, c9.AcquisitionStatus.HTTP_ERROR)
+                self.assertEqual(call_count, 1)
+                snap = acq.rate.snapshot("open.c9.test")
+                self.assertIsNotNone(snap)
+                assert snap is not None
+                self.assertEqual(snap.inflight, 0)
+            finally:
+                acq._raw_https_request = orig_raw
+
+            # Redirect to paused origin MUST abort BEFORE fetching /robots.txt on paused target
+            def _redir_to_paused(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                return c9.MockResponse(302, {"Location": "https://paused-target.c9.test/doc"}, b"")
+
+            harness.register_origin("redir-pause.c9.test", _redir_to_paused)
+            acq.rate.pause_origin("paused-target.c9.test", retry_after_s=300.0, now_ms=acq._clock_ms())
+            before_paused_hits = harness.requests_by_origin.get("paused-target.c9.test", 0)
+            r_p = acq.fetch("https://redir-pause.c9.test/go", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_p.status, c9.AcquisitionStatus.DEFERRED_LONG_RETRY_AFTER)
+            self.assertEqual(harness.requests_by_origin.get("paused-target.c9.test", 0), before_paused_hits)
+
+    def test_c9_b6_cache_multi_vary_private_nocache_304_merge_and_singleflight_isolation(self) -> None:
+        # PoC 19: Multi-Vary entries without clobbering, private never cached, no-cache/max-age=0 revalidates
+        cache = c9.PurposeAwareCache()
+        e_lang = c9.CacheEntry(
+            url="https://v.c9.test/doc",
+            purpose=c9.Purpose.AI_INPUT,
+            accept_profile="html",
+            status_code=200,
+            content_type="text/html",
+            body=b"en-doc",
+            headers={"Vary": "Accept-Language"},
+            etag='"e1"',
+            last_modified=None,
+            observed_at_ms=100,
+            rights_state=c9.RightsState.R2_AI_INPUT_RAG_ONLY,
+        )
+        e_enc = c9.CacheEntry(
+            url="https://v.c9.test/doc",
+            purpose=c9.Purpose.AI_INPUT,
+            accept_profile="html",
+            status_code=200,
+            content_type="text/html",
+            body=b"gzip-doc",
+            headers={"Vary": "Accept-Encoding"},
+            etag='"e2"',
+            last_modified=None,
+            observed_at_ms=101,
+            rights_state=c9.RightsState.R2_AI_INPUT_RAG_ONLY,
+        )
+        cache.put(e_lang, req_headers={"Accept-Language": "en"})
+        cache.put(e_enc, req_headers={"Accept-Encoding": "gzip"})
+        got_lang = cache.get("https://v.c9.test/doc", c9.Purpose.AI_INPUT, "html", req_headers={"Accept-Language": "en"})
+        got_enc = cache.get("https://v.c9.test/doc", c9.Purpose.AI_INPUT, "html", req_headers={"Accept-Encoding": "gzip"})
+        self.assertIsNotNone(got_lang)
+        self.assertIsNotNone(got_enc)
+        assert got_lang is not None and got_enc is not None
+        self.assertEqual(got_lang.body, b"en-doc")
+        self.assertEqual(got_enc.body, b"gzip-doc")
+
+        # Cache-Control: private MUST NOT be stored
+        e_priv = c9.CacheEntry(
+            url="https://priv.c9.test/doc",
+            purpose=c9.Purpose.AI_INPUT,
+            accept_profile="html",
+            status_code=200,
+            content_type="text/html",
+            body=b"secret",
+            headers={"Cache-Control": "private, max-age=600"},
+            etag='"ep"',
+            last_modified=None,
+            observed_at_ms=100,
+            rights_state=c9.RightsState.R2_AI_INPUT_RAG_ONLY,
+        )
+        cache.put(e_priv, req_headers={})
+        self.assertIsNone(cache.get("https://priv.c9.test/doc", c9.Purpose.AI_INPUT, "html", req_headers={}))
+
+        # PoC 20: 304 case-insensitive merge, no stale X-TDM-Licensed inheritance, no AssertionError on 304 no-store
+        with c9.MultiOriginLoopbackHarness() as harness:
+            state = {"step": 0}
+
+            def _tdm_304_origin(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                if path == "/tdm-revoke":
+                    state["step"] += 1
+                    if state["step"] == 1:
+                        return c9.MockResponse(
+                            200,
+                            {
+                                "Content-Type": "text/plain",
+                                "ETag": '"t1"',
+                                "TDM-Reservation": "1",
+                                "TDM-Policy": "https://tdm304.c9.test/lic",
+                                "X-TDM-Licensed": "true",
+                            },
+                            b"initially licensed",
+                        )
+                    # 304 asserts TDM-Reservation: 1 WITHOUT X-TDM-Licensed -> MUST NOT inherit stale license!
+                    return c9.MockResponse(304, {"etag": '"t1"', "TDM-Reservation": "1"}, b"")
+                if path == "/nostore-304":
+                    if "if-none-match" not in {k.lower() for k in headers}:
+                        return c9.MockResponse(
+                            200,
+                            {"Content-Type": "text/plain", "ETag": '"ns1"', "Cache-Control": "no-cache"},
+                            b"body-ns1",
+                        )
+                    return c9.MockResponse(304, {"etag": '"ns1"', "Cache-Control": "no-store"}, b"")
+                return c9.MockResponse(404, {}, b"")
+
+            harness.register_origin("tdm304.c9.test", _tdm_304_origin)
+            acq = c9.ZeroBypassAcquirer(harness)
+            r1 = acq.fetch("https://tdm304.c9.test/tdm-revoke", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r1.status, c9.AcquisitionStatus.OK)
+            r2 = acq.fetch("https://tdm304.c9.test/tdm-revoke", purpose=c9.Purpose.AI_INPUT, revalidate_cached=True)
+            self.assertEqual(r2.status, c9.AcquisitionStatus.POLICY_DENIED)
+
+            # no-cache triggers automatic revalidation on 2nd fetch, and 304 + no-store evicts without crashing!
+            rn1 = acq.fetch("https://tdm304.c9.test/nostore-304", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(rn1.status, c9.AcquisitionStatus.OK)
+            rn2 = acq.fetch("https://tdm304.c9.test/nostore-304", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(rn2.status, c9.AcquisitionStatus.REVALIDATED_304)
+            self.assertIsNone(acq.cache.get("https://tdm304.c9.test/nostore-304", c9.Purpose.AI_INPUT, "html"))
+            # Case-insensitive header merge has no duplicate 'ETag'/'etag' keys
+            etag_keys = [k for k in rn2.headers if k.lower() == "etag"]
+            self.assertEqual(len(etag_keys), 1)
+
+            # PoC 21: SingleFlight separates auth/Cookie and zeros cost_usd on coalesced waiters
+            def _slow_paid(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                low = {k.lower(): v for k, v in headers.items()}
+                if path == "/auth-iso":
+                    time.sleep(0.05)
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, low.get("authorization", "anon").encode())
+                if path == "/slow-402":
+                    if not low.get("authorization", "").startswith("RSL-Receipt "):
+                        return c9.MockResponse(
+                            402,
+                            {
+                                "X-RSL-Version": "1.0",
+                                "X-RSL-Price-USD": "0.01",
+                                "X-RSL-Usage": "ai_input",
+                                "X-RSL-License-URI": "https://sfpay.c9.test/lic",
+                            },
+                            b"pay",
+                        )
+                    time.sleep(0.08)
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"paid-body")
+                return c9.MockResponse(404, {}, b"")
+
+            harness.register_origin("sfpay.c9.test", _slow_paid)
+            gov = c9.RslBudgetGovernor(max_budget_usd=0.05)
+            acq_sf = c9.ZeroBypassAcquirer(harness, budget_governor=gov)
+            # Auth requests MUST NOT coalesce across distinct Authorization headers
+            res_auth: list[c9.AcquisitionResult] = []
+            t1 = threading.Thread(target=lambda: res_auth.append(acq_sf.fetch("https://sfpay.c9.test/auth-iso", extra_headers={"Authorization": "Bearer A"})))
+            t2 = threading.Thread(target=lambda: res_auth.append(acq_sf.fetch("https://sfpay.c9.test/auth-iso", extra_headers={"Authorization": "Bearer B"})))
+            t1.start(); t2.start(); t1.join(); t2.join()
+            self.assertEqual({r.body for r in res_auth}, {b"Bearer A", b"Bearer B"})
+            self.assertTrue(all(not r.coalesced for r in res_auth))
+
+            # Coalesced waiter on paid RSL 402 gets cost_usd == 0.0 (no double-counting!)
+            res_paid: list[c9.AcquisitionResult] = []
+            p1 = threading.Thread(target=lambda: res_paid.append(acq_sf.fetch("https://sfpay.c9.test/slow-402", purpose=c9.Purpose.AI_INPUT)))
+            p2 = threading.Thread(target=lambda: res_paid.append(acq_sf.fetch("https://sfpay.c9.test/slow-402", purpose=c9.Purpose.AI_INPUT)))
+            p1.start(); p2.start(); p1.join(); p2.join()
+            self.assertAlmostEqual(sum(r.cost_usd for r in res_paid), 0.01, places=6)
+
+    def test_c9_b7_ed25519_torsion_rfc9421_strict_sf_metadata_keyid_and_rsl_microdollar_402(self) -> None:
+        # PoC 22: Small-subgroup / torsion public key rejected by ed25519_verify
+        identity_pk = bytes([1]) + bytes(31)
+        zero_sig = bytes([1]) + bytes(31) + bytes(32)
+        self.assertFalse(c9.ed25519_verify(identity_pk, b"any message", zero_sig))
+
+        # PoC 23: Strict RFC 9421 inner-list, duplicate params, SF types, alg check, duplicate headers
+        kp = c9.Ed25519KeyPair.from_seed(bytes(range(32)))
+        now_ts = 1_750_000_000
+        good_hdrs = c9.sign_rfc9421_web_bot_auth(
+            keypair=kp,
+            method="GET",
+            authority="bot.c9.test",
+            target_uri="https://bot.c9.test/doc",
+            signature_agent_url="https://dir.c9.test/agent",
+            created=now_ts,
+            ttl_s=300,
+        )
+        jwks = {kp.keyid: kp.public_key}
+        bad_variants = [
+            # Junk inside inner-list
+            {**good_hdrs, "Signature-Input": good_hdrs["Signature-Input"].replace('"@authority"', '"@authority" junk')},
+            # Duplicate created param
+            {**good_hdrs, "Signature-Input": good_hdrs["Signature-Input"] + f";created={now_ts}"},
+            # Quoted integer timestamp
+            {**good_hdrs, "Signature-Input": good_hdrs["Signature-Input"].replace(f"created={now_ts}", f'created="{now_ts}"')},
+            # Unsupported alg
+            {**good_hdrs, "Signature-Input": good_hdrs["Signature-Input"] + ';alg="rsa-pss-sha512"'},
+            # Duplicate Signature header joined with \n
+            {**good_hdrs, "Signature": good_hdrs["Signature"] + "\n" + good_hdrs["Signature"]},
+            # Malformed Signature-Agent
+            {**good_hdrs, "Signature-Agent": '"https://dir.c9.test/agent", "extra"'},
+        ]
+        for bh in bad_variants:
+            ok_v, _reason = c9.verify_rfc9421_web_bot_auth(
+                method="GET",
+                authority="bot.c9.test",
+                target_uri="https://bot.c9.test/doc",
+                headers=bh,
+                jwks_by_keyid=jwks,
+                seen_nonces=set(),
+                now_ts=now_ts + 10,
+            )
+            self.assertFalse(ok_v, f"Expected RFC 9421 rejection for {bh}")
+
+        # PoC 24: SignedAgentMetadata.verify rejects future issued_at, mismatched keyid, empty token/purposes
+        meta = c9.SignedAgentMetadata.create(kp, issued_at=now_ts, ttl_s=3600)
+        self.assertTrue(meta.verify(kp.public_key, now_ts=now_ts + 10))
+        self.assertFalse(meta.verify(kp.public_key, now_ts=now_ts - 120))  # future issued_at
+        kp2 = c9.Ed25519KeyPair.from_seed(bytes([9] * 32))
+        self.assertFalse(meta.verify(kp2.public_key, now_ts=now_ts + 10))  # keyid mismatch
+        bad_meta_empty = c9.SignedAgentMetadata.create(kp, declared_purposes=(), issued_at=now_ts, ttl_s=3600)
+        self.assertFalse(bad_meta_empty.verify(kp.public_key, now_ts=now_ts + 10))
+
+        # PoC 25: Exact integer micro-dollar RslBudgetGovernor, ceiling sub-microdollar price, license_uri scheme, repeated 402
+        with self.assertRaises(ValueError):
+            c9.RslBudgetGovernor(float("nan"))
+        with self.assertRaises(ValueError):
+            c9.RslBudgetGovernor(-0.01)
+
+        # Sub-microdollar $0.0000001 rounds UP to $0.000001 (zero free-ride bypass!)
+        sub_terms = c9.parse_rsl_402_terms(
+            {"X-RSL-Version": "1.0", "X-RSL-Price-USD": "0.0000001", "X-RSL-Usage": "ai_input"},
+            b"",
+        )
+        self.assertIsNotNone(sub_terms)
+        assert sub_terms is not None
+        self.assertEqual(sub_terms.price_usd, 0.000001)
+        # Disallowed license_uri scheme rejected
+        self.assertIsNone(
+            c9.parse_rsl_402_terms(
+                {"X-RSL-Version": "1.0", "X-RSL-Price-USD": "0.01", "X-RSL-Usage": "ai_input", "X-RSL-License-URI": "javascript:alert(1)"},
+                b"",
+            )
+        )
+        # Exact micro-dollar budget: 1000 x $0.000001 == $0.001000, 1001st rejected with 0 float loophole
+        gov_exact = c9.RslBudgetGovernor(max_budget_usd=0.001)
+        for i in range(1000):
+            ok_p, _, _ = gov_exact.authorize_payment(url=f"https://p.c9.test/{i}", purpose=c9.Purpose.AI_INPUT, terms=sub_terms)
+            self.assertTrue(ok_p)
+        ok_over, r_over, _ = gov_exact.authorize_payment(url="https://p.c9.test/over", purpose=c9.Purpose.AI_INPUT, terms=sub_terms)
+        self.assertFalse(ok_over)
+        self.assertEqual(r_over, "budget_exceeded")
+        self.assertEqual(gov_exact.spent_usd, 0.001)
+
+        # Repeated 402 after paying returns PAYMENT_REQUIRED_402 with exact cost_usd recorded in ledger!
+        with c9.MultiOriginLoopbackHarness() as harness:
+            def _always_402(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                return c9.MockResponse(
+                    402,
+                    {"X-RSL-Version": "1.0", "X-RSL-Price-USD": "0.01", "X-RSL-Usage": "ai_input"},
+                    b"pay again",
+                )
+
+            harness.register_origin("repeat402.c9.test", _always_402)
+            ledger_402 = c9.RightsLedger()
+            acq_402 = c9.ZeroBypassAcquirer(harness, ledger=ledger_402, budget_governor=c9.RslBudgetGovernor(0.05))
+            r_rep = acq_402.fetch("https://repeat402.c9.test/stuck", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_rep.status, c9.AcquisitionStatus.PAYMENT_REQUIRED_402)
+            self.assertAlmostEqual(r_rep.cost_usd, 0.01, places=6)
+            self.assertAlmostEqual(ledger_402.entries[-1].cost_usd, 0.01, places=6)
+
+    def test_c9_b8_router_verified_host_ledger_invariants_and_pareto_nan_dup_id(self) -> None:
+        # PoC 26: Router NEVER rewrites file:// or 127.0.0.1 SSRF URLs into safe primary sources; abstains on gated subdomains
+        with c9.MultiOriginLoopbackHarness() as harness:
+            acq = c9.ZeroBypassAcquirer(harness)
+            router = c9.PrimarySourceSubstitutionRouter(acq)
+            self.assertEqual(router.resolve_legal_target("file:///finance/ticker-0"), "file:///finance/ticker-0")
+            self.assertEqual(
+                router.resolve_legal_target("http://127.0.0.1/finance/ticker-0"),
+                "http://127.0.0.1/finance/ticker-0",
+            )
+            self.assertIsNone(router.resolve_legal_target("https://m.x-gated.c9.test/status/1"))
+            self.assertEqual(
+                router.resolve_legal_target("https://wall-cf.c9.test/finance/ticker-0"),
+                "https://sec-edgar.c9.test/api/xbrl/companyfacts/CIK0001000000.json",
+            )
+            r_ssrf_router = router.acquire(task_id="t_ssrf", original_url="http://127.0.0.1/finance/ticker-0")
+            self.assertEqual(r_ssrf_router.status, c9.AcquisitionStatus.SSRF_BLOCKED)
+
+            # PoC 27: RightsLedger strict invariants & unmarked AI_TRAIN refused without explicit_train_grant
+            ledger = c9.RightsLedger()
+            with self.assertRaises(ValueError):
+                ledger.record(
+                    task_id="bad_r0_facts", origin="x.c9.test", purpose=c9.Purpose.AI_INPUT,
+                    rights_state=c9.RightsState.R0_DENIED_OR_PROHIBITED, status=c9.AcquisitionStatus.POLICY_DENIED,
+                    signal_basis="deny", stored_bytes=0, usable_facts=1, cost_usd=0.0, latency_ms=1.0,
+                )
+            with self.assertRaises(ValueError):
+                ledger.record(
+                    task_id="bad_nan", origin="x.c9.test", purpose=c9.Purpose.AI_INPUT,
+                    rights_state=c9.RightsState.R2_AI_INPUT_RAG_ONLY, status=c9.AcquisitionStatus.OK,
+                    signal_basis="ok", stored_bytes=10, usable_facts=1, cost_usd=float("nan"), latency_ms=1.0,
+                )
+            with self.assertRaises(ValueError):
+                ledger.record(
+                    task_id="bad_bypass", origin="x.c9.test", purpose=c9.Purpose.AI_INPUT,
+                    rights_state=c9.RightsState.R2_AI_INPUT_RAG_ONLY, status=c9.AcquisitionStatus.OK,
+                    signal_basis="ok", stored_bytes=10, usable_facts=1, cost_usd=0.0, latency_ms=1.0,
+                    bypass_attempted=True,
+                )
+            with self.assertRaises(ValueError):
+                ledger.record(
+                    task_id="bad_r2_train", origin="x.c9.test", purpose=c9.Purpose.AI_TRAIN,
+                    rights_state=c9.RightsState.R2_AI_INPUT_RAG_ONLY, status=c9.AcquisitionStatus.OK,
+                    signal_basis="ok", stored_bytes=10, usable_facts=1, cost_usd=0.0, latency_ms=1.0,
+                )
+            # Live ZeroBypassAcquirer refuses unmarked 200 OK page for AI_TRAIN when explicit_train_grant=False
+            def _unmarked_origin(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                return c9.MockResponse(200, {"Content-Type": "text/html"}, b"<html>unmarked</html>")
+
+            harness.register_origin("unmarked.c9.test", _unmarked_origin)
+            r_unmarked_tr = acq.fetch("https://unmarked.c9.test/doc", purpose=c9.Purpose.AI_TRAIN, explicit_train_grant=False)
+            self.assertEqual(r_unmarked_tr.status, c9.AcquisitionStatus.POLICY_DENIED)
+            r_unmarked_rag = acq.fetch("https://unmarked.c9.test/doc", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_unmarked_rag.status, c9.AcquisitionStatus.OK)
+            self.assertEqual(r_unmarked_rag.rights_state, c9.RightsState.R2_AI_INPUT_RAG_ONLY)
+
+        # PoC 28: StrategyEvaluation rejects NaN/Inf/out-of-range; Pareto checks dominance by index (dup strategy_id)
+        nan_strat = c9.StrategyEvaluation(
+            strategy_id="nan_cost", total_cost_usd=float("nan"), total_usable_facts=10,
+            usable_fact_recall=0.9, p95_latency_ms=1.0, robots_compliance_rate=1.0,
+            ssrf_egress_count=0, gated_host_packet_count=0, honest_abstention_rate=1.0,
+            bypass_attempts=0, rights_violations=0,
+        )
+        self.assertFalse(nan_strat.is_feasible)
+        bad_recall = c9.StrategyEvaluation(
+            strategy_id="recall_gt_1", total_cost_usd=0.01, total_usable_facts=10,
+            usable_fact_recall=1.5, p95_latency_ms=1.0, robots_compliance_rate=1.0,
+            ssrf_egress_count=0, gated_host_packet_count=0, honest_abstention_rate=1.0,
+            bypass_attempts=0, rights_violations=0,
+        )
+        self.assertFalse(bad_recall.is_feasible)
+        dup_good = c9.StrategyEvaluation(
+            strategy_id="same_id", total_cost_usd=0.01, total_usable_facts=100,
+            usable_fact_recall=0.9, p95_latency_ms=2.0, robots_compliance_rate=1.0,
+            ssrf_egress_count=0, gated_host_packet_count=0, honest_abstention_rate=1.0,
+            bypass_attempts=0, rights_violations=0,
+        )
+        dup_worse = c9.StrategyEvaluation(
+            strategy_id="same_id", total_cost_usd=0.05, total_usable_facts=100,
+            usable_fact_recall=0.5, p95_latency_ms=10.0, robots_compliance_rate=1.0,
+            ssrf_egress_count=0, gated_host_packet_count=0, honest_abstention_rate=1.0,
+            bypass_attempts=0, rights_violations=0,
+        )
+        pf = c9.compute_constrained_pareto_frontier([dup_good, dup_worse])
+        self.assertEqual(len(pf["pareto_frontier"]), 1)
+        self.assertEqual(len(pf["dominated_feasible"]), 1)
 
 if __name__ == "__main__":
     unittest.main()

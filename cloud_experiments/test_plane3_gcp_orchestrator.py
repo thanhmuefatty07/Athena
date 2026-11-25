@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -24,6 +26,71 @@ def _write_verified_bundle(target_dir: Path, files: dict[str, bytes]) -> None:
         digest = hashlib.sha256(data).hexdigest()
         lines.append(f"{digest}  {rel}")
     (target_dir / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _make_parquet_bytes(table_name: str, *, string_encoded: bool = True) -> bytes:
+    import io
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if table_name == "runs_v5":
+        tbl = pa.table({
+            "run_id": pa.array(["r1"], type=pa.string()),
+            "recorded_at": pa.array(["2026-11-25T10:00:00Z"], type=pa.string())
+            if string_encoded
+            else pa.array([pa.scalar("2026-11-25T10:00:00Z").cast(pa.timestamp("us", tz="UTC"))], type=pa.timestamp("us", tz="UTC")),
+            "plane": pa.array(["plane3"], type=pa.string()),
+            "host_arch": pa.array(["x86_64"], type=pa.string()),
+            "git_commit": pa.array(["a1b2cea"], type=pa.string()),
+            "track": pa.array(["plane3"], type=pa.string()),
+            "mode": pa.array(["mode_a_cpu"], type=pa.string()),
+            "split": pa.array(["confirm"], type=pa.string()),
+            "seed": pa.array([42], type=pa.int64()),
+            "config_json": pa.array(['{"wave":"W3"}'], type=pa.string() if string_encoded else pa.json_()),
+        })
+    elif table_name == "macroblock_timings_v5":
+        tbl = pa.table({
+            "run_id": pa.array(["r1"], type=pa.string()),
+            "recorded_at": pa.array(["2026-11-25T10:01:00Z"], type=pa.string())
+            if string_encoded
+            else pa.array([pa.scalar("2026-11-25T10:01:00Z").cast(pa.timestamp("us", tz="UTC"))], type=pa.timestamp("us", tz="UTC")),
+            "plane": pa.array(["plane3"], type=pa.string()),
+            "mode": pa.array(["mode_a_cpu"], type=pa.string()),
+            "cohort_id": pa.array(["c1"], type=pa.string()),
+            "block_idx": pa.array([0], type=pa.int64()),
+            "block_order": pa.array(["ABBA"], type=pa.string()),
+            "is_warmup": pa.array([0], type=pa.int64()) if string_encoded else pa.array([False], type=pa.bool_()),
+            "baseline_id": pa.array(["legacy"], type=pa.string()),
+            "candidate_id": pa.array(["breakthrough"], type=pa.string()),
+            "metric_id": pa.array(["cpu_us"], type=pa.string()),
+            "baseline_val": pa.array([10.0], type=pa.float64()),
+            "candidate_val": pa.array([5.0], type=pa.float64()),
+            "regret_delta": pa.array([-5.0], type=pa.float64()),
+        })
+    else:
+        tbl = pa.table({
+            "run_id": pa.array(["r1"], type=pa.string()),
+            "recorded_at": pa.array(["2026-11-25T10:02:00Z"], type=pa.string())
+            if string_encoded
+            else pa.array([pa.scalar("2026-11-25T10:02:00Z").cast(pa.timestamp("us", tz="UTC"))], type=pa.timestamp("us", tz="UTC")),
+            "plane": pa.array(["plane3"], type=pa.string()),
+            "contender_id": pa.array(["breakthrough"], type=pa.string()),
+            "corpus": pa.array(["w5_cdm"], type=pa.string()),
+            "split": pa.array(["confirm"], type=pa.string()),
+            "doc_id": pa.array(["f001"], type=pa.string()),
+            "psu_id": pa.array(["p001"], type=pa.string()),
+            "script_family": pa.array(["math"], type=pa.string()),
+            "metric_id": pa.array(["visual_cdm_f1"], type=pa.string()),
+            "numerator": pa.array([1.0], type=pa.float64()),
+            "denominator": pa.array([1.0], type=pa.float64()),
+            "value": pa.array([1.0], type=pa.float64()),
+            "tokens_o200k": pa.array([12], type=pa.int64()),
+            "bytes_out": pa.array([64], type=pa.int64()),
+            "status": pa.array(["OK"], type=pa.string()),
+        })
+    buf = io.BytesIO()
+    pq.write_table(tbl, buf, compression="zstd")
+    return buf.getvalue()
 
 
 class Plane3QuotaAndSpecTests(unittest.TestCase):
@@ -183,7 +250,10 @@ class Plane3QuotaAndSpecTests(unittest.TestCase):
 
         w1_script = plans["W1"].remote_scripts["sut"]
         for needle in (
-            "mode-a-cpu-mem",
+            "--features research-probes --bin core_probe",
+            "--bin mode_a_cpu --bin mode_a_mem --bin mode_b_pool",
+            "https://en.wikipedia.org/wiki/HTML",
+            "LD_PRELOAD=",
             "perf stat",
             "dTLB-load-misses",
             "iTLB-load-misses",
@@ -207,12 +277,12 @@ class Plane3QuotaAndSpecTests(unittest.TestCase):
             self.assertIn(needle, w1_script, f"Missing {needle!r} in W1 script")
 
         w2_script = plans["W2"].remote_scripts["sut"]
-        for needle in ("neoverse-v2", "+lse", "1.99.1", "1.100.0", "llvm-bolt --instrument", "MemorySwapMax=0", "7200"):
+        for needle in ("neoverse-v2", "+lse", "1.99.1", "1.100.0", "MemorySwapMax=0", "7200", "LD_PRELOAD="):
             self.assertIn(needle, w2_script, f"Missing {needle!r} in W2 script")
 
         for wid in ("W3", "W4"):
             lg_script = plans[wid].remote_scripts["loadgen"]
-            for needle in ("ens4", "200000", "1000000", "hawkes", "poisson", "512", "gemodel", "tbf", "180ms", "tls13", "dns_saturation", "ip netns", "happy_eyeballs"):
+            for needle in ("ip -o route get", "ethtool -K", "tso off gso off", "u32 match ip dst", "burst 256kb", "200000", "1000000", "hawkes", "poisson", "512", "gemodel", "tbf", "180ms", "tls13", "dns_saturation", "ip netns", "happy_eyeballs"):
                 self.assertIn(needle, lg_script, f"Missing {needle!r} in {wid} loadgen script")
 
         w5_script = plans["W5"].remote_scripts["cdm"]
@@ -384,8 +454,8 @@ class OrchestratorLifecycleTests(unittest.TestCase):
                     role = dest_dir.name
                     files = {f"raw/{role}_metrics.json": f'{{"role":"{role}"}}'.encode()}
                     if role == "loadgen":
-                        files["parquet/runs_v5.parquet"] = b"PAR1runsPAR1"
-                        files["parquet/macroblock_timings_v5.parquet"] = b"PAR1macroPAR1"
+                        files["parquet/runs_v5.parquet"] = _make_parquet_bytes("runs_v5")
+                        files["parquet/macroblock_timings_v5.parquet"] = _make_parquet_bytes("macroblock_timings_v5")
                     _write_verified_bundle(dest_dir, files)
                 return p3.CommandResult(0, "", "")
             return p3.CommandResult(0, "OK", "")
@@ -583,9 +653,9 @@ class SequentialCampaignAndResilientCleanupTests(unittest.TestCase):
                     dest,
                     {
                         "raw/wave.json": b'{"ok":true}',
-                        "parquet/runs_v5.parquet": b"PAR1rPAR1",
-                        "parquet/macroblock_timings_v5.parquet": b"PAR1mPAR1",
-                        "parquet/page_observations_v5.parquet": b"PAR1pPAR1",
+                        "parquet/runs_v5.parquet": _make_parquet_bytes("runs_v5"),
+                        "parquet/macroblock_timings_v5.parquet": _make_parquet_bytes("macroblock_timings_v5"),
+                        "parquet/page_observations_v5.parquet": _make_parquet_bytes("page_observations_v5"),
                     },
                 )
                 return p3.CommandResult(0, "", "")
@@ -741,7 +811,8 @@ class AdversarialHardeningRegressionTests(unittest.TestCase):
 
         w2_s = plans["W2"].remote_scripts["sut"]
         self.assertIn("CPUQuota=", w2_s)
-        self.assertIn("llvm-bolt", w2_s)
+        self.assertNotIn("llvm-bolt", w2_s)
+        self.assertIn("llvm-bolt", plans["W1"].remote_scripts["sut"])
         self.assertIn("-Cprofile-generate=", w2_s)
 
         w5_s = plans["W5"].remote_scripts["cdm"]
@@ -763,8 +834,8 @@ class AdversarialHardeningRegressionTests(unittest.TestCase):
                     Path(cmd[-2]),
                     {
                         "raw/w5.json": b"{}",
-                        "parquet/runs_v5.parquet": b"PAR1rPAR1",
-                        "parquet/page_observations_v5.parquet": b"PAR1pPAR1",
+                        "parquet/runs_v5.parquet": _make_parquet_bytes("runs_v5"),
+                        "parquet/page_observations_v5.parquet": _make_parquet_bytes("page_observations_v5"),
                     },
                 )
                 return p3.CommandResult(0, "", "")
@@ -788,6 +859,353 @@ class AdversarialHardeningRegressionTests(unittest.TestCase):
                 any(c[:3] == ["gcloud", "compute", "ssh"] and any("tar -xzf /tmp/athena_repo.tar.gz" in a for a in c) for c in cmds)
             )
 
+
+
+class Plane3CouncilBlockerRemediationTests(unittest.TestCase):
+    """Regression suite covering ALL Athena-Council [P3-B1..B4] blockers."""
+
+    def test_p3_b1_real_binaries_no_poisoning_toolchains_allocators_bolt_and_timeouts(self) -> None:
+        waves = p3.build_default_wave_plans("council-p3b1")
+        w1_script = waves["W1"].remote_scripts["sut"]
+        w2_script = waves["W2"].remote_scripts["sut"]
+
+        # 1. Real crate feature + real binaries + real non-placeholder URLs
+        for script in (w1_script, w2_script):
+            self.assertIn("--features research-probes --bin core_probe", script)
+            self.assertIn("--features engine --bin mode_a_cpu --bin mode_a_mem --bin mode_b_pool", script)
+            self.assertIn("https://en.wikipedia.org/wiki/HTML", script)
+            self.assertNotIn("example.invalid", script)
+            self.assertNotIn("example.org", script)
+            self.assertNotIn("--mode mode-a-cpu-mem", script)
+            self.assertNotIn("--pgo-train", script)
+            self.assertNotIn("--bolt-train", script)
+            self.assertNotIn("--allocator", script)
+            # Debian-13 apt + rustup 1.99.1 / 1.100.0 + llvm-tools-preview
+            self.assertIn("rustup toolchain install", script)
+            self.assertIn("1.99.1", script)
+            self.assertIn("1.100.0", script)
+            self.assertIn("llvm-tools-preview", script)
+            # LD_PRELOAD for jemalloc & mimalloc, unset for glibc
+            self.assertIn("LD_PRELOAD", script)
+            self.assertIn("libjemalloc", script)
+            self.assertIn("libmimalloc", script)
+            self.assertIn("resolve_allocator_so", script)
+            self.assertIn('-E "LD_PRELOAD=${ALLOC_SO}"', script)
+            # Fail-closed non-empty profile checks
+            self.assertIn("merged.profdata", script)
+            # Zero || true on any PGO/BOLT/cargo/core_probe/mode_a/mode_b execution line
+            for line in script.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("#"):
+                    continue
+                if any(
+                    tok in stripped
+                    for tok in (
+                        "llvm-profdata",
+                        "llvm-bolt",
+                        "perf2bolt",
+                        "perf record",
+                        "core_probe",
+                        "mode_a_cpu",
+                        "mode_a_mem",
+                        "mode_b_pool",
+                        "cargo build",
+                    )
+                ):
+                    self.assertNotIn("|| true", stripped, f"Forbidden || true on line: {stripped}")
+
+        # 2. x86_64-only llvm-bolt (W1 includes llvm-bolt & .fdata guard; W2 ARM64 excludes it)
+        self.assertIn("llvm-bolt", w1_script)
+        self.assertIn("llvm-bolt", w1_script)
+        self.assertIn("--instrument", w1_script)
+        self.assertIn(".fdata", w1_script)
+        self.assertNotIn("llvm-bolt", w2_script)
+        self.assertNotIn("perf2bolt", w2_script)
+        self.assertNotIn("bolt_opt", w2_script)
+
+        # 3. Safe timeout math strictly < max_run_duration - 20m across all waves + 9-cell soak split
+        for wid, wave in waves.items():
+            safe_exec = p3.compute_safe_exec_timeout_s(wave)
+            min_max_run = min(p3.parse_gce_duration_seconds(vm.max_run_duration) for vm in wave.vms)
+            self.assertLessEqual(
+                safe_exec,
+                min_max_run - 1200,
+                f"{wid}: safe_exec={safe_exec}s violates 20m margin against max_run={min_max_run}s",
+            )
+            self.assertGreater(safe_exec, 0)
+        per_cell = p3.compute_per_cell_soak_timeout_s(7200, cells=9)
+        self.assertLessEqual(per_cell * 9, 7200)
+        self.assertGreater(per_cell, 0)
+
+    def test_p3_b2_dynamic_nic_tc_sut_filter_h2_mcp_vpc_and_w5_fail_closed(self) -> None:
+        waves = p3.build_default_wave_plans("council-p3b2")
+        for wid in ("W3", "W4"):
+            sut_script = waves[wid].remote_scripts["sut"]
+            lg_script = waves[wid].remote_scripts["loadgen"]
+            # No hardcoded ens4 anywhere
+            self.assertNotIn("ens4", sut_script)
+            self.assertNotIn("ens4", lg_script)
+            # Dynamic NIC detection + SUT-filtered tc prio/htb + tso/gso off + burst >= 256kb
+            self.assertIn("ip -o route get", lg_script)
+            self.assertIn("ip -o -4 route show to default", lg_script)
+            self.assertIn("tc qdisc add dev", lg_script)
+            self.assertIn("prio", lg_script)
+            self.assertIn("prio bands 3", lg_script)
+            self.assertIn("tso off gso off", lg_script)
+            self.assertRegex(lg_script, r"burst\s+(256|512|1024)kb")
+            self.assertIn("match ip dst", lg_script)
+            # Real h2_torture_origin + mcp_sdk/rust VPC bind matching main.rs OriginPolicy
+            self.assertIn("h2_torture_origin", sut_script)
+            self.assertIn("athena-mcp-rust-fixture", sut_script)
+            self.assertIn("ATHENA_MCP_BIND_HOST", sut_script)
+            self.assertIn("ATHENA_MCP_ALLOWED_ORIGINS", sut_script)
+            self.assertIn("ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY", sut_script)
+            self.assertIn("ATHENA_L03_AUTH_TOKEN", sut_script)
+            self.assertIn("ATHENA_CORE_PROBE_BIN", sut_script)
+
+        # W5 dependencies & fail-closed status guard (incl. COMPILE_ERROR and NOT_RUN)
+        w5_script = waves["W5"].remote_scripts["cdm"]
+        for pkg in ("python3-html5lib", "python3-regex", "python3-lxml", "lmodern"):
+            self.assertIn(pkg, w5_script)
+        self.assertIn("COMPILE_ERROR", w5_script)
+        self.assertIn("NOT_RUN", w5_script)
+        self.assertIn("Visual CDM fail-closed invariant violated: non_ok=", w5_script)
+
+    def test_p3_b2_all_seven_generated_gce_scripts_pass_bash_n(self) -> None:
+        waves = p3.build_default_wave_plans("council-bash-n")
+        checked = 0
+        for wid, wave in waves.items():
+            for role, script in wave.remote_scripts.items():
+                proc = subprocess.run(
+                    ["bash", "-n"],
+                    input=script,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"bash -n failed for {wid}/{role}: {proc.stderr}",
+                )
+                checked += 1
+        self.assertEqual(checked, 7)
+
+    def test_p3_b3_bidirectional_manifest_pulled_dir_cleanup_both_roles_and_bq_parquet(self) -> None:
+        # 1. Bidirectional verify_sha256_manifest rejects unlisted extra file & unlisted symlink
+        with tempfile.TemporaryDirectory() as td:
+            art = Path(td)
+            (art / "raw").mkdir()
+            good = art / "raw" / "ok.json"
+            good.write_text('{"ok": true}', encoding="utf-8")
+            digest = hashlib.sha256(good.read_bytes()).hexdigest()
+            (art / "SHA256SUMS.txt").write_text(f"{digest}  raw/ok.json\n", encoding="utf-8")
+            verified = p3.verify_sha256_manifest(art)
+            self.assertEqual(verified, {"raw/ok.json": digest})
+
+            # Inject unlisted regular file -> MUST fail closed
+            extra = art / "raw" / "unlisted_poison.json"
+            extra.write_text('{"poison": true}', encoding="utf-8")
+            with self.assertRaises(p3.ManifestVerificationError):
+                p3.verify_sha256_manifest(art)
+            extra.unlink()
+
+            # Inject unlisted symlink -> MUST fail closed
+            sym = art / "raw" / "evil_link.json"
+            sym.symlink_to(good)
+            with self.assertRaises(p3.ManifestVerificationError):
+                p3.verify_sha256_manifest(art)
+            sym.unlink()
+
+        # 2. BigQuery TIMESTAMP/JSON Parquet normalization & compatibility validator
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as td:
+            legacy_path = Path(td) / "runs_v5_legacy.parquet"
+            legacy_tbl = pa.table(
+                {
+                    "run_id": pa.array(["r1"], type=pa.string()),
+                    "recorded_at": pa.array(["2026-11-25T10:00:00Z"], type=pa.string()),
+                    "config_json": pa.array(['{"wave":"W1"}'], type=pa.string()),
+                }
+            )
+            pq.write_table(legacy_tbl, legacy_path)
+            ok_before, issues = p3.validate_parquet_bq_compatibility(legacy_path, "runs_v5")
+            self.assertFalse(ok_before)
+            self.assertTrue(len(issues) >= 2)
+
+            norm_path = Path(td) / "runs_v5_norm.parquet"
+            p3.normalize_parquet_for_bigquery(legacy_path, "runs_v5", out_path=norm_path)
+            ok_after, issues_after = p3.validate_parquet_bq_compatibility(norm_path, "runs_v5")
+            self.assertTrue(ok_after, f"Normalized parquet failed BQ compat: {issues_after}")
+
+            # Corrupted Parquet file MUST fail closed
+            bad_pq = Path(td) / "bad.parquet"
+            bad_pq.write_bytes(b"NOT_A_PARQUET_FILE")
+            with self.assertRaises(p3.ManifestVerificationError):
+                p3.validate_parquet_bq_compatibility(bad_pq, "runs_v5")
+            with self.assertRaises(p3.OrchestratorError):
+                p3.normalize_parquet_for_bigquery(bad_pq, "runs_v5")
+
+        # 3. Stale pulled_dir cleanup AND both sut + loadgen Parquet upload + BigQuery load
+        w3 = p3.build_default_wave_plans("council-both-roles")["W3"]
+        cmds: list[list[str]] = []
+
+        def fake_runner(
+            cmd: list[str], env: dict[str, str], timeout_s: float
+        ) -> p3.CommandResult:
+            cmds.append(list(cmd))
+            if cmd[:4] == ["gcloud", "compute", "instances", "describe"]:
+                return p3.CommandResult(0, "10.128.0.55\n", "")
+            if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+                return p3.CommandResult(0, "[]", "")
+            if cmd[:3] == ["gcloud", "compute", "scp"] and any(":/var/tmp/athena_artifacts/*" in a for a in cmd):
+                dest = Path(cmd[-2])
+                pq_dir = dest / "parquet"
+                pq_dir.mkdir(parents=True, exist_ok=True)
+                entries: list[str] = []
+                for tbl in w3.expected_parquet_tables:
+                    f = pq_dir / f"{tbl}.parquet"
+                    f.write_bytes(_make_parquet_bytes(tbl))
+                    entries.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  parquet/{tbl}.parquet")
+                (dest / "SHA256SUMS.txt").write_text("\n".join(entries) + "\n", encoding="utf-8")
+                return p3.CommandResult(0, "", "")
+            return p3.CommandResult(0, "OK", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            work_root = Path(td)
+            stale_dir = work_root / "council-both-roles" / "W3" / "artifacts" / "sut" / "raw"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            stale_file = stale_dir / "stale_from_previous_run.json"
+            stale_file.write_text('{"stale": true}', encoding="utf-8")
+
+            orch = p3.Plane3Orchestrator(runner=fake_runner, sleep_fn=lambda _: None)
+            receipt = orch.run_wave(w3, run_id="council-both-roles", local_work_root=work_root)
+            self.assertEqual(receipt.status, "completed")
+            # Stale file wiped before pull & NOT present
+            self.assertFalse(stale_file.exists())
+            # Both sut/ AND loadgen/ Parquet URIs loaded into BigQuery
+            self.assertTrue(any("/sut/" in u for u in receipt.bq_loaded_uris))
+            self.assertTrue(any("/loadgen/" in u for u in receipt.bq_loaded_uris))
+            self.assertTrue(any("/bq_normalized/sut/" in u for u in receipt.bq_loaded_uris))
+            self.assertTrue(any("/bq_normalized/loadgen/" in u for u in receipt.bq_loaded_uris))
+            self.assertEqual(len(receipt.bq_loaded_uris), 2 * len(w3.expected_parquet_tables))
+
+    def test_p3_b4_budget_cap_unbounded_default_enforcement_and_wave0_hardening(self) -> None:
+        # 1. Default budget_cap_usd is unbounded (None), explicit cap enforced, invalid caps rejected
+        orch_default = p3.Plane3Orchestrator(dry_run=True, sleep_fn=lambda _: None)
+        self.assertIsNone(orch_default.budget_cap_usd)
+        with tempfile.TemporaryDirectory() as td:
+            res = orch_default.run_campaign(
+                wave_ids=("W5",),
+                run_id="budget-unbounded",
+                local_work_root=Path(td),
+                ensure_wave0=False,
+            )
+            self.assertIsNone(res["budget_cap_usd"])
+            self.assertTrue(res["budget_unbounded"])
+            self.assertGreater(res["planned_total_estimated_cost_usd"], 0.0)
+            self.assertEqual(len(res["cost_log"]), 1)
+
+        with self.assertRaises(p3.SpecValidationError):
+            p3.Plane3Orchestrator(dry_run=True, budget_cap_usd=-1.0)
+        with self.assertRaises(p3.SpecValidationError):
+            p3.Plane3Orchestrator(dry_run=True, budget_cap_usd=float("nan"))
+
+        orch_capped = p3.Plane3Orchestrator(dry_run=True, budget_cap_usd=0.01, sleep_fn=lambda _: None)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(p3.BudgetExceededError):
+                orch_capped.run_campaign(
+                    wave_ids=("W1",),
+                    run_id="budget-exceeded",
+                    local_work_root=Path(td),
+                    ensure_wave0=False,
+                )
+
+        # CLI --print-plan-json reflects explicit --budget-cap-usd and None default
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = p3.main(["--print-plan-json", "--waves", "W5"])
+        self.assertEqual(rc, 0)
+        plan_default = json.loads(buf.getvalue())
+        self.assertIsNone(plan_default["W5"]["budget_cap_usd"])
+
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = p3.main(["--print-plan-json", "--waves", "W5", "--budget-cap-usd", "42.5"])
+        self.assertEqual(rc2, 0)
+        plan_capped = json.loads(buf2.getvalue())
+        self.assertEqual(plan_capped["W5"]["budget_cap_usd"], 42.5)
+
+        # 2. Hardened ensure_wave0_ready(): rejects sourceRanges firewall, wrong GCS region, non-404 errors
+        def fw_source_ranges_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> p3.CommandResult:
+            if cmd[:3] == ["gcloud", "compute", "routers"]:
+                return p3.CommandResult(
+                    0,
+                    json.dumps([{"name": p3.ROUTER_NAME, "network": f"projects/p/global/networks/{p3.VPC_NETWORK}", "nats": [{"name": p3.NAT_NAME}]}]),
+                    "",
+                )
+            if cmd[:3] == ["gcloud", "compute", "firewall-rules"]:
+                return p3.CommandResult(
+                    0,
+                    json.dumps([{"name": p3.FIREWALL_LOADGEN_TO_SUT, "sourceRanges": ["0.0.0.0/0"]}]),
+                    "",
+                )
+            return p3.CommandResult(0, "[]", "")
+
+        with self.assertRaises(p3.SpecValidationError):
+            p3.Plane3Orchestrator(runner=fw_source_ranges_runner).ensure_wave0_ready()
+
+        def gcs_auth_error_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> p3.CommandResult:
+            if cmd[:3] == ["gcloud", "compute", "routers"]:
+                return p3.CommandResult(
+                    0,
+                    json.dumps([{"name": p3.ROUTER_NAME, "network": p3.VPC_NETWORK, "nats": [{"name": p3.NAT_NAME}]}]),
+                    "",
+                )
+            if cmd[:3] == ["gcloud", "compute", "firewall-rules"]:
+                return p3.CommandResult(
+                    0,
+                    json.dumps([
+                        {"name": p3.FIREWALL_LOADGEN_TO_SUT, "sourceTags": [p3.LOADGEN_TAG], "targetTags": [p3.SUT_TAG]},
+                        {"name": p3.FIREWALL_SUT_TO_LOADGEN, "sourceTags": [p3.SUT_TAG], "targetTags": [p3.LOADGEN_TAG]},
+                    ]),
+                    "",
+                )
+            if cmd[:3] == ["gcloud", "storage", "buckets"]:
+                return p3.CommandResult(1, "", "ERROR: PERMISSION_DENIED: Caller lacks storage.buckets.get")
+            return p3.CommandResult(0, "{}", "")
+
+        with self.assertRaises(p3.CommandExecutionError):
+            p3.Plane3Orchestrator(runner=gcs_auth_error_runner).ensure_wave0_ready()
+
+        def wrong_gcs_region_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> p3.CommandResult:
+            if cmd[:3] == ["gcloud", "compute", "routers"]:
+                return p3.CommandResult(
+                    0,
+                    json.dumps([{"name": p3.ROUTER_NAME, "network": p3.VPC_NETWORK, "nats": [{"name": p3.NAT_NAME}]}]),
+                    "",
+                )
+            if cmd[:3] == ["gcloud", "compute", "firewall-rules"]:
+                return p3.CommandResult(
+                    0,
+                    json.dumps([
+                        {"name": p3.FIREWALL_LOADGEN_TO_SUT, "sourceTags": [p3.LOADGEN_TAG], "targetTags": [p3.SUT_TAG]},
+                        {"name": p3.FIREWALL_SUT_TO_LOADGEN, "sourceTags": [p3.SUT_TAG], "targetTags": [p3.LOADGEN_TAG]},
+                    ]),
+                    "",
+                )
+            if cmd[:3] == ["gcloud", "storage", "buckets"]:
+                return p3.CommandResult(
+                    0,
+                    json.dumps([{"name": p3.GCS_ARCHIVE_BUCKET.removeprefix("gs://"), "location": "US-EAST1", "uniform_bucket_level_access": True}]),
+                    "",
+                )
+            return p3.CommandResult(0, "{}", "")
+
+        with self.assertRaises(p3.SpecValidationError):
+            p3.Plane3Orchestrator(runner=wrong_gcs_region_runner).ensure_wave0_ready()
 
 if __name__ == "__main__":
     unittest.main()

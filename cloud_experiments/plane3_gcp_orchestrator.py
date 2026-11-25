@@ -3,12 +3,15 @@
 Production-grade orchestrator enforcing verified live `athena-core-research-261017`
 (`us-central1`) quotas, machine-family hardware/PMU contracts, zero-service-account
 private-VPC security hygiene, sequential wave isolation, automatic C4 turbo-mode
-fallback, 3-phase concurrent 2-VM VPC synchronization (W3/W4 SUT daemon + Load-Gen
-+ clean SUT stop), optional IAP-SCP repo bundle staging, IAP-SCP artifact retrieval
-with strict SHA-256 verification, guaranteed zero-orphan VM deletion & failure
-audit receipt persistence in `finally`, GCS `rsync` archive upload matching exact
-BigQuery zero-egress Parquet URIs with DAK attribution labels, and transparent cost
-accounting.
+fallback, 3-phase concurrent 2-VM VPC synchronization (W3/W4 real `h2_torture_origin`
++ `mcp_sdk/rust` SUT daemons + SUT-filtered `tc prio` Load-Gen + clean SUT stop),
+optional IAP-SCP repo bundle staging, IAP-SCP artifact retrieval with strict
+bidirectional SHA-256 verification and clean `pulled_dir` teardown/reset, guaranteed
+zero-orphan VM deletion & failure audit receipt persistence in `finally`, GCS `rsync`
+archive upload matching exact BigQuery zero-egress Parquet URIs (supporting BOTH
+`sut` and `loadgen` Parquet artifacts with BigQuery `TIMESTAMP`/`JSON` logical-type
+normalization) with DAK attribution labels, explicit `--budget-cap-usd` (unbounded by
+default) with exact USD logging, and hardened Wave-0 idempotent provisioning.
 """
 
 from __future__ import annotations
@@ -17,14 +20,19 @@ from dataclasses import asdict, dataclass, field
 import datetime as dt
 import hashlib
 import json
+import logging
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Authorized GCP Project, Network, Storage & Telemetry Constants
@@ -60,6 +68,33 @@ CANONICAL_BQ_TABLES: tuple[str, ...] = (
     "cart_failure_rules_v5",
     "pareto_6d_v5",
 )
+
+# Exact BigQuery column type mappings from cloud_experiments/telemetry_schema_v5.sql
+BQ_TIMESTAMP_COLUMNS: Mapping[str, frozenset[str]] = {
+    tbl: frozenset({"recorded_at"}) for tbl in CANONICAL_BQ_TABLES
+}
+BQ_JSON_COLUMNS: Mapping[str, frozenset[str]] = {
+    "runs_v5": frozenset({"config_json"}),
+    "page_observations_v5": frozenset(),
+    "macroblock_timings_v5": frozenset(),
+    "confirmation_family_v5": frozenset(),
+    "causal_shapley_v5": frozenset({"interaction_json"}),
+    "rsm_surfaces_v5": frozenset(
+        {"factor_names_json", "linear_json", "quadratic_json", "stationary_point_json"}
+    ),
+    "cart_failure_rules_v5": frozenset(),
+    "pareto_6d_v5": frozenset(),
+}
+BQ_BOOL_COLUMNS: Mapping[str, frozenset[str]] = {
+    "runs_v5": frozenset(),
+    "page_observations_v5": frozenset(),
+    "macroblock_timings_v5": frozenset({"is_warmup"}),
+    "confirmation_family_v5": frozenset(),
+    "causal_shapley_v5": frozenset(),
+    "rsm_surfaces_v5": frozenset(),
+    "cart_failure_rules_v5": frozenset(),
+    "pareto_6d_v5": frozenset({"feasible", "is_pareto_optimal"}),
+}
 
 BQ_LABEL_SUPPORTED_SUBCOMMANDS: frozenset[str] = frozenset(
     {"mk", "load", "query", "update", "cp", "extract"}
@@ -112,6 +147,11 @@ CLOUD_NAT_USD_PER_HOUR_EST = 0.044
 
 MIN_MAX_RUN_DURATION_S = 120
 MAX_MAX_RUN_DURATION_S = 7 * 86400
+EXEC_TIMEOUT_SAFETY_MARGIN_S = 1200  # Strict 20m margin before GCE VM termination
+SOAK_MATRIX_CELLS = 9  # 3 allocators x 3 cgroup memory limits
+
+# Real non-placeholder URL required by athena_cloudbench (forbids *.invalid / example.*)
+REAL_BENCH_URL = "https://en.wikipedia.org/wiki/HTML"
 
 _RFC1035_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _DURATION_RE = re.compile(r"^(?:(?P<d>\d+)d)?(?:(?P<h>\d+)h)?(?:(?P<m>\d+)m)?(?:(?P<s>\d+)s)?$")
@@ -123,6 +163,14 @@ _TURBO_REJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"turbo[_-]?mode", re.IGNORECASE),
     re.compile(r"ALL_CORE_MAX", re.IGNORECASE),
     re.compile(r"advancedMachineFeatures\.turboMode", re.IGNORECASE),
+)
+
+_NOT_FOUND_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bnot\s+found\b", re.IGNORECASE),
+    re.compile(r"\b404\b"),
+    re.compile(r"matched\s+no\s+objects", re.IGNORECASE),
+    re.compile(r"does\s+not\s+exist", re.IGNORECASE),
+    re.compile(r"no\s+urls\s+matched", re.IGNORECASE),
 )
 
 
@@ -140,6 +188,10 @@ class SpecValidationError(OrchestratorError):
 
 class ManifestVerificationError(OrchestratorError):
     """Raised when retrieved artifacts fail SHA-256 or path-safety verification."""
+
+
+class BudgetExceededError(OrchestratorError):
+    """Raised when projected or actual USD spend exceeds an explicit --budget-cap-usd."""
 
 
 class CommandExecutionError(OrchestratorError):
@@ -271,6 +323,7 @@ class WaveReceipt:
     verified_artifacts: dict[str, str] = field(default_factory=dict)
     gcs_uri: str | None = None
     bq_loaded_tables: list[str] = field(default_factory=list)
+    bq_loaded_uris: list[str] = field(default_factory=list)
     missing_parquet_tables: list[str] = field(default_factory=list)
     estimated_cost_usd: float = 0.0
     actual_runtime_cost_usd_est: float = 0.0
@@ -355,6 +408,17 @@ def _validate_project_id(project_id: str) -> None:
         )
 
 
+def _validate_budget_cap(budget_cap_usd: float | None) -> float | None:
+    if budget_cap_usd is None:
+        return None
+    cap = float(budget_cap_usd)
+    if not math.isfinite(cap) or cap <= 0.0:
+        raise SpecValidationError(
+            f"--budget-cap-usd must be a finite positive number (or None for unbounded), got {budget_cap_usd!r}."
+        )
+    return round(cap, 6)
+
+
 def parse_gce_duration_seconds(duration: str) -> int:
     """Parse a GCE duration string (e.g. '3h', '30m', '1d2h') into seconds."""
     if not duration:
@@ -369,6 +433,50 @@ def parse_gce_duration_seconds(duration: str) -> int:
         + int(match.group("s") or 0)
     )
 
+
+def compute_safe_exec_timeout_s(
+    wave: WavePlan,
+    *,
+    safety_margin_s: int = EXEC_TIMEOUT_SAFETY_MARGIN_S,
+) -> float:
+    """Compute SSH execution timeout strictly < min(max_run_duration) - 20m.
+
+    Guarantees at least `safety_margin_s` (default 1200s = 20 minutes) remains before
+    GCE auto-deletes the VM so IAP-SCP artifact pull and clean teardown can finish.
+    """
+    if not wave.vms:
+        raise SpecValidationError(f"Wave {wave.wave_id} has zero VMs.")
+    min_vm_dur_s = min(parse_gce_duration_seconds(vm.max_run_duration) for vm in wave.vms)
+    hard_limit_s = min_vm_dur_s - int(safety_margin_s)
+    if hard_limit_s <= 60:
+        raise SpecValidationError(
+            f"Wave {wave.wave_id} min max_run_duration ({min_vm_dur_s}s) does not leave "
+            f"a safe {safety_margin_s}s margin before GCE termination."
+        )
+    if wave.soak_timeout_s < 0:
+        raise SpecValidationError(
+            f"Wave {wave.wave_id} soak_timeout_s must be non-negative, got {wave.soak_timeout_s}."
+        )
+    if wave.soak_timeout_s >= hard_limit_s:
+        raise SpecValidationError(
+            f"Wave {wave.wave_id} total soak_timeout_s ({wave.soak_timeout_s}s) MUST be strictly "
+            f"less than max_run_duration - {safety_margin_s}s ({hard_limit_s}s)."
+        )
+    if wave.soak_timeout_s > 0:
+        desired = float(wave.soak_timeout_s) + 1800.0
+    else:
+        desired = max(3600.0, float(wave.estimated_hours) * 3600.0)
+    safe_cap = float(hard_limit_s - 60)
+    return min(desired, safe_cap)
+
+
+def compute_per_cell_soak_timeout_s(total_soak_timeout_s: int, cells: int = SOAK_MATRIX_CELLS) -> int:
+    """Divide total soak timeout budget cleanly across all allocator x cgroup cells."""
+    if total_soak_timeout_s <= 0:
+        raise SpecValidationError(f"soak_timeout_s must be positive, got {total_soak_timeout_s}")
+    if cells <= 0:
+        raise SpecValidationError(f"cells must be positive, got {cells}")
+    return max(1, total_soak_timeout_s // cells)
 
 def validate_vm_spec(spec: VmSpec) -> None:
     """Strictly validate hardware family rules, disk type, and security hygiene."""
@@ -468,7 +576,7 @@ def validate_vm_spec(spec: VmSpec) -> None:
 
 
 def validate_wave_quotas(wave: WavePlan, quotas: QuotaLimits = VERIFIED_QUOTAS) -> dict[str, int]:
-    """Validate every VM in a wave and confirm peak concurrent usage fits live quotas."""
+    """Validate every VM in a wave, timeout safety margin, and peak concurrent quotas."""
     if not wave.vms:
         raise SpecValidationError(f"Wave {wave.wave_id} has zero VMs.")
 
@@ -508,6 +616,9 @@ def validate_wave_quotas(wave: WavePlan, quotas: QuotaLimits = VERIFIED_QUOTAS) 
                 f"2-VM VPC wave {wave.wave_id} requires {LOADGEN_TAG!r} on loadgen and {SUT_TAG!r} on SUT."
             )
 
+    # Validate timeout safety margin (< max_run_duration - 20m)
+    compute_safe_exec_timeout_s(wave)
+
     violations: list[str] = []
     if total_vcpus > quotas.cpus_all_regions:
         violations.append(f"CPUS_ALL_REGIONS {total_vcpus} > {quotas.cpus_all_regions}")
@@ -541,6 +652,193 @@ def estimate_wave_cost_usd(wave: WavePlan, hours_override: float | None = None) 
     hours = wave.estimated_hours if hours_override is None else max(0.0, hours_override)
     vm_hourly = sum(vm.hourly_usd_est for vm in wave.vms)
     return round((vm_hourly + CLOUD_NAT_USD_PER_HOUR_EST) * hours, 4)
+
+
+# ---------------------------------------------------------------------------
+# BigQuery Parquet TIMESTAMP/JSON Compatibility Normalization & Validation
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_timestamp_utc(value: Any) -> dt.datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, dt.datetime):
+        return value.astimezone(dt.timezone.utc) if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+    if not isinstance(value, str):
+        raise SpecValidationError(f"Invalid timestamp value type: {type(value).__name__}")
+    raw = value.strip()
+    if not raw:
+        raise SpecValidationError("Empty timestamp string for BigQuery TIMESTAMP column.")
+    if raw.endswith("Z") or raw.endswith("z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise SpecValidationError(f"Invalid ISO-8601 timestamp for BigQuery: {value!r}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def normalize_parquet_for_bigquery(
+    parquet_path: Path,
+    table_name: str,
+    *,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """Normalize Parquet column types for BigQuery `TIMESTAMP` (UTC MICROS), `JSON`, and `BOOL`.
+
+    - Converts ISO-8601 string or naive/non-microsecond `recorded_at` -> `pa.timestamp("us", tz="UTC")`.
+    - Validates JSON syntax in every `*_json` column and converts -> `pa.json_()` (Parquet `LogicalType::JSON`).
+    - Converts integer 0/1 boolean columns (`is_warmup`, `feasible`, `is_pareto_optimal`) -> `pa.bool_()`.
+    """
+    if table_name not in CANONICAL_BQ_TABLES:
+        raise SpecValidationError(f"Non-canonical BigQuery table name: {table_name!r}")
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise OrchestratorError("pyarrow is required for BigQuery Parquet normalization.") from exc
+
+    src = Path(parquet_path)
+    dst = src if out_path is None else Path(out_path)
+    try:
+        table = pq.read_table(src)
+    except Exception as exc:
+        raise ManifestVerificationError(f"Corrupt or unreadable Parquet file {src}: {exc}") from exc
+
+    ts_cols = BQ_TIMESTAMP_COLUMNS.get(table_name, frozenset())
+    json_cols = BQ_JSON_COLUMNS.get(table_name, frozenset())
+    bool_cols = BQ_BOOL_COLUMNS.get(table_name, frozenset())
+
+    has_pa_json = hasattr(pa, "json_")
+    new_fields: list[Any] = []
+    new_arrays: list[Any] = []
+    converted_ts: list[str] = []
+    converted_json: list[str] = []
+    converted_bool: list[str] = []
+
+    for idx, field_obj in enumerate(table.schema):
+        cname = field_obj.name
+        col = table.column(idx)
+        nullable = field_obj.nullable
+        if cname in ts_cols:
+            target_type = pa.timestamp("us", tz="UTC")
+            if pa.types.is_timestamp(field_obj.type):
+                if field_obj.type != target_type:
+                    raw_vals = [_parse_iso_timestamp_utc(v) for v in col.to_pylist()]
+                    arr = pa.array(raw_vals, type=target_type)
+                    converted_ts.append(cname)
+                else:
+                    arr = col.combine_chunks()
+            elif pa.types.is_string(field_obj.type) or pa.types.is_large_string(field_obj.type):
+                raw_vals = [_parse_iso_timestamp_utc(v) for v in col.to_pylist()]
+                arr = pa.array(raw_vals, type=target_type)
+                converted_ts.append(cname)
+            else:
+                raise SpecValidationError(
+                    f"Unsupported type {field_obj.type} for BigQuery TIMESTAMP column {table_name}.{cname}"
+                )
+            new_fields.append(pa.field(cname, target_type, nullable=nullable))
+            new_arrays.append(arr)
+        elif cname in json_cols:
+            py_vals = col.to_pylist()
+            validated_strs: list[str | None] = []
+            for v in py_vals:
+                if v is None:
+                    validated_strs.append(None)
+                elif isinstance(v, str):
+                    try:
+                        json.loads(v)
+                    except json.JSONDecodeError as exc:
+                        raise SpecValidationError(
+                            f"Invalid JSON payload in {table_name}.{cname}: {exc}"
+                        ) from exc
+                    validated_strs.append(v)
+                else:
+                    raise SpecValidationError(
+                        f"Unsupported JSON cell type {type(v).__name__} in {table_name}.{cname}"
+                    )
+            if has_pa_json:
+                json_type = pa.json_()
+                if field_obj.type != json_type:
+                    converted_json.append(cname)
+                arr = pa.array(validated_strs, type=json_type)
+                new_fields.append(pa.field(cname, json_type, nullable=nullable))
+            else:
+                arr = pa.array(validated_strs, type=pa.string())
+                new_fields.append(pa.field(cname, pa.string(), nullable=nullable))
+            new_arrays.append(arr)
+        elif cname in bool_cols:
+            if pa.types.is_boolean(field_obj.type):
+                arr = col.combine_chunks()
+            else:
+                py_vals = [None if v is None else bool(v) for v in col.to_pylist()]
+                arr = pa.array(py_vals, type=pa.bool_())
+                converted_bool.append(cname)
+            new_fields.append(pa.field(cname, pa.bool_(), nullable=nullable))
+            new_arrays.append(arr)
+        else:
+            new_fields.append(field_obj)
+            new_arrays.append(col.combine_chunks())
+
+    out_table = pa.Table.from_arrays(new_arrays, schema=pa.schema(new_fields))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.parent / f".{dst.name}.bqtmp.{os.getpid()}"
+    pq.write_table(out_table, tmp_dst, compression="zstd")
+    os.replace(tmp_dst, dst)
+    return {
+        "table_name": table_name,
+        "row_count": out_table.num_rows,
+        "converted_timestamp_cols": converted_ts,
+        "converted_json_cols": converted_json,
+        "converted_bool_cols": converted_bool,
+        "native_parquet_json": has_pa_json,
+        "output_path": str(dst),
+    }
+
+
+def validate_parquet_bq_compatibility(parquet_path: Path, table_name: str) -> tuple[bool, list[str]]:
+    """Inspect a Parquet file's physical/logical schema for BigQuery TIMESTAMP/JSON/BOOL readiness."""
+    if table_name not in CANONICAL_BQ_TABLES:
+        raise SpecValidationError(f"Non-canonical BigQuery table name: {table_name!r}")
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise OrchestratorError("pyarrow is required for Parquet schema validation.") from exc
+
+    try:
+        pf = pq.ParquetFile(parquet_path)
+    except Exception as exc:
+        raise ManifestVerificationError(f"Corrupt or unreadable Parquet file {parquet_path}: {exc}") from exc
+
+    p_schema = pf.schema
+    col_map = {p_schema.column(i).name: p_schema.column(i) for i in range(len(p_schema))}
+    issues: list[str] = []
+
+    for col in BQ_TIMESTAMP_COLUMNS.get(table_name, frozenset()):
+        if col not in col_map:
+            continue
+        c = col_map[col]
+        ltype = str(c.logical_type)
+        if "Timestamp(isAdjustedToUTC=true" not in ltype or "microseconds" not in ltype:
+            issues.append(f"{col}: expected UTC TIMESTAMP_MICROS, got {c.physical_type}/{ltype}")
+
+    for col in BQ_JSON_COLUMNS.get(table_name, frozenset()):
+        if col not in col_map:
+            continue
+        c = col_map[col]
+        if str(c.logical_type) != "JSON" and str(c.converted_type) != "JSON":
+            issues.append(f"{col}: expected Parquet LogicalType::JSON, got {c.physical_type}/{c.logical_type}")
+
+    for col in BQ_BOOL_COLUMNS.get(table_name, frozenset()):
+        if col not in col_map:
+            continue
+        c = col_map[col]
+        if str(c.physical_type) != "BOOLEAN":
+            issues.append(f"{col}: expected BOOLEAN, got {c.physical_type}")
+
+    return len(issues) == 0, issues
 
 
 # ---------------------------------------------------------------------------
@@ -833,6 +1131,10 @@ def is_turbo_mode_rejection(stderr: str) -> bool:
     return any(pat.search(stderr) for pat in _TURBO_REJECTION_PATTERNS)
 
 
+def _is_not_found_result(res: CommandResult) -> bool:
+    combined = f"{res.stdout}\n{res.stderr}"
+    return any(pat.search(combined) for pat in _NOT_FOUND_PATTERNS)
+
 # ---------------------------------------------------------------------------
 # Remote Wave Runner Script Generators (W1 - W5)
 # ---------------------------------------------------------------------------
@@ -879,6 +1181,83 @@ emit_sha256_manifest() {
 """
 
 
+def _debian13_rustup_bootstrap_snippet(*, install_bolt: bool, toolchains: Sequence[str]) -> str:
+    bolt_pkg = " bolt" if install_bolt else ""
+    tc_list = " ".join(shlex.quote(tc) for tc in toolchains)
+    default_tc = shlex.quote(toolchains[0])
+    return f"""
+bootstrap_debian13_rust_env() {{
+  sudo apt-get update -qq
+  sudo apt-get install -y --no-install-recommends \\
+    build-essential pkg-config cmake clang lld llvm linux-perf \\
+    iproute2 ethtool curl ca-certificates git openssl \\
+    python3 python3-pyarrow libjemalloc2{bolt_pkg}
+  if ! sudo apt-get install -y --no-install-recommends libmimalloc3 2>/dev/null; then
+    sudo apt-get install -y --no-install-recommends libmimalloc2.0
+  fi
+  export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
+  if ! command -v rustup >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \\
+      sh -s -- -y --profile minimal --default-toolchain {default_tc}
+    export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
+  fi
+  for _tc in {tc_list}; do
+    rustup toolchain install "${{_tc}}" --profile minimal --component llvm-tools-preview
+  done
+}}
+
+resolve_llvm_profdata() {{
+  local tc="$1"
+  local sysroot host_triple cand
+  sysroot="$(RUSTUP_TOOLCHAIN="${{tc}}" rustc --print sysroot)"
+  host_triple="$(RUSTUP_TOOLCHAIN="${{tc}}" rustc -vV | awk '/^host:/ {{print $2}}')"
+  cand="${{sysroot}}/lib/rustlib/${{host_triple}}/bin/llvm-profdata"
+  if [[ -x "${{cand}}" ]]; then
+    echo "${{cand}}"
+    return 0
+  fi
+  if command -v llvm-profdata >/dev/null 2>&1; then
+    command -v llvm-profdata
+    return 0
+  fi
+  echo "FATAL: llvm-profdata not found for Rust toolchain ${{tc}}" >&2
+  return 1
+}}
+
+resolve_allocator_so() {{
+  local alloc="$1"
+  local arch_dir="/usr/lib/$(uname -m)-linux-gnu"
+  if [[ "${{alloc}}" == "glibc" ]]; then
+    echo ""
+    return 0
+  elif [[ "${{alloc}}" == "jemalloc" ]]; then
+    local found
+    found="$(ldconfig -p | awk '/libjemalloc\\.so\\.2/ {{print $NF; exit}}')"
+    [[ -n "${{found}}" && -r "${{found}}" ]] || found="${{arch_dir}}/libjemalloc.so.2"
+    [[ -r "${{found}}" ]] || {{ echo "FATAL: libjemalloc.so.2 not found" >&2; return 1; }}
+    echo "${{found}}"
+    return 0
+  elif [[ "${{alloc}}" == "mimalloc" ]]; then
+    local found
+    found="$(ldconfig -p | awk '/libmimalloc\\.so/ {{print $NF; exit}}')"
+    if [[ -z "${{found}}" || ! -r "${{found}}" ]]; then
+      for cand in "${{arch_dir}}/libmimalloc.so.3" "${{arch_dir}}/libmimalloc.so.2" "${{arch_dir}}/libmimalloc.so"; do
+        if [[ -r "${{cand}}" ]]; then
+          found="${{cand}}"
+          break
+        fi
+      done
+    fi
+    [[ -n "${{found}}" && -r "${{found}}" ]] || {{ echo "FATAL: libmimalloc shared library not found" >&2; return 1; }}
+    echo "${{found}}"
+    return 0
+  fi
+  echo "FATAL: unsupported allocator ${{alloc}}" >&2
+  return 1
+}}
+"""
+
+
 def _render_cpu_mem_pmu_wave_script(
     *,
     wave_id: str,
@@ -893,13 +1272,51 @@ def _render_cpu_mem_pmu_wave_script(
     quoted_run = shlex.quote(run_id)
     cpus_bash = " ".join(shlex.quote(c) for c in target_cpus)
     cpus_json = json.dumps(list(target_cpus))
+    is_x86 = arch == "x86_64"
+    per_cell_soak_s = compute_per_cell_soak_timeout_s(soak_timeout_s, SOAK_MATRIX_CELLS)
+    opt_flags = ["FatLTO+CGU1", "PGO", "llvm-bolt --instrument"] if is_x86 else ["FatLTO+CGU1", "PGO"]
+    opt_flags_json = json.dumps(opt_flags)
+
+    if is_x86:
+        bolt_stage_block = """
+    # Stage 3 (x86_64 ONLY): llvm-bolt --instrument + real training + non-empty .fdata check + relink
+    command -v llvm-bolt >/dev/null 2>&1 || { echo "FATAL: llvm-bolt missing on x86_64" >&2; exit 1; }
+    BOLT_DATA="/mnt/lssd/bolt_${tc}_${cpu}_mode_a_cpu.fdata"
+    rm -f "${BOLT_DATA}" "${MODE_A_CPU_BIN}.inst" "${MODE_A_CPU_BIN}.bolt"
+    llvm-bolt "${MODE_A_CPU_BIN}" --instrument --instrumentation-file="${BOLT_DATA}" -o "${MODE_A_CPU_BIN}.inst"
+    "${MODE_A_CPU_BIN}.inst" \\
+      --arm-a legacy --arm-b breakthrough \\
+      --url "${REAL_BENCH_URL}" \\
+      --boilerplate-policy main_content_v1 \\
+      --charset-mode auto \\
+      --threads 1 --pin-cpu 0 --qos interactive \\
+      --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
+      --html-file "${BENCH_HTML}" > "${ARTIFACTS_DIR}/raw/bolt_train_mode_a_cpu_${tc}_${cpu}.json"
+    [[ -s "${BOLT_DATA}" ]] || { echo "FATAL: empty BOLT profile ${BOLT_DATA}" >&2; exit 1; }
+    llvm-bolt "${MODE_A_CPU_BIN}" -o "${MODE_A_CPU_BIN}.bolt" -data="${BOLT_DATA}" \\
+      -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats
+    [[ -x "${MODE_A_CPU_BIN}.bolt" ]] || { echo "FATAL: BOLT relinked binary missing" >&2; exit 1; }
+    MODE_A_CPU_EVAL_BIN="${MODE_A_CPU_BIN}.bolt"
+"""
+    else:
+        bolt_stage_block = """
+    # ARM64 (W2): BOLT is x86_64-only; evaluate PGO+FatLTO+CGU1+neoverse-v2+LSE binary directly
+    MODE_A_CPU_EVAL_BIN="${MODE_A_CPU_BIN}"
+"""
+
+    pgo_emit_relocs_flag = " -Clink-arg=-Wl,--emit-relocs" if is_x86 else ""
+
     return (
         _common_lssd_mount_prelude()
+        + _debian13_rustup_bootstrap_snippet(install_bolt=is_x86, toolchains=("1.99.1", "1.100.0"))
         + f"""
 RUN_ID={quoted_run}
 WAVE_ID={shlex.quote(wave_id)}
 SOAK_TIMEOUT_S={int(soak_timeout_s)}
+PER_CELL_SOAK_TIMEOUT_S={int(per_cell_soak_s)}
+REAL_BENCH_URL={shlex.quote(REAL_BENCH_URL)}
 mount_lssd
+bootstrap_debian13_rust_env
 
 # 1. System & PMU capability verification
 uname -a > "${{ARTIFACTS_DIR}}/raw/uname.txt"
@@ -912,7 +1329,7 @@ fi
 # 2. Hardware PMU counters: Core / IPC / L1 / L2 / Branch / dTLB / iTLB
 PERF_EVENTS={shlex.quote(perf_events)}
 
-# 3. Compiler / Optimization Matrix: Rust 1.99.1 vs 1.100.0, FatLTO+CGU1, PGO + llvm-bolt --instrument
+# 3. Compiler / Optimization Matrix: Rust 1.99.1 vs 1.100.0, FatLTO+CGU1, PGO{" + llvm-bolt --instrument (x86_64 only)" if is_x86 else " (ARM64 LSE, no BOLT)"}
 RUST_TOOLCHAINS=("1.99.1" "1.100.0")
 TARGET_CPUS=({cpus_bash})
 EXTRA_RUSTFLAGS={shlex.quote(extra_rustflags)}
@@ -928,15 +1345,19 @@ cat > "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_execution_plan.json" <<EOF
   "machine_type": "{machine_type}",
   "perf_events": "${{PERF_EVENTS}}",
   "rust_toolchains": ["1.99.1", "1.100.0"],
-  "optimization_flags": ["FatLTO+CGU1", "PGO", "llvm-bolt --instrument"],
+  "optimization_flags": {opt_flags_json},
+  "bolt_enabled": {"true" if is_x86 else "false"},
   "target_cpus": {cpus_json},
   "extra_rustflags": "{extra_rustflags}",
+  "real_bench_url": "{REAL_BENCH_URL}",
   "cgroup_v2_memory_mib": [128, 256, 512],
   "cgroup_v2_memory_swap_max": 0,
   "cgroup_v2_psi_enabled": true,
   "soak_pages": 1000000,
   "soak_timeout_s": ${{SOAK_TIMEOUT_S}},
+  "per_cell_soak_timeout_s": ${{PER_CELL_SOAK_TIMEOUT_S}},
   "allocators": ["glibc", "jemalloc", "mimalloc"],
+  "allocator_preload_mechanism": "LD_PRELOAD",
   "cpu_max_noisy_neighbor_slices": ["100000 100000", "75000 100000", "50000 100000", "25000 100000"]
 }}
 EOF
@@ -946,61 +1367,191 @@ if [[ -d "${{REPO_DIR}}" && ! -d "${{WORK_SRC}}" ]]; then
   mkdir -p "${{WORK_SRC}}"
   cp -a "${{REPO_DIR}}/." "${{WORK_SRC}}/"
 fi
+[[ -f "${{WORK_SRC}}/Cargo.toml" ]] || {{ echo "FATAL: missing ${{WORK_SRC}}/Cargo.toml" >&2; exit 1; }}
+CLOUDBENCH_MANIFEST="${{WORK_SRC}}/cloud_experiments/athena_cloudbench/Cargo.toml"
+[[ -f "${{CLOUDBENCH_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{CLOUDBENCH_MANIFEST}}" >&2; exit 1; }}
+
+BENCH_HTML="/mnt/lssd/bench_corpus_real.html"
+if [[ -f "${{WORK_SRC}}/fixtures/sample_article.html" ]]; then
+  cp "${{WORK_SRC}}/fixtures/sample_article.html" "${{BENCH_HTML}}"
+else
+  cat > "${{BENCH_HTML}}" <<'__HTML__'
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>HTML - Athena Plane-3 Corpus</title></head>
+<body>
+  <header><nav><a href="/wiki/Main_Page">Main Page</a></nav></header>
+  <main>
+    <article>
+      <h1>HyperText Markup Language</h1>
+      <p>HTML is the standard markup language for documents designed to be displayed in a web browser.</p>
+      <table>
+        <thead><tr><th>Standard</th><th>Year</th><th>Organization</th></tr></thead>
+        <tbody>
+          <tr><td>HTML 4.01</td><td>1999</td><td>W3C</td></tr>
+          <tr><td>HTML5</td><td>2014</td><td>WHATWG</td></tr>
+        </tbody>
+      </table>
+      <pre><code class="language-rust">fn extract(bytes: &amp;[u8]) -&gt; usize {{ bytes.len() }}</code></pre>
+    </article>
+  </main>
+</body>
+</html>
+__HTML__
+fi
+
+LAST_MODE_A_CPU_BIN=""
+LAST_MODE_A_MEM_BIN=""
+LAST_MODE_B_POOL_BIN=""
+LAST_CORE_PROBE_BIN=""
 
 for tc in "${{RUST_TOOLCHAINS[@]}}"; do
+  LLVM_PROFDATA="$(resolve_llvm_profdata "${{tc}}")"
   for cpu in "${{TARGET_CPUS[@]}}"; do
     export RUSTUP_TOOLCHAIN="${{tc}}"
     export CARGO_PROFILE_RELEASE_LTO=fat
     export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-    export RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}}"
-    echo "[${{WAVE_ID}}] toolchain=${{tc}} target_cpu=${{cpu}} FatLTO+CGU1 PGO llvm-bolt --instrument" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+    TARGET_DIR="/mnt/lssd/target_${{tc}}_${{cpu}}"
+    CB_TARGET_DIR="/mnt/lssd/cb_target_${{tc}}_${{cpu}}"
+    PGO_DIR="/mnt/lssd/pgo_${{tc}}_${{cpu}}"
+    rm -rf "${{PGO_DIR}}" && mkdir -p "${{PGO_DIR}}"
 
-    if [[ -f "${{WORK_SRC}}/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
-      PGO_DIR="/mnt/lssd/pgo_${{tc}}_${{cpu}}"
-      rm -rf "${{PGO_DIR}}" && mkdir -p "${{PGO_DIR}}"
-      # Stage 1: FatLTO+CGU1 + PGO profile-generate
-      RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-generate=${{PGO_DIR}}" \\
-        cargo build --manifest-path "${{WORK_SRC}}/Cargo.toml" --release --target-dir "/mnt/lssd/target_${{tc}}_${{cpu}}"
-      BIN_PATH="/mnt/lssd/target_${{tc}}_${{cpu}}/release/core_probe"
-      if [[ -x "${{BIN_PATH}}" ]]; then
-        "${{BIN_PATH}}" --mode mode-a-cpu-mem --run-id "${{RUN_ID}}" --pgo-train || true
-        if command -v llvm-profdata >/dev/null 2>&1; then
-          llvm-profdata merge -o "${{PGO_DIR}}/merged.profdata" "${{PGO_DIR}}"
-          # Stage 2: PGO profile-use + emit-relocs for llvm-bolt
-          RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-use=${{PGO_DIR}}/merged.profdata -Clink-arg=-Wl,--emit-relocs" \\
-            cargo build --manifest-path "${{WORK_SRC}}/Cargo.toml" --release --target-dir "/mnt/lssd/target_${{tc}}_${{cpu}}"
-        fi
-        # Stage 3: llvm-bolt --instrument + profile collect + relink
-        if command -v llvm-bolt >/dev/null 2>&1; then
-          BOLT_DATA="/mnt/lssd/bolt_${{tc}}_${{cpu}}.fdata"
-          llvm-bolt "${{BIN_PATH}}" --instrument --instrumentation-file="${{BOLT_DATA}}" -o "${{BIN_PATH}}.inst"
-          "${{BIN_PATH}}.inst" --mode mode-a-cpu-mem --run-id "${{RUN_ID}}" --bolt-train || true
-          if [[ -f "${{BOLT_DATA}}" ]]; then
-            llvm-bolt "${{BIN_PATH}}" -o "${{BIN_PATH}}.bolt" -data="${{BOLT_DATA}}" \\
-              -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats
-            BIN_PATH="${{BIN_PATH}}.bolt"
-          fi
-        fi
-        perf stat -x, -e "${{PERF_EVENTS}}" -o "${{ARTIFACTS_DIR}}/raw/perf_${{tc}}_${{cpu}}.csv" -- \\
-          "${{BIN_PATH}}" --mode mode-a-cpu-mem --run-id "${{RUN_ID}}"
-      fi
-    elif [[ -x "${{WORK_SRC}}/target/release/core_probe" ]]; then
-      perf stat -x, -e "${{PERF_EVENTS}}" -o "${{ARTIFACTS_DIR}}/raw/perf_${{tc}}_${{cpu}}.csv" -- \\
-        "${{WORK_SRC}}/target/release/core_probe" --mode mode-a-cpu-mem --run-id "${{RUN_ID}}"
-    fi
+    echo "[${{WAVE_ID}}] toolchain=${{tc}} target_cpu=${{cpu}} FatLTO+CGU1 PGO" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+
+    # Stage 1: FatLTO+CGU1 + PGO profile-generate (core_probe --features research-probes + athena_cloudbench)
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-generate=${{PGO_DIR}}" \\
+      cargo build --manifest-path "${{WORK_SRC}}/Cargo.toml" --release \\
+        --features research-probes --bin core_probe --target-dir "${{TARGET_DIR}}"
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-generate=${{PGO_DIR}}" \\
+      cargo build --manifest-path "${{CLOUDBENCH_MANIFEST}}" --release \\
+        --features engine --bin mode_a_cpu --bin mode_a_mem --bin mode_b_pool --target-dir "${{CB_TARGET_DIR}}"
+
+    CORE_PROBE_BIN="${{TARGET_DIR}}/release/core_probe"
+    MODE_A_CPU_BIN="${{CB_TARGET_DIR}}/release/mode_a_cpu"
+    MODE_A_MEM_BIN="${{CB_TARGET_DIR}}/release/mode_a_mem"
+    MODE_B_POOL_BIN="${{CB_TARGET_DIR}}/release/mode_b_pool"
+
+    # Real PGO training runs (STRICT fail-closed: ZERO || true profile poisoning!)
+    LLVM_PROFILE_FILE="${{PGO_DIR}}/mode_a_cpu_%p_%m.profraw" \\
+      "${{MODE_A_CPU_BIN}}" \\
+        --arm-a legacy --arm-b breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode auto \\
+        --threads 1 --pin-cpu 0 --qos interactive \\
+        --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
+        --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_a_cpu_${{tc}}_${{cpu}}.json"
+
+    LLVM_PROFILE_FILE="${{PGO_DIR}}/mode_a_mem_%p_%m.profraw" \\
+      "${{MODE_A_MEM_BIN}}" \\
+        --contender breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode auto \\
+        --threads 1 --pin-cpu 0 --qos interactive \\
+        --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_a_mem_${{tc}}_${{cpu}}.json"
+
+    LLVM_PROFILE_FILE="${{PGO_DIR}}/mode_b_pool_%p_%m.profraw" \\
+      "${{MODE_B_POOL_BIN}}" \\
+        --contender breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode auto \\
+        --workers 4 --pin-cpu 0 --qos worker \\
+        --soft-budget-ms 50 --watchdog-ms 250 \\
+        --jsonl-out "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_b_${{tc}}_${{cpu}}.jsonl" \\
+        --summary-out "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_b_${{tc}}_${{cpu}}_summary.json"
+
+    LLVM_PROFILE_FILE="${{PGO_DIR}}/core_probe_%p_%m.profraw" \\
+      "${{CORE_PROBE_BIN}}" theory-matrix - 20 > "${{ARTIFACTS_DIR}}/raw/pgo_train_core_probe_${{tc}}_${{cpu}}.json"
+
+    # Fail-closed check: non-empty .profraw files MUST exist before llvm-profdata merge
+    find "${{PGO_DIR}}" -maxdepth 1 -name '*.profraw' -size +0c | grep -q . || {{
+      echo "FATAL: no non-empty .profraw files generated in ${{PGO_DIR}}" >&2
+      exit 1
+    }}
+    "${{LLVM_PROFDATA}}" merge -o "${{PGO_DIR}}/merged.profdata" "${{PGO_DIR}}"/*.profraw
+    [[ -s "${{PGO_DIR}}/merged.profdata" ]] || {{ echo "FATAL: merged.profdata is empty" >&2; exit 1; }}
+
+    # Stage 2: PGO profile-use rebuild
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-use=${{PGO_DIR}}/merged.profdata{pgo_emit_relocs_flag}" \\
+      cargo build --manifest-path "${{WORK_SRC}}/Cargo.toml" --release \\
+        --features research-probes --bin core_probe --target-dir "${{TARGET_DIR}}"
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-use=${{PGO_DIR}}/merged.profdata{pgo_emit_relocs_flag}" \\
+      cargo build --manifest-path "${{CLOUDBENCH_MANIFEST}}" --release \\
+        --features engine --bin mode_a_cpu --bin mode_a_mem --bin mode_b_pool --target-dir "${{CB_TARGET_DIR}}"
+{bolt_stage_block}
+    # Measure Hardware PMU counters on optimized mode_a_cpu, mode_a_mem, and core_probe
+    perf stat -x, -e "${{PERF_EVENTS}}" -o "${{ARTIFACTS_DIR}}/raw/perf_mode_a_cpu_${{tc}}_${{cpu}}.csv" -- \\
+      "${{MODE_A_CPU_EVAL_BIN}}" \\
+        --arm-a legacy --arm-b breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode auto \\
+        --threads 1 --pin-cpu 0 --qos interactive \\
+        --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
+        --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/mode_a_cpu_${{tc}}_${{cpu}}.json"
+
+    perf stat -x, -e "${{PERF_EVENTS}}" -o "${{ARTIFACTS_DIR}}/raw/perf_mode_a_mem_${{tc}}_${{cpu}}.csv" -- \\
+      "${{MODE_A_MEM_BIN}}" \\
+        --contender breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode auto \\
+        --threads 1 --pin-cpu 0 --qos interactive \\
+        --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/mode_a_mem_${{tc}}_${{cpu}}.json"
+
+    perf stat -x, -e "${{PERF_EVENTS}}" -o "${{ARTIFACTS_DIR}}/raw/perf_core_probe_${{tc}}_${{cpu}}.csv" -- \\
+      "${{CORE_PROBE_BIN}}" theory-matrix - 25 > "${{ARTIFACTS_DIR}}/raw/core_probe_${{tc}}_${{cpu}}.json"
+
+    LAST_MODE_A_CPU_BIN="${{MODE_A_CPU_EVAL_BIN}}"
+    LAST_MODE_A_MEM_BIN="${{MODE_A_MEM_BIN}}"
+    LAST_MODE_B_POOL_BIN="${{MODE_B_POOL_BIN}}"
+    LAST_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}"
   done
 done
 
-# 4. 1M-page cgroups v2 (128/256/512 MiB, MemorySwapMax=0, PSI) glibc/jemalloc/mimalloc soak
+# 4. 1M-page cgroups v2 (128/256/512 MiB, MemorySwapMax=0, PSI) LD_PRELOAD glibc/jemalloc/mimalloc soak
 for alloc in "${{ALLOCATORS[@]}}"; do
+  ALLOC_SO="$(resolve_allocator_so "${{alloc}}")"
   for mem_mib in "${{CGROUP_MEM_MIBS[@]}}"; do
-    echo "[${{WAVE_ID}}] soak alloc=${{alloc}} mem=${{mem_mib}}MiB MemorySwapMax=0 pages=1000000 timeout_s=${{SOAK_TIMEOUT_S}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
-    if [[ -x "${{WORK_SRC}}/target/release/core_probe" ]]; then
-      timeout "${{SOAK_TIMEOUT_S}}" sudo systemd-run --scope \\
+    echo "[${{WAVE_ID}}] soak alloc=${{alloc}} ld_preload=${{ALLOC_SO:-none}} mem=${{mem_mib}}MiB MemorySwapMax=0 pages=1000000 per_cell_timeout_s=${{PER_CELL_SOAK_TIMEOUT_S}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+    PSI_BEFORE="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
+    if [[ -n "${{ALLOC_SO}}" ]]; then
+      timeout "${{PER_CELL_SOAK_TIMEOUT_S}}" sudo systemd-run --scope \\
         -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
-        "${{WORK_SRC}}/target/release/core_probe" --mode soak-1m --allocator "${{alloc}}" \\
-          --psi-out "${{ARTIFACTS_DIR}}/raw/psi_${{alloc}}_${{mem_mib}}m.json"
+        -E "LD_PRELOAD=${{ALLOC_SO}}" \\
+        "${{LAST_MODE_A_MEM_BIN}}" \\
+          --contender breakthrough \\
+          --url "${{REAL_BENCH_URL}}" \\
+          --boilerplate-policy main_content_v1 \\
+          --charset-mode auto \\
+          --threads 1 --pin-cpu 0 --qos interactive \\
+          --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json"
+    else
+      timeout "${{PER_CELL_SOAK_TIMEOUT_S}}" sudo systemd-run --scope \\
+        -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
+        "${{LAST_MODE_A_MEM_BIN}}" \\
+          --contender breakthrough \\
+          --url "${{REAL_BENCH_URL}}" \\
+          --boilerplate-policy main_content_v1 \\
+          --charset-mode auto \\
+          --threads 1 --pin-cpu 0 --qos interactive \\
+          --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json"
     fi
+    PSI_AFTER="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
+    python3 - "${{ARTIFACTS_DIR}}/raw/psi_${{alloc}}_${{mem_mib}}m.json" "${{alloc}}" "${{ALLOC_SO}}" "${{mem_mib}}" "${{PSI_BEFORE}}" "${{PSI_AFTER}}" <<'__PY_PSI__'
+import json, sys
+from pathlib import Path
+Path(sys.argv[1]).write_text(json.dumps({{
+    "allocator": sys.argv[2],
+    "ld_preload": sys.argv[3],
+    "memory_max_mib": int(sys.argv[4]),
+    "memory_swap_max": 0,
+    "psi_memory_before": sys.argv[5],
+    "psi_memory_after": sys.argv[6],
+}}, indent=2), encoding="utf-8")
+__PY_PSI__
   done
 done
 
@@ -1009,11 +1560,15 @@ for spec in "${{CPU_MAX_SLICES[@]}}"; do
   slice="${{spec%%:*}}"
   quota="${{spec##*:}}"
   echo "[${{WAVE_ID}}] cpu.max=${{slice}} CPUQuota=${{quota}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
-  if [[ -x "${{WORK_SRC}}/target/release/core_probe" ]]; then
-    sudo systemd-run --scope -p "CPUAccounting=yes" -p "CPUQuota=${{quota}}" \\
-      "${{WORK_SRC}}/target/release/core_probe" --mode mode-a-cpu-mem --run-id "${{RUN_ID}}" \\
-        --out "${{ARTIFACTS_DIR}}/raw/cpumax_${{quota%%%}}.json"
-  fi
+  sudo systemd-run --scope -p "CPUAccounting=yes" -p "CPUQuota=${{quota}}" \\
+    "${{LAST_MODE_A_CPU_BIN}}" \\
+      --arm-a legacy --arm-b breakthrough \\
+      --url "${{REAL_BENCH_URL}}" \\
+      --boilerplate-policy main_content_v1 \\
+      --charset-mode auto \\
+      --threads 1 --pin-cpu 0 --qos interactive \\
+      --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
+      --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/cpumax_${{quota%%%}}.json"
 done
 
 emit_sha256_manifest
@@ -1040,7 +1595,7 @@ def render_w1_x86_sut_script(run_id: str, soak_timeout_s: int = 7200) -> str:
 
 
 def render_w2_arm64_sut_script(run_id: str, soak_timeout_s: int = 7200) -> str:
-    """Render W2 c4a-standard-16-lssd ARM64 Axion Neoverse-V2 LSE full Linux mirror."""
+    """Render W2 c4a-standard-16-lssd ARM64 Axion Neoverse-V2 LSE full Linux mirror (no BOLT)."""
     return _render_cpu_mem_pmu_wave_script(
         wave_id="W2",
         arch="arm64",
@@ -1056,23 +1611,70 @@ def render_w2_arm64_sut_script(run_id: str, soak_timeout_s: int = 7200) -> str:
         soak_timeout_s=soak_timeout_s,
     )
 
-
 def render_two_vm_sut_script(wave_id: str, arch: str, machine_type: str, run_id: str) -> str:
-    """Render 2-phase (start/stop) SUT daemon script for 2-VM VPC separated W3/W4."""
+    """Render 2-phase (start/stop) SUT daemon script running real `h2_torture_origin` + `mcp_sdk/rust`."""
     return (
         _common_lssd_mount_prelude()
+        + _debian13_rustup_bootstrap_snippet(install_bolt=False, toolchains=("1.99.1",))
         + f"""
 RUN_ID={shlex.quote(run_id)}
 WAVE_ID={shlex.quote(wave_id)}
 SUT_PHASE="${{SUT_PHASE:-start}}"
 SUT_PORT="${{SUT_PORT:-18080}}"
-PID_FILE="/var/tmp/athena_sut_${{WAVE_ID}}.pid"
-NIC="ens4"
+MCP_PORT="${{MCP_PORT:-18081}}"
+H2_PID_FILE="/var/tmp/athena_sut_h2_${{WAVE_ID}}.pid"
+MCP_PID_FILE="/var/tmp/athena_sut_mcp_${{WAVE_ID}}.pid"
+WORK_SRC="/mnt/lssd/athena"
+
+detect_primary_nic() {{
+  local detected
+  detected="$(ip -o -4 route show to default | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
+  if [[ -z "${{detected}}" ]]; then
+    detected="$(ip -o link show | awk -F': ' '$2 != "lo" {{print $2; exit}}')"
+  fi
+  [[ -n "${{detected}}" ]] || {{ echo "FATAL: unable to detect primary VPC NIC" >&2; return 1; }}
+  echo "${{detected}}"
+}}
+
+detect_nic_ipv4() {{
+  local nic="$1"
+  local ip4
+  ip4="$(ip -o -4 addr show dev "${{nic}}" | awk '{{print $4}}' | cut -d/ -f1 | head -n1)"
+  [[ -n "${{ip4}}" ]] || {{ echo "FATAL: unable to detect VPC IPv4 on ${{nic}}" >&2; return 1; }}
+  echo "${{ip4}}"
+}}
 
 start_sut_daemon() {{
   mount_lssd
-  ip -j addr show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/ens4_addr.json" || true
-  ip -s -j link show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/ens4_stats_before.json" || true
+  bootstrap_debian13_rust_env
+
+  NIC="$(detect_primary_nic)"
+  SUT_BIND_IP="$(detect_nic_ipv4 "${{NIC}}")"
+  ip -j addr show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_addr.json" || true
+  ip -s -j link show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_stats_before.json" || true
+
+  if [[ -d "${{REPO_DIR}}" && ! -d "${{WORK_SRC}}" ]]; then
+    mkdir -p "${{WORK_SRC}}"
+    cp -a "${{REPO_DIR}}/." "${{WORK_SRC}}/"
+  fi
+  H2_MANIFEST="${{WORK_SRC}}/cloud_experiments/h2_torture_origin/Cargo.toml"
+  MCP_MANIFEST="${{WORK_SRC}}/cloud_experiments/mcp_sdk/rust/Cargo.toml"
+  [[ -f "${{WORK_SRC}}/Cargo.toml" ]] || {{ echo "FATAL: missing ${{WORK_SRC}}/Cargo.toml" >&2; exit 1; }}
+  [[ -f "${{H2_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{H2_MANIFEST}}" >&2; exit 1; }}
+  [[ -f "${{MCP_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{MCP_MANIFEST}}" >&2; exit 1; }}
+
+  export RUSTUP_TOOLCHAIN="1.99.1"
+  cargo build --manifest-path "${{WORK_SRC}}/Cargo.toml" --release --features research-probes --bin core_probe
+  cargo build --manifest-path "${{H2_MANIFEST}}" --release
+  cargo build --manifest-path "${{MCP_MANIFEST}}" --release
+
+  CORE_PROBE_BIN="${{WORK_SRC}}/target/release/core_probe"
+  H2_BIN="${{WORK_SRC}}/cloud_experiments/h2_torture_origin/target/release/h2_torture_origin"
+  MCP_BIN="${{WORK_SRC}}/cloud_experiments/mcp_sdk/rust/target/release/athena-mcp-rust-fixture"
+  [[ -x "${{H2_BIN}}" ]] || {{ echo "FATAL: h2_torture_origin binary missing at ${{H2_BIN}}" >&2; exit 1; }}
+  [[ -x "${{MCP_BIN}}" ]] || {{ echo "FATAL: athena-mcp-rust-fixture binary missing at ${{MCP_BIN}}" >&2; exit 1; }}
+
+  MCP_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:-athena-plane3-${{RUN_ID}}-${{WAVE_ID}}}}"
 
   cat > "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_sut_plan.json" <<EOF
 {{
@@ -1081,8 +1683,11 @@ start_sut_daemon() {{
   "role": "sut",
   "arch": "{arch}",
   "machine_type": "{machine_type}",
-  "nic": "ens4",
-  "listen_port": ${{SUT_PORT}},
+  "nic": "${{NIC}}",
+  "sut_bind_ip": "${{SUT_BIND_IP}}",
+  "h2_listen_addr": "${{SUT_BIND_IP}}:${{SUT_PORT}}",
+  "mcp_listen_addr": "${{SUT_BIND_IP}}:${{MCP_PORT}}",
+  "mcp_allowed_origins": "http://${{SUT_BIND_IP}}:${{MCP_PORT}}",
   "workloads": [
     "C2_200k_to_1M_hawkes_poisson",
     "C7_1_to_512_mcp_sessions",
@@ -1093,43 +1698,70 @@ start_sut_daemon() {{
 }}
 EOF
 
-  if [[ -x /mnt/lssd/athena/target/release/service_probe ]]; then
-    nohup /mnt/lssd/athena/target/release/service_probe --listen "0.0.0.0:${{SUT_PORT}}" \\
-      --run-id "${{RUN_ID}}" --out "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_sut_telemetry.json" \\
-      </dev/null > "${{ARTIFACTS_DIR}}/raw/sut_server.log" 2>&1 &
-    echo $! > "${{PID_FILE}}"
-  else
-    nohup python3 -m http.server "${{SUT_PORT}}" --bind 0.0.0.0 \\
-      </dev/null > "${{ARTIFACTS_DIR}}/raw/sut_server.log" 2>&1 &
-    echo $! > "${{PID_FILE}}"
-  fi
+  # 1. Start real h2_torture_origin bound directly to the SUT VPC interface IP
+  nohup "${{H2_BIN}}" --bind "${{SUT_BIND_IP}}:${{SUT_PORT}}" --alpn "h2,http/1.1" --wire-mode auto \\
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/h2_torture_origin_banner.jsonl" \\
+    2> "${{ARTIFACTS_DIR}}/raw/h2_torture_origin.err.log" &
+  echo $! > "${{H2_PID_FILE}}"
 
-  for _i in $(seq 1 30); do
-    if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', int('${{SUT_PORT}}')), 1); s.close()" 2>/dev/null; then
-      echo "[${{WAVE_ID}}] SUT ready on 0.0.0.0:${{SUT_PORT}} (pid=$(cat "${{PID_FILE}}"))" >> "${{ARTIFACTS_DIR}}/raw/sut_lifecycle.log"
+  # 2. Start real mcp_sdk/rust (athena-mcp-rust-fixture) with strict VPC OriginPolicy env vars
+  #    matching wt-cloud-suites/cloud_experiments/mcp_sdk/rust/src/main.rs:
+  #    ATHENA_MCP_BIND_HOST=<specific VPC IP> + ATHENA_MCP_ALLOWED_ORIGINS=http://<ip>:<port>
+  nohup env \\
+    ATHENA_MCP_BIND_HOST="${{SUT_BIND_IP}}" \\
+    ATHENA_MCP_ALLOWED_ORIGINS="http://${{SUT_BIND_IP}}:${{MCP_PORT}}" \\
+    ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY="512" \\
+    ATHENA_L03_AUTH_TOKEN="${{MCP_AUTH_TOKEN}}" \\
+    ATHENA_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}" \\
+    "${{MCP_BIN}}" http-persistent "${{MCP_PORT}}" \\
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/mcp_rust_server.out.log" \\
+    2> "${{ARTIFACTS_DIR}}/raw/mcp_rust_server.err.log" &
+  echo $! > "${{MCP_PID_FILE}}"
+
+  H2_READY=0
+  MCP_READY=0
+  for _i in $(seq 1 45); do
+    if [[ "${{H2_READY}}" -eq 0 ]] && python3 -c "import socket; s=socket.create_connection(('${{SUT_BIND_IP}}', int('${{SUT_PORT}}')), 1); s.close()" 2>/dev/null; then
+      H2_READY=1
+    fi
+    if [[ "${{MCP_READY}}" -eq 0 ]] && python3 -c "import socket; s=socket.create_connection(('${{SUT_BIND_IP}}', int('${{MCP_PORT}}')), 1); s.close()" 2>/dev/null; then
+      MCP_READY=1
+    fi
+    if [[ "${{H2_READY}}" -eq 1 && "${{MCP_READY}}" -eq 1 ]]; then
+      echo "[${{WAVE_ID}}] SUT daemons ready: h2=${{SUT_BIND_IP}}:${{SUT_PORT}} (pid=$(cat "${{H2_PID_FILE}}")) mcp=${{SUT_BIND_IP}}:${{MCP_PORT}} (pid=$(cat "${{MCP_PID_FILE}}"))" >> "${{ARTIFACTS_DIR}}/raw/sut_lifecycle.log"
       return 0
     fi
     sleep 1
   done
-  echo "[${{WAVE_ID}}] SUT failed readiness check on port ${{SUT_PORT}}" >&2
+  echo "[${{WAVE_ID}}] FATAL: SUT daemons failed readiness (h2=${{H2_READY}}, mcp=${{MCP_READY}})" >&2
   return 1
 }}
 
-stop_sut_daemon() {{
-  if [[ -f "${{PID_FILE}}" ]]; then
-    SUT_PID="$(cat "${{PID_FILE}}")"
-    if kill -0 "${{SUT_PID}}" 2>/dev/null; then
-      kill -TERM "${{SUT_PID}}" || true
+_stop_pid_file() {{
+  local pf="$1"
+  if [[ -f "${{pf}}" ]]; then
+    local pid
+    pid="$(cat "${{pf}}")"
+    if kill -0 "${{pid}}" 2>/dev/null; then
+      kill -TERM "${{pid}}" || true
       for _i in $(seq 1 15); do
-        kill -0 "${{SUT_PID}}" 2>/dev/null || break
+        kill -0 "${{pid}}" 2>/dev/null || break
         sleep 1
       done
-      kill -KILL "${{SUT_PID}}" 2>/dev/null || true
+      kill -KILL "${{pid}}" 2>/dev/null || true
     fi
-    rm -f "${{PID_FILE}}"
+    rm -f "${{pf}}"
   fi
-  ip -s -j link show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/ens4_stats_after.json" || true
-  echo "[${{WAVE_ID}}] SUT stopped cleanly" >> "${{ARTIFACTS_DIR}}/raw/sut_lifecycle.log"
+}}
+
+stop_sut_daemon() {{
+  _stop_pid_file "${{MCP_PID_FILE}}"
+  _stop_pid_file "${{H2_PID_FILE}}"
+  NIC="$(detect_primary_nic || true)"
+  if [[ -n "${{NIC}}" ]]; then
+    ip -s -j link show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_stats_after.json" || true
+  fi
+  echo "[${{WAVE_ID}}] SUT daemons stopped cleanly" >> "${{ARTIFACTS_DIR}}/raw/sut_lifecycle.log"
   emit_sha256_manifest
 }}
 
@@ -1150,7 +1782,7 @@ esac
 
 
 def render_two_vm_loadgen_script(wave_id: str, sut_arch: str, run_id: str) -> str:
-    """Render Load-Gen script for 2-VM VPC separated W3/W4 targeting SUT over ens4."""
+    """Render Load-Gen script with dynamic NIC detection, SUT-filtered `tc prio`, `tso/gso off`, `burst >= 256kb`."""
     return (
         _common_lssd_mount_prelude()
         + f"""
@@ -1158,26 +1790,46 @@ RUN_ID={shlex.quote(run_id)}
 WAVE_ID={shlex.quote(wave_id)}
 SUT_INTERNAL_IP="${{SUT_INTERNAL_IP:?SUT_INTERNAL_IP must be injected by orchestrator}}"
 SUT_PORT="${{SUT_PORT:-18080}}"
-NIC="ens4"
+MCP_PORT="${{MCP_PORT:-18081}}"
+
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends iproute2 ethtool iputils-ping python3 python3-pyarrow
+
+NIC="$(ip -o route get "${{SUT_INTERNAL_IP}}" | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
+if [[ -z "${{NIC}}" ]]; then
+  NIC="$(ip -o -4 route show to default | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
+fi
+[[ -n "${{NIC}}" ]] || {{ echo "FATAL: unable to detect route NIC to ${{SUT_INTERNAL_IP}}" >&2; exit 1; }}
 
 cleanup_network_emulation() {{
   sudo tc qdisc del dev "${{NIC}}" root 2>/dev/null || true
+  sudo ethtool -K "${{NIC}}" tso on gso on 2>/dev/null || true
   sudo ip netns del athena_he_client 2>/dev/null || true
   sudo ip netns del athena_he_server 2>/dev/null || true
 }}
 trap cleanup_network_emulation EXIT
 
-for _i in $(seq 1 30); do
-  if python3 -c "import socket; s=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{SUT_PORT}}')), 2); s.close()" 2>/dev/null; then
+# Fail-closed readiness check for BOTH SUT h2_torture_origin and mcp_sdk/rust ports
+SUT_REACHABLE=0
+for _i in $(seq 1 45); do
+  if python3 -c "import socket; s1=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{SUT_PORT}}')), 2); s1.close(); s2=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{MCP_PORT}}')), 2); s2.close()" 2>/dev/null; then
+    SUT_REACHABLE=1
     break
   fi
   sleep 1
 done
+[[ "${{SUT_REACHABLE}}" -eq 1 ]] || {{
+  echo "FATAL: SUT ${{SUT_INTERNAL_IP}}:${{SUT_PORT}} / :${{MCP_PORT}} unreachable from Load-Gen" >&2
+  exit 1
+}}
+
+# Disable TSO/GSO offloads so TBF never drops 64KiB super-packets; every burst >= 256kb
+sudo ethtool -K "${{NIC}}" tso off gso off
 
 WAN_PROFILES=(
-  "wan_1ms|delay 1ms 0.2ms loss gemodel 0.01% 50% 0% 0%|rate 10gbit burst 256kbit latency 20ms"
-  "wan_60ms|delay 60ms 5ms distribution normal loss gemodel 0.5% 25% 15% 0.1%|rate 500mbit burst 128kbit latency 120ms"
-  "wan_180ms|delay 180ms 18ms distribution normal loss gemodel 2.0% 20% 25% 0.2%|rate 100mbit burst 64kbit latency 400ms"
+  "wan_1ms|delay 1ms 0.2ms loss gemodel 0.01% 50% 0% 0%|rate 10gbit burst 1mb latency 20ms"
+  "wan_60ms|delay 60ms 5ms distribution normal loss gemodel 0.5% 25% 15% 0.1%|rate 500mbit burst 512kb latency 120ms"
+  "wan_180ms|delay 180ms 18ms distribution normal loss gemodel 2.0% 20% 25% 0.2%|rate 100mbit burst 256kb latency 400ms"
 )
 
 setup_happy_eyeballs_netns() {{
@@ -1208,7 +1860,11 @@ cat > "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_loadgen_plan.json" <<EOF
   "sut_arch": "{sut_arch}",
   "sut_internal_ip": "${{SUT_INTERNAL_IP}}",
   "sut_port": ${{SUT_PORT}},
-  "nic": "ens4",
+  "mcp_port": ${{MCP_PORT}},
+  "nic": "${{NIC}}",
+  "tc_filter_scope": "sut_dst_only_prio_band_1_3",
+  "tso_gso_disabled": true,
+  "min_tbf_burst": "256kb",
   "c2_requests_range": [200000, 1000000],
   "c2_arrival_models": ["hawkes", "poisson"],
   "c7_mcp_concurrency_sweep": [1, 4, 16, 64, 128, 256, 512],
@@ -1224,20 +1880,30 @@ EOF
 
 setup_happy_eyeballs_netns
 
+[[ -f "${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" ]] || {{
+  echo "FATAL: missing ${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" >&2
+  exit 1
+}}
+
 for entry in "${{WAN_PROFILES[@]}}"; do
   IFS='|' read -r prof_name netem_args tbf_args <<< "${{entry}}"
   sudo tc qdisc del dev "${{NIC}}" root 2>/dev/null || true
-  sudo tc qdisc add dev "${{NIC}}" root handle 1: netem ${{netem_args}}
-  sudo tc qdisc add dev "${{NIC}}" parent 1:1 handle 10: tbf ${{tbf_args}}
+  # Classful prio root: default traffic (IAP SSH / Cloud NAT) stays unshaped in band 1:1;
+  # ONLY packets destined for SUT_INTERNAL_IP/32 enter band 1:3 (netem + tbf).
+  sudo tc qdisc add dev "${{NIC}}" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  sudo tc qdisc add dev "${{NIC}}" parent 1:3 handle 30: netem ${{netem_args}}
+  sudo tc qdisc add dev "${{NIC}}" parent 30:1 handle 31: tbf ${{tbf_args}}
+  sudo tc filter add dev "${{NIC}}" protocol ip parent 1:0 prio 1 u32 match ip dst "${{SUT_INTERNAL_IP}}/32" flowid 1:3
   tc -s qdisc show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/qdisc_${{prof_name}}.txt"
-  echo "[${{WAVE_ID}}] profile=${{prof_name}} target=${{SUT_INTERNAL_IP}}:${{SUT_PORT}} nic=${{NIC}}" >> "${{ARTIFACTS_DIR}}/raw/loadgen_steps.log"
+  tc -s filter show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/filter_${{prof_name}}.txt"
+  echo "[${{WAVE_ID}}] profile=${{prof_name}} target=${{SUT_INTERNAL_IP}}:${{SUT_PORT}} mcp=${{SUT_INTERNAL_IP}}:${{MCP_PORT}} nic=${{NIC}}" >> "${{ARTIFACTS_DIR}}/raw/loadgen_steps.log"
 
-  if [[ -f "${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" ]]; then
-    SUT_URL="http://${{SUT_INTERNAL_IP}}:${{SUT_PORT}}" WAN_PROFILE="${{prof_name}}" \\
-      python3 "${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" \\
-        --suite C2 --suite C7 \\
-        --jsonl-out "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_${{prof_name}}_suites.jsonl"
-  fi
+  SUT_URL="https://${{SUT_INTERNAL_IP}}:${{SUT_PORT}}" \\
+  SUT_MCP_URL="http://${{SUT_INTERNAL_IP}}:${{MCP_PORT}}/mcp" \\
+  WAN_PROFILE="${{prof_name}}" \\
+    python3 "${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" \\
+      --suite C2 --suite C7 \\
+      --jsonl-out "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_${{prof_name}}_suites.jsonl"
 done
 
 sudo tc qdisc del dev "${{NIC}}" root 2>/dev/null || true
@@ -1247,12 +1913,7 @@ emit_sha256_manifest
 
 
 def render_w5_visual_cdm_script(run_id: str, formula_count: int = 120) -> str:
-    """Render W5 n4-standard-16 real TeX Live XeTeX + Poppler 200-DPI Visual CDM script.
-
-    Invokes the real `MathThreeTierOracle().evaluate_visual_cdm(...)` Python API from
-    `cloud_experiments/oracles_v5.py` across all `formula_count` (120) Wikimedia MathML +
-    WebMainBench math formulas and fails non-zero if `NOT_RUN > 0`.
-    """
+    """Render W5 n4-standard-16 real TeX Live XeTeX + Poppler 200-DPI Visual CDM script."""
     return (
         _common_lssd_mount_prelude()
         + f"""
@@ -1261,8 +1922,9 @@ FORMULA_COUNT={int(formula_count)}
 
 sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends \\
-  texlive-xetex texlive-latex-extra texlive-science poppler-utils \\
-  python3-numpy python3-scipy python3-pil
+  texlive-xetex texlive-latex-extra texlive-science lmodern poppler-utils \\
+  python3-numpy python3-scipy python3-pil \\
+  python3-html5lib python3-regex python3-lxml python3-pyarrow
 
 xelatex --version | head -n 2 > "${{ARTIFACTS_DIR}}/raw/xelatex_version.txt"
 pdftoppm -v 2>&1 | head -n 2 > "${{ARTIFACTS_DIR}}/raw/poppler_version.txt"
@@ -1272,29 +1934,34 @@ cat > "${{ARTIFACTS_DIR}}/raw/w5_cdm_plan.json" <<EOF
   "run_id": "${{RUN_ID}}",
   "wave_id": "W5",
   "machine_type": "n4-standard-16",
-  "renderer": "texlive-xetex + poppler-utils (pdftoppm -r 200)",
+  "renderer": "texlive-xetex + lmodern + poppler-utils (pdftoppm -r 200)",
   "dpi": 200,
   "alignment": "per-token RGB Hungarian + 2D affine RANSAC",
   "corpora": ["Wikimedia_MathML", "WebMainBench_Math"],
   "formula_count": ${{FORMULA_COUNT}},
-  "max_not_run_rate": 0.0
+  "max_not_run_rate": 0.0,
+  "fail_closed_on_non_ok_including_compile_error": true
 }}
 EOF
 
-if [[ -f "${{REPO_DIR}}/cloud_experiments/oracles_v5.py" ]]; then
-  PYTHONPATH="${{REPO_DIR}}" python3 - "${{ARTIFACTS_DIR}}/raw/w5_visual_cdm_results.json" "${{FORMULA_COUNT}}" <<'__PY_CDM__'
-import json, shutil, sys
+[[ -f "${{REPO_DIR}}/cloud_experiments/oracles_v5.py" ]] || {{
+  echo "FATAL: missing ${{REPO_DIR}}/cloud_experiments/oracles_v5.py" >&2
+  exit 1
+}}
+
+PYTHONPATH="${{REPO_DIR}}" python3 - "${{ARTIFACTS_DIR}}/raw/w5_visual_cdm_results.json" "${{FORMULA_COUNT}}" "${{REPO_DIR}}/cloud_experiments/w5_math_120_corpus.jsonl" <<'__PY_CDM__'
+import json, math, shutil, sys
 from pathlib import Path
 from cloud_experiments.oracles_v5 import MathThreeTierOracle
 
 out_path = Path(sys.argv[1])
 expected_n = int(sys.argv[2])
+corpus_path = Path(sys.argv[3])
 xel = shutil.which("xelatex")
 ppm = shutil.which("pdftoppm")
 assert xel and ppm, f"Missing xelatex ({{xel}}) or pdftoppm ({{ppm}})"
 
 oracle = MathThreeTierOracle()
-corpus_path = Path("/var/tmp/athena_repo/cloud_experiments/w5_math_120_corpus.jsonl")
 if not corpus_path.is_file():
     raise SystemExit(f"Missing staged 120-formula corpus: {{corpus_path}}")
 
@@ -1302,8 +1969,12 @@ rows = [json.loads(line) for line in corpus_path.read_text(encoding="utf-8").spl
 if len(rows) < expected_n:
     raise SystemExit(f"Expected >= {{expected_n}} formulas, found {{len(rows)}}")
 
+ACCEPTED_SUCCESS_STATUSES = frozenset({{"OK", "MEASURED"}})
+
 results = []
 not_run = 0
+compile_errors = 0
+non_ok = 0
 for row in rows[:expected_n]:
     res = oracle.evaluate_visual_cdm(
         row["candidate_latex"],
@@ -1311,26 +1982,36 @@ for row in rows[:expected_n]:
         xelatex_bin=xel,
         pdftoppm_bin=ppm,
     )
-    if res.get("status") == "NOT_RUN":
+    status = res.get("status")
+    cdm_f1 = res.get("cdm_f1")
+    if status == "NOT_RUN":
         not_run += 1
+    if status == "COMPILE_ERROR":
+        compile_errors += 1
+    if status not in ACCEPTED_SUCCESS_STATUSES or cdm_f1 is None or not math.isfinite(float(cdm_f1)):
+        non_ok += 1
     results.append({{"formula_id": row.get("formula_id"), **res}})
 
 summary = {{
     "formula_count": len(results),
     "not_run_count": not_run,
+    "compile_error_count": compile_errors,
+    "non_ok_count": non_ok,
     "not_run_rate": not_run / max(1, len(results)),
+    "non_ok_rate": non_ok / max(1, len(results)),
     "results": results,
 }}
 out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-if not_run != 0:
-    raise SystemExit(f"Visual CDM zero-NOT_RUN invariant violated: not_run={{not_run}}")
+if non_ok != 0:
+    raise SystemExit(
+        f"Visual CDM fail-closed invariant violated: non_ok={{non_ok}} "
+        f"(not_run={{not_run}}, compile_errors={{compile_errors}})"
+    )
 __PY_CDM__
-fi
 
 emit_sha256_manifest
 """
     )
-
 
 # ---------------------------------------------------------------------------
 # Default Wave Plan Factory (W1 - W5)
@@ -1364,10 +2045,10 @@ def build_default_wave_plans(
         title="x86_64 C4-24-LSSD CPU/Mem/PMU/Toolchain/PGO+BOLT/cgroups-v2 Soak",
         description=(
             "c4-standard-24-lssd (SMT-off, ALL_CORE_MAX turbo with fallback, standard PMU): "
-            "Mode A-CPU/Mem, perf stat Core/IPC/L1/L2/Branch/dTLB/iTLB, Rust 1.99.1 vs 1.100.0, "
-            "FatLTO+CGU1, PGO + llvm-bolt --instrument, x86-64-v3/v4, 1M-page cgroups v2 "
-            "(128/256/512 MiB, MemorySwapMax=0, PSI) glibc/jemalloc/mimalloc soak (7200s), "
-            "and cpu.max noisy-neighbor tail sweep."
+            "Mode A-CPU/Mem + Mode B-Pool + core_probe, perf stat Core/IPC/L1/L2/Branch/dTLB/iTLB, "
+            "Rust 1.99.1 vs 1.100.0, FatLTO+CGU1, PGO + x86_64 llvm-bolt --instrument, x86-64-v3/v4, "
+            "1M-page cgroups v2 (128/256/512 MiB, MemorySwapMax=0, PSI) LD_PRELOAD glibc/jemalloc/mimalloc "
+            "soak (total 7200s across 9 cells), and cpu.max noisy-neighbor tail sweep."
         ),
         vms=(
             VmSpec(
@@ -1386,13 +2067,13 @@ def build_default_wave_plans(
             ),
         ),
         workloads=(
-            "mode_a_cpu_mem",
+            "mode_a_cpu_mem_mode_b_pool_core_probe",
             "perf_stat_core_ipc_l1_l2_branch_dtlb_itlb",
             "rust_1_99_1_vs_1_100_0",
             "fatlto_cgu1",
-            "pgo_llvm_bolt_instrument",
+            "pgo_llvm_bolt_instrument_x86_64",
             "x86_64_v3_v4",
-            "cgroup_v2_1m_soak_128_256_512_noswap_psi_glibc_jemalloc_mimalloc",
+            "cgroup_v2_1m_soak_128_256_512_noswap_psi_ld_preload_glibc_jemalloc_mimalloc",
             "cpu_max_noisy_neighbor_tail_sweep",
         ),
         estimated_hours=3.0,
@@ -1407,7 +2088,7 @@ def build_default_wave_plans(
         title="ARM64 C4A-16-LSSD Axion Neoverse-V2 LSE Full Linux Mirror",
         description=(
             "c4a-standard-16-lssd (debian-13-arm64, standard PMU, neoverse-v2 +lse, omitting "
-            "--threads-per-core and --turbo-mode): full ARM64 Linux mirror of W1."
+            "--threads-per-core, --turbo-mode, and x86_64-only llvm-bolt): full ARM64 Linux mirror of W1."
         ),
         vms=(
             VmSpec(
@@ -1426,12 +2107,11 @@ def build_default_wave_plans(
             ),
         ),
         workloads=(
-            "mode_a_cpu_mem_arm64",
+            "mode_a_cpu_mem_mode_b_pool_core_probe_arm64",
             "perf_stat_neoverse_v2_core_ipc_l1_l2_branch_dtlb_itlb",
             "rust_1_99_1_vs_1_100_0_arm64",
-            "fatlto_cgu1_neoverse_v2_lse",
-            "pgo_llvm_bolt_instrument_arm64",
-            "cgroup_v2_1m_soak_128_256_512_noswap_psi_glibc_jemalloc_mimalloc_arm64",
+            "fatlto_cgu1_pgo_neoverse_v2_lse",
+            "cgroup_v2_1m_soak_128_256_512_noswap_psi_ld_preload_glibc_jemalloc_mimalloc_arm64",
             "cpu_max_noisy_neighbor_tail_sweep_arm64",
         ),
         estimated_hours=3.0,
@@ -1445,9 +2125,11 @@ def build_default_wave_plans(
         wave_id="W3",
         title="2-VM VPC Separated Network/MCP/WAN/TLS/DNS/Happy-Eyeballs (x86_64 SUT)",
         description=(
-            "n4-standard-16 Load-Gen <-> c4-standard-16-lssd SUT over ens4 (32/32 vCPU, 200/500 GB HDB): "
-            "C2 200k-1M Hawkes/Poisson, C7 1..512 MCP, sch_netem 1/60/180ms + gemodel + tbf, "
-            "TLS 1.3 cold vs resumed, DNS saturation + dual-stack netns Happy Eyeballs."
+            "n4-standard-16 Load-Gen <-> c4-standard-16-lssd SUT over dynamically detected VPC NIC "
+            "(32/32 vCPU, 200/500 GB HDB): real h2_torture_origin + mcp_sdk/rust VPC bind, "
+            "C2 200k-1M Hawkes/Poisson, C7 1..512 MCP, SUT-filtered tc prio + netem 1/60/180ms "
+            "+ gemodel + tbf (burst>=256kb, tso/gso off), TLS 1.3 cold vs resumed, DNS saturation "
+            "+ dual-stack netns Happy Eyeballs."
         ),
         vms=(
             VmSpec(
@@ -1482,7 +2164,7 @@ def build_default_wave_plans(
         workloads=(
             "c2_200k_1m_hawkes_poisson",
             "c7_1_512_mcp",
-            "sch_netem_wan_1_60_180ms_gemodel_tbf_ens4",
+            "sch_netem_wan_1_60_180ms_gemodel_tbf_sut_filtered_prio",
             "tls13_cold_vs_resumed",
             "dns_saturation_dualstack_netns_happy_eyeballs",
         ),
@@ -1499,9 +2181,11 @@ def build_default_wave_plans(
         wave_id="W4",
         title="2-VM VPC Separated Network/MCP/WAN/TLS/DNS/Happy-Eyeballs (ARM64 SUT)",
         description=(
-            "n4-standard-16 Load-Gen <-> c4a-standard-16-lssd ARM64 SUT over ens4 (32/32 vCPU, 200/500 GB HDB): "
-            "C2 200k-1M Hawkes/Poisson, C7 1..512 MCP, sch_netem 1/60/180ms + gemodel + tbf, "
-            "TLS 1.3 cold vs resumed, DNS saturation + dual-stack netns Happy Eyeballs."
+            "n4-standard-16 Load-Gen <-> c4a-standard-16-lssd ARM64 SUT over dynamically detected VPC NIC "
+            "(32/32 vCPU, 200/500 GB HDB): real h2_torture_origin + mcp_sdk/rust VPC bind, "
+            "C2 200k-1M Hawkes/Poisson, C7 1..512 MCP, SUT-filtered tc prio + netem 1/60/180ms "
+            "+ gemodel + tbf (burst>=256kb, tso/gso off), TLS 1.3 cold vs resumed, DNS saturation "
+            "+ dual-stack netns Happy Eyeballs."
         ),
         vms=(
             VmSpec(
@@ -1536,7 +2220,7 @@ def build_default_wave_plans(
         workloads=(
             "c2_200k_1m_hawkes_poisson_arm64",
             "c7_1_512_mcp_arm64",
-            "sch_netem_wan_1_60_180ms_gemodel_tbf_ens4_arm64",
+            "sch_netem_wan_1_60_180ms_gemodel_tbf_sut_filtered_prio_arm64",
             "tls13_cold_vs_resumed_arm64",
             "dns_saturation_dualstack_netns_happy_eyeballs_arm64",
         ),
@@ -1553,9 +2237,9 @@ def build_default_wave_plans(
         wave_id="W5",
         title="Visual CDM Real XeTeX + Poppler 200-DPI Math Oracle (120 Formulas)",
         description=(
-            "n4-standard-16 running real texlive-xetex + poppler-utils Visual CDM "
+            "n4-standard-16 running real texlive-xetex + lmodern + poppler-utils Visual CDM "
             "(200-DPI + per-token RGB Hungarian + affine RANSAC) across all 120 "
-            "Wikimedia MathML + WebMainBench math formulas (0% NOT_RUN)."
+            "Wikimedia MathML + WebMainBench math formulas (0% non-OK including COMPILE_ERROR)."
         ),
         vms=(
             VmSpec(
@@ -1574,9 +2258,9 @@ def build_default_wave_plans(
             ),
         ),
         workloads=(
-            "texlive_xetex_poppler_200dpi_visual_cdm",
+            "texlive_xetex_lmodern_poppler_200dpi_visual_cdm",
             "per_token_rgb_hungarian_affine_ransac",
-            "wikimedia_mathml_plus_webmainbench_120_formulas_zero_not_run",
+            "wikimedia_mathml_plus_webmainbench_120_formulas_zero_non_ok",
         ),
         estimated_hours=1.5,
         remote_scripts={"cdm": render_w5_visual_cdm_script(run_id, formula_count=120)},
@@ -1592,13 +2276,16 @@ def build_default_wave_plans(
 
 
 # ---------------------------------------------------------------------------
-# Strict SHA-256 Artifact Manifest Verification
+# Strict Bidirectional SHA-256 Artifact Manifest Verification
 # ---------------------------------------------------------------------------
 
 
 def verify_sha256_manifest(artifact_dir: Path, manifest_name: str = "SHA256SUMS.txt") -> dict[str, str]:
-    """Verify every file listed in SHA256SUMS.txt against actual bytes on disk."""
-    root = Path(artifact_dir).resolve()
+    """Bidirectionally verify SHA256SUMS.txt against actual bytes & files on disk."""
+    raw_dir = Path(artifact_dir)
+    if raw_dir.is_symlink() or not raw_dir.is_dir():
+        raise ManifestVerificationError(f"Artifact directory missing or symlink: {artifact_dir}")
+    root = raw_dir.resolve()
     manifest_path = root / manifest_name
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise ManifestVerificationError(f"Missing or non-file SHA-256 manifest: {manifest_path}")
@@ -1636,6 +2323,10 @@ def verify_sha256_manifest(artifact_dir: Path, manifest_name: str = "SHA256SUMS.
                 f"Unsafe path in SHA256SUMS line {line_no}: {rel_str!r}"
             )
         normalized_rel = rel_posix.as_posix()
+        if normalized_rel == manifest_name:
+            raise ManifestVerificationError(
+                f"Manifest file {manifest_name!r} must not list itself."
+            )
         if normalized_rel in verified:
             raise ManifestVerificationError(
                 f"Duplicate entry in SHA256SUMS: {normalized_rel!r}"
@@ -1672,12 +2363,52 @@ def verify_sha256_manifest(artifact_dir: Path, manifest_name: str = "SHA256SUMS.
 
     if not verified:
         raise ManifestVerificationError(f"SHA-256 manifest {manifest_path} contains zero entries.")
-    return verified
 
+    # Reverse pass: detect ANY unlisted file or symlink on disk
+    disk_files: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_dir = Path(dirpath)
+        for dname in dirnames:
+            dpath = cur_dir / dname
+            if dpath.is_symlink():
+                raise ManifestVerificationError(
+                    f"Unlisted directory symlink refused in artifact bundle: {dpath.relative_to(root).as_posix()!r}"
+                )
+        for fname in filenames:
+            fpath = cur_dir / fname
+            rel_on_disk = fpath.relative_to(root).as_posix()
+            if fpath.is_symlink():
+                raise ManifestVerificationError(
+                    f"Unlisted file symlink refused in artifact bundle: {rel_on_disk!r}"
+                )
+            if rel_on_disk == manifest_name:
+                continue
+            if not fpath.is_file():
+                raise ManifestVerificationError(
+                    f"Non-regular file refused in artifact bundle: {rel_on_disk!r}"
+                )
+            disk_files.add(rel_on_disk)
+
+    extra_on_disk = sorted(disk_files - set(verified.keys()))
+    if extra_on_disk:
+        raise ManifestVerificationError(
+            f"Bidirectional SHA-256 manifest mismatch: unlisted file(s) present on disk: {extra_on_disk}"
+        )
+
+    return verified
 
 # ---------------------------------------------------------------------------
 # Plane-3 Orchestrator Engine
 # ---------------------------------------------------------------------------
+
+
+def _clean_directory_safely(target_dir: Path) -> None:
+    """Remove any pre-existing stale directory (refusing symlinks) and recreate empty."""
+    if target_dir.is_symlink():
+        raise ManifestVerificationError(f"Refusing to operate on symlink directory: {target_dir}")
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
 
 
 class Plane3Orchestrator:
@@ -1694,6 +2425,7 @@ class Plane3Orchestrator:
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
         dry_run: bool = False,
+        budget_cap_usd: float | None = None,
     ) -> None:
         _validate_project_id(project_id)
         self.project_id = project_id
@@ -1704,6 +2436,7 @@ class Plane3Orchestrator:
         self.clock = clock
         self.sleep_fn = sleep_fn
         self.dry_run = dry_run
+        self.budget_cap_usd = _validate_budget_cap(budget_cap_usd)
 
     def _exec(
         self,
@@ -1746,7 +2479,10 @@ class Plane3Orchestrator:
         res = self._exec(cmd, timeout_s=120.0, recorded=recorded)
         if not res.stdout.strip():
             return []
-        parsed = json.loads(res.stdout)
+        try:
+            parsed = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            raise OrchestratorError(f"Malformed instances list JSON: {exc}") from exc
         if not isinstance(parsed, list):
             raise OrchestratorError(f"Unexpected instances list payload: {type(parsed).__name__}")
         return parsed
@@ -1769,23 +2505,34 @@ class Plane3Orchestrator:
                 "list",
                 f"--project={self.project_id}",
                 f"--regions={self.region}",
-                "--format=json(name,nats)",
+                "--format=json(name,network,nats)",
                 "--limit=50",
                 "--quiet",
             ],
             recorded=recorded,
         )
-        routers = json.loads(routers_res.stdout or "[]")
-        router_obj = next((r for r in routers if r.get("name") == ROUTER_NAME), None)
+        try:
+            routers = json.loads(routers_res.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise OrchestratorError(f"Malformed routers list JSON: {exc}") from exc
+        if not isinstance(routers, list):
+            raise OrchestratorError(f"Unexpected routers payload: {type(routers).__name__}")
+
+        router_obj = next((r for r in routers if isinstance(r, dict) and r.get("name") == ROUTER_NAME), None)
         if router_obj is None:
             self._exec(cmds["create_router"], recorded=recorded)
             actions["router"] = "created" if not self.dry_run else "planned"
             existing_nats: list[dict[str, Any]] = []
         else:
+            r_net = router_obj.get("network")
+            if r_net and not str(r_net).rstrip("/").endswith(f"/networks/{VPC_NETWORK}") and str(r_net) != VPC_NETWORK:
+                raise SpecValidationError(
+                    f"Existing router {ROUTER_NAME!r} attached to wrong network {r_net!r}; expected {VPC_NETWORK!r}."
+                )
             actions["router"] = "exists"
             existing_nats = list(router_obj.get("nats") or [])
 
-        if any(n.get("name") == NAT_NAME for n in existing_nats):
+        if any(isinstance(n, dict) and n.get("name") == NAT_NAME for n in existing_nats):
             actions["nat"] = "exists"
         else:
             self._exec(cmds["create_nat"], recorded=recorded)
@@ -1798,41 +2545,92 @@ class Plane3Orchestrator:
                 "firewall-rules",
                 "list",
                 f"--project={self.project_id}",
-                f"--filter=network:{VPC_NETWORK}",
-                "--format=json(name,sourceTags,targetTags,sourceRanges)",
+                f'--filter=network~"/networks/{VPC_NETWORK}$"',
+                "--format=json(name,network,sourceTags,targetTags,sourceRanges)",
                 "--limit=50",
                 "--quiet",
             ],
             recorded=recorded,
         )
-        fw_names = {f.get("name") for f in json.loads(fw_res.stdout or "[]")}
-        for fw_key, fw_name in (
-            ("create_fw_loadgen_to_sut", FIREWALL_LOADGEN_TO_SUT),
-            ("create_fw_sut_to_loadgen", FIREWALL_SUT_TO_LOADGEN),
+        try:
+            fw_list = json.loads(fw_res.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise OrchestratorError(f"Malformed firewall-rules list JSON: {exc}") from exc
+        if not isinstance(fw_list, list):
+            raise OrchestratorError(f"Unexpected firewall-rules payload: {type(fw_list).__name__}")
+        fw_by_name = {f.get("name"): f for f in fw_list if isinstance(f, dict) and f.get("name")}
+
+        for fw_key, fw_name, exp_src_tag, exp_tgt_tag in (
+            ("create_fw_loadgen_to_sut", FIREWALL_LOADGEN_TO_SUT, LOADGEN_TAG, SUT_TAG),
+            ("create_fw_sut_to_loadgen", FIREWALL_SUT_TO_LOADGEN, SUT_TAG, LOADGEN_TAG),
         ):
-            if fw_name in fw_names:
+            if fw_name in fw_by_name:
+                fw_obj = fw_by_name[fw_name]
+                if fw_obj.get("sourceRanges"):
+                    raise SpecValidationError(
+                        f"Existing east-west firewall {fw_name!r} MUST be tag-only, found sourceRanges={fw_obj['sourceRanges']!r}."
+                    )
+                if "sourceTags" in fw_obj and set(fw_obj.get("sourceTags") or []) != {exp_src_tag}:
+                    raise SpecValidationError(
+                        f"Existing firewall {fw_name!r} has wrong sourceTags={fw_obj.get('sourceTags')!r}; expected [{exp_src_tag!r}]."
+                    )
+                if "targetTags" in fw_obj and set(fw_obj.get("targetTags") or []) != {exp_tgt_tag}:
+                    raise SpecValidationError(
+                        f"Existing firewall {fw_name!r} has wrong targetTags={fw_obj.get('targetTags')!r}; expected [{exp_tgt_tag!r}]."
+                    )
                 actions[fw_name] = "exists"
             else:
                 self._exec(cmds[fw_key], recorded=recorded)
                 actions[fw_name] = "created" if not self.dry_run else "planned"
 
-        bkt_res = self._exec(
-            [
-                "gcloud",
-                "storage",
-                "buckets",
-                "list",
-                GCS_ARCHIVE_BUCKET,
-                f"--project={self.project_id}",
-                "--format=json(name,location,uniform_bucket_level_access)",
-                "--limit=5",
-                "--quiet",
-            ],
-            allow_fail=True,
-            recorded=recorded,
+        bkt_list_cmd = [
+            "gcloud",
+            "storage",
+            "buckets",
+            "list",
+            GCS_ARCHIVE_BUCKET,
+            f"--project={self.project_id}",
+            "--format=json(name,storage_url,location,uniform_bucket_level_access)",
+            "--limit=5",
+            "--quiet",
+        ]
+        bkt_res = self._exec(bkt_list_cmd, allow_fail=True, recorded=recorded)
+        if bkt_res.returncode != 0:
+            if not _is_not_found_result(bkt_res):
+                raise CommandExecutionError(bkt_list_cmd, bkt_res.returncode, bkt_res.stdout, bkt_res.stderr)
+            buckets: list[dict[str, Any]] = []
+        else:
+            try:
+                buckets = json.loads(bkt_res.stdout or "[]")
+            except json.JSONDecodeError as exc:
+                raise OrchestratorError(f"Malformed GCS buckets list JSON: {exc}") from exc
+            if not isinstance(buckets, list):
+                raise OrchestratorError(f"Unexpected GCS buckets payload: {type(buckets).__name__}")
+
+        expected_bkt_name = GCS_ARCHIVE_BUCKET.removeprefix("gs://")
+        bkt_obj = next(
+            (
+                b
+                for b in buckets
+                if isinstance(b, dict)
+                and (
+                    b.get("name") == expected_bkt_name
+                    or str(b.get("storage_url", "")).rstrip("/") == GCS_ARCHIVE_BUCKET
+                )
+            ),
+            None,
         )
-        buckets = json.loads(bkt_res.stdout or "[]") if bkt_res.returncode == 0 else []
-        if any(b.get("name") == GCS_ARCHIVE_BUCKET.removeprefix("gs://") for b in buckets):
+        if bkt_obj is not None:
+            bkt_loc = bkt_obj.get("location")
+            if bkt_loc and str(bkt_loc).lower() != self.region.lower():
+                raise SpecValidationError(
+                    f"Existing GCS bucket {GCS_ARCHIVE_BUCKET} is in {bkt_loc!r}, expected {self.region!r} (zero-egress requirement)."
+                )
+            ubla = bkt_obj.get("uniform_bucket_level_access")
+            if ubla is False:
+                raise SpecValidationError(
+                    f"Existing GCS bucket {GCS_ARCHIVE_BUCKET} has uniform_bucket_level_access disabled."
+                )
             actions["gcs_bucket"] = "exists"
         else:
             self._exec(cmds["create_gcs_bucket"], recorded=recorded)
@@ -1845,11 +2643,27 @@ class Plane3Orchestrator:
             global_flags=("--format=prettyjson",),
         )
         bq_res = self._exec(bq_show_cmd, allow_fail=True, recorded=recorded)
-        if bq_res.returncode == 0 and not self.dry_run:
+        if self.dry_run:
+            self._exec(cmds["create_bq_dataset"], recorded=recorded)
+            actions["bq_dataset"] = "planned"
+        elif bq_res.returncode == 0:
+            try:
+                bq_meta = json.loads(bq_res.stdout or "{}")
+            except json.JSONDecodeError as exc:
+                raise OrchestratorError(f"Malformed bq show JSON: {exc}") from exc
+            if not isinstance(bq_meta, dict):
+                raise OrchestratorError(f"Unexpected bq show payload: {type(bq_meta).__name__}")
+            ds_loc = bq_meta.get("location")
+            if ds_loc and str(ds_loc).lower() != BQ_LOCATION.lower():
+                raise SpecValidationError(
+                    f"Existing BigQuery dataset {BQ_DATASET} is in {ds_loc!r}, expected {BQ_LOCATION!r}."
+                )
             actions["bq_dataset"] = "exists"
         else:
+            if not _is_not_found_result(bq_res):
+                raise CommandExecutionError(bq_show_cmd, bq_res.returncode, bq_res.stdout, bq_res.stderr)
             self._exec(cmds["create_bq_dataset"], recorded=recorded)
-            actions["bq_dataset"] = "created" if not self.dry_run else "planned"
+            actions["bq_dataset"] = "created"
 
         return {"actions": actions, "commands": recorded}
 
@@ -1904,7 +2718,7 @@ class Plane3Orchestrator:
         *,
         recorded: list[list[str]] | None = None,
     ) -> str:
-        """Resolve internal VPC IPv4 address (ens4) of a running VM."""
+        """Resolve internal VPC IPv4 address of a running VM."""
         cmd = [
             "gcloud",
             "compute",
@@ -2019,6 +2833,7 @@ class Plane3Orchestrator:
         verified_artifacts: dict[str, str] = {}
         gcs_uri: str | None = None
         bq_loaded: list[str] = []
+        bq_loaded_uris: list[str] = []
         missing_parquet: list[str] = []
         error_msg: str | None = None
 
@@ -2026,7 +2841,8 @@ class Plane3Orchestrator:
         scripts_dir = wave_local_dir / "scripts"
         pulled_dir = wave_local_dir / "artifacts"
         scripts_dir.mkdir(parents=True, exist_ok=True)
-        pulled_dir.mkdir(parents=True, exist_ok=True)
+        # Always wipe stale pulled_dir before pulling fresh artifacts (prevents stale poisoning)
+        _clean_directory_safely(pulled_dir)
 
         pre_existing = self.list_active_instances(recorded=recorded)
         if pre_existing and not self.dry_run:
@@ -2035,7 +2851,7 @@ class Plane3Orchestrator:
                 f"Sequential wave isolation violated: {len(names)} active VM(s) exist before {wave.wave_id}: {names}"
             )
 
-        exec_timeout = max(3600.0, float(wave.soak_timeout_s) + 1800.0)
+        exec_timeout = compute_safe_exec_timeout_s(wave)
         wave_failed = False
 
         try:
@@ -2062,7 +2878,7 @@ class Plane3Orchestrator:
                 sut_script = self._push_script(sut_vm, wave, scripts_dir, recorded)
                 lg_script = self._push_script(lg_vm, wave, scripts_dir, recorded)
 
-                # Phase 1: Start SUT daemon & verify readiness before starting Load-Gen
+                # Phase 1: Start SUT daemons (h2_torture_origin + mcp_sdk/rust) & verify readiness
                 sut_start_exec = (
                     f"chmod +x /tmp/{shlex.quote(sut_script.name)} && "
                     f"SUT_PHASE=start bash /tmp/{shlex.quote(sut_script.name)}"
@@ -2071,7 +2887,7 @@ class Plane3Orchestrator:
                     build_iap_ssh_command(
                         sut_vm.name, sut_start_exec, zone=sut_vm.zone, project_id=self.project_id
                     ),
-                    timeout_s=600.0,
+                    timeout_s=min(1200.0, exec_timeout),
                     recorded=recorded,
                 )
 
@@ -2113,7 +2929,7 @@ class Plane3Orchestrator:
 
             for vm in ordered_vms:
                 vm_pull_dir = pulled_dir if len(ordered_vms) == 1 else (pulled_dir / vm.role)
-                vm_pull_dir.mkdir(parents=True, exist_ok=True)
+                _clean_directory_safely(vm_pull_dir)
                 scp_pull = build_iap_scp_command(
                     f"{vm.name}:/var/tmp/athena_artifacts/*",
                     str(vm_pull_dir),
@@ -2157,6 +2973,7 @@ class Plane3Orchestrator:
                     verified_artifacts=verified_artifacts,
                     gcs_uri=None,
                     bq_loaded_tables=[],
+                    bq_loaded_uris=[],
                     missing_parquet_tables=list(wave.expected_parquet_tables),
                     estimated_cost_usd=estimate_wave_cost_usd(wave),
                     actual_runtime_cost_usd_est=estimate_wave_cost_usd(
@@ -2174,6 +2991,40 @@ class Plane3Orchestrator:
                 f"Orphan VM cleanup verification failed after {wave.wave_id}: {orphan_names}"
             )
 
+        # Discover & BigQuery-normalize ALL present Parquet files across single-VM, sut/, AND loadgen/
+        bq_load_plan: list[tuple[str, str]] = []
+        if load_to_bq and upload_to_gcs:
+            for tbl in wave.expected_parquet_tables:
+                if self.dry_run:
+                    if wave.requires_two_vm_vpc:
+                        bq_load_plan.append((tbl, f"sut/parquet/{tbl}.parquet"))
+                        bq_load_plan.append((tbl, f"loadgen/parquet/{tbl}.parquet"))
+                    else:
+                        bq_load_plan.append((tbl, f"parquet/{tbl}.parquet"))
+                    continue
+
+                candidates = [
+                    ("", pulled_dir / "parquet" / f"{tbl}.parquet"),
+                    ("sut/", pulled_dir / "sut" / "parquet" / f"{tbl}.parquet"),
+                    ("loadgen/", pulled_dir / "loadgen" / "parquet" / f"{tbl}.parquet"),
+                ]
+                matched_any = False
+                for role_prefix, cand in candidates:
+                    if not cand.is_file():
+                        continue
+                    matched_any = True
+                    compat_ok, _issues = validate_parquet_bq_compatibility(cand, tbl)
+                    if compat_ok:
+                        rel_uri = cand.relative_to(pulled_dir).as_posix()
+                    else:
+                        norm_rel = f"bq_normalized/{role_prefix}{tbl}.parquet"
+                        norm_dest = pulled_dir / norm_rel
+                        normalize_parquet_for_bigquery(cand, tbl, out_path=norm_dest)
+                        rel_uri = norm_rel
+                    bq_load_plan.append((tbl, rel_uri))
+                if not matched_any:
+                    missing_parquet.append(tbl)
+
         if upload_to_gcs:
             gcs_uri = f"{GCS_ARCHIVE_BUCKET}/plane3/{run_id}/{wave.wave_id}"
             upload_cmd = build_gcs_upload_command(
@@ -2182,29 +3033,26 @@ class Plane3Orchestrator:
             self._exec(upload_cmd, timeout_s=600.0, recorded=recorded)
 
         if load_to_bq and gcs_uri:
-            for tbl in wave.expected_parquet_tables:
-                candidates = [
-                    pulled_dir / "parquet" / f"{tbl}.parquet",
-                    pulled_dir / "loadgen" / "parquet" / f"{tbl}.parquet",
-                    pulled_dir / "sut" / "parquet" / f"{tbl}.parquet",
-                ]
-                found_rel: str | None = None
-                for cand in candidates:
-                    if cand.is_file():
-                        found_rel = cand.relative_to(pulled_dir).as_posix()
-                        break
-                if self.dry_run:
-                    found_rel = f"parquet/{tbl}.parquet"
-                if found_rel is not None:
-                    pq_uri = f"{gcs_uri.rstrip('/')}/{found_rel}"
-                    bq_cmd = build_bq_load_command(tbl, pq_uri, project_id=self.project_id)
-                    self._exec(bq_cmd, timeout_s=300.0, recorded=recorded)
+            for tbl, rel_uri in bq_load_plan:
+                pq_uri = f"{gcs_uri.rstrip('/')}/{rel_uri}"
+                bq_cmd = build_bq_load_command(tbl, pq_uri, project_id=self.project_id)
+                self._exec(bq_cmd, timeout_s=300.0, recorded=recorded)
+                bq_loaded_uris.append(pq_uri)
+                if tbl not in bq_loaded:
                     bq_loaded.append(tbl)
-                else:
-                    missing_parquet.append(tbl)
 
         elapsed_s = max(0.0, self.clock() - t0)
         finished_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+        est_usd = estimate_wave_cost_usd(wave)
+        act_usd = estimate_wave_cost_usd(wave, hours_override=elapsed_s / 3600.0)
+        logger.info(
+            "Wave %s finished (%s): estimated_cost_usd=$%.4f actual_runtime_cost_usd_est=$%.4f elapsed_s=%.2f",
+            wave.wave_id,
+            "dry_run" if self.dry_run else "completed",
+            est_usd,
+            act_usd,
+            elapsed_s,
+        )
         receipt = WaveReceipt(
             run_id=run_id,
             wave_id=wave.wave_id,
@@ -2219,9 +3067,10 @@ class Plane3Orchestrator:
             verified_artifacts=verified_artifacts,
             gcs_uri=gcs_uri,
             bq_loaded_tables=bq_loaded,
+            bq_loaded_uris=bq_loaded_uris,
             missing_parquet_tables=missing_parquet,
-            estimated_cost_usd=estimate_wave_cost_usd(wave),
-            actual_runtime_cost_usd_est=estimate_wave_cost_usd(wave, hours_override=elapsed_s / 3600.0),
+            estimated_cost_usd=est_usd,
+            actual_runtime_cost_usd_est=act_usd,
             commands_recorded=recorded,
             error=error_msg,
         )
@@ -2237,6 +3086,7 @@ class Plane3Orchestrator:
         local_work_root: Path = Path("plane3_runs"),
         ensure_wave0: bool = True,
         repo_bundle_tarball: Path | None = None,
+        budget_cap_usd: float | None = None,
     ) -> dict[str, Any]:
         """Run selected Plane-3 waves strictly sequentially with consolidated cost & audit report."""
         plans = build_default_wave_plans(run_id, zone=self.zone)
@@ -2244,13 +3094,36 @@ class Plane3Orchestrator:
         if unknown:
             raise SpecValidationError(f"Unknown wave IDs: {unknown}; valid={sorted(plans)}")
 
+        effective_cap = (
+            self.budget_cap_usd
+            if budget_cap_usd is None
+            else _validate_budget_cap(budget_cap_usd)
+        )
+        planned_total_est_usd = round(sum(estimate_wave_cost_usd(plans[w]) for w in wave_ids), 4)
+        logger.info(
+            "Starting Plane-3 campaign run_id=%s waves=%s planned_total_est_usd=$%.4f budget_cap_usd=%s",
+            run_id,
+            ",".join(wave_ids),
+            planned_total_est_usd,
+            "unbounded" if effective_cap is None else f"${effective_cap:.4f}",
+        )
+
         wave0_report = self.ensure_wave0_ready() if ensure_wave0 else None
         receipts: list[dict[str, Any]] = []
+        cost_log: list[dict[str, Any]] = []
         total_est_usd = 0.0
         total_actual_usd = 0.0
 
         for wid in wave_ids:
             plan = plans[wid]
+            wave_est = estimate_wave_cost_usd(plan)
+            projected_spend = round(total_actual_usd + wave_est, 6)
+            if effective_cap is not None and projected_spend > effective_cap:
+                raise BudgetExceededError(
+                    f"Refusing to launch wave {wid}: projected spend ${projected_spend:.4f} "
+                    f"(spent ${total_actual_usd:.4f} + wave_est ${wave_est:.4f}) exceeds "
+                    f"--budget-cap-usd=${effective_cap:.4f}."
+                )
             receipt = self.run_wave(
                 plan,
                 run_id=run_id,
@@ -2258,8 +3131,21 @@ class Plane3Orchestrator:
                 repo_bundle_tarball=repo_bundle_tarball,
             )
             receipts.append(asdict(receipt))
-            total_est_usd += receipt.estimated_cost_usd
-            total_actual_usd += receipt.actual_runtime_cost_usd_est
+            total_est_usd = round(total_est_usd + receipt.estimated_cost_usd, 4)
+            total_actual_usd = round(total_actual_usd + receipt.actual_runtime_cost_usd_est, 4)
+            cost_log.append(
+                {
+                    "wave_id": wid,
+                    "estimated_cost_usd": receipt.estimated_cost_usd,
+                    "actual_runtime_cost_usd_est": receipt.actual_runtime_cost_usd_est,
+                    "cumulative_estimated_usd": total_est_usd,
+                    "cumulative_actual_runtime_usd_est": total_actual_usd,
+                }
+            )
+            if effective_cap is not None and total_actual_usd > effective_cap:
+                raise BudgetExceededError(
+                    f"Campaign actual spend ${total_actual_usd:.4f} exceeded --budget-cap-usd=${effective_cap:.4f} after wave {wid}."
+                )
 
         summary = {
             "run_id": run_id,
@@ -2267,9 +3153,13 @@ class Plane3Orchestrator:
             "region": self.region,
             "zone": self.zone,
             "dry_run": self.dry_run,
+            "budget_cap_usd": effective_cap,
+            "budget_unbounded": effective_cap is None,
+            "planned_total_estimated_cost_usd": planned_total_est_usd,
             "quotas": asdict(self.quotas),
             "wave0": wave0_report,
             "waves": receipts,
+            "cost_log": cost_log,
             "total_estimated_cost_usd": round(total_est_usd, 4),
             "total_actual_runtime_cost_usd_est": round(total_actual_usd, 4),
         }
@@ -2290,11 +3180,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--waves", default="W1,W2,W3,W4,W5")
     parser.add_argument("--work-root", default="plane3_runs")
     parser.add_argument("--repo-bundle", default="", help="Optional .tar.gz repo bundle staged via IAP-SCP")
+    parser.add_argument(
+        "--budget-cap-usd",
+        type=float,
+        default=None,
+        help="Optional hard USD spend cap (default: unbounded/None; exact USD always logged)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Plan and emit commands without live GCP calls")
     parser.add_argument("--skip-wave0", action="store_true")
     parser.add_argument("--print-plan-json", action="store_true")
     args = parser.parse_args(argv)
 
+    cap = _validate_budget_cap(args.budget_cap_usd)
     wave_ids = [w.strip().upper() for w in args.waves.split(",") if w.strip()]
     if args.print_plan_json:
         plans = build_default_wave_plans(args.run_id, zone=args.zone)
@@ -2303,6 +3200,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "title": plans[wid].title,
                 "quotas_used": validate_wave_quotas(plans[wid]),
                 "estimated_cost_usd": estimate_wave_cost_usd(plans[wid]),
+                "safe_exec_timeout_s": compute_safe_exec_timeout_s(plans[wid]),
+                "budget_cap_usd": cap,
                 "vms": [asdict(vm) for vm in plans[wid].vms],
                 "create_commands": [build_vm_create_command(vm) for vm in plans[wid].vms],
             }
@@ -2311,7 +3210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
 
-    orch = Plane3Orchestrator(zone=args.zone, dry_run=args.dry_run)
+    orch = Plane3Orchestrator(zone=args.zone, dry_run=args.dry_run, budget_cap_usd=cap)
     bundle = Path(args.repo_bundle) if args.repo_bundle else None
     summary = orch.run_campaign(
         run_id=args.run_id,
@@ -2319,6 +3218,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         local_work_root=Path(args.work_root),
         ensure_wave0=not args.skip_wave0,
         repo_bundle_tarball=bundle,
+        budget_cap_usd=cap,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
