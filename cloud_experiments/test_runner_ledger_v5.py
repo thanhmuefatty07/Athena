@@ -51,6 +51,8 @@ from cloud_experiments.athena_cloudbench_runner import (
     LockedConfirmLeakageError,
     OfflinePsuResolver,
     PRE_REGISTERED_M24_SPECS,
+    RELEASE_REQUIRED_BINARIES,
+    blake3_file,
     PseudoReplicationG1Error,
     ScriptEquityViolationError,
     SoloHardwareLock,
@@ -1306,6 +1308,256 @@ class TestRunnerLedgerV5(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 OfflinePsuResolver(psl_path=Path(td) / "nonexistent_psl.dat")
         self.assertFalse(fallback_tmp.exists())
+
+
+    def test_20_release_binaries_wmb_tables_psu_provenance_and_anti_bypass_gates(self) -> None:
+        # 1. All benchmark binaries in clean_manifest must be --release (zero /target/debug/)
+        bin_prov = self.clean_manifest["binary_provenance"]
+        for req_b in sorted(RELEASE_REQUIRED_BINARIES):
+            b_path = str(bin_prov[req_b]["path"]).replace("\\", "/")
+            self.assertNotIn("/target/debug/", b_path)
+            self.assertIn("/target/release/", b_path)
+
+        state_main = json.loads((self.clean_out / "runner_state_v5.json").read_text(encoding="utf-8"))
+        self.assertEqual(int(state_main["suite_scalars"]["c6_num_origins"]), 500)
+        self.assertEqual(int(state_main["suite_scalars"]["c6_paired_psu_count"]), 500)
+
+        # Case 1b: Tampering binary_provenance to point to an executable inside /target/debug/ fails closed
+        repo_dbg, out_dbg = self._clone_clean_sandbox()
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td_dbg:
+            fake_dbg_dir = Path(td_dbg) / "target" / "debug"
+            fake_dbg_dir.mkdir(parents=True, exist_ok=True)
+            fake_dbg_bin = fake_dbg_dir / "mode_a_cpu"
+            shutil.copy2(Path(bin_prov["mode_a_cpu"]["path"]), fake_dbg_bin)
+            fake_dbg_bin.chmod(0o755)
+            mf_d = json.loads((out_dbg / "manifest_v5.json").read_text(encoding="utf-8"))
+            st_d = json.loads((out_dbg / "runner_state_v5.json").read_text(encoding="utf-8"))
+            dbg_entry = {
+                "path": str(fake_dbg_bin),
+                "sha256": sha256_file(fake_dbg_bin),
+                "blake3": blake3_file(fake_dbg_bin),
+            }
+            mf_d["binary_provenance"]["mode_a_cpu"] = dbg_entry
+            st_d["binary_provenance"]["mode_a_cpu"] = dbg_entry
+            (out_dbg / "manifest_v5.json").write_text(json.dumps(mf_d, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            (out_dbg / "runner_state_v5.json").write_text(json.dumps(st_d, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            _refresh_manifest_digests(out_dbg)
+            refresh_sha256sums(repo_dbg)
+            with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_dbg:
+                verify_discovery_ledger(results_dir=out_dbg, repo_root=repo_dbg, strict=True)
+            self.assertTrue(any("BINARY_PROVENANCE_UNOPTIMIZED_DEBUG" in v for v in ctx_dbg.exception.violations))
+
+        # 2. WebMainBench non-presentation tables are scored in M9 + Formula heading_path stripped cleanly
+        conn_clean = sqlite3.connect(str(self.clean_out / "telemetry_v5.sqlite"))
+        wmb_teds_cnt = int(
+            conn_clean.execute(
+                "SELECT COUNT(*) FROM page_observations_v5 "
+                "WHERE metric_id = 'wikimedia_wmb_holdout_zhang_shasha_teds' AND doc_id LIKE 'wmb_%'"
+            ).fetchone()[0]
+        )
+        existing_splits = {
+            str(r[0]): str(r[1])
+            for r in conn_clean.execute("SELECT DISTINCT psu_id, split FROM page_observations_v5").fetchall()
+        }
+        conn_clean.close()
+        self.assertGreater(wmb_teds_cnt, 0)
+
+        # 3. Official WCXB domain PSU split holds across ALL corpora + full 1,099-shard Track-B compatibility
+        psu_res = OfflinePsuResolver(
+            psl_path=Path.home() / "athena_data" / "v5_pinned" / "psl" / "public_suffix_list.dat",
+            repo_root=_REPO_ROOT,
+        )
+        wcxb_files = json.loads((Path.home() / "athena_data" / "wcxb" / "v1.0" / "metadata.json").read_text(encoding="utf-8"))["files"]
+        all_test_psus = {
+            psu_res.resolve_psu("wcxb", f"https://{v['domain']}/", str(k))
+            for k, v in wcxb_files.items()
+            if v.get("split") == "test" and v.get("domain")
+        }
+        all_dev_psus = {
+            psu_res.resolve_psu("wcxb", f"https://{v['domain']}/", str(k))
+            for k, v in wcxb_files.items()
+            if v.get("split") == "dev" and v.get("domain")
+        }
+        dev_only_psus = all_dev_psus - all_test_psus
+        for p_obs, sp_obs in existing_splits.items():
+            if p_obs in all_test_psus:
+                self.assertEqual(sp_obs, "locked_confirm", f"Official WCXB test PSU {p_obs} leaked to {sp_obs}")
+
+        full_tb_dir = Path.home() / "athena_data" / "v5_track_b_full_eval"
+        if full_tb_dir.is_dir():
+            merged_split_map = dict(existing_splits)
+            tb_summary = ingest_track_b_shards(
+                full_tb_dir,
+                run_id="r-full-tb-compat",
+                plane="mac",
+                recorded_at="2026-11-25T00:00:00Z",
+                psu_split_map=merged_split_map,
+            )
+            tb_rows = tb_summary["observations"]
+            self.assertGreaterEqual(int(tb_summary["shards_ingested"]), 1056)
+            self.assertGreater(len(tb_rows), 10000)
+            tb_dev_psus = {r["psu_id"] for r in tb_rows if r["split"] == "dev_discovery"}
+            tb_lock_psus = {r["psu_id"] for r in tb_rows if r["split"] == "locked_confirm"}
+            self.assertEqual(len(tb_dev_psus & tb_lock_psus), 0)
+            self.assertEqual(len(tb_dev_psus & all_test_psus), 0)
+
+        # Case 3b: Smuggle unsampled official WCXB test PSU into dev_discovery with disguised non-digit doc_id
+        unsampled_test_psu = sorted(all_test_psus - set(existing_splits.keys()))[0]
+        repo_wt, out_wt = self._clone_clean_sandbox()
+        conn_wt = sqlite3.connect(str(out_wt / "telemetry_v5.sqlite"))
+        with conn_wt:
+            victim_doc = conn_wt.execute(
+                "SELECT doc_id FROM page_observations_v5 WHERE corpus = 'wcxb' AND split = 'dev_discovery' LIMIT 1"
+            ).fetchone()[0]
+            conn_wt.execute(
+                "UPDATE page_observations_v5 SET doc_id = 'masked_alpha', psu_id = ? "
+                "WHERE corpus = 'wcxb' AND split = 'dev_discovery' AND doc_id = ?",
+                (unsampled_test_psu, victim_doc),
+            )
+        conn_wt.close()
+        _refresh_manifest_digests(out_wt)
+        refresh_sha256sums(repo_wt)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_wt:
+            verify_discovery_ledger(results_dir=out_wt, repo_root=repo_wt, strict=True)
+        self.assertTrue(any("WCXB_TEST_IN_DEV_DISCOVERY" in v for v in ctx_wt.exception.violations))
+
+        # Case 3c: Smuggle unsampled official WCXB dev-only PSU into locked_confirm with disguised non-digit doc_id
+        unsampled_dev_psu = sorted(dev_only_psus - set(existing_splits.keys()))[0]
+        repo_wd, out_wd = self._clone_clean_sandbox()
+        conn_wd = sqlite3.connect(str(out_wd / "telemetry_v5.sqlite"))
+        with conn_wd:
+            victim_lock = conn_wd.execute(
+                "SELECT doc_id FROM page_observations_v5 WHERE corpus = 'wcxb' AND split = 'locked_confirm' LIMIT 1"
+            ).fetchone()[0]
+            conn_wd.execute(
+                "UPDATE page_observations_v5 SET doc_id = 'masked_beta', psu_id = ? "
+                "WHERE corpus = 'wcxb' AND split = 'locked_confirm' AND doc_id = ?",
+                (unsampled_dev_psu, victim_lock),
+            )
+        conn_wd.close()
+        _refresh_manifest_digests(out_wd)
+        refresh_sha256sums(repo_wd)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_wd:
+            verify_discovery_ledger(results_dir=out_wd, repo_root=repo_wd, strict=True)
+        self.assertTrue(any("WCXB_DEV_IN_LOCKED_CONFIRM" in v for v in ctx_wd.exception.violations))
+
+        # 4a. 3-level step multiplier (0.85x / 0.95x / 1.00x) + 1e-7 jitter WAF bypass fails closed
+        repo_s3, out_s3 = self._clone_clean_sandbox()
+        conn_s3 = sqlite3.connect(str(out_s3 / "telemetry_v5.sqlite"))
+        with conn_s3:
+            leg_waf = conn_s3.execute(
+                "SELECT psu_id, value FROM page_observations_v5 "
+                "WHERE corpus = 'waf_crawldiag' AND split = 'locked_confirm' "
+                "AND contender_id = 'athena_legacy' AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' "
+                "ORDER BY psu_id ASC"
+            ).fetchall()
+            step_mults = (0.85, 0.95, 1.00)
+            for idx_w, (p_id, leg_v) in enumerate(leg_waf):
+                forged_v = float(leg_v) * (step_mults[idx_w % 3] + 1e-7 * float(idx_w))
+                conn_s3.execute(
+                    "UPDATE page_observations_v5 SET numerator = ?, value = ? "
+                    "WHERE corpus = 'waf_crawldiag' AND split = 'locked_confirm' "
+                    "AND contender_id = 'athena_breakthrough' "
+                    "AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' AND psu_id = ?",
+                    (forged_v, forged_v, p_id),
+                )
+        conn_s3.close()
+        _refresh_manifest_digests(out_s3)
+        refresh_sha256sums(repo_s3)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_s3:
+            verify_discovery_ledger(results_dir=out_s3, repo_root=repo_s3, strict=True)
+        self.assertTrue(any("ANTI_FAB_CONSTANT_RATIO_WAF_VECTOR" in v for v in ctx_s3.exception.violations))
+
+        # 4b. Affine WAF transform (0.85 * legacy + 0.05) fails closed
+        repo_af, out_af = self._clone_clean_sandbox()
+        conn_af = sqlite3.connect(str(out_af / "telemetry_v5.sqlite"))
+        with conn_af:
+            leg_waf = conn_af.execute(
+                "SELECT psu_id, value FROM page_observations_v5 "
+                "WHERE corpus = 'waf_crawldiag' AND split = 'locked_confirm' "
+                "AND contender_id = 'athena_legacy' AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' "
+                "ORDER BY psu_id ASC"
+            ).fetchall()
+            for p_id, leg_v in leg_waf:
+                aff_v = 0.85 * float(leg_v) + 0.05
+                conn_af.execute(
+                    "UPDATE page_observations_v5 SET numerator = ?, value = ? "
+                    "WHERE corpus = 'waf_crawldiag' AND split = 'locked_confirm' "
+                    "AND contender_id = 'athena_breakthrough' "
+                    "AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' AND psu_id = ?",
+                    (aff_v, aff_v, p_id),
+                )
+        conn_af.close()
+        _refresh_manifest_digests(out_af)
+        refresh_sha256sums(repo_af)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_af:
+            verify_discovery_ledger(results_dir=out_af, repo_root=repo_af, strict=True)
+        self.assertTrue(any("ANTI_FAB_CONSTANT_RATIO_WAF_VECTOR" in v for v in ctx_af.exception.violations))
+
+        # 5a. Micro-jittered scalar-cloned cohort (42.5 + 1e-10 * idx) fails closed
+        repo_mj, out_mj = self._clone_clean_sandbox()
+        conn_mj = sqlite3.connect(str(out_mj / "telemetry_v5.sqlite"))
+        with conn_mj:
+            c2_psus = conn_mj.execute(
+                "SELECT psu_id FROM page_observations_v5 "
+                "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' AND contender_id = 'athena_breakthrough' "
+                "ORDER BY psu_id ASC"
+            ).fetchall()
+            for idx_c, (p_c,) in enumerate(c2_psus):
+                jv = 42.5 + 1e-10 * float(idx_c)
+                conn_mj.execute(
+                    "UPDATE page_observations_v5 SET numerator = ?, value = ? "
+                    "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' "
+                    "AND contender_id = 'athena_breakthrough' AND psu_id = ?",
+                    (jv, jv, p_c),
+                )
+        conn_mj.close()
+        _refresh_manifest_digests(out_mj)
+        refresh_sha256sums(repo_mj)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_mj:
+            verify_discovery_ledger(results_dir=out_mj, repo_root=repo_mj, strict=True)
+        self.assertTrue(any("ANTI_FAB_ZERO_VARIANCE_SCALAR_CLONED_PSU_COHORT" in v for v in ctx_mj.exception.violations))
+
+        # 5b. C2 Hawkes-vs-Poisson regime confound in page_observations_v5 fails closed
+        repo_c2, out_c2 = self._clone_clean_sandbox()
+        st_c2 = json.loads((out_c2 / "runner_state_v5.json").read_text(encoding="utf-8"))
+        ps_base = max(0.05, float(st_c2["suite_scalars"]["c2_poisson_open_loop_p99_9_ms"]))
+        conn_c2 = sqlite3.connect(str(out_c2 / "telemetry_v5.sqlite"))
+        with conn_c2:
+            c2_psus = conn_c2.execute(
+                "SELECT psu_id FROM page_observations_v5 "
+                "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' AND contender_id = 'athena_breakthrough' "
+                "ORDER BY psu_id ASC"
+            ).fetchall()
+            for idx_c, (p_c,) in enumerate(c2_psus):
+                pv = ps_base * (1.0 + 0.05 * float(idx_c))
+                conn_c2.execute(
+                    "UPDATE page_observations_v5 SET numerator = ?, value = ? "
+                    "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' "
+                    "AND contender_id = 'athena_breakthrough' AND psu_id = ?",
+                    (pv, pv, p_c),
+                )
+        conn_c2.close()
+        _refresh_manifest_digests(out_c2)
+        refresh_sha256sums(repo_c2)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_c2:
+            verify_discovery_ledger(results_dir=out_c2, repo_root=repo_c2, strict=True)
+        self.assertTrue(any("ANTI_FAB_C2_REGIME_CONFOUND" in v for v in ctx_c2.exception.violations))
+
+        # 5c. Renamed Mode-B non-parity arms fail closed under positive whitelist
+        repo_mb2, out_mb2 = self._clone_clean_sandbox()
+        conn_mb2 = sqlite3.connect(str(out_mb2 / "telemetry_v5.sqlite"))
+        with conn_mb2:
+            conn_mb2.execute(
+                "UPDATE macroblock_timings_v5 SET baseline_id = 'pool_total_wall', candidate_id = 'ipc_subset_elapsed' "
+                "WHERE mode = 'mode_b'"
+            )
+        conn_mb2.close()
+        _refresh_manifest_digests(out_mb2)
+        refresh_sha256sums(repo_mb2)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_mb2:
+            verify_discovery_ledger(results_dir=out_mb2, repo_root=repo_mb2, strict=True)
+        self.assertTrue(any("MODE_B_WALL_VS_SUBSET_CONFOUND" in v for v in ctx_mb2.exception.violations))
 
 
 if __name__ == "__main__":
