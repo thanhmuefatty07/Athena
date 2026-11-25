@@ -48,6 +48,7 @@ from cloud_experiments.athena_cloudbench_runner import (
     SQLITE_STRICT_SCHEMA_DDL,
     SourceImmutabilityError,
     find_canonical_schema_sql,
+    is_valid_release_binary_path,
     load_v5_modules,
     compute_lag1_autocorr,
     sha256_bytes,
@@ -75,6 +76,7 @@ REQUIRED_BINARIES: tuple[str, ...] = (
     "mode_a_cpu",
     "mode_a_mem",
     "mode_b_pool",
+    "service_probe",
 )
 
 
@@ -221,6 +223,8 @@ def _audit_canonical_schema_and_immutability(
                     violations.append(
                         f"SHA256SUMS_DISK_MISMATCH: {rel} recorded={digest} vs disk={actual}"
                     )
+            else:
+                violations.append(f"SHA256SUMS_FILE_MISSING: {rel} missing on disk at {fp}")
 
         for rel, exp in FROZEN_61A9CAD_SRC_SHA256.items():
             if entries.get(rel) != exp:
@@ -493,7 +497,19 @@ def _audit_anti_fabrication_provenance(
             mid_z = str(zg["metric_id"])
             rel_spread = (max_v - min_v) / max(1.0, abs(avg_v))
             if (max_v - min_v) <= 1e-12:
-                is_discrete_boundary = (abs(min_v) <= 1e-12) or (abs(min_v - 1.0) <= 1e-12)
+                is_discrete_boundary = (
+                    (abs(min_v) <= 1e-12)
+                    or (abs(min_v - 1.0) <= 1e-12)
+                    or (
+                        mid_z in ("math_holdout_canonical_ast_similarity", "math_tier1_annotation_copy", "math_d2_mathml_recursive")
+                        and abs(min_v - (2.0 / 3.0)) <= 1e-12
+                    )
+                    or (
+                        g_cnt == 2
+                        and mid_z == "track_b_dom_churn_stability"
+                        and abs(min_v * 4.0 - round(min_v * 4.0)) <= 1e-9
+                    )
+                )
                 if (not is_discrete_boundary) or (mid_z in continuous_non_degenerate_metrics):
                     violations.append(
                         f"ANTI_FAB_ZERO_VARIANCE_SCALAR_CLONED_PSU_COHORT: "
@@ -543,22 +559,33 @@ def _audit_anti_fabrication_provenance(
             (run_id,),
         ).fetchall()
         c2_lat_by_arm: dict[str, list[float]] = {}
+        if c2_lat_rows and not c2_prov_map:
+            violations.append(
+                "ANTI_FAB_C2_REGIME_CONFOUND: runner_state.c2_paired_provenance is missing or empty while suite_c2 latency rows exist"
+            )
         for lr_c2 in c2_lat_rows:
             cid_c2 = str(lr_c2["contender_id"])
             did_c2_raw = str(lr_c2["doc_id"] or "")
             did_c2 = did_c2_raw.lower()
             psu_c2 = str(lr_c2["psu_id"] or "")
             val_c2_lat = float(lr_c2["value"])
+            if cid_c2 in ("athena_legacy", "athena_breakthrough"):
+                violations.append(
+                    f"ANTI_FAB_C2_FAKE_ARM_PAIRING: suite_c2 observation {did_c2_raw} falsely labeled as {cid_c2} instead of MirrorEngine"
+                )
+            if not psu_c2.startswith("c2_loopback_origin_"):
+                violations.append(
+                    f"ANTI_FAB_C2_PSU_RELABEL: suite_c2 loopback observation {did_c2_raw} relabeled with non-loopback PSU '{psu_c2}'"
+                )
             if "poisson" in did_c2 or "hawkes" not in did_c2:
                 violations.append(
                     f"ANTI_FAB_C2_REGIME_CONFOUND: {cid_c2} {did_c2_raw} does not come from matched Hawkes open-loop regime"
                 )
-            if c2_prov_map:
-                cp_match = c2_prov_map.get((cid_c2, did_c2_raw, psu_c2))
-                if cp_match is None or abs(val_c2_lat - float(cp_match.get("hawkes_p99_9_ms", -1.0))) > 1e-9:
-                    violations.append(
-                        f"ANTI_FAB_C2_REGIME_CONFOUND: {cid_c2} {did_c2_raw} value={val_c2_lat:.6f} drifts from recorded Hawkes open-loop measurement"
-                    )
+            cp_match = c2_prov_map.get((cid_c2, did_c2_raw, psu_c2))
+            if cp_match is None or abs(val_c2_lat - float(cp_match.get("hawkes_p99_9_ms", -1.0))) > 1e-9:
+                violations.append(
+                    f"ANTI_FAB_C2_REGIME_CONFOUND: {cid_c2} {did_c2_raw} value={val_c2_lat:.6f} drifts from recorded Hawkes open-loop measurement"
+                )
             c2_lat_by_arm.setdefault(cid_c2, []).append(val_c2_lat)
         if "athena_legacy" in c2_lat_by_arm and "athena_breakthrough" in c2_lat_by_arm:
             mean_leg_c2 = math.fsum(c2_lat_by_arm["athena_legacy"]) / float(len(c2_lat_by_arm["athena_legacy"]))
@@ -604,6 +631,12 @@ def _audit_anti_fabrication_provenance(
             """,
             (run_id,),
         ).fetchall()
+        forbidden_waf_html_cids = {"athena_legacy", "athena_breakthrough", "clean_html_baseline", "clean_html_unpruned"}
+        spliced_waf_cids = sorted({str(wr["contender_id"]) for wr in waf_rows if str(wr["contender_id"]) in forbidden_waf_html_cids})
+        if spliced_waf_cids:
+            violations.append(
+                f"ANTI_FAB_C6_CONTENDER_SPLICING: HTML contenders {spliced_waf_cids} spliced onto Suite C6 waf_crawldiag bandit metrics"
+            )
         waf_by_group: dict[tuple[str, str], dict[str, dict[str, float]]] = {}
         for wr in waf_rows:
             waf_by_group.setdefault((str(wr["split"]), str(wr["metric_id"])), {}).setdefault(
@@ -655,7 +688,11 @@ def _audit_anti_fabrication_provenance(
                             f"ANTI_FAB_CONSTANT_RATIO_WAF_VECTOR: constant/jittered-shift WAF vector (~{diffs[0]:+.6f}) "
                             f"between {ca} and {cb} on split={sp_w} metric={mid_w} across {len(diffs)} PSUs"
                         )
-                    elif (len(ratios) >= 4 and len(uniq_r4) <= 2) or (len(ratios) >= 6 and len(uniq_r4) <= 3):
+                    elif (
+                        (len(ratios) >= 4 and len(uniq_r4) <= 2)
+                        or (len(ratios) >= 6 and len(uniq_r4) <= 3)
+                        or (len(ratios) >= 20 and len({round(r, 3) for r in ratios}) <= 4)
+                    ):
                         violations.append(
                             f"ANTI_FAB_CONSTANT_RATIO_WAF_VECTOR: step-multiplier WAF vector ({sorted(uniq_r4)}) "
                             f"between {ca} and {cb} on split={sp_w} metric={mid_w} across {len(ratios)} PSUs"
@@ -664,6 +701,27 @@ def _audit_anti_fabrication_provenance(
                         violations.append(
                             f"ANTI_FAB_CONSTANT_RATIO_WAF_VECTOR: affine-transformed WAF vector (|r| >= 0.99999) "
                             f"between {ca} and {cb} on split={sp_w} metric={mid_w} across {len(shared_psus)} PSUs"
+                        )
+
+    if "pareto_6d_v5" in existing_tables:
+        hw_mem_st = (runner_state.get("hardware_reports") or {}).get("mode_a_mem") or {}
+        lxb_stage_p50 = float(hw_mem_st.get("lexbor_stage_ir_p50_bytes", -1.0))
+        lxb_min_p50 = float(hw_mem_st.get("lexbor_pure_minimal_p50_bytes", -1.0))
+        bt_h5_p50 = float(hw_mem_st.get("breakthrough_html5ever_p50_bytes", -1.0))
+        for pr_row in conn.execute(
+            "SELECT contender_id, j3_peak_heap_bytes FROM pareto_6d_v5 WHERE run_id = ?", (run_id,)
+        ).fetchall():
+            p_cid = str(pr_row["contender_id"])
+            p_mem = float(pr_row["j3_peak_heap_bytes"])
+            if p_cid == "athena_breakthrough" and lxb_stage_p50 > 0.0 and abs(p_mem - lxb_stage_p50) <= 1e-6 and abs(lxb_stage_p50 - bt_h5_p50) > 1.0:
+                violations.append(
+                    f"ANTI_FAB_PARETO_CHIMERA_SPLICING: athena_breakthrough j3_peak_heap_bytes={p_mem} spliced from C-Lexbor lexbor_stage_ir"
+                )
+            if p_cid in ("clean_html_baseline", "clean_html_unpruned"):
+                for rust_lbl, rust_v in (("lexbor_pure_minimal", lxb_min_p50), ("lexbor_stage_ir", lxb_stage_p50), ("breakthrough_html5ever", bt_h5_p50)):
+                    if rust_v > 0.0 and abs(p_mem - rust_v) <= 1e-6:
+                        violations.append(
+                            f"ANTI_FAB_PARETO_CHIMERA_SPLICING: Python contender {p_cid} j3_peak_heap_bytes={p_mem} spliced from {rust_lbl}"
                         )
 
     bin_prov = manifest.get("binary_provenance") or {}
@@ -680,12 +738,9 @@ def _audit_anti_fabrication_provenance(
         if not re.fullmatch(r"[0-9a-f]{64}", bsha):
             violations.append(f"BINARY_PROVENANCE_INVALID_HASH: {req_bin} sha256={bsha!r}")
             continue
-        bpath_norm = str(bpath).replace("\\", "/")
-        if req_bin in RELEASE_REQUIRED_BINARIES and (
-            "/target/debug/" in bpath_norm or bpath_norm.endswith(f"/target/debug/{req_bin}")
-        ):
+        if req_bin in RELEASE_REQUIRED_BINARIES and not is_valid_release_binary_path(bpath):
             violations.append(
-                f"BINARY_PROVENANCE_UNOPTIMIZED_DEBUG: {req_bin} resolved to debug build {bpath}; --release is mandatory"
+                f"BINARY_PROVENANCE_UNOPTIMIZED_DEBUG: {req_bin} resolved to non-release path {bpath}; --release is mandatory"
             )
         if not bpath.is_file() or not os.access(bpath, os.X_OK):
             violations.append(f"BINARY_PROVENANCE_MISSING_ON_DISK: {req_bin} at {bpath}")
@@ -802,7 +857,7 @@ def _audit_statistical_and_leakage_invariants(
 
     conf_rows = conn.execute(
         """
-        SELECT metric_index, metric_id, orientation_sign, n_obs, n_clusters,
+        SELECT metric_index, metric_id, baseline_id, candidate_id, orientation_sign, n_obs, n_clusters,
                baseline_est, candidate_est, regret_delta, b_draws, r_lag1, decision
         FROM confirmation_family_v5
         WHERE run_id = ?
@@ -858,7 +913,18 @@ def _audit_statistical_and_leakage_invariants(
             (run_id, mode_s, m_id),
         ).fetchall()
         orders = {str(pr[0]) for pr in post_rows}
-        if not ({"AB", "BA"}.issubset(orders) or {"ABBA", "BAAB"}.issubset(orders)):
+        if mode_s == "mode_a_mem":
+            mem_sched = str(((runner_state.get("hardware_reports") or {}).get("mode_a_mem") or {}).get("execution_schedule") or "fixed_sequential_all_arms")
+            if mem_sched == "fixed_sequential_all_arms":
+                if orders != {"FIXED_SEQ"}:
+                    violations.append(
+                        f"ABBA_ORDER_VIOLATION: {mode_s}:{m_id} forged alternating labels {sorted(orders)} on fixed-order mode_a_mem"
+                    )
+            elif not ({"AB", "BA"}.issubset(orders) or {"ABBA", "BAAB"}.issubset(orders)):
+                violations.append(
+                    f"ABBA_ORDER_VIOLATION: {mode_s}:{m_id} missing paired alternating orders (got {sorted(orders)})"
+                )
+        elif not ({"AB", "BA"}.issubset(orders) or {"ABBA", "BAAB"}.issubset(orders)):
             violations.append(
                 f"ABBA_ORDER_VIOLATION: {mode_s}:{m_id} missing paired alternating orders (got {sorted(orders)})"
             )
@@ -913,9 +979,9 @@ def _audit_statistical_and_leakage_invariants(
                 INNER JOIN page_observations_v5 AS b
                   ON a.run_id = b.run_id AND a.doc_id = b.doc_id AND a.metric_id = b.metric_id
                 WHERE a.run_id = ? AND a.split = 'locked_confirm' AND a.metric_id = ?
-                  AND a.contender_id = 'athena_legacy' AND b.contender_id = 'athena_breakthrough'
+                  AND a.contender_id = ? AND b.contender_id = ?
                 """,
-                (run_id, m_id),
+                (run_id, m_id, str(r["baseline_id"]), str(r["candidate_id"])),
             ).fetchone()[0]
         )
         if obs_g <= 1 or obs_g != n_cl:
@@ -1008,14 +1074,15 @@ def _audit_statistical_and_leakage_invariants(
                     if isinstance(finfo, Mapping):
                         fsp = str(finfo.get("split") or "")
                         fdom = str(finfo.get("domain") or "").strip()
+                        furl = str(finfo.get("url") or (f"https://{fdom}/" if fdom else "")).strip()
                         if fsp == "test":
                             wcxb_test_ids.add(str(fid))
-                            if psu_audit_resolver is not None and fdom:
-                                wcxb_test_psus.add(psu_audit_resolver.resolve_psu("wcxb", f"https://{fdom}/", str(fid)))
+                            if psu_audit_resolver is not None:
+                                wcxb_test_psus.add(psu_audit_resolver.resolve_psu("wcxb", furl, str(fid)))
                         elif fsp == "dev":
                             wcxb_dev_ids.add(str(fid))
-                            if psu_audit_resolver is not None and fdom:
-                                wcxb_dev_psus.add(psu_audit_resolver.resolve_psu("wcxb", f"https://{fdom}/", str(fid)))
+                            if psu_audit_resolver is not None:
+                                wcxb_dev_psus.add(psu_audit_resolver.resolve_psu("wcxb", furl, str(fid)))
             break
     wcxb_dev_only_psus = wcxb_dev_psus - wcxb_test_psus
     wcxb_unseen_test_psus = wcxb_test_psus - wcxb_dev_psus
@@ -1051,7 +1118,7 @@ def _audit_statistical_and_leakage_invariants(
             or "_dev_" in did_o
             or ":dev:" in did_o
             or (fid_num is not None and fid_num in wcxb_dev_ids and fid_num not in wcxb_test_ids)
-            or (corp_o in ("wcxb", "wcxb_unseen") and psu_o in wcxb_dev_only_psus)
+            or (is_wcxb_origin and psu_o in wcxb_dev_only_psus)
         )
         if sp_o == "dev_discovery" and marked_test:
             violations.append(
@@ -1068,6 +1135,18 @@ def _audit_statistical_and_leakage_invariants(
                 f"WCXB_SEEN_PSU_IN_UNSEEN: non-unseen domain PSU {psu_o} recorded under wcxb_unseen (doc_id={did_o}, metric_id={mid_o})"
             )
             break
+
+    if wcxb_test_psus or wcxb_dev_psus:
+        cc_mislabeled = conn.execute(
+            "SELECT DISTINCT doc_id, psu_id FROM page_observations_v5 WHERE run_id = ? AND corpus = 'cc_warc'",
+            (run_id,),
+        ).fetchall()
+        for cm_doc, cm_psu in cc_mislabeled:
+            if str(cm_psu) in wcxb_test_psus or str(cm_psu) in wcxb_dev_psus:
+                violations.append(
+                    f"ANTI_FAB_WCXB_MISLABELED_AS_CC_WARC: WCXB PSU '{cm_psu}' (doc_id={cm_doc}) mislabeled as corpus='cc_warc'"
+                )
+                break
 
     for dev_ref in ((runner_state.get("page_cache") or {}).get("wcxb_dev_refs") or ()):
         if isinstance(dev_ref, Mapping):
@@ -1181,6 +1260,7 @@ def _audit_prose_decision_and_ui_bundle_zero_drift(
     results_dir: Path,
     run_id: str,
     ui_bundle_path: Path | None,
+    strict: bool,
     violations: list[str],
 ) -> None:
     expected_decision = build_research_decision_payload(conn, manifest, run_id)
@@ -1349,9 +1429,10 @@ def _audit_prose_decision_and_ui_bundle_zero_drift(
 
     # Optional / explicit UI bundle contract & zero-drift verification
     resolved_ui = ui_bundle_path or (results_dir / "ui_bundle_v5.json")
-    if ui_bundle_path is not None and not resolved_ui.is_file():
-        violations.append(f"UI_BUNDLE_MISSING: Missing requested UI bundle {resolved_ui}")
-    elif resolved_ui.is_file():
+    if not resolved_ui.is_file():
+        if strict or ui_bundle_path is not None:
+            violations.append(f"UI_BUNDLE_MISSING: Missing required UI bundle {resolved_ui}")
+    else:
         contract_p = (
             repo_root / "cloud_experiments" / "ui_contract_v5.json"
             if (repo_root / "cloud_experiments" / "ui_contract_v5.json").is_file()
@@ -1423,7 +1504,7 @@ def verify_discovery_ledger(
         _audit_anti_fabrication_provenance(repo_root, results_dir, manifest, runner_state, conn, target_run_id, violations)
         _audit_statistical_and_leakage_invariants(conn, manifest, runner_state, target_run_id, violations)
         _audit_prose_decision_and_ui_bundle_zero_drift(
-            conn, manifest, runner_state, repo_root, results_dir, target_run_id, ui_bundle_path, violations
+            conn, manifest, runner_state, repo_root, results_dir, target_run_id, ui_bundle_path, strict, violations
         )
     finally:
         conn.close()

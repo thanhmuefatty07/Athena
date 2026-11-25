@@ -817,14 +817,22 @@ def _validate_schema_node(val: Any, schema: Mapping[str, Any], path: str, errors
         active_type = ""
 
     if active_type == "object":
+        if "minProperties" in schema and len(val) < int(schema["minProperties"]):
+            errors.append(f"{path}: len={len(val)} < minProperties={schema['minProperties']}")
+        if "maxProperties" in schema and len(val) > int(schema["maxProperties"]):
+            errors.append(f"{path}: len={len(val)} > maxProperties={schema['maxProperties']}")
         for req_k in schema.get("required") or ():
             if req_k not in val:
                 errors.append(f"{path}: missing required property '{req_k}'")
         props = schema.get("properties") or {}
-        if schema.get("additionalProperties") is False:
-            extras = sorted(set(val.keys()) - set(props.keys()))
+        add_props = schema.get("additionalProperties", True)
+        extras = sorted(set(val.keys()) - set(props.keys()))
+        if add_props is False:
             if extras:
                 errors.append(f"{path}: forbidden additionalProperties {extras}")
+        elif isinstance(add_props, Mapping):
+            for ext_k in extras:
+                _validate_schema_node(val[ext_k], add_props, f"{path}.{ext_k}", errors)
         for k, sub_s in props.items():
             if k in val and isinstance(sub_s, Mapping):
                 _validate_schema_node(val[k], sub_s, f"{path}.{k}", errors)

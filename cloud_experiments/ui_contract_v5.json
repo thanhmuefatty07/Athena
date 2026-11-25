@@ -214,6 +214,30 @@
           "type": "integer"
         },
         "binary_provenance": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "blake3": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "path": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "sha256": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "blake3"
+            ],
+            "type": "object"
+          },
+          "minProperties": 1,
           "type": "object"
         },
         "canonical_tables": {
@@ -225,9 +249,78 @@
           "type": "array"
         },
         "corpus_provenance": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "bytes": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "digest_mode": {
+                "const": "full_sha256",
+                "type": "string"
+              },
+              "path": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "relpath": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "sha256": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "relpath",
+              "bytes",
+              "digest_mode",
+              "sha256"
+            ],
+            "type": "object"
+          },
+          "minProperties": 1,
           "type": "object"
         },
         "parquet_exports": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "blake3": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "bytes": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "path": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "rows": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sha256": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "rows",
+              "bytes",
+              "sha256",
+              "blake3"
+            ],
+            "type": "object"
+          },
+          "maxProperties": 8,
+          "minProperties": 8,
           "type": "object"
         },
         "src_file_count": {
@@ -235,6 +328,88 @@
           "type": "integer"
         },
         "track_b_ingestion": {
+          "additionalProperties": false,
+          "properties": {
+            "checkpoints_dir": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "contenders": {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "datasets": {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "rows_ingested": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "schema": {
+              "const": "athena-track-b-ingestion-v5/1",
+              "type": "string"
+            },
+            "shard_digests": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "contender": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "dataset": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "row_count": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "rows_file": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "rows_sha256": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "shard_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "shard_id",
+                  "dataset",
+                  "contender",
+                  "row_count",
+                  "rows_sha256",
+                  "rows_file"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "shards_ingested": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "schema",
+            "shards_ingested",
+            "rows_ingested",
+            "contenders",
+            "datasets",
+            "shard_digests"
+          ],
           "type": "object"
         }
       },
@@ -1193,6 +1368,10 @@
                 "type": "string"
               },
               "stationary_point": {
+                "additionalProperties": {
+                  "type": "number"
+                },
+                "minProperties": 1,
                 "type": "object"
               },
               "surface_id": {
@@ -1220,6 +1399,98 @@
             "additionalProperties": false,
             "properties": {
               "config": {
+                "additionalProperties": false,
+                "properties": {
+                  "b_draws": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "binary_provenance": {
+                    "additionalProperties": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "blake3": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        },
+                        "path": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "sha256",
+                        "blake3"
+                      ],
+                      "type": "object"
+                    },
+                    "minProperties": 1,
+                    "type": "object"
+                  },
+                  "corpus_provenance": {
+                    "additionalProperties": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "bytes": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "digest_mode": {
+                          "const": "full_sha256",
+                          "type": "string"
+                        },
+                        "path": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "relpath": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "relpath",
+                        "bytes",
+                        "digest_mode",
+                        "sha256"
+                      ],
+                      "type": "object"
+                    },
+                    "minProperties": 1,
+                    "type": "object"
+                  },
+                  "p_cores": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "scale": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "track_b_rows_ingested": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "track_b_shards_ingested": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "scale",
+                  "p_cores",
+                  "b_draws"
+                ],
                 "type": "object"
               },
               "epistemic_tag": {

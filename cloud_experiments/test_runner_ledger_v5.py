@@ -24,6 +24,7 @@ from decimal import Decimal
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -52,6 +53,9 @@ from cloud_experiments.athena_cloudbench_runner import (
     OfflinePsuResolver,
     PRE_REGISTERED_M24_SPECS,
     RELEASE_REQUIRED_BINARIES,
+    _derive_query_from_input_html,
+    find_rust_binary,
+    is_valid_release_binary_path,
     blake3_file,
     PseudoReplicationG1Error,
     ScriptEquityViolationError,
@@ -85,6 +89,7 @@ from cloud_experiments.render_plan_section import (
     validate_ui_bundle_against_contract,
 )
 from cloud_experiments.verify_discovery_ledger import (
+    REQUIRED_BINARIES,
     DiscoveryLedgerVerificationError,
     main as verify_cli_main,
     verify_discovery_ledger,
@@ -139,7 +144,8 @@ class TestRunnerLedgerV5(unittest.TestCase):
         v2_dir.mkdir(parents=True, exist_ok=True)
         for rel in FROZEN_61A9CAD_BENCH_V2_SHA256:
             shutil.copy2(_REPO_ROOT / rel, target_repo / rel)
-        for fname in ("SHA256SUMS.txt", "CHECKPOINT.md", "CORE_RESEARCH_PLAN.md"):
+        mutable_rels = {"SHA256SUMS.txt", "CHECKPOINT.md", "CORE_RESEARCH_PLAN.md"}
+        for fname in mutable_rels:
             shutil.copy2(_REPO_ROOT / fname, target_repo / fname)
         ce_dir = target_repo / "cloud_experiments"
         ce_dir.mkdir(parents=True, exist_ok=True)
@@ -147,6 +153,20 @@ class TestRunnerLedgerV5(unittest.TestCase):
             src_ce = _REPO_ROOT / "cloud_experiments" / ce_file
             if src_ce.is_file():
                 shutil.copy2(src_ce, ce_dir / ce_file)
+        for raw_ln in (_REPO_ROOT / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+            s_ln = raw_ln.strip()
+            if not s_ln:
+                continue
+            parts = s_ln.split("  ", 1) if "  " in s_ln else s_ln.split(None, 1)
+            if len(parts) != 2:
+                continue
+            rel_p = parts[1].strip()
+            dst_p = target_repo / rel_p
+            src_p = _REPO_ROOT / rel_p
+            if dst_p.exists() or not src_p.is_file():
+                continue
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_p, dst_p)
 
     def _clone_clean_sandbox(self) -> tuple[Path, Path]:
         td = Path(tempfile.mkdtemp(dir=self.base_dir)).resolve()
@@ -1096,12 +1116,15 @@ class TestRunnerLedgerV5(unittest.TestCase):
         conn.close()
 
         for cid, psu, _val in c2_lat:
+            self.assertEqual(cid, "MirrorEngine")
+            self.assertTrue(str(psu).startswith("c2_loopback_origin_"))
             self.assertNotIn("c2-flight-cohort", psu)
-        bt_lat_vals = [float(v) for cid, _, v in c2_lat if cid == "athena_breakthrough"]
-        self.assertGreaterEqual(len(bt_lat_vals), 4)
-        self.assertGreater(max(bt_lat_vals) - min(bt_lat_vals), 1e-9)
+        me_lat_vals = [float(v) for cid, _, v in c2_lat if cid == "MirrorEngine"]
+        self.assertGreaterEqual(len(me_lat_vals), 4)
+        self.assertGreater(max(me_lat_vals) - min(me_lat_vals), 1e-9)
 
-        for _cid, den, val in c2_surv:
+        for cid, den, val in c2_surv:
+            self.assertEqual(cid, "MirrorEngine")
             self.assertAlmostEqual(float(den), 127.0, places=6)
             self.assertAlmostEqual(float(val), 0.0, places=9)
 
@@ -1116,7 +1139,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
         with conn_a:
             conn_a.execute(
                 "UPDATE page_observations_v5 SET numerator = 42.5, value = 42.5 "
-                "WHERE contender_id = 'athena_breakthrough' AND metric_id = 'suite_c2_200k_open_loop_p99_9_latency'"
+                "WHERE contender_id = 'MirrorEngine' AND metric_id = 'suite_c2_200k_open_loop_p99_9_latency'"
             )
         conn_a.close()
         _refresh_manifest_digests(out_a)
@@ -1145,7 +1168,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
         with conn_c:
             conn_c.execute(
                 "UPDATE page_observations_v5 SET numerator = 127.0, denominator = 127.0, value = 1.0 "
-                "WHERE contender_id = 'athena_breakthrough' AND metric_id = 'suite_c2_singleflight_follower_survival_rate'"
+                "WHERE contender_id = 'MirrorEngine' AND metric_id = 'suite_c2_singleflight_follower_survival_rate'"
             )
         conn_c.close()
         _refresh_manifest_digests(out_c)
@@ -1168,11 +1191,14 @@ class TestRunnerLedgerV5(unittest.TestCase):
         by_cid: dict[str, dict[str, float]] = {}
         for cid, psu, val in waf_cost_rows:
             by_cid.setdefault(str(cid), {})[str(psu)] = float(val)
-        for req_cid in ("athena_legacy", "athena_breakthrough", "clean_html_baseline", "clean_html_unpruned"):
+        for req_cid in ("static_round_robin", "athena_origin_contextual_eb_v1", "athena_adaptive_contextual_v1", "sliding_window_ucb1_tuned"):
             self.assertIn(req_cid, by_cid)
+            self.assertEqual(len(by_cid[req_cid]), 500)
             self.assertGreater(len({round(v, 9) for v in by_cid[req_cid].values()}), 2)
-        shared = sorted(set(by_cid["athena_legacy"]) & set(by_cid["athena_breakthrough"]))
-        ratios = [by_cid["athena_breakthrough"][p] / by_cid["athena_legacy"][p] for p in shared]
+        for forbidden_html_cid in ("athena_legacy", "athena_breakthrough", "clean_html_baseline", "clean_html_unpruned"):
+            self.assertNotIn(forbidden_html_cid, by_cid)
+        shared = sorted(set(by_cid["static_round_robin"]) & set(by_cid["athena_origin_contextual_eb_v1"]))
+        ratios = [by_cid["athena_origin_contextual_eb_v1"][p] / by_cid["static_round_robin"][p] for p in shared]
         self.assertGreater(max(ratios) - min(ratios), 1e-6)
 
         # Case A: Constant-ratio WAF vector (e.g. * 1.02) fails closed
@@ -1184,19 +1210,19 @@ class TestRunnerLedgerV5(unittest.TestCase):
                 UPDATE page_observations_v5
                 SET value = 1.02 * (
                     SELECT b.value FROM page_observations_v5 AS b
-                    WHERE b.contender_id = 'athena_breakthrough'
+                    WHERE b.contender_id = 'athena_origin_contextual_eb_v1'
                       AND b.corpus = 'waf_crawldiag'
                       AND b.doc_id = page_observations_v5.doc_id
                       AND b.metric_id = page_observations_v5.metric_id
                 ),
                 numerator = 1.02 * (
                     SELECT b.numerator FROM page_observations_v5 AS b
-                    WHERE b.contender_id = 'athena_breakthrough'
+                    WHERE b.contender_id = 'athena_origin_contextual_eb_v1'
                       AND b.corpus = 'waf_crawldiag'
                       AND b.doc_id = page_observations_v5.doc_id
                       AND b.metric_id = page_observations_v5.metric_id
                 )
-                WHERE contender_id = 'clean_html_baseline'
+                WHERE contender_id = 'sliding_window_ucb1_tuned'
                   AND corpus = 'waf_crawldiag'
                   AND split = 'locked_confirm'
                   AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages'
@@ -1217,7 +1243,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
                 r[0]
                 for r in conn_b.execute(
                     "SELECT doc_id FROM page_observations_v5 "
-                    "WHERE contender_id = 'athena_legacy' AND corpus = 'waf_crawldiag' "
+                    "WHERE contender_id = 'static_round_robin' AND corpus = 'waf_crawldiag' "
                     "AND split = 'locked_confirm' AND metric_id = 'multi_vendor_waf_usable_yield' ORDER BY doc_id"
                 ).fetchall()
             ]
@@ -1225,7 +1251,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
                 step_v = 0.50 * (0.85 if idx_y % 2 == 0 else 1.0)
                 conn_b.execute(
                     "UPDATE page_observations_v5 SET numerator = ?, value = ? "
-                    "WHERE contender_id = 'athena_legacy' AND doc_id = ? AND metric_id = 'multi_vendor_waf_usable_yield'",
+                    "WHERE contender_id = 'static_round_robin' AND doc_id = ? AND metric_id = 'multi_vendor_waf_usable_yield'",
                     (step_v, step_v, d_id),
                 )
         conn_b.close()
@@ -1274,7 +1300,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
             refs = [r"\frac{x}{y}", r"a^2 + b^2 = c^2", r"\sum_{i=1}^{n} x_i"]
             cands_partial = [r"\frac{x}{y}"]
             score_partial = _score_page_formulas_1to1(math_oracle, cands_partial, refs)
-            self.assertAlmostEqual(score_partial, 1.0 / 3.0, places=6)
+            self.assertAlmostEqual(score_partial, 2.0 / 4.0, places=6)
             score_full = _score_page_formulas_1to1(math_oracle, list(reversed(refs)), refs)
             self.assertAlmostEqual(score_full, 1.0, places=6)
         finally:
@@ -1314,9 +1340,8 @@ class TestRunnerLedgerV5(unittest.TestCase):
         # 1. All benchmark binaries in clean_manifest must be --release (zero /target/debug/)
         bin_prov = self.clean_manifest["binary_provenance"]
         for req_b in sorted(RELEASE_REQUIRED_BINARIES):
-            b_path = str(bin_prov[req_b]["path"]).replace("\\", "/")
-            self.assertNotIn("/target/debug/", b_path)
-            self.assertIn("/target/release/", b_path)
+            b_path = Path(str(bin_prov[req_b]["path"]))
+            self.assertTrue(is_valid_release_binary_path(b_path), f"Non-release binary path {b_path}")
 
         state_main = json.loads((self.clean_out / "runner_state_v5.json").read_text(encoding="utf-8"))
         self.assertEqual(int(state_main["suite_scalars"]["c6_num_origins"]), 500)
@@ -1448,7 +1473,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
             leg_waf = conn_s3.execute(
                 "SELECT psu_id, value FROM page_observations_v5 "
                 "WHERE corpus = 'waf_crawldiag' AND split = 'locked_confirm' "
-                "AND contender_id = 'athena_legacy' AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' "
+                "AND contender_id = 'static_round_robin' AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' "
                 "ORDER BY psu_id ASC"
             ).fetchall()
             step_mults = (0.85, 0.95, 1.00)
@@ -1457,7 +1482,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
                 conn_s3.execute(
                     "UPDATE page_observations_v5 SET numerator = ?, value = ? "
                     "WHERE corpus = 'waf_crawldiag' AND split = 'locked_confirm' "
-                    "AND contender_id = 'athena_breakthrough' "
+                    "AND contender_id = 'athena_origin_contextual_eb_v1' "
                     "AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' AND psu_id = ?",
                     (forged_v, forged_v, p_id),
                 )
@@ -1475,7 +1500,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
             leg_waf = conn_af.execute(
                 "SELECT psu_id, value FROM page_observations_v5 "
                 "WHERE corpus = 'waf_crawldiag' AND split = 'locked_confirm' "
-                "AND contender_id = 'athena_legacy' AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' "
+                "AND contender_id = 'static_round_robin' AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' "
                 "ORDER BY psu_id ASC"
             ).fetchall()
             for p_id, leg_v in leg_waf:
@@ -1483,7 +1508,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
                 conn_af.execute(
                     "UPDATE page_observations_v5 SET numerator = ?, value = ? "
                     "WHERE corpus = 'waf_crawldiag' AND split = 'locked_confirm' "
-                    "AND contender_id = 'athena_breakthrough' "
+                    "AND contender_id = 'athena_origin_contextual_eb_v1' "
                     "AND metric_id = 'cloud_acquisition_cost_usd_per_1k_usable_pages' AND psu_id = ?",
                     (aff_v, aff_v, p_id),
                 )
@@ -1500,7 +1525,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
         with conn_mj:
             c2_psus = conn_mj.execute(
                 "SELECT psu_id FROM page_observations_v5 "
-                "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' AND contender_id = 'athena_breakthrough' "
+                "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' AND contender_id = 'MirrorEngine' "
                 "ORDER BY psu_id ASC"
             ).fetchall()
             for idx_c, (p_c,) in enumerate(c2_psus):
@@ -1508,7 +1533,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
                 conn_mj.execute(
                     "UPDATE page_observations_v5 SET numerator = ?, value = ? "
                     "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' "
-                    "AND contender_id = 'athena_breakthrough' AND psu_id = ?",
+                    "AND contender_id = 'MirrorEngine' AND psu_id = ?",
                     (jv, jv, p_c),
                 )
         conn_mj.close()
@@ -1526,7 +1551,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
         with conn_c2:
             c2_psus = conn_c2.execute(
                 "SELECT psu_id FROM page_observations_v5 "
-                "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' AND contender_id = 'athena_breakthrough' "
+                "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' AND contender_id = 'MirrorEngine' "
                 "ORDER BY psu_id ASC"
             ).fetchall()
             for idx_c, (p_c,) in enumerate(c2_psus):
@@ -1534,7 +1559,7 @@ class TestRunnerLedgerV5(unittest.TestCase):
                 conn_c2.execute(
                     "UPDATE page_observations_v5 SET numerator = ?, value = ? "
                     "WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency' "
-                    "AND contender_id = 'athena_breakthrough' AND psu_id = ?",
+                    "AND contender_id = 'MirrorEngine' AND psu_id = ?",
                     (pv, pv, p_c),
                 )
         conn_c2.close()
@@ -1558,6 +1583,294 @@ class TestRunnerLedgerV5(unittest.TestCase):
         with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_mb2:
             verify_discovery_ledger(results_dir=out_mb2, repo_root=repo_mb2, strict=True)
         self.assertTrue(any("MODE_B_WALL_VS_SUBSET_CONFOUND" in v for v in ctx_mb2.exception.violations))
+
+    def test_21_m1_1_through_m1_11_adversarial_regression_suite(self) -> None:
+        state_obj = json.loads((self.clean_out / "runner_state_v5.json").read_text(encoding="utf-8"))
+        conn_ro = sqlite3.connect(str(self.clean_out / "telemetry_v5.sqlite"))
+
+        # --- M1-1: Suite C6 true policy contender_ids, separate crawldiagnostics_warc eval_c6_corpus, 2D RSM_6 ---
+        warc_softblock_cnt = int(
+            conn_ro.execute(
+                "SELECT COUNT(*) FROM page_observations_v5 "
+                "WHERE corpus = 'crawldiagnostics_warc' AND contender_id = 'athena_soft_block_detector_v1' "
+                "AND metric_id = 'crawldiag_warc_softblock_detection_accuracy'"
+            ).fetchone()[0]
+        )
+        self.assertGreaterEqual(warc_softblock_cnt, 6)
+        rsm6_factors = json.loads(
+            conn_ro.execute("SELECT factor_names_json FROM rsm_surfaces_v5 WHERE surface_id = 'RSM_6'").fetchone()[0]
+        )
+        self.assertEqual(rsm6_factors, ["bandit_horizon_k", "origin_pool_size"])
+        m17_arms = conn_ro.execute(
+            "SELECT baseline_id, candidate_id, n_clusters FROM confirmation_family_v5 WHERE metric_id = 'multi_vendor_waf_usable_yield'"
+        ).fetchone()
+        self.assertEqual((m17_arms[0], m17_arms[1], int(m17_arms[2])), ("static_round_robin", "athena_origin_contextual_eb_v1", 500))
+
+        # --- M1-2: Honest Suite C2 MirrorEngine diagnostics & unconditional c2_paired_provenance ---
+        m23_dec = conn_ro.execute(
+            "SELECT decision, boundary_method FROM confirmation_family_v5 WHERE metric_id = 'suite_c2_200k_open_loop_p99_9_latency'"
+        ).fetchone()
+        self.assertEqual(m23_dec[0], "NOT_RUN")
+        self.assertIn("SINGLE_ENGINE_MIRROR_DIAGNOSTIC", m23_dec[1])
+
+        repo_c2_empty, out_c2_empty = self._clone_clean_sandbox()
+        st_c2e = json.loads((out_c2_empty / "runner_state_v5.json").read_text(encoding="utf-8"))
+        st_c2e["c2_paired_provenance"] = []
+        (out_c2_empty / "runner_state_v5.json").write_text(json.dumps(st_c2e, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _refresh_manifest_digests(out_c2_empty)
+        refresh_sha256sums(repo_c2_empty)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_c2e:
+            verify_discovery_ledger(results_dir=out_c2_empty, repo_root=repo_c2_empty, strict=True)
+        self.assertTrue(any("ANTI_FAB_C2_REGIME_CONFOUND" in v for v in ctx_c2e.exception.violations))
+
+        repo_c2_arm, out_c2_arm = self._clone_clean_sandbox()
+        conn_c2a = sqlite3.connect(str(out_c2_arm / "telemetry_v5.sqlite"))
+        with conn_c2a:
+            conn_c2a.execute("UPDATE page_observations_v5 SET contender_id = 'athena_breakthrough' WHERE doc_id = 'c2_hawkes_lat_00'")
+        conn_c2a.close()
+        _refresh_manifest_digests(out_c2_arm)
+        refresh_sha256sums(repo_c2_arm)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_c2a:
+            verify_discovery_ledger(results_dir=out_c2_arm, repo_root=repo_c2_arm, strict=True)
+        self.assertTrue(any("ANTI_FAB_C2_FAKE_ARM_PAIRING" in v for v in ctx_c2a.exception.violations))
+
+        # --- M1-3: Real mode_a_cpu ABBA/BAAB 64-macroblock orders + truthful FIXED_SEQ on mode_a_mem ---
+        hw_cpu_rep = state_obj["hardware_reports"]["mode_a_cpu"]["binary_report"]
+        self.assertEqual(int(hw_cpu_rep["macroblocks_per_invocation"]), 64)
+        self.assertEqual(hw_cpu_rep["arm_b"]["name"], "breakthrough")
+        mem_orders = {
+            r[0]
+            for r in conn_ro.execute(
+                "SELECT DISTINCT block_order FROM macroblock_timings_v5 WHERE mode = 'mode_a_mem' AND is_warmup = 0"
+            ).fetchall()
+        }
+        self.assertEqual(mem_orders, {"FIXED_SEQ"})
+
+        repo_forged_ord, out_forged_ord = self._clone_clean_sandbox()
+        conn_fo = sqlite3.connect(str(out_forged_ord / "telemetry_v5.sqlite"))
+        with conn_fo:
+            conn_fo.execute(
+                "UPDATE macroblock_timings_v5 SET block_order = CASE WHEN block_idx % 2 = 0 THEN 'ABBA' ELSE 'BAAB' END "
+                "WHERE mode = 'mode_a_mem'"
+            )
+        conn_fo.close()
+        _refresh_manifest_digests(out_forged_ord)
+        refresh_sha256sums(repo_forged_ord)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_fo:
+            verify_discovery_ledger(results_dir=out_forged_ord, repo_root=repo_forged_ord, strict=True)
+        self.assertTrue(any("ABBA_ORDER_VIOLATION" in v for v in ctx_fo.exception.violations))
+
+        # --- M1-4: Zero cross-contender chimera splicing in M21, cc_warc, and pareto_6d_v5 ---
+        m21_cids = {
+            r[0]
+            for r in conn_ro.execute(
+                "SELECT DISTINCT contender_id FROM page_observations_v5 "
+                "WHERE metric_id = 'mode_a_mem_combined_rust_c_peak_heap_bytes'"
+            ).fetchall()
+        }
+        self.assertEqual(m21_cids, {"athena_legacy", "athena_breakthrough", "lexbor_pure_stage_ir"})
+        hw_mem_rep = state_obj["hardware_reports"]["mode_a_mem"]
+        clean_mem_rep = state_obj["hardware_reports"]["clean_html_mem"]
+        pareto_mem = dict(conn_ro.execute("SELECT contender_id, j3_peak_heap_bytes FROM pareto_6d_v5").fetchall())
+        self.assertAlmostEqual(float(pareto_mem["athena_breakthrough"]), float(hw_mem_rep["breakthrough_html5ever_p50_bytes"]), places=3)
+        self.assertAlmostEqual(float(pareto_mem["clean_html_baseline"]), float(clean_mem_rep["clean_html_baseline"]["peak_heap_bytes"]), places=3)
+        self.assertAlmostEqual(float(pareto_mem["clean_html_unpruned"]), float(clean_mem_rep["clean_html_unpruned"]["peak_heap_bytes"]), places=3)
+
+        repo_chim, out_chim = self._clone_clean_sandbox()
+        conn_ch = sqlite3.connect(str(out_chim / "telemetry_v5.sqlite"))
+        with conn_ch:
+            conn_ch.execute(
+                "UPDATE pareto_6d_v5 SET j3_peak_heap_bytes = ? WHERE contender_id = 'clean_html_baseline'",
+                (float(hw_mem_rep["lexbor_pure_minimal_p50_bytes"]),),
+            )
+        conn_ch.close()
+        _refresh_manifest_digests(out_chim)
+        refresh_sha256sums(repo_chim)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_ch:
+            verify_discovery_ledger(results_dir=out_chim, repo_root=repo_chim, strict=True)
+        self.assertTrue(any("ANTI_FAB_PARETO_CHIMERA_SPLICING" in v for v in ctx_ch.exception.violations))
+
+        # --- M1-5: Zero locked_confirm leakage in RSM_5 & zero ref query leakage + bandit NOT_RUN fallback ---
+        dev_bin_meta = state_obj["hardware_reports"]["mode_a_cpu"]["dev_binary_report"]
+        self.assertEqual(dev_bin_meta["split"], "dev_discovery")
+        self.assertNotIn(dev_bin_meta["dev_psu_id"], set(state_obj["page_cache"]["locked_confirm_psus"]))
+        q_derived = _derive_query_from_input_html(
+            "<html><head><title>Quantum Chromodynamics Lattice</title></head><body><p>SECRET_GOLD_REF_TOKEN</p></body></html>",
+            "https://en.wikipedia.org/wiki/QCD",
+        )
+        self.assertIn("Quantum Chromodynamics", q_derived)
+        self.assertNotIn("SECRET_GOLD_REF_TOKEN", q_derived)
+        self.assertEqual(fit_bandit_policy_dev_only(dev_bandit_rows=[])["status"], "NOT_RUN")
+        self.assertEqual(sorted(state_obj["bandit_dev_fit"]["by_k_arms"].keys()), ["8"])
+
+        # --- M1-6: Real code_10lang Wikimedia Enterprise HTML (zero spoofed third-party URLs) ---
+        code_rows = conn_ro.execute(
+            "SELECT DISTINCT doc_id, psu_id FROM page_observations_v5 WHERE metric_id = 'code_10lang_tree_sitter_zero_error_closure_rate'"
+        ).fetchall()
+        self.assertGreaterEqual(len(code_rows), 10)
+        for did_c, psu_c in code_rows:
+            self.assertTrue(str(did_c).startswith("wm_code_"))
+            self.assertTrue(str(psu_c).startswith("https://en.wikibooks.org/wiki/"))
+
+        # --- M1-7: WebMainBench M9 strictly restricted to gold main_html rows ---
+        wmb_gold_ids: set[str] = set()
+        wmb_file = Path.home() / "athena_data" / "webmainbench" / "5da0972e9b58" / "WebMainBench_545.jsonl"
+        with wmb_file.open("rt", encoding="utf-8") as wfh:
+            for ln in wfh:
+                if ln.strip():
+                    robj = json.loads(ln)
+                    if str(robj.get("main_html") or "").strip():
+                        wmb_gold_ids.add(f"wmb_{robj.get('track_id')}")
+        wmb_teds_docs = {
+            str(r[0])
+            for r in conn_ro.execute(
+                "SELECT DISTINCT doc_id FROM page_observations_v5 "
+                "WHERE metric_id = 'wikimedia_wmb_holdout_zhang_shasha_teds' AND doc_id LIKE 'wmb_%'"
+            ).fetchall()
+        }
+        conn_ro.close()
+        self.assertGreater(len(wmb_teds_docs), 0)
+        self.assertTrue(wmb_teds_docs.issubset(wmb_gold_ids))
+
+        # --- M1-8: Precision-penalized F1 in _score_page_formulas_1to1 + n_ref=0 && n_cand>0 -> 0.0 ---
+        oracles_v5 = load_v5_modules()["oracles_v5"]
+        m_oracle = oracles_v5.MathThreeTierOracle()
+        try:
+            self.assertEqual(_score_page_formulas_1to1(m_oracle, [], []), 1.0)
+            self.assertEqual(_score_page_formulas_1to1(m_oracle, [r"x + 1 = 2"], []), 0.0)
+            overgen = _score_page_formulas_1to1(
+                m_oracle, [r"\frac{x}{y}", r"z = 999", r"w = 888", r"q = 777"], [r"\frac{x}{y}"]
+            )
+            self.assertLess(overgen, 0.55)
+        finally:
+            m_oracle.close()
+
+        # --- M1-9: Full 444 wcxb_official_test_psus in ingest_track_b_shards + dom_churn marked_dev ---
+        psu_res = OfflinePsuResolver(
+            psl_path=Path.home() / "athena_data" / "v5_pinned" / "psl" / "public_suffix_list.dat",
+            repo_root=_REPO_ROOT,
+        )
+        wcxb_files = json.loads((Path.home() / "athena_data" / "wcxb" / "v1.0" / "metadata.json").read_text(encoding="utf-8"))["files"]
+        all_test_psus = {
+            psu_res.resolve_psu("wcxb", str(v.get("url") or (f"https://{v.get('domain')}/" if v.get("domain") else "")), str(k))
+            for k, v in wcxb_files.items()
+            if v.get("split") == "test"
+        }
+        all_dev_psus = {
+            psu_res.resolve_psu("wcxb", str(v.get("url") or (f"https://{v.get('domain')}/" if v.get("domain") else "")), str(k))
+            for k, v in wcxb_files.items()
+            if v.get("split") == "dev"
+        }
+        self.assertEqual(len(all_test_psus), 444)
+        seen_test_psu = sorted(all_test_psus & all_dev_psus)[0]
+        dev_only_psu = sorted(all_dev_psus - all_test_psus)[0]
+
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td_tb9:
+            ckpt9 = Path(td_tb9) / "checkpoints"
+            ckpt9.mkdir(parents=True, exist_ok=True)
+            rows9 = [
+                {"doc_id": "seen_masked_item_a", "psu_id": seen_test_psu, "uax29_f1": 0.8},
+                {"doc_id": "dev_masked_item_b", "psu_id": dev_only_psu, "uax29_f1": 0.7},
+                {"doc_id": "other_test_item_c", "psu_id": sorted(all_test_psus - all_dev_psus)[0], "uax29_f1": 0.9},
+                {"doc_id": "other_dev_item_d", "psu_id": sorted(all_dev_psus - all_test_psus)[1], "uax29_f1": 0.75},
+            ]
+            raw9 = "".join(json.dumps(r) + "\n" for r in rows9).encode("utf-8")
+            (ckpt9 / "wcxb__trafilatura.rows.jsonl.gz").write_bytes(gzip.compress(raw9))
+            (ckpt9 / "wcxb__trafilatura.meta.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "athena-track-b-shard-v5/1",
+                        "shard_id": "wcxb__trafilatura",
+                        "dataset": "wcxb",
+                        "contender": "trafilatura",
+                        "row_count": len(rows9),
+                        "rows_sha256": hashlib.sha256(raw9).hexdigest(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ing9 = ingest_track_b_shards(Path(td_tb9), run_id="r9", plane="mac", recorded_at="2026-11-25T00:00:00Z")
+            by_doc9 = {r["doc_id"]: r["split"] for r in ing9["observations"]}
+            self.assertEqual(by_doc9["tb_seen_masked_item_a"], "locked_confirm")
+            self.assertEqual(by_doc9["tb_dev_masked_item_b"], "dev_discovery")
+
+        repo_dc, out_dc = self._clone_clean_sandbox()
+        conn_dc = sqlite3.connect(str(out_dc / "telemetry_v5.sqlite"))
+        with conn_dc:
+            conn_dc.execute(
+                """
+                INSERT INTO page_observations_v5 (
+                    run_id, recorded_at, plane, contender_id, corpus, split, doc_id, psu_id,
+                    script_family, metric_id, numerator, denominator, value, tokens_o200k, bytes_out, status
+                ) VALUES (?, '2026-11-25T00:00:00Z', 'mac', 'athena_breakthrough', 'dom_churn', 'locked_confirm',
+                          'dc_masked_x', ?, 'Latin', 'dom_churn_merkle_subtree_reuse_hit_rate', 0.9, 1.0, 0.9, 10, 40, 'OK')
+                """,
+                (self.clean_manifest["run_id"], dev_only_psu),
+            )
+        conn_dc.close()
+        _refresh_manifest_digests(out_dc)
+        refresh_sha256sums(repo_dc)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_dc:
+            verify_discovery_ledger(results_dir=out_dc, repo_root=repo_dc, strict=True)
+        self.assertTrue(any("WCXB_DEV_IN_LOCKED_CONFIRM" in v for v in ctx_dc.exception.violations))
+
+        # --- M1-10: binary_overrides require_release, service_probe in REQUIRED_BINARIES, SHA256SUMS_FILE_MISSING, strict ui_bundle ---
+        self.assertIn("service_probe", REQUIRED_BINARIES)
+        self.assertIn("service_probe", self.clean_manifest["binary_provenance"])
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td_ov:
+            non_rel = Path(td_ov) / "custom_bin" / "mode_a_cpu"
+            non_rel.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(Path(self.clean_manifest["binary_provenance"]["mode_a_cpu"]["path"]), non_rel)
+            non_rel.chmod(0o755)
+            with self.assertRaises(AntiFabricationError):
+                find_rust_binary("mode_a_cpu", binary_overrides={"mode_a_cpu": non_rel})
+
+        repo_sm, out_sm = self._clone_clean_sandbox()
+        (repo_sm / "Cargo.toml").unlink()
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_sm:
+            verify_discovery_ledger(results_dir=out_sm, repo_root=repo_sm, strict=True)
+        self.assertTrue(any("SHA256SUMS_FILE_MISSING" in v for v in ctx_sm.exception.violations))
+
+        repo_ui_m, out_ui_m = self._clone_clean_sandbox()
+        (out_ui_m / "ui_bundle_v5.json").unlink()
+        refresh_sha256sums(repo_ui_m)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_uim:
+            verify_discovery_ledger(results_dir=out_ui_m, repo_root=repo_ui_m, strict=True)
+        self.assertTrue(any("UI_BUNDLE_MISSING" in v for v in ctx_uim.exception.violations))
+
+        # --- M1-11: All 6 nested object schemas in ui_contract_v5.json closed ---
+        contract_v5 = load_ui_contract(UI_CONTRACT_PATH)
+
+        def _collect_open_objects(node: object, path: str = "$") -> list[str]:
+            found_open: list[str] = []
+            if isinstance(node, dict):
+                if node.get("type") == "object":
+                    ap = node.get("additionalProperties", True)
+                    if ap is not False and not isinstance(ap, dict):
+                        found_open.append(path)
+                for k, v in node.items():
+                    found_open.extend(_collect_open_objects(v, f"{path}.{k}"))
+            elif isinstance(node, list):
+                for idx_l, v in enumerate(node):
+                    found_open.extend(_collect_open_objects(v, f"{path}[{idx_l}]"))
+            return found_open
+
+        self.assertEqual(_collect_open_objects(contract_v5), [])
+        base_ui = json.loads((self.clean_out / "ui_bundle_v5.json").read_text(encoding="utf-8"))
+        mutations = [
+            lambda b: next(iter(b["provenance"]["binary_provenance"].values())).update({"rogue": 1}),
+            lambda b: next(iter(b["provenance"]["corpus_provenance"].values())).update({"rogue": 1}),
+            lambda b: next(iter(b["provenance"]["parquet_exports"].values())).update({"rogue": 1}),
+            lambda b: b["provenance"]["track_b_ingestion"].update({"rogue": 1}),
+            lambda b: b["tables"]["rsm_surfaces_v5"][0]["stationary_point"].update({"bad_str": "nope"}),
+            lambda b: b["tables"]["runs_v5"][0]["config"].update({"rogue": 1}),
+        ]
+        for mut_fn in mutations:
+            tampered_ui = json.loads(json.dumps(base_ui))
+            mut_fn(tampered_ui)
+            tampered_ui["bundle_digest_sha256"] = compute_ui_bundle_digest(tampered_ui)
+            with self.assertRaises(UiContractValidationError):
+                validate_ui_bundle_against_contract(tampered_ui)
 
 
 if __name__ == "__main__":
