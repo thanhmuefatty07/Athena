@@ -1099,6 +1099,17 @@ def ingest_track_b_shards(
     }
     wcxb_unseen_test_psus = wcxb_official_test_psus - wcxb_official_dev_psus
     wcxb_dev_only_psus = wcxb_official_dev_psus - wcxb_official_test_psus
+    for p_test_pre in sorted(wcxb_official_test_psus):
+        if split_map.get(p_test_pre) == "dev_discovery":
+            raise LockedConfirmLeakageError(
+                f"Official WCXB test PSU '{p_test_pre}' already mapped to dev_discovery"
+            )
+        split_map[p_test_pre] = "locked_confirm"
+        immutable_upstream_psus.add(p_test_pre)
+    for p_dev_pre in sorted(wcxb_dev_only_psus):
+        if split_map.get(p_dev_pre) != "locked_confirm":
+            split_map[p_dev_pre] = "dev_discovery"
+            immutable_upstream_psus.add(p_dev_pre)
 
     def _classify_wcxb_item_split(it_obj: Mapping[str, Any]) -> str | None:
         r_obj = it_obj["row"]
@@ -1151,15 +1162,31 @@ def ingest_track_b_shards(
     raw_items = filtered_items
 
     psus_by_corpus: dict[str, set[str]] = {}
+    uni_psus_by_script: dict[str, set[str]] = {}
     for it in raw_items:
         corp = corpus_by_ds.get(it["ds"], f"track_b_{it['ds']}")
         psus_by_corpus.setdefault(corp, set()).add(it["psu_id"])
+        if corp == "uniscript12":
+            sf_u = str(it["row"].get("script_family") or "Latin")
+            uni_psus_by_script.setdefault(sf_u, set()).add(it["psu_id"])
 
     for corp, c_psus in sorted(psus_by_corpus.items()):
         if len(c_psus) <= 1:
             raise PseudoReplicationG1Error(
                 f"Track-B corpus '{corp}' has G={len(c_psus)} <= 1 distinct PSU: {sorted(c_psus)}"
             )
+        if corp == "uniscript12" and len(uni_psus_by_script) >= 2:
+            for _sf_k, sf_psus in sorted(uni_psus_by_script.items()):
+                sf_unassigned = sorted(p for p in sf_psus if p not in split_map)
+                sf_existing_dev = sum(1 for p in sf_psus if split_map.get(p) == "dev_discovery")
+                sf_target_dev = max(1, len(sf_psus) // 3) if len(sf_psus) >= 3 else 0
+                for p in sf_unassigned:
+                    if sf_existing_dev < sf_target_dev and (len(sf_psus) - sf_existing_dev - 1) >= 1:
+                        split_map[p] = "dev_discovery"
+                        sf_existing_dev += 1
+                    else:
+                        split_map[p] = "locked_confirm"
+            continue
         unassigned = sorted(p for p in c_psus if p not in split_map)
         existing_dev = sum(1 for p in c_psus if split_map.get(p) == "dev_discovery")
         if existing_dev == 0 and len(c_psus) < 4:
@@ -1842,14 +1869,10 @@ RELEASE_REQUIRED_BINARIES: frozenset[str] = frozenset(
 
 
 def is_valid_release_binary_path(bpath: Path) -> bool:
-    norm = str(bpath).replace("\\", "/")
+    norm = str(Path(bpath)).replace("\\", "/")
     if "/target/debug/" in norm or norm.endswith("/target/debug"):
         return False
-    return (
-        "/target/release/" in norm
-        or "/athena_data/v5_track_b_full_eval/bin/" in norm
-        or "/athena_data/bin/" in norm
-    )
+    return "/target/release/" in norm
 
 
 def find_rust_binary(
@@ -1896,14 +1919,12 @@ def find_rust_binary(
                 root / "cloud_experiments" / "athena_cloudbench" / "target" / "debug",
             ]
         )
-    release_dirs.extend(
-        [
-            home / "athena_data" / "v5_track_b_full_eval" / "bin",
-            home / "athena_data" / "bin",
-        ]
-    )
+    aux_non_release_dirs = [
+        home / "athena_data" / "v5_track_b_full_eval" / "bin",
+        home / "athena_data" / "bin",
+    ]
 
-    candidate_dirs = release_dirs if require_release else [*release_dirs, *debug_dirs]
+    candidate_dirs = release_dirs if require_release else [*release_dirs, *aux_non_release_dirs, *debug_dirs]
 
     for cdir in candidate_dirs:
         cand = cdir / binary_name
@@ -2713,10 +2734,6 @@ def ensure_c6_psu_vector_probe_bin() -> Path:
     if not sp_src.is_file():
         raise FileNotFoundError(f"Missing v5 service_probe.rs source at {sp_src}")
 
-    bin_dir = home / "athena_data" / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    bin_path = bin_dir / "c6_psu_probe"
-
     src_text = sp_src.read_text(encoding="utf-8")
     needle = 'entry.insert("cusum_detection_lag_steps".into(), json!(cusum_lag));'
     injected_block = (
@@ -2729,15 +2746,16 @@ def ensure_c6_psu_vector_probe_bin() -> Path:
     if "raw_origin_psu_usable" not in patched_src:
         raise RuntimeError("Failed to instrument raw_origin_psu_costs/usable/visits in service_probe.rs copy")
 
-    ws = Path(tempfile.gettempdir()).resolve() / f"athena_v5_c6_vec_ws_{os.getuid()}"
+    ws = (home / "athena_data" / "v5_c6_psu_probe_ws").resolve()
     ws.mkdir(parents=True, exist_ok=True)
+    built_bin = ws / "target" / "release" / "c6_psu_probe"
     lock_file = ws / ".build.lock"
     with lock_file.open("w", encoding="utf-8") as lfh:
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
         ws_bin_rs = ws / "src" / "bin" / "c6_psu_probe.rs"
         patched_bytes = patched_src.encode("utf-8")
-        if bin_path.is_file() and os.access(bin_path, os.X_OK) and ws_bin_rs.is_file() and ws_bin_rs.read_bytes() == patched_bytes:
-            return bin_path.resolve()
+        if built_bin.is_file() and os.access(built_bin, os.X_OK) and ws_bin_rs.is_file() and ws_bin_rs.read_bytes() == patched_bytes:
+            return built_bin.resolve()
         for rel in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
             s_rel = cs_root / rel
             if s_rel.is_file():
@@ -2753,17 +2771,11 @@ def ensure_c6_psu_vector_probe_bin() -> Path:
         for extra in ("/opt/homebrew/bin", str(home / ".cargo" / "bin")):
             if Path(extra).is_dir() and extra not in env.get("PATH", "").split(":"):
                 env["PATH"] = f"{extra}:{env.get('PATH', '')}"
+        env.pop("CARGO_TARGET_DIR", None)
         env["CARGO_BUILD_JOBS"] = env.get("CARGO_BUILD_JOBS", "3")
-        shared_target = cs_root / "target"
-        if shared_target.is_dir():
-            env["CARGO_TARGET_DIR"] = str(shared_target)
-            built_bin = shared_target / "release" / "c6_psu_probe"
-        else:
-            built_bin = ws / "target" / "release" / "c6_psu_probe"
         subprocess.run(["cargo", "build", "--release", "--locked", "--offline", "--features", "research-probes", "--manifest-path", str(ws / "Cargo.toml"), "--bin", "c6_psu_probe"], env=env, check=True)
-        shutil.copy2(built_bin, bin_path)
-        bin_path.chmod(0o755)
-    return bin_path.resolve()
+        built_bin.chmod(0o755)
+    return built_bin.resolve()
 
 
 def fit_bandit_policy_dev_only(
@@ -2787,7 +2799,11 @@ def fit_bandit_policy_dev_only(
     by_k: dict[int, list[float]] = {}
     psus: set[str] = set()
     for row in dev_bandit_rows:
-        k = int(row.get("k_arms", 5))
+        if "wcxb" in str(row.get("corpus") or "").lower() or "f1" in str(row.get("metric_id") or "").lower():
+            raise AntiFabricationError(f"BanditPolicy forbids non-bandit WCXB/text-F1 input row: {dict(row)}")
+        if "k_arms" not in row or int(row["k_arms"]) < 2:
+            raise ValueError(f"BanditPolicy requires explicit k_arms >= 2 per dev_bandit_row, got {row.get('k_arms')!r}")
+        k = int(row["k_arms"])
         rw = float(row.get("reward", 0.0))
         if not math.isfinite(rw):
             raise ValueError("Non-finite bandit reward")
@@ -3765,13 +3781,13 @@ class AthenaCloudBenchRunner:
 
         base_vals: list[float] = [0.0] * n_total
         cand_vals: list[float] = [0.0] * n_total
-        orders: list[str] = ["ABBA" if (idx % 2 == 0) else "BAAB" for idx in range(n_total)]
+        orders: list[str] = [""] * n_total
         warmups: list[bool] = [idx < n_warmups for idx in range(n_total)]
 
         with SoloHardwareLock(
             self.out_dir / ".solo_hardware.lock", "mode_b", ledger=state["hardware_locks"]
         ):
-            # Prime dyld/worker executable pages once before paired ABBA/BAAB wave timing
+            # Prime dyld/worker executable pages once before paired AB/BA wave timing
             _ = _invoke_mode_b_contender("legacy", mb_frame_blobs[0])
             _ = _invoke_mode_b_contender("lexbor_stage_ir", mb_frame_blobs[0])
 
@@ -3779,6 +3795,7 @@ class AthenaCloudBenchRunner:
                 b_end = min(n_total, b_start + wave_blocks)
                 wave_payload = b"".join(mb_frame_blobs[b_start:b_end])
                 expected_recs = (b_end - b_start) * inner_frames
+                wave_order = "AB" if (w_idx % 2 == 0) else "BA"
                 if w_idx % 2 == 0:
                     leg_recs = _invoke_mode_b_contender("legacy", wave_payload)
                     cand_recs = _invoke_mode_b_contender("lexbor_stage_ir", wave_payload)
@@ -3790,6 +3807,7 @@ class AthenaCloudBenchRunner:
                         f"mode_b_pool wave {w_idx} emitted ({len(leg_recs)}, {len(cand_recs)}) records, expected {expected_recs}"
                     )
                 for off_b, b_i in enumerate(range(b_start, b_end)):
+                    orders[b_i] = wave_order
                     sl_l = sorted(
                         float(r.get("wall_us") or 1.0)
                         for r in leg_recs[off_b * inner_frames : (off_b + 1) * inner_frames]
@@ -5030,15 +5048,15 @@ class AthenaCloudBenchRunner:
                 bandit_dev_rows.append(
                     {"split": "dev_discovery", "psu_id": psu_c6_dev, "k_arms": c6_num_arms, "reward": eb_y_dev}
                 )
-                if len(waf_dev_refs) < 4:
-                    waf_dev_refs.append(
-                        {
-                            "doc_id": f"c6_dev_origin_{d_orig_i:03d}",
-                            "psu_id": psu_c6_dev,
-                            "warc_rows": waf_origins[d_orig_i % len(waf_origins)]["warc_rows"][:4],
-                            "measured_yield": eb_y_dev,
-                        }
-                    )
+                waf_dev_refs.append(
+                    {
+                        "doc_id": f"c6_dev_origin_{d_orig_i:03d}",
+                        "psu_id": psu_c6_dev,
+                        "origin_idx": int(d_orig_i),
+                        "dev_c6_seed": int(dev_c6_seed),
+                        "measured_yield": eb_y_dev,
+                    }
+                )
 
         hw_cpu = state.get("hardware_reports", {}).get("mode_a_cpu") or {}
         hw_mem = state.get("hardware_reports", {}).get("mode_a_mem") or {}
@@ -5409,7 +5427,7 @@ class AthenaCloudBenchRunner:
             raise LockedConfirmLeakageError(
                 f"RSM_5 dev_binary_report PSU '{dev_bin_meta['dev_psu_id']}' leaked from locked_confirm"
             )
-        hw_cpu_dev_base = float(((dev_bin_meta.get("report") or {}).get("arm_b") or {})["us_per_kib_p50"])
+        hw_cpu_dev_base = float(((dev_bin_meta.get("report") or {}).get("arm_b") or {})["us_per_kib_p99"])
 
         surf_rows_map: dict[str, list[dict[str, Any]]] = {
             "RSM_1": [], "RSM_2": [], "RSM_3": [], "RSM_4": [], "RSM_5": [], "RSM_6": []
@@ -5498,51 +5516,63 @@ class AthenaCloudBenchRunner:
             (6.0, 450.0), (34.0, 450.0), (20.0, 150.0), (20.0, 750.0),
             (20.0, 450.0),
         ]
-        waf_rsm_subset = waf_dev_docs[:2]
+        c6_rsm_vec_bin = ensure_c6_psu_vector_probe_bin()
+        rsm6_crn_seed = int(waf_dev_docs[0].get("dev_c6_seed") or (((int(self.seed) ^ 0xDE70_C600) & 0x7FFF_FFFF_FFFF_FFFF) or 7))
         with tempfile.TemporaryDirectory(prefix="athena_s6_rsm6_") as tmp_rsm6:
-            r6_jsonl_by_psu: dict[str, str] = {}
-            for idx_w, wdoc in enumerate(waf_rsm_subset):
-                p_j = Path(tmp_rsm6) / f"waf_dev_{idx_w}.jsonl"
-                with p_j.open("w", encoding="utf-8") as f_w:
-                    for wr in (wdoc.get("warc_rows") or ()):
-                        f_w.write(json.dumps(wr, separators=(",", ":")) + "\n")
-                r6_jsonl_by_psu[str(wdoc["psu_id"])] = str(p_j)
+            r6_corpus_jsonl = Path(tmp_rsm6) / "rsm6_c6_corpus.jsonl"
+            cloud_suites.build_c6_corpus_jsonl(r6_corpus_jsonl, crawldiag_dir=self.data_dir / "v5_pinned" / "crawldiagnostics")
 
-            r6_tasks = [
-                (pt_i, steps_k, orig_n, wdoc)
-                for pt_i, (steps_k, orig_n) in enumerate(c6_ccd_pts_2d)
-                for wdoc in waf_rsm_subset
-            ]
-
-            def _eval_r6_task(task_tup: tuple[int, float, float, dict[str, Any]]) -> dict[str, Any]:
-                pt_i, steps_k, orig_n, wdoc = task_tup
-                psu_w = str(wdoc["psu_id"])
-                p_hash = int.from_bytes(hashlib.blake2b(psu_w.encode("utf-8"), digest_size=8).digest(), "little")
-                c_seed = ((int(self.seed) ^ p_hash ^ (pt_i * 0x9E3779B1)) & 0x7FFF_FFFF_FFFF_FFFF) or 1
-                rep6 = cloud_suites.invoke_service_probe_v5(
-                    {
-                        "suite": "C6",
-                        "params": {
-                            "corpus_jsonl_path": r6_jsonl_by_psu[psu_w],
-                            "bandit_steps": max(2_000, int(round(steps_k * 500.0))),
-                            "num_origins": max(50, int(round(orig_n))),
-                            "seed": int(c_seed),
+            def _eval_r6_point(pt_tup: tuple[int, tuple[float, float]]) -> list[dict[str, Any]]:
+                pt_i, (steps_k, orig_n) = pt_tup
+                inp_p = Path(tmp_rsm6) / f"rsm6_pt_{pt_i:02d}.json"
+                inp_p.write_text(
+                    json.dumps(
+                        {
+                            "protocol": "athena-cloud-suites-v5/1",
+                            "suite": "C6",
+                            "params": {
+                                "corpus_jsonl_path": str(r6_corpus_jsonl),
+                                "bandit_steps": max(2_000, int(round(steps_k * 1000.0))),
+                                "num_origins": max(50, int(round(orig_n))),
+                                "seed": int(rsm6_crn_seed),
+                            },
                         },
-                    },
-                    timeout_s=120.0,
+                        separators=(",", ":"),
+                    ),
+                    encoding="utf-8",
                 )
-                resp_y = float(rep6["bandit_replay"]["athena_origin_contextual_eb_v1"]["usable_success_rate"])
-                return {
-                    "surface_id": "RSM_6",
-                    "metric_id": "multi_vendor_waf_usable_yield",
-                    "split": "dev_discovery",
-                    "psu_id": psu_w,
-                    "factors": {"bandit_horizon_k": steps_k, "origin_pool_size": orig_n},
-                    "response": resp_y,
-                }
+                cp_r6 = subprocess.run(
+                    [str(c6_rsm_vec_bin), str(inp_p)],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=True,
+                )
+                eb_r6 = json.loads(cp_r6.stdout)["bandit_replay"]["athena_origin_contextual_eb_v1"]
+                vis_arr = eb_r6["raw_origin_psu_visits"]
+                us_arr = eb_r6["raw_origin_psu_usable"]
+                pt_rows: list[dict[str, Any]] = []
+                for idx_d, wdoc in enumerate(waf_dev_docs):
+                    o_idx = int(wdoc.get("origin_idx", idx_d))
+                    if o_idx >= len(vis_arr) or int(vis_arr[o_idx]) <= 0:
+                        continue
+                    pt_rows.append(
+                        {
+                            "surface_id": "RSM_6",
+                            "metric_id": "multi_vendor_waf_usable_yield",
+                            "split": "dev_discovery",
+                            "psu_id": str(wdoc["psu_id"]),
+                            "factors": {"bandit_horizon_k": steps_k, "origin_pool_size": orig_n},
+                            "response": float(us_arr[o_idx]) / float(vis_arr[o_idx]),
+                        }
+                    )
+                if not pt_rows:
+                    raise AntiFabricationError(f"RSM_6 CCD point {pt_i} ({steps_k}, {orig_n}) visited zero dev_discovery origins")
+                return pt_rows
 
             with ThreadPoolExecutor(max_workers=4) as pool_r6:
-                surf_rows_map["RSM_6"].extend(pool_r6.map(_eval_r6_task, r6_tasks))
+                for pt_batch in pool_r6.map(_eval_r6_point, list(enumerate(c6_ccd_pts_2d))):
+                    surf_rows_map["RSM_6"].extend(pt_batch)
 
         rsm_max_specs = [
             ("RSM_1", "wcxb_dev_uax29_f1", True),

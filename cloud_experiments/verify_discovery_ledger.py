@@ -703,32 +703,94 @@ def _audit_anti_fabrication_provenance(
                             f"between {ca} and {cb} on split={sp_w} metric={mid_w} across {len(shared_psus)} PSUs"
                         )
 
+    hw_mem_st = (runner_state.get("hardware_reports") or {}).get("mode_a_mem") or {}
+    hw_cpu_st = (runner_state.get("hardware_reports") or {}).get("mode_a_cpu") or {}
+    clean_mem_st = (runner_state.get("hardware_reports") or {}).get("clean_html_mem") or {}
+    clean_cpu_st = (runner_state.get("hardware_reports") or {}).get("clean_html_cpu") or {}
+    if "page_observations_v5" in existing_tables and hw_mem_st:
+        m21_bt_rows = [
+            float(r[0])
+            for r in conn.execute(
+                "SELECT value FROM page_observations_v5 WHERE run_id = ? AND contender_id = 'athena_breakthrough' "
+                "AND metric_id = 'mode_a_mem_combined_rust_c_peak_heap_bytes' ORDER BY doc_id ASC",
+                (run_id,),
+            ).fetchall()
+        ]
+        exp_bt_vec = [float(x) for x in (hw_mem_st.get("arm_breakthrough_vals_post") or ())]
+        lxb_vec = [float(x) for x in (hw_mem_st.get("lexbor_pure_stage_ir_vals_post") or ())]
+        if m21_bt_rows and lxb_vec and len(m21_bt_rows) == len(lxb_vec):
+            same_as_lxb = all(abs(a - b) <= 1e-6 for a, b in zip(m21_bt_rows, lxb_vec))
+            diff_from_bt = bool(exp_bt_vec) and any(abs(a - b) > 1.0 for a, b in zip(lxb_vec, exp_bt_vec))
+            if same_as_lxb and diff_from_bt:
+                violations.append(
+                    "ANTI_FAB_M21_CHIMERA_SPLICING: athena_breakthrough M21 heap observations spliced from lexbor_pure_stage_ir"
+                )
+        if m21_bt_rows and exp_bt_vec and (
+            len(m21_bt_rows) != len(exp_bt_vec) or any(abs(a - b) > 1e-6 for a, b in zip(m21_bt_rows, exp_bt_vec))
+        ):
+            violations.append(
+                "ANTI_FAB_M21_CHIMERA_SPLICING: athena_breakthrough M21 heap observations drift from breakthrough_html5ever arm"
+            )
+
     if "pareto_6d_v5" in existing_tables:
-        hw_mem_st = (runner_state.get("hardware_reports") or {}).get("mode_a_mem") or {}
+        leg_h5_p50 = float(hw_mem_st.get("legacy_p50_bytes", -1.0))
         lxb_stage_p50 = float(hw_mem_st.get("lexbor_stage_ir_p50_bytes", -1.0))
         lxb_min_p50 = float(hw_mem_st.get("lexbor_pure_minimal_p50_bytes", -1.0))
         bt_h5_p50 = float(hw_mem_st.get("breakthrough_html5ever_p50_bytes", -1.0))
+        c_lxb_p50 = float(hw_mem_st.get("c_lexbor_p50_bytes", -1.0))
+        bin_cpu_rep = hw_cpu_st.get("binary_report") or {}
+        arm_b_cpu_name = str((bin_cpu_rep.get("arm_b") or {}).get("name") or "")
+        if bin_cpu_rep and arm_b_cpu_name != "breakthrough":
+            violations.append(
+                f"ANTI_FAB_PARETO_CHIMERA_SPLICING: mode_a_cpu binary_report.arm_b='{arm_b_cpu_name}' != 'breakthrough'"
+            )
+        exp_bt_cpu = float((bin_cpu_rep.get("arm_b") or {}).get("us_per_kib_p99", -1.0))
         for pr_row in conn.execute(
-            "SELECT contender_id, j3_peak_heap_bytes FROM pareto_6d_v5 WHERE run_id = ?", (run_id,)
+            "SELECT contender_id, j2_cpu_p99_us_per_kib, j3_peak_heap_bytes FROM pareto_6d_v5 WHERE run_id = ?", (run_id,)
         ).fetchall():
             p_cid = str(pr_row["contender_id"])
+            p_cpu = float(pr_row["j2_cpu_p99_us_per_kib"])
             p_mem = float(pr_row["j3_peak_heap_bytes"])
-            if p_cid == "athena_breakthrough" and lxb_stage_p50 > 0.0 and abs(p_mem - lxb_stage_p50) <= 1e-6 and abs(lxb_stage_p50 - bt_h5_p50) > 1.0:
-                violations.append(
-                    f"ANTI_FAB_PARETO_CHIMERA_SPLICING: athena_breakthrough j3_peak_heap_bytes={p_mem} spliced from C-Lexbor lexbor_stage_ir"
-                )
+            if p_cid == "athena_breakthrough":
+                if (lxb_stage_p50 > 0.0 and abs(p_mem - lxb_stage_p50) <= 1e-6 and abs(lxb_stage_p50 - bt_h5_p50) > 1.0) or (
+                    bt_h5_p50 > 0.0 and abs(p_mem - bt_h5_p50) > 1e-6
+                ):
+                    violations.append(
+                        f"ANTI_FAB_PARETO_CHIMERA_SPLICING: athena_breakthrough j3_peak_heap_bytes={p_mem} != breakthrough_html5ever={bt_h5_p50}"
+                    )
+                if exp_bt_cpu > 0.0 and abs(p_cpu - exp_bt_cpu) > 1e-6:
+                    violations.append(
+                        f"ANTI_FAB_PARETO_CHIMERA_SPLICING: athena_breakthrough j2_cpu_p99_us_per_kib={p_cpu} != mode_a_cpu breakthrough={exp_bt_cpu}"
+                    )
             if p_cid in ("clean_html_baseline", "clean_html_unpruned"):
-                for rust_lbl, rust_v in (("lexbor_pure_minimal", lxb_min_p50), ("lexbor_stage_ir", lxb_stage_p50), ("breakthrough_html5ever", bt_h5_p50)):
+                for rust_lbl, rust_v in (
+                    ("legacy_html5ever", leg_h5_p50),
+                    ("lexbor_pure_minimal", lxb_min_p50),
+                    ("lexbor_stage_ir", lxb_stage_p50),
+                    ("breakthrough_html5ever", bt_h5_p50),
+                    ("c_lexbor", c_lxb_p50),
+                ):
                     if rust_v > 0.0 and abs(p_mem - rust_v) <= 1e-6:
                         violations.append(
                             f"ANTI_FAB_PARETO_CHIMERA_SPLICING: Python contender {p_cid} j3_peak_heap_bytes={p_mem} spliced from {rust_lbl}"
                         )
+                exp_clean_mem = float(((clean_mem_st.get(p_cid) or {}).get("peak_heap_bytes")) or -1.0)
+                if exp_clean_mem > 0.0 and abs(p_mem - exp_clean_mem) > 1e-6:
+                    violations.append(
+                        f"ANTI_FAB_PARETO_CHIMERA_SPLICING: Python contender {p_cid} j3_peak_heap_bytes={p_mem} != isolated clean_html_mem={exp_clean_mem}"
+                    )
+                exp_clean_cpu = float(clean_cpu_st.get(p_cid, -1.0))
+                if exp_clean_cpu > 0.0 and abs(p_cpu - exp_clean_cpu) > 1e-6:
+                    violations.append(
+                        f"ANTI_FAB_PARETO_CHIMERA_SPLICING: Python contender {p_cid} j2_cpu_p99_us_per_kib={p_cpu} != isolated clean_html_cpu={exp_clean_cpu}"
+                    )
 
     bin_prov = manifest.get("binary_provenance") or {}
     state_bin_prov = runner_state.get("binary_provenance") or {}
     if bin_prov != state_bin_prov:
         violations.append("BINARY_PROVENANCE_STATE_MISMATCH: manifest vs runner_state binary_provenance drift")
-    for req_bin in REQUIRED_BINARIES:
+    extra_rel_bins = tuple(k for k in sorted(bin_prov.keys()) if k not in REQUIRED_BINARIES and k == "c6_psu_probe")
+    for req_bin in (*REQUIRED_BINARIES, *extra_rel_bins):
         entry = bin_prov.get(req_bin)
         if not isinstance(entry, Mapping):
             violations.append(f"BINARY_PROVENANCE_MISSING: missing required binary '{req_bin}'")
@@ -738,7 +800,7 @@ def _audit_anti_fabrication_provenance(
         if not re.fullmatch(r"[0-9a-f]{64}", bsha):
             violations.append(f"BINARY_PROVENANCE_INVALID_HASH: {req_bin} sha256={bsha!r}")
             continue
-        if req_bin in RELEASE_REQUIRED_BINARIES and not is_valid_release_binary_path(bpath):
+        if (req_bin in RELEASE_REQUIRED_BINARIES or req_bin == "c6_psu_probe") and not is_valid_release_binary_path(bpath):
             violations.append(
                 f"BINARY_PROVENANCE_UNOPTIMIZED_DEBUG: {req_bin} resolved to non-release path {bpath}; --release is mandatory"
             )

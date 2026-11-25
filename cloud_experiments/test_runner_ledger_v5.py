@@ -1340,8 +1340,10 @@ class TestRunnerLedgerV5(unittest.TestCase):
         # 1. All benchmark binaries in clean_manifest must be --release (zero /target/debug/)
         bin_prov = self.clean_manifest["binary_provenance"]
         for req_b in sorted(RELEASE_REQUIRED_BINARIES):
-            b_path = Path(str(bin_prov[req_b]["path"]))
-            self.assertTrue(is_valid_release_binary_path(b_path), f"Non-release binary path {b_path}")
+            b_path_str = str(bin_prov[req_b]["path"]).replace("\\", "/")
+            self.assertNotIn("/target/debug/", b_path_str)
+            self.assertIn("/target/release/", b_path_str)
+            self.assertTrue(is_valid_release_binary_path(Path(b_path_str)), f"Non-release binary path {b_path_str}")
 
         state_main = json.loads((self.clean_out / "runner_state_v5.json").read_text(encoding="utf-8"))
         self.assertEqual(int(state_main["suite_scalars"]["c6_num_origins"]), 500)
@@ -1645,6 +1647,15 @@ class TestRunnerLedgerV5(unittest.TestCase):
             ).fetchall()
         }
         self.assertEqual(mem_orders, {"FIXED_SEQ"})
+        mb_orders = {
+            r[0]
+            for r in conn_ro.execute(
+                "SELECT DISTINCT block_order FROM macroblock_timings_v5 WHERE mode = 'mode_b' AND is_warmup = 0"
+            ).fetchall()
+        }
+        self.assertEqual(mb_orders, {"AB", "BA"})
+        self.assertGreaterEqual(len(state_obj["page_cache"]["waf_dev_refs"]), 50)
+        self.assertNotIn("warc_rows", state_obj["page_cache"]["waf_dev_refs"][0])
 
         repo_forged_ord, out_forged_ord = self._clone_clean_sandbox()
         conn_fo = sqlite3.connect(str(out_forged_ord / "telemetry_v5.sqlite"))
@@ -1690,6 +1701,35 @@ class TestRunnerLedgerV5(unittest.TestCase):
             verify_discovery_ledger(results_dir=out_chim, repo_root=repo_chim, strict=True)
         self.assertTrue(any("ANTI_FAB_PARETO_CHIMERA_SPLICING" in v for v in ctx_ch.exception.violations))
 
+        repo_m21c, out_m21c = self._clone_clean_sandbox()
+        conn_m21c = sqlite3.connect(str(out_m21c / "telemetry_v5.sqlite"))
+        with conn_m21c:
+            conn_m21c.execute(
+                "UPDATE page_observations_v5 SET numerator = ("
+                "SELECT x.value FROM page_observations_v5 AS x WHERE x.contender_id = 'lexbor_pure_stage_ir' "
+                "AND x.doc_id = page_observations_v5.doc_id AND x.metric_id = page_observations_v5.metric_id), "
+                "value = ("
+                "SELECT x.value FROM page_observations_v5 AS x WHERE x.contender_id = 'lexbor_pure_stage_ir' "
+                "AND x.doc_id = page_observations_v5.doc_id AND x.metric_id = page_observations_v5.metric_id) "
+                "WHERE contender_id = 'athena_breakthrough' AND metric_id = 'mode_a_mem_combined_rust_c_peak_heap_bytes'"
+            )
+        conn_m21c.close()
+        _refresh_manifest_digests(out_m21c)
+        refresh_sha256sums(repo_m21c)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_m21c:
+            verify_discovery_ledger(results_dir=out_m21c, repo_root=repo_m21c, strict=True)
+        self.assertTrue(any("ANTI_FAB_M21_CHIMERA_SPLICING" in v for v in ctx_m21c.exception.violations))
+
+        repo_cpuc, out_cpuc = self._clone_clean_sandbox()
+        st_cpuc = json.loads((out_cpuc / "runner_state_v5.json").read_text(encoding="utf-8"))
+        st_cpuc["hardware_reports"]["mode_a_cpu"]["binary_report"]["arm_b"]["name"] = "lexbor_stage_ir"
+        (out_cpuc / "runner_state_v5.json").write_text(json.dumps(st_cpuc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _refresh_manifest_digests(out_cpuc)
+        refresh_sha256sums(repo_cpuc)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_cpuc:
+            verify_discovery_ledger(results_dir=out_cpuc, repo_root=repo_cpuc, strict=True)
+        self.assertTrue(any("ANTI_FAB_PARETO_CHIMERA_SPLICING" in v for v in ctx_cpuc.exception.violations))
+
         # --- M1-5: Zero locked_confirm leakage in RSM_5 & zero ref query leakage + bandit NOT_RUN fallback ---
         dev_bin_meta = state_obj["hardware_reports"]["mode_a_cpu"]["dev_binary_report"]
         self.assertEqual(dev_bin_meta["split"], "dev_discovery")
@@ -1702,6 +1742,12 @@ class TestRunnerLedgerV5(unittest.TestCase):
         self.assertNotIn("SECRET_GOLD_REF_TOKEN", q_derived)
         self.assertEqual(fit_bandit_policy_dev_only(dev_bandit_rows=[])["status"], "NOT_RUN")
         self.assertEqual(sorted(state_obj["bandit_dev_fit"]["by_k_arms"].keys()), ["8"])
+        with self.assertRaises(ValueError):
+            fit_bandit_policy_dev_only(dev_bandit_rows=[{"split": "dev_discovery", "psu_id": "c6_dev_origin_000", "reward": 0.5}])
+        with self.assertRaises(AntiFabricationError):
+            fit_bandit_policy_dev_only(
+                dev_bandit_rows=[{"split": "dev_discovery", "psu_id": "c6_dev_origin_000", "k_arms": 8, "metric_id": "wcxb_dev_uax29_f1", "reward": 0.5}]
+            )
 
         # --- M1-6: Real code_10lang Wikimedia Enterprise HTML (zero spoofed third-party URLs) ---
         code_rows = conn_ro.execute(
@@ -1794,6 +1840,69 @@ class TestRunnerLedgerV5(unittest.TestCase):
             self.assertEqual(by_doc9["tb_seen_masked_item_a"], "locked_confirm")
             self.assertEqual(by_doc9["tb_dev_masked_item_b"], "dev_discovery")
 
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td_wmb9:
+            ckpt_w9 = Path(td_wmb9) / "checkpoints"
+            ckpt_w9.mkdir(parents=True, exist_ok=True)
+            rows_w9 = [
+                {"doc_id": "wmb_on_wcxb_dev", "psu_id": dev_only_psu, "rouge_l_f1": 0.72, "autuc_token": 0.68},
+                {"doc_id": "wmb_on_wcxb_test", "psu_id": seen_test_psu, "rouge_l_f1": 0.81, "autuc_token": 0.77},
+                {"doc_id": "wmb_unassigned_1", "psu_id": "unseen-wmb-alpha.org", "rouge_l_f1": 0.75, "autuc_token": 0.70},
+                {"doc_id": "wmb_unassigned_2", "psu_id": "unseen-wmb-beta.org", "rouge_l_f1": 0.79, "autuc_token": 0.74},
+            ]
+            raw_w9 = "".join(json.dumps(r) + "\n" for r in rows_w9).encode("utf-8")
+            (ckpt_w9 / "webmainbench__trafilatura.rows.jsonl.gz").write_bytes(gzip.compress(raw_w9))
+            (ckpt_w9 / "webmainbench__trafilatura.meta.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "athena-track-b-shard-v5/1",
+                        "shard_id": "webmainbench__trafilatura",
+                        "dataset": "webmainbench",
+                        "contender": "trafilatura",
+                        "row_count": len(rows_w9),
+                        "rows_sha256": hashlib.sha256(raw_w9).hexdigest(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ing_w9 = ingest_track_b_shards(Path(td_wmb9), run_id="rw9", plane="mac", recorded_at="2026-11-25T00:00:00Z")
+            by_wdoc9 = {r["doc_id"]: r["split"] for r in ing_w9["observations"]}
+            self.assertEqual(by_wdoc9["tb_wmb_on_wcxb_dev"], "dev_discovery")
+            self.assertEqual(by_wdoc9["tb_wmb_on_wcxb_test"], "locked_confirm")
+
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td_uni9:
+            ckpt_u9 = Path(td_uni9) / "checkpoints"
+            ckpt_u9.mkdir(parents=True, exist_ok=True)
+            rows_u9 = [
+                {
+                    "doc_id": f"u_{sf_i}_{k_i}",
+                    "psu_id": f"https://en.wikipedia.org/wiki/Script_{sf_i}_{k_i}",
+                    "script_family": sf_name,
+                    "ndcg_at_10": 0.6 + 0.01 * k_i,
+                }
+                for sf_i, sf_name in enumerate(CANONICAL_12_SCRIPTS)
+                for k_i in range(3)
+            ]
+            raw_u9 = "".join(json.dumps(r) + "\n" for r in rows_u9).encode("utf-8")
+            (ckpt_u9 / "uniscript12__trafilatura.rows.jsonl.gz").write_bytes(gzip.compress(raw_u9))
+            (ckpt_u9 / "uniscript12__trafilatura.meta.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "athena-track-b-shard-v5/1",
+                        "shard_id": "uniscript12__trafilatura",
+                        "dataset": "uniscript12",
+                        "contender": "trafilatura",
+                        "row_count": len(rows_u9),
+                        "rows_sha256": hashlib.sha256(raw_u9).hexdigest(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ing_u9 = ingest_track_b_shards(Path(td_uni9), run_id="ru9", plane="mac", recorded_at="2026-11-25T00:00:00Z")
+            dev_u_sfs = {r["script_family"] for r in ing_u9["observations"] if r["split"] == "dev_discovery"}
+            loc_u_sfs = {r["script_family"] for r in ing_u9["observations"] if r["split"] == "locked_confirm"}
+            self.assertEqual(dev_u_sfs, set(CANONICAL_12_SCRIPTS))
+            self.assertEqual(loc_u_sfs, set(CANONICAL_12_SCRIPTS))
+
         repo_dc, out_dc = self._clone_clean_sandbox()
         conn_dc = sqlite3.connect(str(out_dc / "telemetry_v5.sqlite"))
         with conn_dc:
@@ -1817,13 +1926,16 @@ class TestRunnerLedgerV5(unittest.TestCase):
         # --- M1-10: binary_overrides require_release, service_probe in REQUIRED_BINARIES, SHA256SUMS_FILE_MISSING, strict ui_bundle ---
         self.assertIn("service_probe", REQUIRED_BINARIES)
         self.assertIn("service_probe", self.clean_manifest["binary_provenance"])
+        self.assertIn("/target/release/", str(self.clean_manifest["binary_provenance"]["c6_psu_probe"]["path"]).replace("\\", "/"))
+        self.assertFalse(is_valid_release_binary_path(Path("/Users/ngohuy/athena_data/bin/mode_a_cpu")))
         with tempfile.TemporaryDirectory(dir=self.base_dir) as td_ov:
-            non_rel = Path(td_ov) / "custom_bin" / "mode_a_cpu"
-            non_rel.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(Path(self.clean_manifest["binary_provenance"]["mode_a_cpu"]["path"]), non_rel)
-            non_rel.chmod(0o755)
-            with self.assertRaises(AntiFabricationError):
-                find_rust_binary("mode_a_cpu", binary_overrides={"mode_a_cpu": non_rel})
+            for sub_rel in ("custom_bin/mode_a_cpu", "athena_data/bin/mode_a_cpu"):
+                non_rel = Path(td_ov) / sub_rel
+                non_rel.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(Path(self.clean_manifest["binary_provenance"]["mode_a_cpu"]["path"]), non_rel)
+                non_rel.chmod(0o755)
+                with self.assertRaises(AntiFabricationError):
+                    find_rust_binary("mode_a_cpu", binary_overrides={"mode_a_cpu": non_rel})
 
         repo_sm, out_sm = self._clone_clean_sandbox()
         (repo_sm / "Cargo.toml").unlink()
