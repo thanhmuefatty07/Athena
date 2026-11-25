@@ -826,9 +826,13 @@ class AdversarialHardeningRegressionTests(unittest.TestCase):
 
         w2_s = plans["W2"].remote_scripts["sut"]
         self.assertIn("CPUQuota=", w2_s)
-        self.assertNotIn("llvm-bolt", w2_s)
+        self.assertIn("bolt-19", w2_s)
+        self.assertIn("llvm-bolt-19", w2_s)
+        self.assertIn("merge-fdata-19", w2_s)
         self.assertIn("llvm-bolt", plans["W1"].remote_scripts["sut"])
         self.assertIn("-Cprofile-generate=", w2_s)
+        self.assertNotIn("llvm-bolt", plans["W3"].remote_scripts["sut"])
+        self.assertNotIn("llvm-bolt", plans["W4"].remote_scripts["sut"])
 
         w5_s = plans["W5"].remote_scripts["cdm"]
         self.assertIn("MathThreeTierOracle", w5_s)
@@ -929,14 +933,20 @@ class Plane3CouncilBlockerRemediationTests(unittest.TestCase):
                 ):
                     self.assertNotIn("|| true", stripped, f"Forbidden || true on line: {stripped}")
 
-        # 2. x86_64-only llvm-bolt (W1 includes llvm-bolt & .fdata guard; W2 ARM64 excludes it)
-        self.assertIn("llvm-bolt", w1_script)
-        self.assertIn("llvm-bolt", w1_script)
-        self.assertIn("--instrument", w1_script)
-        self.assertIn(".fdata", w1_script)
-        self.assertNotIn("llvm-bolt", w2_script)
-        self.assertNotIn("perf2bolt", w2_script)
-        self.assertNotIn("bolt_opt", w2_script)
+        # 2. Debian 13 bolt-19 + libbolt-19-dev + llvm-bolt-19/merge-fdata-19 across W1 (x86_64) & W2 (ARM64)
+        for bolt_s in (w1_script, w2_script):
+            self.assertIn("bolt-19", bolt_s)
+            self.assertIn("libbolt-19-dev", bolt_s)
+            self.assertIn("llvm-bolt-19", bolt_s)
+            self.assertIn("llvm-bolt", bolt_s)
+            self.assertIn("merge-fdata-19", bolt_s)
+            self.assertIn("merge-fdata", bolt_s)
+            self.assertIn("--instrument", bolt_s)
+            self.assertIn(".fdata", bolt_s)
+            self.assertIn("-Clink-arg=-Wl,--emit-relocs", bolt_s)
+            self.assertNotIn("libjemalloc2 bolt", bolt_s)
+            self.assertNotIn("perf2bolt", bolt_s)
+            self.assertNotIn("bolt_opt", bolt_s)
 
         # 3. Safe timeout math strictly < max_run_duration - 20m across all waves + 9-cell soak split
         for wid, wave in waves.items():
@@ -978,13 +988,16 @@ class Plane3CouncilBlockerRemediationTests(unittest.TestCase):
             self.assertIn("ATHENA_L03_AUTH_TOKEN", sut_script)
             self.assertIn("ATHENA_CORE_PROBE_BIN", sut_script)
 
-        # W5 dependencies & fail-closed status guard (incl. COMPILE_ERROR and NOT_RUN)
+        # W5 dependencies & split fail-closed gold self-check vs honest 6-contender evaluation
         w5_script = waves["W5"].remote_scripts["cdm"]
         for pkg in ("python3-html5lib", "python3-regex", "python3-lxml", "lmodern"):
             self.assertIn(pkg, w5_script)
         self.assertIn("COMPILE_ERROR", w5_script)
         self.assertIn("NOT_RUN", w5_script)
-        self.assertIn("Visual CDM fail-closed invariant violated: non_ok=", w5_script)
+        self.assertIn("Visual CDM gold reference_latex self-check fail-closed invariant violated:", w5_script)
+        self.assertIn("Visual CDM candidate fail-closed invariant violated:", w5_script)
+        for cid in ("athena_core", "clean_html", "trafilatura", "readability", "justext", "resiliparse"):
+            self.assertIn(cid, w5_script)
 
     def test_p3_b2_all_seven_generated_gce_scripts_pass_bash_n(self) -> None:
         waves = p3.build_default_wave_plans("council-bash-n")
@@ -1338,6 +1351,403 @@ class Plane3CouncilBlockerRemediationTests(unittest.TestCase):
             p3.Plane3Orchestrator(
                 runner=_make_wave0_runner(good_router, good_fws, good_bkt, {"id": "exists"})
             ).ensure_wave0_ready()
+
+
+
+class Plane3AuditRemediationTests(unittest.TestCase):
+    """Deep behavioral regression tests for [A-BD1], [A-BD2], [A-BD3], [A-NC1], [A-NC5]."""
+
+    def test_a_bd1_bolt19_resolution_and_arm64_w2_support(self) -> None:
+        plans = p3.build_default_wave_plans("audit-abd1")
+        for wid in ("W1", "W2"):
+            s = plans[wid].remote_scripts["sut"]
+            self.assertIn("bolt-19 libbolt-19-dev", s)
+            self.assertIn("resolve_llvm_bolt", s)
+            self.assertIn("resolve_merge_fdata", s)
+            self.assertIn("resolve_bolt_rt_instr", s)
+            self.assertIn("llvm-bolt-19", s)
+            self.assertIn("merge-fdata-19", s)
+            self.assertIn("libbolt_rt_instr.a", s)
+            self.assertIn('"bolt_enabled": true', s)
+            self.assertNotIn("libjemalloc2 bolt", s)
+
+        # W3/W4 two-VM SUTs do not install BOLT
+        for wid in ("W3", "W4"):
+            sut_s = plans[wid].remote_scripts["sut"]
+            self.assertNotIn("bolt-19", sut_s)
+            self.assertNotIn("resolve_llvm_bolt", sut_s)
+
+        # Execute real bash resolution functions extracted from W2 script under controlled PATHs
+        w2_s = plans["W2"].remote_scripts["sut"]
+        start = w2_s.index("resolve_llvm_bolt() {")
+        end = w2_s.index("bootstrap_debian13_rust_env() {")
+        helpers_sh = w2_s[start:end]
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # Case 1: Debian 13 versioned binaries (llvm-bolt-19 + merge-fdata-19)
+            bin19 = td_path / "bin19"
+            bin19.mkdir()
+            for name in ("llvm-bolt-19", "merge-fdata-19"):
+                f = bin19 / name
+                f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                f.chmod(0o755)
+            r1 = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f"{helpers_sh}\nresolve_llvm_bolt\nresolve_merge_fdata\n"],
+                env={"PATH": f"{bin19}:/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            lines1 = r1.stdout.strip().splitlines()
+            self.assertTrue(lines1[0].endswith("/llvm-bolt-19"), lines1)
+            self.assertTrue(lines1[1].endswith("/merge-fdata-19"), lines1)
+
+            # Case 2: Unversioned binaries (llvm-bolt + merge-fdata)
+            bin_unv = td_path / "bin_unv"
+            bin_unv.mkdir()
+            for name in ("llvm-bolt", "merge-fdata"):
+                f = bin_unv / name
+                f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                f.chmod(0o755)
+            r2 = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f"{helpers_sh}\nresolve_llvm_bolt\nresolve_merge_fdata\n"],
+                env={"PATH": f"{bin_unv}:/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            lines2 = r2.stdout.strip().splitlines()
+            self.assertTrue(lines2[0].endswith("/llvm-bolt"), lines2)
+            self.assertTrue(lines2[1].endswith("/merge-fdata"), lines2)
+
+            # Case 3: Only Thunderbolt boltd/boltctl present -> MUST fail closed
+            bin_tb = td_path / "bin_tb"
+            bin_tb.mkdir()
+            for name in ("boltd", "boltctl"):
+                f = bin_tb / name
+                f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                f.chmod(0o755)
+            r3 = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f"{helpers_sh}\nresolve_llvm_bolt\n"],
+                env={"PATH": f"{bin_tb}:/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(r3.returncode, 0)
+            self.assertIn("FATAL:", r3.stderr)
+
+    def test_a_bd2_unzip_in_debian13_rustup_bootstrap(self) -> None:
+        plans = p3.build_default_wave_plans("audit-abd2")
+        for wid in ("W1", "W2", "W3", "W4"):
+            sut_s = plans[wid].remote_scripts["sut"]
+            self.assertRegex(sut_s, r"apt-get install -y --no-install-recommends[\s\S]*\bunzip\b")
+
+    def test_a_bd3_bq_normalized_outside_pulled_dir_preserves_manifest_on_1vm_w1_and_w5(self) -> None:
+        for wid in ("W1", "W5"):
+            wave = p3.build_default_wave_plans(f"audit-abd3-{wid.lower()}")[wid]
+            cmds: list[list[str]] = []
+
+            def make_runner(string_encoded: bool, expected_tables: tuple[str, ...]):
+                def _run(cmd, env, timeout_s):
+                    cmds.append(list(cmd))
+                    if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+                        return p3.CommandResult(0, "[]", "")
+                    if cmd[:3] == ["gcloud", "compute", "scp"] and ":/var/tmp/athena_artifacts/*" in cmd[-3]:
+                        dest = Path(cmd[-2])
+                        bundle = {"raw/meta.json": b'{"ok":true}'}
+                        for tbl in expected_tables:
+                            bundle[f"parquet/{tbl}.parquet"] = _make_parquet_bytes(tbl, string_encoded=string_encoded)
+                        _write_verified_bundle(dest, bundle)
+                        return p3.CommandResult(0, "", "")
+                    return p3.CommandResult(0, "OK", "")
+                return _run
+
+            with tempfile.TemporaryDirectory() as td:
+                work_root = Path(td)
+                run_id = f"audit-abd3-{wid.lower()}"
+                wave_dir = work_root / run_id / wid
+                pulled_dir = wave_dir / "artifacts"
+                norm_dir = wave_dir / "bq_normalized"
+
+                # Seed a stale file in sibling bq_normalized/ to verify cleanup too
+                norm_dir.mkdir(parents=True, exist_ok=True)
+                stale_norm = norm_dir / "stale.parquet"
+                stale_norm.write_bytes(b"stale")
+
+                orch = p3.Plane3Orchestrator(
+                    runner=make_runner(True, wave.expected_parquet_tables),
+                    sleep_fn=lambda _: None,
+                )
+                receipt = orch.run_wave(wave, run_id=run_id, local_work_root=work_root)
+                self.assertEqual(receipt.status, "completed")
+                self.assertFalse(stale_norm.exists())
+
+                # 1. Normalized parquet staged OUTSIDE pulled_dir
+                self.assertFalse((pulled_dir / "bq_normalized").exists())
+                for tbl in wave.expected_parquet_tables:
+                    staged = norm_dir / f"{tbl}.parquet"
+                    self.assertTrue(staged.is_file(), f"Missing staged normalized parquet {staged}")
+                    ok_bq, issues = p3.validate_parquet_bq_compatibility(staged, tbl)
+                    self.assertTrue(ok_bq, f"{wid}/{tbl} normalized parquet invalid: {issues}")
+
+                # 2. CRITICAL: verify_sha256_manifest(pulled_dir) MUST STILL PASS AFTER normalization!
+                verified_after = p3.verify_sha256_manifest(pulled_dir)
+                self.assertEqual(set(verified_after.keys()), set(receipt.verified_artifacts.keys()))
+
+                # 3. Separate GCS rsync for pulled_dir AND sibling bq_normalized/
+                rsync_cmds = [c for c in cmds if c[:3] == ["gcloud", "storage", "rsync"]]
+                self.assertEqual(len(rsync_cmds), 2, rsync_cmds)
+                self.assertEqual(Path(rsync_cmds[0][4]), pulled_dir)
+                self.assertEqual(Path(rsync_cmds[1][4]), norm_dir)
+                self.assertTrue(rsync_cmds[1][5].endswith("/bq_normalized"))
+
+                # 4. BQ load URIs point at /bq_normalized/<tbl>.parquet
+                for tbl in wave.expected_parquet_tables:
+                    self.assertTrue(
+                        any(u.endswith(f"/bq_normalized/{tbl}.parquet") for u in receipt.bq_loaded_uris),
+                        receipt.bq_loaded_uris,
+                    )
+
+        # Also check compat_ok=True skips extra bq_normalized rsync and keeps pulled_dir verified
+        w5 = p3.build_default_wave_plans("audit-abd3-native")["W5"]
+        cmds_native: list[list[str]] = []
+
+        def native_runner(cmd, env, timeout_s):
+            cmds_native.append(list(cmd))
+            if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+                return p3.CommandResult(0, "[]", "")
+            if cmd[:3] == ["gcloud", "compute", "scp"] and ":/var/tmp/athena_artifacts/*" in cmd[-3]:
+                dest = Path(cmd[-2])
+                bundle = {"raw/meta.json": b'{"ok":true}'}
+                for tbl in w5.expected_parquet_tables:
+                    bundle[f"parquet/{tbl}.parquet"] = _make_parquet_bytes(tbl, string_encoded=False)
+                _write_verified_bundle(dest, bundle)
+                return p3.CommandResult(0, "", "")
+            return p3.CommandResult(0, "OK", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = p3.Plane3Orchestrator(runner=native_runner, sleep_fn=lambda _: None)
+            rec = orch.run_wave(w5, run_id="audit-abd3-native", local_work_root=Path(td))
+            self.assertEqual(rec.status, "completed")
+            pulled = Path(td) / "audit-abd3-native" / "W5" / "artifacts"
+            p3.verify_sha256_manifest(pulled)
+            rsync_native = [c for c in cmds_native if c[:3] == ["gcloud", "storage", "rsync"]]
+            self.assertEqual(len(rsync_native), 1)
+            self.assertTrue(all("/parquet/" in u for u in rec.bq_loaded_uris))
+
+
+
+    def test_a_nc1_w5_split_gold_selfcheck_vs_honest_6_contender_execution(self) -> None:
+        import sys
+
+        w5_script = p3.render_w5_visual_cdm_script("audit-anc1", formula_count=3)
+        start_tag = "<<'__PY_CDM__'\n"
+        end_tag = "\n__PY_CDM__"
+        py_start = w5_script.index(start_tag) + len(start_tag)
+        py_end = w5_script.index(end_tag, py_start)
+        embedded_py = w5_script[py_start:py_end]
+
+        def run_embedded(corpus_rows: list[dict], oracle_body: str) -> tuple[subprocess.CompletedProcess[str], dict | None]:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin = td_path / "bin"
+                fake_bin.mkdir()
+                for tool in ("xelatex", "pdftoppm"):
+                    tpath = fake_bin / tool
+                    tpath.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    tpath.chmod(0o755)
+
+                stub_pkg = td_path / "stub_repo" / "cloud_experiments"
+                stub_pkg.mkdir(parents=True)
+                (stub_pkg / "__init__.py").write_text("", encoding="utf-8")
+                (stub_pkg / "oracles_v5.py").write_text(oracle_body, encoding="utf-8")
+
+                corpus = td_path / "corpus.jsonl"
+                corpus.write_text("\n".join(json.dumps(r) for r in corpus_rows) + "\n", encoding="utf-8")
+                out_json = td_path / "out.json"
+                script_file = td_path / "w5_eval.py"
+                script_file.write_text(embedded_py, encoding="utf-8")
+
+                env = dict(os.environ)
+                env["PYTHONPATH"] = str(td_path / "stub_repo")
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+                proc = subprocess.run(
+                    [sys.executable, str(script_file), str(out_json), str(len(corpus_rows)), str(corpus)],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                payload = json.loads(out_json.read_text(encoding="utf-8")) if out_json.is_file() else None
+                return proc, payload
+
+        oracle_stub = '''
+class MathThreeTierOracle:
+    def evaluate_visual_cdm(self, candidate_latex, reference_latex, *, xelatex_bin=None, pdftoppm_bin=None):
+        if candidate_latex == "TRIGGER_NOT_RUN":
+            return {"status": "NOT_RUN", "reason": "missing_tex", "cdm_f1": None}
+        if candidate_latex == "TRIGGER_NAN":
+            return {"status": "MEASURED", "cdm_f1": float("nan")}
+        if candidate_latex == "BROKEN_TEX":
+            return {"status": "COMPILE_ERROR", "reason": "xelatex_or_pdftoppm_failed", "cdm_f1": 0.0}
+        if candidate_latex == reference_latex:
+            return {"status": "MEASURED", "cdm_f1": 1.0, "precision": 1.0, "recall": 1.0, "matched_tokens": 5}
+        return {"status": "MEASURED", "cdm_f1": 0.75, "precision": 0.75, "recall": 0.75, "matched_tokens": 3}
+'''
+
+        # Case 1: 3/3 gold reference_latex passes; 6 contenders mix valid, empty, None, and BROKEN_TEX -> PASSES, COMPILE_ERROR scores 0.0
+        rows_ok = [
+            {
+                "formula_id": f"f{i}",
+                "reference_latex": f"x^{i} + y_{i} = z",
+                "candidates": {
+                    "athena_core": f"x^{i} + y_{i} = z",
+                    "clean_html": "partial_match",
+                    "trafilatura": "BROKEN_TEX",
+                    "readability": "",
+                    "justext": None,
+                    "resiliparse": "   ",
+                },
+            }
+            for i in range(3)
+        ]
+        proc1, out1 = run_embedded(rows_ok, oracle_stub)
+        self.assertEqual(proc1.returncode, 0, proc1.stderr)
+        assert out1 is not None
+        self.assertEqual(out1["gold_self_check"]["passed_count"], 3)
+        self.assertEqual(out1["gold_self_check"]["non_ok_count"], 0)
+        cand_eval = out1["candidate_evaluation"]
+        self.assertEqual(cand_eval["total_evaluations"], 18)
+        self.assertEqual(cand_eval["not_run_count"], 0)
+        self.assertEqual(cand_eval["non_finite_count"], 0)
+        self.assertEqual(cand_eval["compile_error_count"], 12)
+        self.assertAlmostEqual(cand_eval["by_contender"]["athena_core"]["mean_cdm_f1"], 1.0)
+        self.assertAlmostEqual(cand_eval["by_contender"]["clean_html"]["mean_cdm_f1"], 0.75)
+        for broken_cid in ("trafilatura", "readability", "justext", "resiliparse"):
+            self.assertEqual(cand_eval["by_contender"][broken_cid]["mean_cdm_f1"], 0.0)
+            self.assertEqual(cand_eval["by_contender"][broken_cid]["compile_error_count"], 3)
+
+        # Case 2: Gold reference_latex fails compile -> MUST fail closed before Phase 2
+        rows_bad_gold = [
+            {"formula_id": "g0", "reference_latex": "x+1", "candidates": {"athena_core": "x+1"}},
+            {"formula_id": "g1", "reference_latex": "BROKEN_TEX", "candidates": {"athena_core": "x+1"}},
+            {"formula_id": "g2", "reference_latex": "y+2", "candidates": {"athena_core": "y+2"}},
+        ]
+        proc2, out2 = run_embedded(rows_bad_gold, oracle_stub)
+        self.assertNotEqual(proc2.returncode, 0)
+        self.assertIn("gold reference_latex self-check fail-closed invariant violated", proc2.stderr)
+        assert out2 is not None
+        self.assertEqual(out2["gold_self_check"]["compile_error_count"], 1)
+        self.assertIsNone(out2["candidate_evaluation"])
+
+        # Case 3: Candidate NOT_RUN -> MUST fail wave closed
+        rows_not_run = [
+            {
+                "formula_id": "n0",
+                "reference_latex": "a+b",
+                "candidates": {"athena_core": "TRIGGER_NOT_RUN"},
+            }
+        ]
+        proc3, _ = run_embedded(rows_not_run, oracle_stub)
+        self.assertNotEqual(proc3.returncode, 0)
+        self.assertIn("not_run=1", proc3.stderr)
+
+        # Case 4: Candidate non-finite cdm_f1 (NaN) -> MUST fail wave closed
+        rows_nan = [
+            {
+                "formula_id": "nan0",
+                "reference_latex": "a+b",
+                "candidates": {"athena_core": "TRIGGER_NAN"},
+            }
+        ]
+        proc4, _ = run_embedded(rows_nan, oracle_stub)
+        self.assertNotEqual(proc4.returncode, 0)
+        self.assertIn("non_finite=1", proc4.stderr)
+
+    def test_a_nc5_systemd_run_oom_soak_does_not_abort_under_set_euo_pipefail(self) -> None:
+        plans = p3.build_default_wave_plans("audit-anc5")
+        for wid in ("W1", "W2"):
+            script = plans[wid].remote_scripts["sut"]
+            self.assertIn("cell_rc=0", script)
+            self.assertEqual(script.count("|| cell_rc=$?"), 2)
+            self.assertIn('"exit_code": rc', script)
+            self.assertIn('"oom_killed": rc in (137, 134)', script)
+
+        # Extract the real Section 4 soak loop from W1 and run it under bash -euo pipefail
+        w1 = plans["W1"].remote_scripts["sut"]
+        sec4_start = w1.index("# 4. 1M-page cgroups v2")
+        sec5_start = w1.index("# 5. cgroups v2 cpu.max")
+        soak_loop = w1[sec4_start:sec5_start]
+
+        def run_soak_sim(rc_128: int, rc_256: int, rc_512: int) -> tuple[subprocess.CompletedProcess[str], dict[str, dict]]:
+            with tempfile.TemporaryDirectory() as td_str:
+                td = Path(td_str)
+                art = td / "artifacts"
+                (art / "raw").mkdir(parents=True)
+                fake_bin = td / "bin"
+                fake_bin.mkdir()
+                (fake_bin / "timeout").write_text("#!/usr/bin/env bash\nshift\nexec \"$@\"\n", encoding="utf-8")
+                (fake_bin / "timeout").chmod(0o755)
+                (fake_bin / "sudo").write_text(
+                    "#!/usr/bin/env bash\n"
+                    'for a in "$@"; do\n'
+                    '  case "$a" in\n'
+                    f"    MemoryMax=128M) echo '{{}}'; exit {rc_128} ;;\n"
+                    f"    MemoryMax=256M) echo '{{}}'; exit {rc_256} ;;\n"
+                    f"    MemoryMax=512M) echo '{{}}'; exit {rc_512} ;;\n"
+                    "  esac\n"
+                    "done\n"
+                    "exit 99\n",
+                    encoding="utf-8",
+                )
+                (fake_bin / "sudo").chmod(0o755)
+
+                harness = (
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f'export PATH="{fake_bin}:$PATH"\n'
+                    'WAVE_ID="W1"\n'
+                    f'ARTIFACTS_DIR="{art}"\n'
+                    'ALLOCATORS=("glibc" "jemalloc" "mimalloc")\n'
+                    "CGROUP_MEM_MIBS=(128 256 512)\n"
+                    "PER_CELL_SOAK_TIMEOUT_S=60\n"
+                    'LAST_MODE_A_MEM_BIN="/bin/true"\n'
+                    'REAL_BENCH_URL="https://en.wikipedia.org/wiki/HTML"\n'
+                    'BENCH_HTML="/dev/null"\n'
+                    'resolve_allocator_so() {\n'
+                    '  if [[ "$1" == "glibc" ]]; then echo ""; else echo "/fake/lib$1.so"; fi\n'
+                    "}\n"
+                    + soak_loop
+                )
+                proc = subprocess.run(["bash", "-c", harness], text=True, capture_output=True, check=False)
+                psi_files = {
+                    p.name: json.loads(p.read_text(encoding="utf-8"))
+                    for p in sorted((art / "raw").glob("psi_*.json"))
+                }
+                return proc, psi_files
+
+        # 128 MiB -> OOM rc=137, 256 MiB -> alloc abort rc=134, 512 MiB -> rc=0: MUST NOT abort & completes all 9 cells
+        proc_oom, psi_oom = run_soak_sim(137, 134, 0)
+        self.assertEqual(proc_oom.returncode, 0, proc_oom.stderr)
+        self.assertEqual(len(psi_oom), 9)
+        for alloc in ("glibc", "jemalloc", "mimalloc"):
+            self.assertEqual(psi_oom[f"psi_{alloc}_128m.json"]["exit_code"], 137)
+            self.assertTrue(psi_oom[f"psi_{alloc}_128m.json"]["oom_killed"])
+            self.assertEqual(psi_oom[f"psi_{alloc}_256m.json"]["exit_code"], 134)
+            self.assertTrue(psi_oom[f"psi_{alloc}_256m.json"]["oom_killed"])
+            self.assertEqual(psi_oom[f"psi_{alloc}_512m.json"]["exit_code"], 0)
+            self.assertFalse(psi_oom[f"psi_{alloc}_512m.json"]["oom_killed"])
+
+        # Unexpected non-OOM failure (e.g., CLI error rc=2) MUST still fail closed!
+        proc_err, psi_err = run_soak_sim(2, 0, 0)
+        self.assertEqual(proc_err.returncode, 2)
+        self.assertIn("FATAL: unexpected soak failure", proc_err.stderr)
+        self.assertEqual(psi_err["psi_glibc_128m.json"]["exit_code"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

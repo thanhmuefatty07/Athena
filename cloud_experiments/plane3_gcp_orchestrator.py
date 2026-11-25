@@ -1212,19 +1212,86 @@ emit_sha256_manifest() {
 
 
 def _debian13_rustup_bootstrap_snippet(*, install_bolt: bool, toolchains: Sequence[str]) -> str:
-    bolt_pkg = " bolt" if install_bolt else ""
     tc_list = " ".join(shlex.quote(tc) for tc in toolchains)
     default_tc = shlex.quote(toolchains[0])
+    if install_bolt:
+        bolt_install_block = """
+  if ! sudo apt-get install -y --no-install-recommends bolt-19 libbolt-19-dev 2>/dev/null; then
+    if ! sudo apt-get install -y --no-install-recommends bolt-19 2>/dev/null; then
+      # Debian 13 `bolt` is Thunderbolt 3 `boltd`, NOT LLVM BOLT.
+      # Only fall back to `bolt` when an LLVM BOLT binary exists or the apt pkg provides LLVM BOLT.
+      if ! resolve_llvm_bolt >/dev/null 2>&1; then
+        if apt-cache show bolt 2>/dev/null | grep -qiE 'llvm|binary optimization|post-link optimizer'; then
+          sudo apt-get install -y --no-install-recommends bolt
+        fi
+      fi
+    fi
+  fi
+  resolve_llvm_bolt >/dev/null
+  resolve_merge_fdata >/dev/null"""
+        bolt_helpers_block = """
+resolve_llvm_bolt() {
+  local cand
+  for cand in llvm-bolt-19 llvm-bolt /usr/lib/llvm-19/bin/llvm-bolt; do
+    if command -v "${cand}" >/dev/null 2>&1; then
+      command -v "${cand}"
+      return 0
+    fi
+    if [[ -x "${cand}" ]]; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  echo "FATAL: neither llvm-bolt-19 nor llvm-bolt found (Debian 13 requires bolt-19)" >&2
+  return 1
+}
+
+resolve_merge_fdata() {
+  local cand
+  for cand in merge-fdata-19 merge-fdata /usr/lib/llvm-19/bin/merge-fdata; do
+    if command -v "${cand}" >/dev/null 2>&1; then
+      command -v "${cand}"
+      return 0
+    fi
+    if [[ -x "${cand}" ]]; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  echo "FATAL: neither merge-fdata-19 nor merge-fdata found (Debian 13 requires bolt-19)" >&2
+  return 1
+}
+
+resolve_bolt_rt_instr() {
+  local arch_dir="/usr/lib/$(uname -m)-linux-gnu"
+  local cand
+  for cand in \\
+    "/usr/lib/llvm-19/lib/libbolt_rt_instr.a" \\
+    "${arch_dir}/llvm-19/lib/libbolt_rt_instr.a" \\
+    "/usr/lib/libbolt_rt_instr.a" \\
+    "${arch_dir}/libbolt_rt_instr.a"; do
+    if [[ -r "${cand}" ]]; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+"""
+    else:
+        bolt_install_block = ""
+        bolt_helpers_block = ""
+
     return f"""
-bootstrap_debian13_rust_env() {{
+{bolt_helpers_block}bootstrap_debian13_rust_env() {{
   sudo apt-get update -qq
   sudo apt-get install -y --no-install-recommends \\
     build-essential pkg-config cmake clang lld llvm linux-perf \\
-    iproute2 ethtool curl ca-certificates git openssl \\
-    python3 python3-pyarrow libjemalloc2{bolt_pkg}
+    iproute2 ethtool curl ca-certificates git openssl unzip \\
+    python3 python3-pyarrow libjemalloc2
   if ! sudo apt-get install -y --no-install-recommends libmimalloc3 2>/dev/null; then
     sudo apt-get install -y --no-install-recommends libmimalloc2.0
-  fi
+  fi{bolt_install_block}
   export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
   if ! command -v rustup >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \\
@@ -1302,18 +1369,29 @@ def _render_cpu_mem_pmu_wave_script(
     quoted_run = shlex.quote(run_id)
     cpus_bash = " ".join(shlex.quote(c) for c in target_cpus)
     cpus_json = json.dumps(list(target_cpus))
-    is_x86 = arch == "x86_64"
+    enable_bolt = arch in {"x86_64", "arm64"}
     per_cell_soak_s = compute_per_cell_soak_timeout_s(soak_timeout_s, SOAK_MATRIX_CELLS)
-    opt_flags = ["FatLTO+CGU1", "PGO", "llvm-bolt --instrument"] if is_x86 else ["FatLTO+CGU1", "PGO"]
+    opt_flags = ["FatLTO+CGU1", "PGO", "llvm-bolt --instrument"] if enable_bolt else ["FatLTO+CGU1", "PGO"]
     opt_flags_json = json.dumps(opt_flags)
 
-    if is_x86:
+    if enable_bolt:
         bolt_stage_block = """
-    # Stage 3 (x86_64 ONLY): llvm-bolt --instrument + real training + non-empty .fdata check + relink
-    command -v llvm-bolt >/dev/null 2>&1 || { echo "FATAL: llvm-bolt missing on x86_64" >&2; exit 1; }
+    # Stage 3 (x86_64 & ARM64): llvm-bolt/llvm-bolt-19 --instrument + real training + merge-fdata + relink
+    LLVM_BOLT_BIN="$(resolve_llvm_bolt)"
+    MERGE_FDATA_BIN="$(resolve_merge_fdata)"
+    BOLT_RT_LIB=""
+    if _rt_cand="$(resolve_bolt_rt_instr 2>/dev/null)"; then
+      BOLT_RT_LIB="${_rt_cand}"
+    fi
+    BOLT_FDATA_DIR="/mnt/lssd/bolt_${tc}_${cpu}_fdata"
     BOLT_DATA="/mnt/lssd/bolt_${tc}_${cpu}_mode_a_cpu.fdata"
-    rm -f "${BOLT_DATA}" "${MODE_A_CPU_BIN}.inst" "${MODE_A_CPU_BIN}.bolt"
-    llvm-bolt "${MODE_A_CPU_BIN}" --instrument --instrumentation-file="${BOLT_DATA}" -o "${MODE_A_CPU_BIN}.inst"
+    rm -rf "${BOLT_FDATA_DIR}" "${BOLT_DATA}" "${MODE_A_CPU_BIN}.inst" "${MODE_A_CPU_BIN}.bolt"
+    mkdir -p "${BOLT_FDATA_DIR}"
+    BOLT_INST_ARGS=(--instrument --instrumentation-file="${BOLT_FDATA_DIR}/mode_a_cpu.fdata" --instrumentation-file-append-pid)
+    if [[ -n "${BOLT_RT_LIB}" ]]; then
+      BOLT_INST_ARGS+=(--runtime-instrumentation-lib="${BOLT_RT_LIB}")
+    fi
+    "${LLVM_BOLT_BIN}" "${MODE_A_CPU_BIN}" "${BOLT_INST_ARGS[@]}" -o "${MODE_A_CPU_BIN}.inst"
     "${MODE_A_CPU_BIN}.inst" \\
       --arm-a legacy --arm-b breakthrough \\
       --url "${REAL_BENCH_URL}" \\
@@ -1322,23 +1400,29 @@ def _render_cpu_mem_pmu_wave_script(
       --threads 1 --pin-cpu 0 --qos interactive \\
       --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
       --html-file "${BENCH_HTML}" > "${ARTIFACTS_DIR}/raw/bolt_train_mode_a_cpu_${tc}_${cpu}.json"
+    FDATA_FILES=()
+    while IFS= read -r -d '' _fd; do
+      FDATA_FILES+=("${_fd}")
+    done < <(find "${BOLT_FDATA_DIR}" -maxdepth 1 -type f -name '*.fdata*' -size +0c -print0 | sort -z)
+    [[ "${#FDATA_FILES[@]}" -gt 0 ]] || { echo "FATAL: no non-empty BOLT .fdata files in ${BOLT_FDATA_DIR}" >&2; exit 1; }
+    "${MERGE_FDATA_BIN}" "${FDATA_FILES[@]}" -o "${BOLT_DATA}"
     [[ -s "${BOLT_DATA}" ]] || { echo "FATAL: empty BOLT profile ${BOLT_DATA}" >&2; exit 1; }
-    llvm-bolt "${MODE_A_CPU_BIN}" -o "${MODE_A_CPU_BIN}.bolt" -data="${BOLT_DATA}" \\
+    "${LLVM_BOLT_BIN}" "${MODE_A_CPU_BIN}" -o "${MODE_A_CPU_BIN}.bolt" -data="${BOLT_DATA}" \\
       -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats
     [[ -x "${MODE_A_CPU_BIN}.bolt" ]] || { echo "FATAL: BOLT relinked binary missing" >&2; exit 1; }
     MODE_A_CPU_EVAL_BIN="${MODE_A_CPU_BIN}.bolt"
 """
     else:
         bolt_stage_block = """
-    # ARM64 (W2): BOLT is x86_64-only; evaluate PGO+FatLTO+CGU1+neoverse-v2+LSE binary directly
+    # Non-BOLT arch: evaluate PGO+FatLTO+CGU1 binary directly
     MODE_A_CPU_EVAL_BIN="${MODE_A_CPU_BIN}"
 """
 
-    pgo_emit_relocs_flag = " -Clink-arg=-Wl,--emit-relocs" if is_x86 else ""
+    pgo_emit_relocs_flag = " -Clink-arg=-Wl,--emit-relocs" if enable_bolt else ""
 
     return (
         _common_lssd_mount_prelude()
-        + _debian13_rustup_bootstrap_snippet(install_bolt=is_x86, toolchains=("1.99.1", "1.100.0"))
+        + _debian13_rustup_bootstrap_snippet(install_bolt=enable_bolt, toolchains=("1.99.1", "1.100.0"))
         + f"""
 RUN_ID={quoted_run}
 WAVE_ID={shlex.quote(wave_id)}
@@ -1359,7 +1443,7 @@ fi
 # 2. Hardware PMU counters: Core / IPC / L1 / L2 / Branch / dTLB / iTLB
 PERF_EVENTS={shlex.quote(perf_events)}
 
-# 3. Compiler / Optimization Matrix: Rust 1.99.1 vs 1.100.0, FatLTO+CGU1, PGO{" + llvm-bolt --instrument (x86_64 only)" if is_x86 else " (ARM64 LSE, no BOLT)"}
+# 3. Compiler / Optimization Matrix: Rust 1.99.1 vs 1.100.0, FatLTO+CGU1, PGO{" + llvm-bolt --instrument (bolt-19)" if enable_bolt else ""}
 RUST_TOOLCHAINS=("1.99.1" "1.100.0")
 TARGET_CPUS=({cpus_bash})
 EXTRA_RUSTFLAGS={shlex.quote(extra_rustflags)}
@@ -1376,7 +1460,7 @@ cat > "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_execution_plan.json" <<EOF
   "perf_events": "${{PERF_EVENTS}}",
   "rust_toolchains": ["1.99.1", "1.100.0"],
   "optimization_flags": {opt_flags_json},
-  "bolt_enabled": {"true" if is_x86 else "false"},
+  "bolt_enabled": {"true" if enable_bolt else "false"},
   "target_cpus": {cpus_json},
   "extra_rustflags": "{extra_rustflags}",
   "real_bench_url": "{REAL_BENCH_URL}",
@@ -1548,6 +1632,7 @@ for alloc in "${{ALLOCATORS[@]}}"; do
   for mem_mib in "${{CGROUP_MEM_MIBS[@]}}"; do
     echo "[${{WAVE_ID}}] soak alloc=${{alloc}} ld_preload=${{ALLOC_SO:-none}} mem=${{mem_mib}}MiB MemorySwapMax=0 pages=1000000 per_cell_timeout_s=${{PER_CELL_SOAK_TIMEOUT_S}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
     PSI_BEFORE="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
+    cell_rc=0
     if [[ -n "${{ALLOC_SO}}" ]]; then
       timeout "${{PER_CELL_SOAK_TIMEOUT_S}}" sudo systemd-run --scope \\
         -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
@@ -1558,7 +1643,7 @@ for alloc in "${{ALLOCATORS[@]}}"; do
           --boilerplate-policy main_content_v1 \\
           --charset-mode sniffing_enabled \\
           --threads 1 --pin-cpu 0 --qos interactive \\
-          --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json"
+          --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json" || cell_rc=$?
     else
       timeout "${{PER_CELL_SOAK_TIMEOUT_S}}" sudo systemd-run --scope \\
         -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
@@ -1568,21 +1653,30 @@ for alloc in "${{ALLOCATORS[@]}}"; do
           --boilerplate-policy main_content_v1 \\
           --charset-mode sniffing_enabled \\
           --threads 1 --pin-cpu 0 --qos interactive \\
-          --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json"
+          --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json" || cell_rc=$?
     fi
     PSI_AFTER="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
-    python3 - "${{ARTIFACTS_DIR}}/raw/psi_${{alloc}}_${{mem_mib}}m.json" "${{alloc}}" "${{ALLOC_SO}}" "${{mem_mib}}" "${{PSI_BEFORE}}" "${{PSI_AFTER}}" <<'__PY_PSI__'
+    echo "[${{WAVE_ID}}] soak_done alloc=${{alloc}} mem=${{mem_mib}}MiB cell_rc=${{cell_rc}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+    python3 - "${{ARTIFACTS_DIR}}/raw/psi_${{alloc}}_${{mem_mib}}m.json" "${{alloc}}" "${{ALLOC_SO}}" "${{mem_mib}}" "${{PSI_BEFORE}}" "${{PSI_AFTER}}" "${{cell_rc}}" <<'__PY_PSI__'
 import json, sys
 from pathlib import Path
+rc = int(sys.argv[7])
 Path(sys.argv[1]).write_text(json.dumps({{
     "allocator": sys.argv[2],
     "ld_preload": sys.argv[3],
     "memory_max_mib": int(sys.argv[4]),
     "memory_swap_max": 0,
+    "exit_code": rc,
+    "oom_killed": rc in (137, 134),
+    "timed_out": rc == 124,
     "psi_memory_before": sys.argv[5],
     "psi_memory_after": sys.argv[6],
 }}, indent=2), encoding="utf-8")
 __PY_PSI__
+    if [[ "${{cell_rc}}" -ne 0 && "${{cell_rc}}" -ne 137 && "${{cell_rc}}" -ne 134 && "${{cell_rc}}" -ne 124 ]]; then
+      echo "FATAL: unexpected soak failure alloc=${{alloc}} mem=${{mem_mib}}MiB rc=${{cell_rc}}" >&2
+      exit "${{cell_rc}}"
+    fi
   done
 done
 
@@ -1626,7 +1720,7 @@ def render_w1_x86_sut_script(run_id: str, soak_timeout_s: int = 7200) -> str:
 
 
 def render_w2_arm64_sut_script(run_id: str, soak_timeout_s: int = 7200) -> str:
-    """Render W2 c4a-standard-16-lssd ARM64 Axion Neoverse-V2 LSE full Linux mirror (no BOLT)."""
+    """Render W2 c4a-standard-16-lssd ARM64 Axion Neoverse-V2 LSE + BOLT-19 full Linux mirror."""
     return _render_cpu_mem_pmu_wave_script(
         wave_id="W2",
         arch="arm64",
@@ -1974,8 +2068,11 @@ cat > "${{ARTIFACTS_DIR}}/raw/w5_cdm_plan.json" <<EOF
   "alignment": "per-token RGB Hungarian + 2D affine RANSAC",
   "corpora": ["Wikimedia_MathML", "WebMainBench_Math"],
   "formula_count": ${{FORMULA_COUNT}},
+  "contenders": ["athena_core", "clean_html", "trafilatura", "readability", "justext", "resiliparse"],
   "max_not_run_rate": 0.0,
-  "fail_closed_on_non_ok_including_compile_error": true
+  "gold_reference_self_check_fail_closed": true,
+  "candidate_compile_error_score": 0.0,
+  "candidate_fail_closed_statuses": ["NOT_RUN", "NON_FINITE"]
 }}
 EOF
 
@@ -2005,43 +2102,161 @@ if len(rows) < expected_n:
     raise SystemExit(f"Expected >= {{expected_n}} formulas, found {{len(rows)}}")
 
 ACCEPTED_SUCCESS_STATUSES = frozenset({{"OK", "MEASURED"}})
+SIX_CONTENDERS = ("athena_core", "clean_html", "trafilatura", "readability", "justext", "resiliparse")
 
-results = []
-not_run = 0
-compile_errors = 0
-non_ok = 0
-for row in rows[:expected_n]:
-    res = oracle.evaluate_visual_cdm(
-        row["candidate_latex"],
-        row["reference_latex"],
-        xelatex_bin=xel,
-        pdftoppm_bin=ppm,
-    )
+
+def _finite_float_or_none(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+selected_rows = rows[:expected_n]
+
+# Phase 1: Fail-closed 120/120 gold reference_latex self-check
+gold_results = []
+gold_not_run = 0
+gold_compile_errors = 0
+gold_non_ok = 0
+for row in selected_rows:
+    ref_raw = row.get("reference_latex")
+    ref_latex = "" if ref_raw is None else str(ref_raw)
+    if not ref_latex.strip():
+        res = {{"status": "COMPILE_ERROR", "reason": "empty_reference_latex", "cdm_f1": 0.0}}
+    else:
+        res = oracle.evaluate_visual_cdm(ref_latex, ref_latex, xelatex_bin=xel, pdftoppm_bin=ppm)
     status = res.get("status")
-    cdm_f1 = res.get("cdm_f1")
+    cdm_val = _finite_float_or_none(res.get("cdm_f1"))
     if status == "NOT_RUN":
-        not_run += 1
+        gold_not_run += 1
     if status == "COMPILE_ERROR":
-        compile_errors += 1
-    if status not in ACCEPTED_SUCCESS_STATUSES or cdm_f1 is None or not math.isfinite(float(cdm_f1)):
-        non_ok += 1
-    results.append({{"formula_id": row.get("formula_id"), **res}})
+        gold_compile_errors += 1
+    if status not in ACCEPTED_SUCCESS_STATUSES or cdm_val is None or cdm_val < 0.99:
+        gold_non_ok += 1
+    gold_results.append({{
+        "formula_id": row.get("formula_id"),
+        **res,
+        "cdm_f1": cdm_val if cdm_val is not None else str(res.get("cdm_f1")),
+    }})
 
-summary = {{
-    "formula_count": len(results),
-    "not_run_count": not_run,
-    "compile_error_count": compile_errors,
-    "non_ok_count": non_ok,
-    "not_run_rate": not_run / max(1, len(results)),
-    "non_ok_rate": non_ok / max(1, len(results)),
-    "results": results,
+gold_summary = {{
+    "formula_count": len(gold_results),
+    "passed_count": len(gold_results) - gold_non_ok,
+    "not_run_count": gold_not_run,
+    "compile_error_count": gold_compile_errors,
+    "non_ok_count": gold_non_ok,
+    "not_run_rate": gold_not_run / max(1, len(gold_results)),
+    "non_ok_rate": gold_non_ok / max(1, len(gold_results)),
+    "results": gold_results,
 }}
-out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-if non_ok != 0:
-    raise SystemExit(
-        f"Visual CDM fail-closed invariant violated: non_ok={{non_ok}} "
-        f"(not_run={{not_run}}, compile_errors={{compile_errors}})"
-    )
+
+if gold_non_ok != 0:
+    out_path.write_text(json.dumps({{"formula_count": len(gold_results), "gold_self_check": gold_summary, "candidate_evaluation": None, "not_run_count": gold_not_run, "compile_error_count": gold_compile_errors, "not_run_rate": gold_not_run / max(1, len(gold_results))}}, indent=2), encoding="utf-8")
+    raise SystemExit(f"Visual CDM gold reference_latex self-check fail-closed invariant violated: non_ok={{gold_non_ok}} (not_run={{gold_not_run}}, compile_errors={{gold_compile_errors}})")
+
+# Phase 2: Honest 6-contender candidate evaluation (COMPILE_ERROR -> 0.0; only NOT_RUN or non-finite fails wave)
+candidate_results = []
+candidate_not_run = 0
+candidate_compile_errors = 0
+candidate_non_finite = 0
+candidate_fatal = 0
+per_contender_scores = {{}}
+per_contender_counts = {{}}
+
+for row in selected_rows:
+    ref_latex = str(row["reference_latex"])
+    if "candidates" in row:
+        cand_map = row["candidates"]
+        if not isinstance(cand_map, dict):
+            raise SystemExit(f"Row {{row.get('formula_id')}} has non-dict 'candidates'")
+        eval_pairs = [(cid, cand_map.get(cid, "")) for cid in SIX_CONTENDERS]
+    elif "candidate_latex" in row:
+        eval_pairs = [(str(row.get("contender_id") or "athena_core"), row["candidate_latex"])]
+    else:
+        raise SystemExit(f"Row {{row.get('formula_id')}} missing 'candidates' map and 'candidate_latex'")
+
+    for cid, cand_raw in eval_pairs:
+        per_contender_scores.setdefault(cid, [])
+        per_contender_counts.setdefault(cid, {{"measured": 0, "compile_error": 0, "not_run": 0, "non_finite": 0}})
+        cand_latex = "" if cand_raw is None else str(cand_raw)
+        if not cand_latex.strip():
+            res = {{"status": "COMPILE_ERROR", "reason": "empty_candidate_latex", "cdm_f1": 0.0}}
+        else:
+            res = oracle.evaluate_visual_cdm(cand_latex, ref_latex, xelatex_bin=xel, pdftoppm_bin=ppm)
+        status = res.get("status")
+        raw_f1 = res.get("cdm_f1")
+        if status == "NOT_RUN":
+            candidate_not_run += 1
+            candidate_fatal += 1
+            per_contender_counts[cid]["not_run"] += 1
+            recorded_f1 = None
+        elif status == "COMPILE_ERROR":
+            candidate_compile_errors += 1
+            per_contender_counts[cid]["compile_error"] += 1
+            if raw_f1 is not None and _finite_float_or_none(raw_f1) is None:
+                candidate_non_finite += 1
+                candidate_fatal += 1
+                per_contender_counts[cid]["non_finite"] += 1
+                recorded_f1 = str(raw_f1)
+            else:
+                recorded_f1 = 0.0
+                per_contender_scores[cid].append(0.0)
+        elif status in ACCEPTED_SUCCESS_STATUSES:
+            cdm_val = _finite_float_or_none(raw_f1)
+            if cdm_val is None:
+                candidate_non_finite += 1
+                candidate_fatal += 1
+                per_contender_counts[cid]["non_finite"] += 1
+                recorded_f1 = str(raw_f1)
+            else:
+                per_contender_counts[cid]["measured"] += 1
+                per_contender_scores[cid].append(cdm_val)
+                recorded_f1 = cdm_val
+        else:
+            candidate_fatal += 1
+            recorded_f1 = _finite_float_or_none(raw_f1)
+            if recorded_f1 is None:
+                candidate_non_finite += 1
+                per_contender_counts[cid]["non_finite"] += 1
+                recorded_f1 = str(raw_f1)
+        candidate_results.append({{"formula_id": row.get("formula_id"), "contender_id": cid, **res, "cdm_f1": recorded_f1}})
+
+by_contender = {{
+    cid: {{
+        "formula_count": len(selected_rows),
+        "measured_count": per_contender_counts[cid]["measured"],
+        "compile_error_count": per_contender_counts[cid]["compile_error"],
+        "not_run_count": per_contender_counts[cid]["not_run"],
+        "non_finite_count": per_contender_counts[cid]["non_finite"],
+        "mean_cdm_f1": (sum(scores) / len(scores)) if scores else 0.0,
+    }}
+    for cid, scores in per_contender_scores.items()
+}}
+summary = {{
+    "formula_count": len(gold_results),
+    "gold_self_check": gold_summary,
+    "candidate_evaluation": {{
+        "contenders": list(by_contender.keys()),
+        "total_evaluations": len(candidate_results),
+        "not_run_count": candidate_not_run,
+        "compile_error_count": candidate_compile_errors,
+        "non_finite_count": candidate_non_finite,
+        "fatal_count": candidate_fatal,
+        "not_run_rate": candidate_not_run / max(1, len(candidate_results)),
+        "by_contender": by_contender,
+        "results": candidate_results,
+    }},
+    "not_run_count": gold_not_run + candidate_not_run,
+    "compile_error_count": candidate_compile_errors,
+    "not_run_rate": (gold_not_run + candidate_not_run) / max(1, len(gold_results) + len(candidate_results)),
+}}
+out_path.write_text(json.dumps(summary, indent=2, allow_nan=(candidate_fatal != 0)), encoding="utf-8")
+if candidate_fatal != 0:
+    raise SystemExit(f"Visual CDM candidate fail-closed invariant violated: fatal={{candidate_fatal}} (not_run={{candidate_not_run}}, non_finite={{candidate_non_finite}})")
 __PY_CDM__
 
 emit_sha256_manifest
@@ -2122,8 +2337,8 @@ def build_default_wave_plans(
         wave_id="W2",
         title="ARM64 C4A-16-LSSD Axion Neoverse-V2 LSE Full Linux Mirror",
         description=(
-            "c4a-standard-16-lssd (debian-13-arm64, standard PMU, neoverse-v2 +lse, omitting "
-            "--threads-per-core, --turbo-mode, and x86_64-only llvm-bolt): full ARM64 Linux mirror of W1."
+            "c4a-standard-16-lssd (debian-13-arm64, standard PMU, neoverse-v2 +lse, PGO + bolt-19 "
+            "llvm-bolt --instrument, omitting --threads-per-core and --turbo-mode): full ARM64 Linux mirror of W1."
         ),
         vms=(
             VmSpec(
@@ -2145,7 +2360,7 @@ def build_default_wave_plans(
             "mode_a_cpu_mem_mode_b_pool_core_probe_arm64",
             "perf_stat_neoverse_v2_core_ipc_l1_l2_branch_dtlb_itlb",
             "rust_1_99_1_vs_1_100_0_arm64",
-            "fatlto_cgu1_pgo_neoverse_v2_lse",
+            "fatlto_cgu1_pgo_llvm_bolt_instrument_neoverse_v2_lse",
             "cgroup_v2_1m_soak_128_256_512_noswap_psi_ld_preload_glibc_jemalloc_mimalloc_arm64",
             "cpu_max_noisy_neighbor_tail_sweep_arm64",
         ),
@@ -2273,8 +2488,9 @@ def build_default_wave_plans(
         title="Visual CDM Real XeTeX + Poppler 200-DPI Math Oracle (120 Formulas)",
         description=(
             "n4-standard-16 running real texlive-xetex + lmodern + poppler-utils Visual CDM "
-            "(200-DPI + per-token RGB Hungarian + affine RANSAC) across all 120 "
-            "Wikimedia MathML + WebMainBench math formulas (0% non-OK including COMPILE_ERROR)."
+            "(200-DPI + per-token RGB Hungarian + affine RANSAC): fail-closed 120/120 gold "
+            "reference_latex self-check + honest 6-contender candidate evaluation (candidate "
+            "COMPILE_ERROR scores 0.0; 0% NOT_RUN and 0% non-finite)."
         ),
         vms=(
             VmSpec(
@@ -2295,7 +2511,7 @@ def build_default_wave_plans(
         workloads=(
             "texlive_xetex_lmodern_poppler_200dpi_visual_cdm",
             "per_token_rgb_hungarian_affine_ransac",
-            "wikimedia_mathml_plus_webmainbench_120_formulas_zero_non_ok",
+            "wikimedia_mathml_plus_webmainbench_120_gold_selfcheck_and_6_contender_eval",
         ),
         estimated_hours=1.5,
         remote_scripts={"cdm": render_w5_visual_cdm_script(run_id, formula_count=120)},
@@ -2885,9 +3101,11 @@ class Plane3Orchestrator:
         wave_local_dir = Path(local_work_root) / run_id / wave.wave_id
         scripts_dir = wave_local_dir / "scripts"
         pulled_dir = wave_local_dir / "artifacts"
+        bq_norm_dir = wave_local_dir / "bq_normalized"
         scripts_dir.mkdir(parents=True, exist_ok=True)
-        # Always wipe stale pulled_dir before pulling fresh artifacts (prevents stale poisoning)
+        # Always wipe stale pulled_dir & sibling bq_norm_dir before pulling fresh artifacts
         _clean_directory_safely(pulled_dir)
+        _clean_directory_safely(bq_norm_dir)
 
         pre_existing = self.list_active_instances(recorded=recorded)
         if pre_existing and not self.dry_run:
@@ -3037,7 +3255,10 @@ class Plane3Orchestrator:
             )
 
         # Discover & BigQuery-normalize ALL present Parquet files across single-VM, sut/, AND loadgen/
+        # Stage normalized Parquet strictly in sibling `bq_norm_dir` OUTSIDE `pulled_dir` so
+        # `verify_sha256_manifest(pulled_dir)` stays intact after normalization.
         bq_load_plan: list[tuple[str, str]] = []
+        has_normalized_parquet = False
         if load_to_bq and upload_to_gcs:
             for tbl in wave.expected_parquet_tables:
                 if self.dry_run:
@@ -3062,10 +3283,11 @@ class Plane3Orchestrator:
                     if compat_ok:
                         rel_uri = cand.relative_to(pulled_dir).as_posix()
                     else:
-                        norm_rel = f"bq_normalized/{role_prefix}{tbl}.parquet"
-                        norm_dest = pulled_dir / norm_rel
+                        norm_subpath = f"{role_prefix}{tbl}.parquet"
+                        norm_dest = bq_norm_dir / norm_subpath
                         normalize_parquet_for_bigquery(cand, tbl, out_path=norm_dest)
-                        rel_uri = norm_rel
+                        rel_uri = f"bq_normalized/{norm_subpath}"
+                        has_normalized_parquet = True
                     bq_load_plan.append((tbl, rel_uri))
                 if not matched_any:
                     missing_parquet.append(tbl)
@@ -3076,6 +3298,13 @@ class Plane3Orchestrator:
                 pulled_dir, gcs_uri, project_id=self.project_id
             )
             self._exec(upload_cmd, timeout_s=600.0, recorded=recorded)
+            if has_normalized_parquet:
+                norm_upload_cmd = build_gcs_upload_command(
+                    bq_norm_dir,
+                    f"{gcs_uri.rstrip('/')}/bq_normalized",
+                    project_id=self.project_id,
+                )
+                self._exec(norm_upload_cmd, timeout_s=600.0, recorded=recorded)
 
         if load_to_bq and gcs_uri:
             for tbl, rel_uri in bq_load_plan:
