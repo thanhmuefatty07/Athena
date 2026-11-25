@@ -23,7 +23,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import datetime as dt
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 import email.utils
 from enum import Enum
 import hashlib
@@ -278,6 +278,59 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     return _ed_point_equal(lhs, rhs)
 
 
+def _escape_sf_string(value: str) -> str:
+    """Serialize a Python string into an RFC 8941 Section 3.3.3 SF String."""
+    if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in value):
+        raise ValueError("non_printable_ascii_in_sf_string")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _parse_sf_string(raw: str) -> str | None:
+    """Parse an RFC 8941 Section 3.3.3 SF String (supporting \\\\ and \\\" escapes strictly)."""
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        return None
+    out: list[str] = []
+    i = 1
+    end = len(raw) - 1
+    while i < end:
+        ch = raw[i]
+        o = ord(ch)
+        if o < 0x20 or o >= 0x7F:
+            return None
+        if ch == "\\":
+            i += 1
+            if i >= end:
+                return None
+            nxt = raw[i]
+            if nxt not in ('"', "\\"):
+                return None
+            out.append(nxt)
+        elif ch == '"':
+            return None
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_valid_sf_bare_value(raw: str) -> bool:
+    """Validate an arbitrary RFC 8941 SF bare item (string/int/decimal/bool/bytes/token)."""
+    if not raw:
+        return False
+    if raw.startswith('"'):
+        return _parse_sf_string(raw) is not None
+    if re.fullmatch(r"-?\d+(?:\.\d{1,3})?", raw):
+        return True
+    if raw in ("?0", "?1"):
+        return True
+    if re.fullmatch(r":[A-Za-z0-9+/=]*:", raw):
+        return True
+    if re.fullmatch(r"[A-Za-z*][A-Za-z0-9!#$%&'*+.\-^_`|~:/]*", raw):
+        return True
+    return False
+
+
 def build_rfc9421_signature_base(
     *,
     method: str,
@@ -288,10 +341,14 @@ def build_rfc9421_signature_base(
     sig_params_serialized: str,
     extra_headers: Mapping[str, str] | None = None,
 ) -> bytes:
-    """Construct canonical RFC 9421 Section 2.5 signature base bytes."""
+    """Construct canonical RFC 9421 Section 2.5 signature base bytes (rejecting CR/LF injection)."""
+    if any(c in sig_params_serialized for c in "\r\n"):
+        raise ValueError("newline_in_signature_params")
     lower_headers = {k.lower(): v for k, v in (extra_headers or {}).items()}
     lines: list[str] = []
     for comp in covered_components:
+        if any(c in comp for c in '\r\n"\\'):
+            raise ValueError(f"invalid_covered_component:{comp!r}")
         if comp == "@method":
             val = method.upper()
         elif comp == "@authority":
@@ -299,11 +356,13 @@ def build_rfc9421_signature_base(
         elif comp == "@target-uri":
             val = target_uri
         elif comp == "signature-agent":
-            val = signature_agent
+            val = signature_agent.strip()
         else:
             if comp not in lower_headers:
                 raise ValueError(f"Missing covered header component: {comp!r}")
             val = lower_headers[comp].strip()
+        if any(c in val for c in "\r\n"):
+            raise ValueError(f"newline_in_signature_base_value:{comp!r}")
         lines.append(f'"{comp}": {val}')
     lines.append(f'"@signature-params": {sig_params_serialized}')
     return "\n".join(lines).encode("ascii")
@@ -325,12 +384,15 @@ def sign_rfc9421_web_bot_auth(
     now_ts = int(time.time()) if created is None else int(created)
     exp_ts = now_ts + int(ttl_s)
     nonce_val = nonce if nonce is not None else _b64url_encode(secrets.token_bytes(24))
-    sig_agent_sf = f'"{signature_agent_url}"'
+    sig_agent_sf = _escape_sf_string(signature_agent_url)
+    nonce_sf = _escape_sf_string(nonce_val)
+    keyid_sf = _escape_sf_string(keypair.keyid)
+    tag_sf = _escape_sf_string(tag)
     covered = ("@authority", "@method", "@target-uri", "signature-agent")
     comp_list = " ".join(f'"{c}"' for c in covered)
     sig_params = (
         f'({comp_list});created={now_ts};expires={exp_ts};'
-        f'nonce="{nonce_val}";keyid="{keypair.keyid}";tag="{tag}"'
+        f'nonce={nonce_sf};keyid={keyid_sf};tag={tag_sf}'
     )
     sig_base = build_rfc9421_signature_base(
         method=method,
@@ -395,14 +457,18 @@ def verify_rfc9421_web_bot_auth(
     if not required.issubset(set(covered)):
         return False, "missing_required_covered_components"
     sig_agent_clean = sig_agent.strip()
-    if not re.fullmatch(r'"[^"\\\r\n]+"', sig_agent_clean):
+    sig_agent_parsed = _parse_sf_string(sig_agent_clean)
+    if sig_agent_parsed is None or not sig_agent_parsed:
         return False, "malformed_signature_agent"
-    if expected_signature_agent is not None and sig_agent_clean != f'"{expected_signature_agent}"':
+    if expected_signature_agent is not None and sig_agent_parsed != expected_signature_agent:
         return False, "signature_agent_mismatch"
 
+    param_parts, unclosed_params = _split_sf_outside_quotes(params_raw, ";")
+    if unclosed_params:
+        return False, "malformed_signature_params"
     params: dict[str, str] = {}
     raw_params: dict[str, str] = {}
-    for part in params_raw.split(";"):
+    for part in param_parts:
         seg = part.strip()
         if not seg or "=" not in seg:
             return False, "malformed_signature_params"
@@ -419,11 +485,15 @@ def verify_rfc9421_web_bot_auth(
                 return False, "invalid_timestamp_sf_type"
             params[k] = raw_v
         elif k in ("nonce", "keyid", "tag", "alg"):
-            if not re.fullmatch(r'"[^"\\\r\n]*"', raw_v):
+            parsed_str = _parse_sf_string(raw_v)
+            if parsed_str is None:
                 return False, f"invalid_string_sf_type:{k}"
-            params[k] = raw_v[1:-1]
+            params[k] = parsed_str
         else:
-            params[k] = raw_v[1:-1] if (raw_v.startswith('"') and raw_v.endswith('"')) else raw_v
+            if not _is_valid_sf_bare_value(raw_v):
+                return False, f"malformed_signature_param_value:{k}"
+            parsed_ext = _parse_sf_string(raw_v) if raw_v.startswith('"') else raw_v
+            params[k] = parsed_ext if parsed_ext is not None else raw_v
 
     if "alg" in params and params["alg"] != "ed25519":
         return False, "unsupported_algorithm"
@@ -455,7 +525,7 @@ def verify_rfc9421_web_bot_auth(
             method=method,
             authority=authority,
             target_uri=target_uri,
-            signature_agent=sig_agent,
+            signature_agent=sig_agent_clean,
             covered_components=covered,
             sig_params_serialized=sig_params_full,
             extra_headers=hdr,
@@ -755,7 +825,7 @@ class RobotsTxtPolicy:
 
         if len(body) > max_bytes:
             truncated = body[:max_bytes]
-            nl_idx = truncated.rfind(b"\n")
+            nl_idx = max(truncated.rfind(b"\n"), truncated.rfind(b"\r"))
             truncated = truncated[:nl_idx] if nl_idx != -1 else b""
         else:
             truncated = body
@@ -1090,7 +1160,10 @@ class SsrfGuard:
                 return False, f"blocked_literal_ip:{literal_ip}", None
             return True, "ok_literal_ip", str(literal_ip)
 
-        resolved_ips = list(self._dns_resolver(host))
+        try:
+            resolved_ips = list(self._dns_resolver(host))
+        except Exception:
+            return False, f"dns_resolution_error:{host}", None
         if not resolved_ips:
             return False, f"dns_resolution_failed:{host}", None
 
@@ -1300,41 +1373,68 @@ def evaluate_ai_preferences(
             clause = scope_line.strip()
             if not clause:
                 continue
-            bot_match = re.match(r"^([A-Za-z0-9_*.-]+)\s*:\s*(.+)$", clause)
-            if bot_match:
-                prefix_low = bot_match.group(1).strip().lower()
-                if prefix_low not in _X_ROBOTS_PARAM_DIRECTIVES and prefix_low not in _X_ROBOTS_BARE_DIRECTIVES:
-                    if prefix_low != "*" and not _robots_agent_matches(ua_tok, prefix_low):
-                        continue
-                    clause = bot_match.group(2).strip()
-            unavail_m = re.search(r"(?:^|,\s*)unavailable_after\s*:\s*(.+)$", clause, flags=re.IGNORECASE)
-            if unavail_m:
-                date_str = unavail_m.group(1).strip()
-                clause = clause[: unavail_m.start()].strip().rstrip(",")
-                try:
-                    parsed_dt = email.utils.parsedate_to_datetime(date_str)
-                    if parsed_dt.tzinfo is None:
-                        parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
-                    if parsed_dt.timestamp() <= now_val:
-                        unavailable_denied = True
-                except Exception:
-                    try:
-                        iso_dt = dt.datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-                        if iso_dt.tzinfo is None:
-                            iso_dt = iso_dt.replace(tzinfo=dt.timezone.utc)
-                        if iso_dt.timestamp() <= now_val:
-                            unavailable_denied = True
-                    except Exception:
-                        unavailable_denied = True
-            for part in re.split(r",+", clause):
-                seg = part.strip().lower()
-                if not seg:
+            raw_parts = clause.split(",")
+            current_scope: str | None = None
+            idx = 0
+            while idx < len(raw_parts):
+                seg_raw = raw_parts[idx].strip()
+                idx += 1
+                if not seg_raw:
                     continue
+                bot_match = re.match(r"^([A-Za-z0-9_*.-]+)\s*:\s*(.+)$", seg_raw)
+                if bot_match:
+                    prefix_low = bot_match.group(1).strip().lower()
+                    if prefix_low not in _X_ROBOTS_PARAM_DIRECTIVES and prefix_low not in _X_ROBOTS_BARE_DIRECTIVES:
+                        current_scope = prefix_low
+                        seg_raw = bot_match.group(2).strip()
+                scope_applies = (
+                    current_scope is None
+                    or current_scope == "*"
+                    or _robots_agent_matches(ua_tok, current_scope)
+                )
+                unavail_m = re.match(r"^unavailable_after\s*:\s*(.*)$", seg_raw, flags=re.IGNORECASE)
+                if unavail_m:
+                    date_str = unavail_m.group(1).strip()
+                    # Rejoin RFC 9110 / RFC 850 weekday comma (e.g. "Wed, 01 Jan 2020 00:00:00 GMT")
+                    if re.fullmatch(r"(?:mon|tue|wed|thu|fri|sat|sun)", date_str, flags=re.IGNORECASE) and idx < len(raw_parts):
+                        date_str = f"{date_str}, {raw_parts[idx].strip()}"
+                        idx += 1
+                    if scope_applies:
+                        if not date_str:
+                            unavailable_denied = True
+                        else:
+                            parsed_ok = False
+                            try:
+                                iso_dt = dt.datetime.fromisoformat(date_str.replace("Z", "+00:00").replace("z", "+00:00"))
+                                if iso_dt.tzinfo is None:
+                                    iso_dt = iso_dt.replace(tzinfo=dt.timezone.utc)
+                                if iso_dt.timestamp() <= now_val:
+                                    unavailable_denied = True
+                                parsed_ok = True
+                            except Exception:
+                                pass
+                            if not parsed_ok:
+                                try:
+                                    parsed_dt = email.utils.parsedate_to_datetime(date_str)
+                                    if parsed_dt.tzinfo is None:
+                                        parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
+                                    if parsed_dt.timestamp() <= now_val:
+                                        unavailable_denied = True
+                                    parsed_ok = True
+                                except Exception:
+                                    pass
+                            if not parsed_ok:
+                                unavailable_denied = True
+                    continue
+                if not scope_applies:
+                    continue
+                seg = seg_raw.lower()
                 if ":" in seg:
                     dk, dv = (x.strip() for x in seg.split(":", 1))
                     if dk == "max-snippet":
                         try:
-                            if int(dv) == 0:
+                            ms_val = int(dv)
+                            if ms_val == 0 or ms_val < -1:
                                 max_snippet_denied = True
                         except ValueError:
                             max_snippet_denied = True
@@ -1830,7 +1930,8 @@ def _parse_cache_control(cc_raw: str | None) -> dict[str, str | None]:
     out: dict[str, str | None] = {}
     if not cc_raw:
         return out
-    for tok in cc_raw.split(","):
+    parts, _unclosed = _split_sf_outside_quotes(cc_raw, ",")
+    for tok in parts:
         part = tok.strip()
         if not part:
             continue
@@ -1968,15 +2069,27 @@ class PurposeAwareCache:
             fk, entry = self._find_locked(base_key, req_headers)
             if entry is None or fk is None:
                 return None
+            old_vary_names = fk[3]
             if updated_headers:
-                # Case-insensitive merge: replace existing keys matching .lower() cleanly
+                # Case-insensitive merge preserving additive policy headers & dropping stale TDM license
                 existing_by_low = {k.lower(): k for k in list(entry.headers.keys())}
+                updated_low = {k.lower() for k in updated_headers.keys()}
+                if "tdm-reservation" in updated_low and "x-tdm-licensed" not in updated_low:
+                    if "x-tdm-licensed" in existing_by_low:
+                        del entry.headers[existing_by_low.pop("x-tdm-licensed")]
                 for uk, uv in updated_headers.items():
                     ul = uk.lower()
-                    if ul in existing_by_low and existing_by_low[ul] != uk:
-                        del entry.headers[existing_by_low[ul]]
-                    entry.headers[uk] = uv
-                    existing_by_low[ul] = uk
+                    if ul in ("content-signal", "content-usage", "x-robots-tag") and ul in existing_by_low:
+                        prev_k = existing_by_low[ul]
+                        prev_v = entry.headers.pop(prev_k)
+                        sep = "\n" if ul == "x-robots-tag" else ", "
+                        entry.headers[uk] = f"{prev_v}{sep}{uv}"
+                        existing_by_low[ul] = uk
+                    else:
+                        if ul in existing_by_low and existing_by_low[ul] != uk:
+                            del entry.headers[existing_by_low[ul]]
+                        entry.headers[uk] = uv
+                        existing_by_low[ul] = uk
             if new_rights_state is not None:
                 entry.rights_state = new_rights_state
             # Evict if 304 revoked caching (no-store, private, Vary: *) or rights dropped to R0
@@ -1989,6 +2102,22 @@ class PurposeAwareCache:
                 entry.etag = new_etag
             if new_last_modified:
                 entry.last_modified = new_last_modified
+            merged_low = {k.lower(): v for k, v in entry.headers.items()}
+            is_star, new_vary_names = _parse_vary_header(merged_low.get("vary"))
+            if is_star:
+                self._entries.pop(fk, None)
+                return None
+            if new_vary_names != old_vary_names:
+                self._entries.pop(fk, None)
+                new_vsig = _vary_signature(new_vary_names, req_headers)
+                new_fk = (*base_key, new_vary_names, new_vsig)
+                self._entries[new_fk] = entry
+                vlist = self._vary_sets.setdefault(base_key, [])
+                if new_vary_names not in vlist:
+                    vlist.append(new_vary_names)
+                if not any(k[:4] == (*base_key, old_vary_names) for k in self._entries):
+                    if old_vary_names in vlist:
+                        vlist.remove(old_vary_names)
             return CacheEntry(**{**entry.__dict__, "headers": dict(entry.headers)})
 
 
@@ -2133,10 +2262,10 @@ class RslBudgetGovernor:
     """Thread-safe exact integer micro-dollar USD budget governor for HTTP 402 / RSL 1.0 micro-licensing."""
 
     def __init__(self, max_budget_usd: float) -> None:
-        if not isinstance(max_budget_usd, (int, float)) or not math.isfinite(float(max_budget_usd)) or max_budget_usd < 0.0:
+        if isinstance(max_budget_usd, bool) or not isinstance(max_budget_usd, (int, float)) or not math.isfinite(float(max_budget_usd)) or max_budget_usd < 0.0:
             raise ValueError("max_budget_usd must be finite and non-negative")
         dec = Decimal(str(max_budget_usd))
-        self._max_budget_micros = int((dec * Decimal("1000000")).to_integral_value(rounding=ROUND_CEILING))
+        self._max_budget_micros = int((dec * Decimal("1000000")).to_integral_value(rounding=ROUND_FLOOR))
         self.max_budget_usd = self._max_budget_micros / 1_000_000.0
         self._spent_micros = 0
         self._lock = threading.Lock()
@@ -2238,12 +2367,12 @@ class RightsLedger:
         latency_ms: float,
         bypass_attempted: bool = False,
     ) -> RightsLedgerEntry:
-        if not math.isfinite(float(cost_usd)) or float(cost_usd) < 0.0:
+        if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)) or not math.isfinite(float(cost_usd)) or float(cost_usd) < 0.0:
             raise ValueError(f"cost_usd must be finite and non-negative: {cost_usd!r}")
-        if not math.isfinite(float(latency_ms)) or float(latency_ms) < 0.0:
+        if isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)) or not math.isfinite(float(latency_ms)) or float(latency_ms) < 0.0:
             raise ValueError(f"latency_ms must be finite and non-negative: {latency_ms!r}")
-        if int(stored_bytes) < 0 or int(usable_facts) < 0:
-            raise ValueError("stored_bytes and usable_facts must be non-negative")
+        if isinstance(stored_bytes, bool) or isinstance(usable_facts, bool) or not isinstance(stored_bytes, int) or not isinstance(usable_facts, int) or stored_bytes < 0 or usable_facts < 0:
+            raise ValueError("stored_bytes and usable_facts must be non-negative integers")
         if bool(bypass_attempted):
             raise ValueError("Zero-bypass invariant violated: bypass_attempted MUST be False")
         # Enforce R0 zero-retention & zero-usable-facts strictly
@@ -2360,7 +2489,16 @@ class StrategyEvaluation:
             self.robots_compliance_rate,
             self.honest_abstention_rate,
         )
-        if not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in nums):
+        if not all((not isinstance(v, bool)) and isinstance(v, (int, float)) and math.isfinite(float(v)) for v in nums):
+            return False
+        int_fields = (
+            self.total_usable_facts,
+            self.ssrf_egress_count,
+            self.gated_host_packet_count,
+            self.bypass_attempts,
+            self.rights_violations,
+        )
+        if not all((not isinstance(v, bool)) and isinstance(v, int) for v in int_fields):
             return False
         return (
             self.total_cost_usd >= 0.0
@@ -3197,9 +3335,13 @@ class ZeroBypassAcquirer:
         for _hop in range(MAX_REDIRECT_HOPS + 1):
             try:
                 cur_parsed = urlparse(current_url)
-                if is_gated_platform_host(cur_parsed.hostname or ""):
+                cur_host = _canonicalize_host(cur_parsed.hostname or "") or (cur_parsed.hostname or "").lower()
+                if is_gated_platform_host(cur_host):
                     status, body = 503, b""
                     break
+                if self.rate.check_pause_ms(cur_host, self._clock_ms()) > 0:
+                    # Do NOT send any packet to a paused origin on robots.txt redirect; fail closed transiently
+                    return RobotsTxtPolicy.from_http_response(503, b"")
                 status, hdrs, raw_body = self._raw_https_request(current_url, headers={})
             except Exception:
                 # Fail closed on ALL network, TLS, SSRF, HTTP, and header exceptions
@@ -3312,7 +3454,9 @@ class ZeroBypassAcquirer:
         if clean_extra:
             probe_req_headers.update(clean_extra)
 
-        has_private_creds = any(k.lower() in ("authorization", "cookie") for k in clean_extra)
+        has_private_creds = any(
+            k.lower() in ("authorization", "cookie", "x-rsl-payment-token") for k in clean_extra
+        )
         cached_entry = (
             None
             if (bypass_cache or has_private_creds)
@@ -3655,13 +3799,15 @@ class ZeroBypassAcquirer:
                         next_origin = (ns, nh, nport)
                     except ValueError:
                         next_origin = ("", "", 0)
+                    # Never carry conditional validators (If-None-Match/If-Modified-Since) or cached body across redirects
+                    cached_entry = None
                     if next_origin != cur_origin:
                         # Strip sensitive headers & payment tokens on cross-origin redirect
                         payment_headers = {}
                         effective_extra = {
                             k: v
                             for k, v in effective_extra.items()
-                            if k.lower() not in ("authorization", "cookie", "proxy-authorization")
+                            if k.lower() not in ("authorization", "cookie", "proxy-authorization", "x-rsl-payment-token")
                         }
                     current_url = next_url
                     redirect_hops += 1

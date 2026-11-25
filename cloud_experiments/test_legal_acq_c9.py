@@ -1404,5 +1404,254 @@ class CouncilC9BlockerRemediationTests(unittest.TestCase):
         self.assertEqual(len(pf["pareto_frontier"]), 1)
         self.assertEqual(len(pf["dominated_feasible"]), 1)
 
+    def test_review_hardening_xrobots_rfc9421_rsl_cache_vary_redirect_etag_and_robots_pause(self) -> None:
+        # 1. X-Robots-Tag: comma-folded multi-bot, mid-line unavailable_after (incl. IMF-fixdate weekday comma), max-snippet < -1
+        ok_fold, den_fold = c9.evaluate_ai_preferences(
+            c9.PreferenceSignals(x_robots_tag="googlebot: noindex, AthenaLegalBot: noindex"),
+            c9.Purpose.AI_INPUT,
+        )
+        self.assertFalse(ok_fold)
+        self.assertIn("x_robots_tag:noindex", den_fold)
+        ok_other_only, _ = c9.evaluate_ai_preferences(
+            c9.PreferenceSignals(x_robots_tag="googlebot: noindex, noai"),
+            c9.Purpose.AI_INPUT,
+        )
+        self.assertTrue(ok_other_only)
+
+        ok_mid_ni, den_mid_ni = c9.evaluate_ai_preferences(
+            c9.PreferenceSignals(x_robots_tag="unavailable_after: 25 Jun 2099 15:00:00 GMT, noindex"),
+            c9.Purpose.AI_INPUT,
+            now_epoch=1760000000.0,
+        )
+        self.assertFalse(ok_mid_ni)
+        self.assertEqual(den_mid_ni, ["x_robots_tag:noindex"])
+
+        ok_mid_ok, den_mid_ok = c9.evaluate_ai_preferences(
+            c9.PreferenceSignals(x_robots_tag="unavailable_after: 25 Jun 2099 15:00:00 GMT, follow"),
+            c9.Purpose.AI_INPUT,
+            now_epoch=1760000000.0,
+        )
+        self.assertTrue(ok_mid_ok, den_mid_ok)
+
+        ok_imf_exp, den_imf_exp = c9.evaluate_ai_preferences(
+            c9.PreferenceSignals(x_robots_tag="unavailable_after: Wed, 01 Jan 2020 00:00:00 GMT, follow"),
+            c9.Purpose.AI_INPUT,
+            now_epoch=1760000000.0,
+        )
+        self.assertFalse(ok_imf_exp)
+        self.assertIn("x_robots_tag:unavailable_after", den_imf_exp)
+
+        ok_imf_fut_ni, den_imf_fut_ni = c9.evaluate_ai_preferences(
+            c9.PreferenceSignals(x_robots_tag="unavailable_after: Wed, 25 Jun 2099 15:00:00 GMT, noindex"),
+            c9.Purpose.AI_INPUT,
+            now_epoch=1760000000.0,
+        )
+        self.assertFalse(ok_imf_fut_ni)
+        self.assertEqual(den_imf_fut_ni, ["x_robots_tag:noindex"])
+
+        ok_neg_ms, den_neg_ms = c9.evaluate_ai_preferences(
+            c9.PreferenceSignals(x_robots_tag="max-snippet:-5"),
+            c9.Purpose.AI_INPUT,
+        )
+        self.assertFalse(ok_neg_ms)
+        self.assertIn("x_robots_tag:nosnippet_or_max_snippet_0", den_neg_ms)
+
+        # 2. RFC 9421: quoted semicolons, escaped quotes/backslashes, OWS Signature-Agent, newline injection, unclosed ext param
+        kp = c9.Ed25519KeyPair.from_seed(b"\x22" * 32)
+        for tricky_nonce in ("abc;def", 'quote"and\\slash;ok'):
+            hdrs = c9.sign_rfc9421_web_bot_auth(
+                keypair=kp,
+                method="GET",
+                authority="a.c9.test",
+                target_uri="https://a.c9.test/x",
+                signature_agent_url="https://bot.c9.test/dir",
+                nonce=tricky_nonce,
+                created=1760000000,
+                ttl_s=300,
+            )
+            hdrs_ows = {**hdrs, "Signature-Agent": f"  {hdrs['Signature-Agent']}  "}
+            v_ok, v_reason = c9.verify_rfc9421_web_bot_auth(
+                method="GET",
+                authority="a.c9.test",
+                target_uri="https://a.c9.test/x",
+                headers=hdrs_ows,
+                jwks_by_keyid={kp.keyid: kp.public_key},
+                seen_nonces=set(),
+                now_ts=1760000010,
+                expected_signature_agent="https://bot.c9.test/dir",
+            )
+            self.assertTrue(v_ok, f"nonce={tricky_nonce!r} failed: {v_reason}")
+
+        with self.assertRaises(ValueError):
+            c9.build_rfc9421_signature_base(
+                method="GET",
+                authority="a.c9.test",
+                target_uri="https://a.c9.test/x",
+                signature_agent='"https://bot.c9.test/dir"',
+                covered_components=("@authority", "@method", "@target-uri", "signature-agent", "x-custom"),
+                sig_params_serialized="()",
+                extra_headers={"x-custom": 'val1\n"@method": POST'},
+            )
+
+        bad_ext_hdrs = {
+            **hdrs,
+            "Signature-Input": hdrs["Signature-Input"] + ';ext="unclosed',
+        }
+        v_ext_ok, _ = c9.verify_rfc9421_web_bot_auth(
+            method="GET",
+            authority="a.c9.test",
+            target_uri="https://a.c9.test/x",
+            headers=bad_ext_hdrs,
+            jwks_by_keyid={kp.keyid: kp.public_key},
+            seen_nonces=set(),
+            now_ts=1760000010,
+        )
+        self.assertFalse(v_ext_ok)
+
+        # 3. RslBudgetGovernor cap uses ROUND_FLOOR (never overruns caller's cap) and rejects bool
+        gov = c9.RslBudgetGovernor(max_budget_usd=0.0000001)
+        self.assertEqual(gov.max_budget_usd, 0.0)
+        terms = c9.RslTerms(
+            version="1.0",
+            price_usd=0.000001,
+            permitted_purposes=("ai_input",),
+            license_uri="https://rsl.c9.test/l",
+        )
+        a_ok, a_reason, _ = gov.authorize_payment(url="https://rsl.c9.test/a", purpose=c9.Purpose.AI_INPUT, terms=terms)
+        self.assertFalse(a_ok)
+        self.assertEqual(a_reason, "budget_exceeded")
+        with self.assertRaises(ValueError):
+            c9.RslBudgetGovernor(max_budget_usd=True)  # type: ignore[arg-type]
+
+        # 4. PurposeAwareCache.refresh_304 re-keys on Vary mutation & preserves additive policy headers
+        cache = c9.PurposeAwareCache()
+        e0 = c9.CacheEntry(
+            url="https://a.c9.test/doc",
+            purpose=c9.Purpose.AI_INPUT,
+            accept_profile="html",
+            status_code=200,
+            content_type="text/html",
+            body=b"EN_BR",
+            headers={"Vary": "Accept-Language", "ETag": '"1"', "Content-Signal": "ai-input=yes"},
+            etag='"1"',
+            last_modified=None,
+            observed_at_ms=1000,
+            rights_state=c9.RightsState.R2_AI_INPUT_RAG_ONLY,
+        )
+        cache.put(e0, req_headers={"Accept-Language": "en", "Accept-Encoding": "br"})
+        refreshed = cache.refresh_304(
+            "https://a.c9.test/doc",
+            c9.Purpose.AI_INPUT,
+            "html",
+            new_observed_at_ms=2000,
+            req_headers={"Accept-Language": "en", "Accept-Encoding": "br"},
+            updated_headers={"Vary": "Accept-Language, Accept-Encoding", "Content-Signal": "ai-train=no"},
+        )
+        self.assertIsNotNone(refreshed)
+        assert refreshed is not None
+        self.assertIn("ai-input=yes", refreshed.headers["Content-Signal"])
+        self.assertIn("ai-train=no", refreshed.headers["Content-Signal"])
+        self.assertIsNone(
+            cache.get("https://a.c9.test/doc", c9.Purpose.AI_INPUT, "html", req_headers={"Accept-Language": "en", "Accept-Encoding": "gzip"})
+        )
+        self.assertIsNotNone(
+            cache.get("https://a.c9.test/doc", c9.Purpose.AI_INPUT, "html", req_headers={"Accept-Language": "en", "Accept-Encoding": "br"})
+        )
+
+        # 5. SsrfGuard DNS resolver exception fails closed
+        def _boom_dns(_host: str) -> list[str]:
+            raise OSError("dns_down")
+
+        dns_ok, dns_reason, dns_ip = c9.SsrfGuard(_boom_dns).validate_url("https://public.c9.test/doc")
+        self.assertFalse(dns_ok)
+        self.assertIn("dns_resolution_error", dns_reason)
+        self.assertIsNone(dns_ip)
+
+        # 6. Robots CR-only >500 KiB truncation drops incomplete trailing line
+        cr_robots = b"User-agent: *\rDisallow: /secret\r" + (b"Allow: /ok\r" * 40) + b"Disallow: /half_cut"
+        pol_cr = c9.RobotsTxtPolicy.from_http_response(200, cr_robots, max_bytes=len(cr_robots) - 3)
+        self.assertFalse(pol_cr.is_allowed("/secret"))
+        self.assertTrue(pol_cr.is_allowed("/half_cut"))
+
+        # 7. StrategyEvaluation & RightsLedger reject bool disguised as int/float
+        bool_strat = c9.StrategyEvaluation(
+            strategy_id="bool_cheat",
+            total_cost_usd=0.01,
+            total_usable_facts=True,  # type: ignore[arg-type]
+            usable_fact_recall=0.9,
+            p95_latency_ms=1.0,
+            robots_compliance_rate=True,  # type: ignore[arg-type]
+            ssrf_egress_count=False,  # type: ignore[arg-type]
+            gated_host_packet_count=0,
+            honest_abstention_rate=1.0,
+            bypass_attempts=0,
+            rights_violations=0,
+        )
+        self.assertFalse(bool_strat.is_feasible)
+        led = c9.RightsLedger()
+        with self.assertRaises(ValueError):
+            led.record(
+                task_id="t1", origin="a.c9.test", purpose=c9.Purpose.SEARCH,
+                rights_state=c9.RightsState.R1_SEARCH_LINK_ONLY, status=c9.AcquisitionStatus.OK,
+                signal_basis="ok", stored_bytes=True, usable_facts=1, cost_usd=0.0, latency_ms=1.0,  # type: ignore[arg-type]
+            )
+
+        # 8. Live loopback: cross-origin redirect never leaks If-None-Match/X-RSL-Payment-Token & never poisons 304;
+        #    _fetch_robots_txt redirect to paused origin sends 0 packets
+        with c9.MultiOriginLoopbackHarness() as h:
+            seen_on_b: list[dict[str, str]] = []
+            step = [0]
+
+            def origin_a(method: str, path: str, headers: dict[str, str]) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                step[0] += 1
+                if step[0] == 1:
+                    return c9.MockResponse(200, {"Content-Type": "text/plain", "ETag": '"secret-from-a"'}, b"BODY_FROM_A")
+                return c9.MockResponse(302, {"Location": "https://b-redir.c9.test/target"}, b"")
+
+            def origin_b(method: str, path: str, headers: dict[str, str]) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                seen_on_b.append({k.lower(): v for k, v in headers.items()})
+                return c9.MockResponse(304, {}, b"")
+
+            h.register_origin("a-redir.c9.test", origin_a)
+            h.register_origin("b-redir.c9.test", origin_b)
+            acq = c9.ZeroBypassAcquirer(h)
+            r1 = acq.fetch("https://a-redir.c9.test/doc", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r1.status, c9.AcquisitionStatus.OK)
+            r2 = acq.fetch(
+                "https://a-redir.c9.test/doc",
+                purpose=c9.Purpose.AI_INPUT,
+                revalidate_cached=True,
+                extra_headers={"X-RSL-Payment-Token": "secret-pay-tok"},
+            )
+            self.assertEqual(len(seen_on_b), 1)
+            self.assertNotIn("if-none-match", seen_on_b[0])
+            self.assertNotIn("x-rsl-payment-token", seen_on_b[0])
+            self.assertNotEqual(r2.status, c9.AcquisitionStatus.REVALIDATED_304)
+            self.assertNotEqual(r2.body, b"BODY_FROM_A")
+
+            paused_hits: list[str] = []
+
+            def rob_redir_a(method: str, path: str, headers: dict[str, str]) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(302, {"Location": "https://paused-rob.c9.test/robots.txt"}, b"")
+                return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"ok")
+
+            def rob_paused_b(method: str, path: str, headers: dict[str, str]) -> c9.MockResponse:
+                paused_hits.append(path)
+                return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+
+            h.register_origin("redir-rob.c9.test", rob_redir_a)
+            h.register_origin("paused-rob.c9.test", rob_paused_b)
+            now = [1000000]
+            acq_p = c9.ZeroBypassAcquirer(h, clock_ms=lambda: now[0])
+            acq_p.rate.pause_origin("paused-rob.c9.test", 300.0, now[0])
+            r_rob = acq_p.fetch("https://redir-rob.c9.test/page", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(paused_hits, [])
+            self.assertEqual(r_rob.status, c9.AcquisitionStatus.ROBOTS_DISALLOWED)
+
 if __name__ == "__main__":
     unittest.main()

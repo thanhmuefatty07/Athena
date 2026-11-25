@@ -659,6 +659,25 @@ def estimate_wave_cost_usd(wave: WavePlan, hours_override: float | None = None) 
 # ---------------------------------------------------------------------------
 
 
+def _parse_bool_for_bigquery(value: Any, col_label: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        raise SpecValidationError(f"Invalid integer boolean {value!r} for BigQuery BOOL column {col_label}")
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "t", "yes"):
+            return True
+        if low in ("false", "0", "f", "no"):
+            return False
+        raise SpecValidationError(f"Invalid string boolean {value!r} for BigQuery BOOL column {col_label}")
+    raise SpecValidationError(
+        f"Unsupported value {value!r} (type {type(value).__name__}) for BigQuery BOOL column {col_label}"
+    )
+
+
 def _parse_iso_timestamp_utc(value: Any) -> dt.datetime | None:
     if value is None:
         return None
@@ -724,6 +743,10 @@ def normalize_parquet_for_bigquery(
         nullable = field_obj.nullable
         if cname in ts_cols:
             target_type = pa.timestamp("us", tz="UTC")
+            if col.null_count > 0:
+                raise SpecValidationError(
+                    f"NULL value refused in BigQuery NOT NULL TIMESTAMP column {table_name}.{cname}"
+                )
             if pa.types.is_timestamp(field_obj.type):
                 if field_obj.type != target_type:
                     raw_vals = [_parse_iso_timestamp_utc(v) for v in col.to_pylist()]
@@ -739,15 +762,17 @@ def normalize_parquet_for_bigquery(
                 raise SpecValidationError(
                     f"Unsupported type {field_obj.type} for BigQuery TIMESTAMP column {table_name}.{cname}"
                 )
-            new_fields.append(pa.field(cname, target_type, nullable=nullable))
+            new_fields.append(pa.field(cname, target_type, nullable=False))
             new_arrays.append(arr)
         elif cname in json_cols:
             py_vals = col.to_pylist()
-            validated_strs: list[str | None] = []
+            validated_strs: list[str] = []
             for v in py_vals:
                 if v is None:
-                    validated_strs.append(None)
-                elif isinstance(v, str):
+                    raise SpecValidationError(
+                        f"NULL value refused in BigQuery NOT NULL JSON column {table_name}.{cname}"
+                    )
+                if isinstance(v, str):
                     try:
                         json.loads(v)
                     except json.JSONDecodeError as exc:
@@ -764,19 +789,23 @@ def normalize_parquet_for_bigquery(
                 if field_obj.type != json_type:
                     converted_json.append(cname)
                 arr = pa.array(validated_strs, type=json_type)
-                new_fields.append(pa.field(cname, json_type, nullable=nullable))
+                new_fields.append(pa.field(cname, json_type, nullable=False))
             else:
                 arr = pa.array(validated_strs, type=pa.string())
-                new_fields.append(pa.field(cname, pa.string(), nullable=nullable))
+                new_fields.append(pa.field(cname, pa.string(), nullable=False))
             new_arrays.append(arr)
         elif cname in bool_cols:
+            if col.null_count > 0:
+                raise SpecValidationError(
+                    f"NULL value refused in BigQuery NOT NULL BOOL column {table_name}.{cname}"
+                )
             if pa.types.is_boolean(field_obj.type):
                 arr = col.combine_chunks()
             else:
-                py_vals = [None if v is None else bool(v) for v in col.to_pylist()]
+                py_vals = [_parse_bool_for_bigquery(v, f"{table_name}.{cname}") for v in col.to_pylist()]
                 arr = pa.array(py_vals, type=pa.bool_())
                 converted_bool.append(cname)
-            new_fields.append(pa.field(cname, pa.bool_(), nullable=nullable))
+            new_fields.append(pa.field(cname, pa.bool_(), nullable=False))
             new_arrays.append(arr)
         else:
             new_fields.append(field_obj)
@@ -1144,6 +1173,7 @@ def _common_lssd_mount_prelude() -> str:
     return """#!/usr/bin/env bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+export PATH="${PATH}:/usr/sbin:/sbin"
 ARTIFACTS_DIR="/var/tmp/athena_artifacts"
 REPO_DIR="${ATHENA_REPO_DIR:-/var/tmp/athena_repo}"
 mkdir -p "${ARTIFACTS_DIR}/parquet" "${ARTIFACTS_DIR}/raw"
@@ -1288,7 +1318,7 @@ def _render_cpu_mem_pmu_wave_script(
       --arm-a legacy --arm-b breakthrough \\
       --url "${REAL_BENCH_URL}" \\
       --boilerplate-policy main_content_v1 \\
-      --charset-mode auto \\
+      --charset-mode sniffing_enabled \\
       --threads 1 --pin-cpu 0 --qos interactive \\
       --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
       --html-file "${BENCH_HTML}" > "${ARTIFACTS_DIR}/raw/bolt_train_mode_a_cpu_${tc}_${cpu}.json"
@@ -1437,7 +1467,7 @@ for tc in "${{RUST_TOOLCHAINS[@]}}"; do
         --arm-a legacy --arm-b breakthrough \\
         --url "${{REAL_BENCH_URL}}" \\
         --boilerplate-policy main_content_v1 \\
-        --charset-mode auto \\
+        --charset-mode sniffing_enabled \\
         --threads 1 --pin-cpu 0 --qos interactive \\
         --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
         --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_a_cpu_${{tc}}_${{cpu}}.json"
@@ -1447,7 +1477,7 @@ for tc in "${{RUST_TOOLCHAINS[@]}}"; do
         --contender breakthrough \\
         --url "${{REAL_BENCH_URL}}" \\
         --boilerplate-policy main_content_v1 \\
-        --charset-mode auto \\
+        --charset-mode sniffing_enabled \\
         --threads 1 --pin-cpu 0 --qos interactive \\
         --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_a_mem_${{tc}}_${{cpu}}.json"
 
@@ -1456,11 +1486,12 @@ for tc in "${{RUST_TOOLCHAINS[@]}}"; do
         --contender breakthrough \\
         --url "${{REAL_BENCH_URL}}" \\
         --boilerplate-policy main_content_v1 \\
-        --charset-mode auto \\
+        --charset-mode sniffing_enabled \\
         --workers 4 --pin-cpu 0 --qos worker \\
         --soft-budget-ms 50 --watchdog-ms 250 \\
         --jsonl-out "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_b_${{tc}}_${{cpu}}.jsonl" \\
-        --summary-out "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_b_${{tc}}_${{cpu}}_summary.json"
+        --summary-out "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_b_${{tc}}_${{cpu}}_summary.json" \\
+        < "${{BENCH_HTML}}"
 
     LLVM_PROFILE_FILE="${{PGO_DIR}}/core_probe_%p_%m.profraw" \\
       "${{CORE_PROBE_BIN}}" theory-matrix - 20 > "${{ARTIFACTS_DIR}}/raw/pgo_train_core_probe_${{tc}}_${{cpu}}.json"
@@ -1487,7 +1518,7 @@ for tc in "${{RUST_TOOLCHAINS[@]}}"; do
         --arm-a legacy --arm-b breakthrough \\
         --url "${{REAL_BENCH_URL}}" \\
         --boilerplate-policy main_content_v1 \\
-        --charset-mode auto \\
+        --charset-mode sniffing_enabled \\
         --threads 1 --pin-cpu 0 --qos interactive \\
         --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
         --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/mode_a_cpu_${{tc}}_${{cpu}}.json"
@@ -1497,7 +1528,7 @@ for tc in "${{RUST_TOOLCHAINS[@]}}"; do
         --contender breakthrough \\
         --url "${{REAL_BENCH_URL}}" \\
         --boilerplate-policy main_content_v1 \\
-        --charset-mode auto \\
+        --charset-mode sniffing_enabled \\
         --threads 1 --pin-cpu 0 --qos interactive \\
         --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/mode_a_mem_${{tc}}_${{cpu}}.json"
 
@@ -1525,7 +1556,7 @@ for alloc in "${{ALLOCATORS[@]}}"; do
           --contender breakthrough \\
           --url "${{REAL_BENCH_URL}}" \\
           --boilerplate-policy main_content_v1 \\
-          --charset-mode auto \\
+          --charset-mode sniffing_enabled \\
           --threads 1 --pin-cpu 0 --qos interactive \\
           --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json"
     else
@@ -1535,7 +1566,7 @@ for alloc in "${{ALLOCATORS[@]}}"; do
           --contender breakthrough \\
           --url "${{REAL_BENCH_URL}}" \\
           --boilerplate-policy main_content_v1 \\
-          --charset-mode auto \\
+          --charset-mode sniffing_enabled \\
           --threads 1 --pin-cpu 0 --qos interactive \\
           --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json"
     fi
@@ -1565,7 +1596,7 @@ for spec in "${{CPU_MAX_SLICES[@]}}"; do
       --arm-a legacy --arm-b breakthrough \\
       --url "${{REAL_BENCH_URL}}" \\
       --boilerplate-policy main_content_v1 \\
-      --charset-mode auto \\
+      --charset-mode sniffing_enabled \\
       --threads 1 --pin-cpu 0 --qos interactive \\
       --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
       --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/cpumax_${{quota%%%}}.json"
@@ -1734,6 +1765,8 @@ EOF
     sleep 1
   done
   echo "[${{WAVE_ID}}] FATAL: SUT daemons failed readiness (h2=${{H2_READY}}, mcp=${{MCP_READY}})" >&2
+  _stop_pid_file "${{MCP_PID_FILE}}"
+  _stop_pid_file "${{H2_PID_FILE}}"
   return 1
 }}
 
@@ -1898,6 +1931,8 @@ for entry in "${{WAN_PROFILES[@]}}"; do
   tc -s filter show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/filter_${{prof_name}}.txt"
   echo "[${{WAVE_ID}}] profile=${{prof_name}} target=${{SUT_INTERNAL_IP}}:${{SUT_PORT}} mcp=${{SUT_INTERNAL_IP}}:${{MCP_PORT}} nic=${{NIC}}" >> "${{ARTIFACTS_DIR}}/raw/loadgen_steps.log"
 
+  PYTHONPATH="${{REPO_DIR}}" \\
+  ATHENA_L03_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:-athena-plane3-${{RUN_ID}}-${{WAVE_ID}}}}" \\
   SUT_URL="https://${{SUT_INTERNAL_IP}}:${{SUT_PORT}}" \\
   SUT_MCP_URL="http://${{SUT_INTERNAL_IP}}:${{MCP_PORT}}/mcp" \\
   WAN_PROFILE="${{prof_name}}" \\
@@ -2525,9 +2560,15 @@ class Plane3Orchestrator:
             existing_nats: list[dict[str, Any]] = []
         else:
             r_net = router_obj.get("network")
-            if r_net and not str(r_net).rstrip("/").endswith(f"/networks/{VPC_NETWORK}") and str(r_net) != VPC_NETWORK:
+            if (
+                not r_net
+                or (
+                    not str(r_net).rstrip("/").endswith(f"/networks/{VPC_NETWORK}")
+                    and str(r_net) != VPC_NETWORK
+                )
+            ):
                 raise SpecValidationError(
-                    f"Existing router {ROUTER_NAME!r} attached to wrong network {r_net!r}; expected {VPC_NETWORK!r}."
+                    f"Existing router {ROUTER_NAME!r} attached to missing or wrong network {r_net!r}; expected {VPC_NETWORK!r}."
                 )
             actions["router"] = "exists"
             existing_nats = list(router_obj.get("nats") or [])
@@ -2546,7 +2587,7 @@ class Plane3Orchestrator:
                 "list",
                 f"--project={self.project_id}",
                 f'--filter=network~"/networks/{VPC_NETWORK}$"',
-                "--format=json(name,network,sourceTags,targetTags,sourceRanges)",
+                "--format=json(name,network,sourceTags,targetTags,sourceRanges,sourceServiceAccounts,targetServiceAccounts)",
                 "--limit=50",
                 "--quiet",
             ],
@@ -2570,13 +2611,17 @@ class Plane3Orchestrator:
                     raise SpecValidationError(
                         f"Existing east-west firewall {fw_name!r} MUST be tag-only, found sourceRanges={fw_obj['sourceRanges']!r}."
                     )
-                if "sourceTags" in fw_obj and set(fw_obj.get("sourceTags") or []) != {exp_src_tag}:
+                if fw_obj.get("sourceServiceAccounts") or fw_obj.get("targetServiceAccounts"):
                     raise SpecValidationError(
-                        f"Existing firewall {fw_name!r} has wrong sourceTags={fw_obj.get('sourceTags')!r}; expected [{exp_src_tag!r}]."
+                        f"Existing east-west firewall {fw_name!r} MUST be tag-only (no service accounts)."
                     )
-                if "targetTags" in fw_obj and set(fw_obj.get("targetTags") or []) != {exp_tgt_tag}:
+                if set(fw_obj.get("sourceTags") or []) != {exp_src_tag}:
                     raise SpecValidationError(
-                        f"Existing firewall {fw_name!r} has wrong targetTags={fw_obj.get('targetTags')!r}; expected [{exp_tgt_tag!r}]."
+                        f"Existing firewall {fw_name!r} has missing or wrong sourceTags={fw_obj.get('sourceTags')!r}; expected [{exp_src_tag!r}]."
+                    )
+                if set(fw_obj.get("targetTags") or []) != {exp_tgt_tag}:
+                    raise SpecValidationError(
+                        f"Existing firewall {fw_name!r} has missing or wrong targetTags={fw_obj.get('targetTags')!r}; expected [{exp_tgt_tag!r}]."
                     )
                 actions[fw_name] = "exists"
             else:
@@ -2622,14 +2667,14 @@ class Plane3Orchestrator:
         )
         if bkt_obj is not None:
             bkt_loc = bkt_obj.get("location")
-            if bkt_loc and str(bkt_loc).lower() != self.region.lower():
+            if not bkt_loc or str(bkt_loc).lower() != self.region.lower():
                 raise SpecValidationError(
-                    f"Existing GCS bucket {GCS_ARCHIVE_BUCKET} is in {bkt_loc!r}, expected {self.region!r} (zero-egress requirement)."
+                    f"Existing GCS bucket {GCS_ARCHIVE_BUCKET} has missing or wrong location {bkt_loc!r}, expected {self.region!r} (zero-egress requirement)."
                 )
             ubla = bkt_obj.get("uniform_bucket_level_access")
-            if ubla is False:
+            if ubla is not True:
                 raise SpecValidationError(
-                    f"Existing GCS bucket {GCS_ARCHIVE_BUCKET} has uniform_bucket_level_access disabled."
+                    f"Existing GCS bucket {GCS_ARCHIVE_BUCKET} must have uniform_bucket_level_access=True, got {ubla!r}."
                 )
             actions["gcs_bucket"] = "exists"
         else:
@@ -2654,9 +2699,9 @@ class Plane3Orchestrator:
             if not isinstance(bq_meta, dict):
                 raise OrchestratorError(f"Unexpected bq show payload: {type(bq_meta).__name__}")
             ds_loc = bq_meta.get("location")
-            if ds_loc and str(ds_loc).lower() != BQ_LOCATION.lower():
+            if not ds_loc or str(ds_loc).lower() != BQ_LOCATION.lower():
                 raise SpecValidationError(
-                    f"Existing BigQuery dataset {BQ_DATASET} is in {ds_loc!r}, expected {BQ_LOCATION!r}."
+                    f"Existing BigQuery dataset {BQ_DATASET} has missing or wrong location {ds_loc!r}, expected {BQ_LOCATION!r}."
                 )
             actions["bq_dataset"] = "exists"
         else:

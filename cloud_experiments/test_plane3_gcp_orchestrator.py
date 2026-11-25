@@ -573,19 +573,34 @@ class OrchestratorLifecycleTests(unittest.TestCase):
             if cmd[:4] == ["gcloud", "compute", "routers", "list"]:
                 return p3.CommandResult(
                     0,
-                    json.dumps([{"name": p3.ROUTER_NAME, "nats": [{"name": p3.NAT_NAME}]}]),
+                    json.dumps([{
+                        "name": p3.ROUTER_NAME,
+                        "network": f"https://www.googleapis.com/compute/v1/projects/{p3.AUTHORIZED_PROJECT_ID}/global/networks/{p3.VPC_NETWORK}",
+                        "nats": [{"name": p3.NAT_NAME}],
+                    }]),
                     "",
                 )
             if cmd[:4] == ["gcloud", "compute", "firewall-rules", "list"]:
                 return p3.CommandResult(
                     0,
-                    json.dumps([{"name": p3.FIREWALL_LOADGEN_TO_SUT}, {"name": p3.FIREWALL_SUT_TO_LOADGEN}]),
+                    json.dumps([
+                        {"name": p3.FIREWALL_LOADGEN_TO_SUT, "sourceTags": [p3.LOADGEN_TAG], "targetTags": [p3.SUT_TAG]},
+                        {"name": p3.FIREWALL_SUT_TO_LOADGEN, "sourceTags": [p3.SUT_TAG], "targetTags": [p3.LOADGEN_TAG]},
+                    ]),
                     "",
                 )
             if cmd[:4] == ["gcloud", "storage", "buckets", "list"]:
-                return p3.CommandResult(0, json.dumps([{"name": "athena-bench-evidence-261017"}]), "")
+                return p3.CommandResult(
+                    0,
+                    json.dumps([{
+                        "name": "athena-bench-evidence-261017",
+                        "location": "US-CENTRAL1",
+                        "uniform_bucket_level_access": True,
+                    }]),
+                    "",
+                )
             if cmd[0] == "bq" and "show" in cmd and "--label" not in cmd:
-                return p3.CommandResult(0, '{"id":"exists"}', "")
+                return p3.CommandResult(0, '{"id":"exists","location":"us-central1"}', "")
             raise AssertionError(f"Unexpected create command when Wave-0 already exists: {cmd}")
 
         orch = p3.Plane3Orchestrator(runner=runner_all_exist)
@@ -1206,6 +1221,123 @@ class Plane3CouncilBlockerRemediationTests(unittest.TestCase):
 
         with self.assertRaises(p3.SpecValidationError):
             p3.Plane3Orchestrator(runner=wrong_gcs_region_runner).ensure_wave0_ready()
+
+    def test_review_hardening_real_cli_flags_bool_parquet_and_unconditional_wave0(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        plans = p3.build_default_wave_plans("v5-rev-01")
+        for wid in ("W1", "W2"):
+            script = plans[wid].remote_scripts["sut"]
+            self.assertNotIn("--charset-mode auto", script)
+            self.assertIn("--charset-mode sniffing_enabled", script)
+            self.assertIn('< "${BENCH_HTML}"', script)
+            self.assertIn('export PATH="${PATH}:/usr/sbin:/sbin"', script)
+
+        for wid in ("W3", "W4"):
+            sut_s = plans[wid].remote_scripts["sut"]
+            lg_s = plans[wid].remote_scripts["loadgen"]
+            self.assertIn('export PATH="${PATH}:/usr/sbin:/sbin"', sut_s)
+            self.assertIn('export PATH="${PATH}:/usr/sbin:/sbin"', lg_s)
+            self.assertIn('_stop_pid_file "${MCP_PID_FILE}"', sut_s)
+            self.assertIn('PYTHONPATH="${REPO_DIR}"', lg_s)
+            self.assertIn("ATHENA_L03_AUTH_TOKEN=", lg_s)
+
+        # Strict BOOL parsing & NOT NULL checks in normalize_parquet_for_bigquery
+        with tempfile.TemporaryDirectory() as td:
+            fp_bool = Path(td) / "macroblock_timings_v5.parquet"
+            pq.write_table(
+                pa.table({
+                    "run_id": ["r1", "r2", "r3", "r4"],
+                    "recorded_at": ["2026-11-25T10:00:00Z"] * 4,
+                    "is_warmup": ["false", "0", "true", "1"],
+                }),
+                fp_bool,
+            )
+            p3.normalize_parquet_for_bigquery(fp_bool, "macroblock_timings_v5")
+            out_tbl = pq.read_table(fp_bool)
+            self.assertEqual(out_tbl.column("is_warmup").to_pylist(), [False, False, True, True])
+
+            fp_bad_bool = Path(td) / "bad_bool.parquet"
+            pq.write_table(
+                pa.table({
+                    "run_id": ["r1"],
+                    "recorded_at": ["2026-11-25T10:00:00Z"],
+                    "is_warmup": [2],
+                }),
+                fp_bad_bool,
+            )
+            with self.assertRaises(p3.SpecValidationError):
+                p3.normalize_parquet_for_bigquery(fp_bad_bool, "macroblock_timings_v5")
+
+            fp_null_json = Path(td) / "null_json.parquet"
+            pq.write_table(
+                pa.table({
+                    "run_id": ["r1"],
+                    "recorded_at": ["2026-11-25T10:00:00Z"],
+                    "config_json": pa.array([None], type=pa.string()),
+                }),
+                fp_null_json,
+            )
+            with self.assertRaises(p3.SpecValidationError):
+                p3.normalize_parquet_for_bigquery(fp_null_json, "runs_v5")
+
+        # Unconditional Wave-0 validation rejects tagless firewalls, serviceAccounts, missing UBLA/location/network
+        def _make_wave0_runner(router_obj, fw_list, bkt_obj, bq_obj):
+            def _run(cmd, env, timeout_s):
+                if cmd[:3] == ["gcloud", "compute", "routers"]:
+                    return p3.CommandResult(0, json.dumps([router_obj]), "")
+                if cmd[:3] == ["gcloud", "compute", "firewall-rules"]:
+                    return p3.CommandResult(0, json.dumps(fw_list), "")
+                if cmd[:3] == ["gcloud", "storage", "buckets"]:
+                    return p3.CommandResult(0, json.dumps([bkt_obj]), "")
+                if cmd[0] == "bq":
+                    return p3.CommandResult(0, json.dumps(bq_obj), "")
+                return p3.CommandResult(0, "[]", "")
+            return _run
+
+        good_router = {"name": p3.ROUTER_NAME, "network": p3.VPC_NETWORK, "nats": [{"name": p3.NAT_NAME}]}
+        good_fws = [
+            {"name": p3.FIREWALL_LOADGEN_TO_SUT, "sourceTags": [p3.LOADGEN_TAG], "targetTags": [p3.SUT_TAG]},
+            {"name": p3.FIREWALL_SUT_TO_LOADGEN, "sourceTags": [p3.SUT_TAG], "targetTags": [p3.LOADGEN_TAG]},
+        ]
+        good_bkt = {"name": p3.GCS_ARCHIVE_BUCKET.removeprefix("gs://"), "location": "US-CENTRAL1", "uniform_bucket_level_access": True}
+        good_bq = {"id": "exists", "location": "us-central1"}
+
+        # Tagless wide-open firewall rejected
+        with self.assertRaises(p3.SpecValidationError):
+            p3.Plane3Orchestrator(
+                runner=_make_wave0_runner(good_router, [{"name": p3.FIREWALL_LOADGEN_TO_SUT}, good_fws[1]], good_bkt, good_bq)
+            ).ensure_wave0_ready()
+
+        # Service-account firewall rejected
+        with self.assertRaises(p3.SpecValidationError):
+            p3.Plane3Orchestrator(
+                runner=_make_wave0_runner(
+                    good_router,
+                    [{**good_fws[0], "sourceServiceAccounts": ["sa@proj.iam.gserviceaccount.com"]}, good_fws[1]],
+                    good_bkt,
+                    good_bq,
+                )
+            ).ensure_wave0_ready()
+
+        # Missing router network rejected
+        with self.assertRaises(p3.SpecValidationError):
+            p3.Plane3Orchestrator(
+                runner=_make_wave0_runner({"name": p3.ROUTER_NAME, "nats": [{"name": p3.NAT_NAME}]}, good_fws, good_bkt, good_bq)
+            ).ensure_wave0_ready()
+
+        # Missing UBLA flag rejected
+        with self.assertRaises(p3.SpecValidationError):
+            p3.Plane3Orchestrator(
+                runner=_make_wave0_runner(good_router, good_fws, {"name": good_bkt["name"], "location": "US-CENTRAL1"}, good_bq)
+            ).ensure_wave0_ready()
+
+        # Missing BQ location rejected
+        with self.assertRaises(p3.SpecValidationError):
+            p3.Plane3Orchestrator(
+                runner=_make_wave0_runner(good_router, good_fws, good_bkt, {"id": "exists"})
+            ).ensure_wave0_ready()
 
 if __name__ == "__main__":
     unittest.main()
