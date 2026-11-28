@@ -959,7 +959,13 @@ def _canonicalize_host(raw_host: str) -> str | None:
     stripped = raw_host.strip()
     if stripped.startswith("[") and stripped.endswith("]"):
         inner = stripped[1:-1].strip().lower()
-        return inner or None
+        if not inner or "[" in inner or "]" in inner:
+            return None
+        try:
+            inner.encode("ascii")
+        except UnicodeEncodeError:
+            return None
+        return inner
     if ":" in stripped:
         try:
             stripped.encode("ascii")
@@ -974,6 +980,25 @@ def _canonicalize_host(raw_host: str) -> str | None:
     if not ascii_host or ".." in ascii_host:
         return None
     return ascii_host
+
+
+def _format_host_for_authority(host: str) -> str:
+    """Preserve brackets around IPv6 literals when formatting URL netloc, Host, or @authority."""
+    clean = (_canonicalize_host(host) or host.strip().lower()).strip("[]")
+    if ":" in clean:
+        return f"[{clean}]"
+    return clean
+
+
+def _format_authority(host: str, scheme: str, port: int | None) -> str:
+    """Format canonical RFC 3986 / RFC 9110 authority (`host` or `host:port` when non-default)."""
+    sch = scheme.lower()
+    formatted_host = _format_host_for_authority(host)
+    if port is None:
+        return formatted_host
+    if (sch == "https" and port == 443) or (sch == "http" and port == 80):
+        return formatted_host
+    return f"{formatted_host}:{port}"
 
 
 def is_gated_platform_host(raw_host: str) -> bool:
@@ -1966,6 +1991,35 @@ def _entry_requires_revalidation(headers: Mapping[str, str]) -> bool:
     return False
 
 
+def _merge_304_response_headers(
+    base_headers: Mapping[str, str],
+    updated_headers: Mapping[str, str],
+) -> dict[str, str]:
+    """Case-insensitively merge 304 headers over cached headers, merging policy headers additively."""
+    merged = dict(base_headers)
+    if not updated_headers:
+        return merged
+    existing_by_low = {k.lower(): k for k in list(merged.keys())}
+    updated_low = {k.lower() for k in updated_headers.keys()}
+    if "tdm-reservation" in updated_low and "x-tdm-licensed" not in updated_low:
+        if "x-tdm-licensed" in existing_by_low:
+            del merged[existing_by_low.pop("x-tdm-licensed")]
+    for uk, uv in updated_headers.items():
+        ul = uk.lower()
+        if ul in ("content-signal", "content-usage", "x-robots-tag") and ul in existing_by_low:
+            prev_k = existing_by_low[ul]
+            prev_v = merged.pop(prev_k)
+            sep = "\n" if ul == "x-robots-tag" else ", "
+            merged[uk] = f"{prev_v}{sep}{uv}"
+            existing_by_low[ul] = uk
+        else:
+            if ul in existing_by_low and existing_by_low[ul] != uk:
+                del merged[existing_by_low[ul]]
+            merged[uk] = uv
+            existing_by_low[ul] = uk
+    return merged
+
+
 class PurposeAwareCache:
     """Strict (url, purpose, accept_profile, vary_names, vary_sig) cache preventing cross-purpose & Vary leaks."""
 
@@ -2071,25 +2125,7 @@ class PurposeAwareCache:
                 return None
             old_vary_names = fk[3]
             if updated_headers:
-                # Case-insensitive merge preserving additive policy headers & dropping stale TDM license
-                existing_by_low = {k.lower(): k for k in list(entry.headers.keys())}
-                updated_low = {k.lower() for k in updated_headers.keys()}
-                if "tdm-reservation" in updated_low and "x-tdm-licensed" not in updated_low:
-                    if "x-tdm-licensed" in existing_by_low:
-                        del entry.headers[existing_by_low.pop("x-tdm-licensed")]
-                for uk, uv in updated_headers.items():
-                    ul = uk.lower()
-                    if ul in ("content-signal", "content-usage", "x-robots-tag") and ul in existing_by_low:
-                        prev_k = existing_by_low[ul]
-                        prev_v = entry.headers.pop(prev_k)
-                        sep = "\n" if ul == "x-robots-tag" else ", "
-                        entry.headers[uk] = f"{prev_v}{sep}{uv}"
-                        existing_by_low[ul] = uk
-                    else:
-                        if ul in existing_by_low and existing_by_low[ul] != uk:
-                            del entry.headers[existing_by_low[ul]]
-                        entry.headers[uk] = uv
-                        existing_by_low[ul] = uk
+                entry.headers = _merge_304_response_headers(entry.headers, updated_headers)
             if new_rights_state is not None:
                 entry.rights_state = new_rights_state
             # Evict if 304 revoked caching (no-store, private, Vary: *) or rights dropped to R0
@@ -2711,8 +2747,14 @@ class MultiOriginLoopbackHarness:
                 return
 
             def do_GET(self) -> None:
-                raw_host_hdr = (self.headers.get("Host") or "localhost").split(":", 1)[0].strip()
-                host_hdr = _canonicalize_host(raw_host_hdr) or raw_host_hdr.lower()
+                raw_host_hdr = (self.headers.get("Host") or "localhost").strip()
+                if raw_host_hdr.startswith("[") and "]" in raw_host_hdr:
+                    raw_host_only = raw_host_hdr[: raw_host_hdr.index("]") + 1]
+                elif raw_host_hdr.count(":") == 1:
+                    raw_host_only = raw_host_hdr.split(":", 1)[0].strip()
+                else:
+                    raw_host_only = raw_host_hdr
+                host_hdr = _canonicalize_host(raw_host_only) or raw_host_only.lower()
                 req_headers: dict[str, str] = {}
                 seen_low: dict[str, str] = {}
                 for k, v in self.headers.items():
@@ -2782,8 +2824,9 @@ class MultiOriginLoopbackHarness:
         host: str,
         handler: Callable[[str, str, Mapping[str, str]], MockResponse],
     ) -> None:
+        canon = _canonicalize_host(host) or host.lower()
         with self._lock:
-            self._custom_handlers[host.lower()] = handler
+            self._custom_handlers[canon] = handler
 
     def resolve_dns(self, host: str) -> list[str]:
         """Synthetic DNS resolver for SsrfGuard (RFC 5737 TEST-NET for safe origins; real private IPs for rebind traps)."""
@@ -3083,11 +3126,12 @@ class MultiOriginLoopbackHarness:
         if host == "webbotauth.c9.test":
             if path == "/robots.txt":
                 return MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
-            target_uri = f"https://{host}{path}"
+            req_authority = (lower.get("host") or host).strip().lower()
+            target_uri = f"https://{req_authority}{path}"
             with self._lock:
                 ok, reason = verify_rfc9421_web_bot_auth(
                     method=method,
-                    authority=host,
+                    authority=req_authority,
                     target_uri=target_uri,
                     headers=headers,
                     jwks_by_keyid={self.keypair.keyid: self.keypair.public_key},
@@ -3258,8 +3302,10 @@ class ZeroBypassAcquirer:
             raise PermissionError(f"SSRF_BLOCKED:{reason}")
 
         parsed = urlparse(url)
+        scheme = parsed.scheme.lower()
+        port = parsed.port
         host = _canonicalize_host(parsed.hostname or "") or ""
-        if is_gated_platform_host(host):
+        if not host or is_gated_platform_host(host):
             raise PermissionError("GATED_HOST_BLOCKED")
 
         hdr_ok, hdr_reason, clean_extra = _validate_extra_headers(headers)
@@ -3268,9 +3314,10 @@ class ZeroBypassAcquirer:
 
         raw_path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
         path = _canonicalize_request_path(raw_path_q)
+        host_header = _format_authority(host, scheme, port)
 
         req_headers = {
-            "Host": host,
+            "Host": host_header,
             "User-Agent": BOT_USER_AGENT,
             "Accept-Encoding": "br, zstd, gzip, deflate, identity",
             **clean_extra,
@@ -3317,7 +3364,9 @@ class ZeroBypassAcquirer:
         port: int | None = None,
     ) -> RobotsTxtPolicy:
         sch = scheme.lower() if scheme.lower() in ("http", "https") else "https"
-        canon_host = _canonicalize_host(origin_host) or origin_host.lower().rstrip(".")
+        canon_host = _canonicalize_host(origin_host)
+        if not canon_host:
+            return RobotsTxtPolicy.from_http_response(503, b"")
         eff_port = port if port is not None else (443 if sch == "https" else 80)
         cache_key = (sch, canon_host, eff_port)
 
@@ -3329,7 +3378,7 @@ class ZeroBypassAcquirer:
             if cached is not None:
                 return cached
 
-        host_netloc = f"{canon_host}:{eff_port}" if ((sch == "https" and eff_port != 443) or (sch == "http" and eff_port != 80)) else canon_host
+        host_netloc = _format_authority(canon_host, sch, eff_port)
         current_url = f"{sch}://{host_netloc}/robots.txt"
         status, body = 503, b""
         for _hop in range(MAX_REDIRECT_HOPS + 1):
@@ -3697,11 +3746,21 @@ class ZeroBypassAcquirer:
             if payment_headers:
                 req_headers.update(payment_headers)
             if sign_web_bot_auth:
-                canonical_target_uri = urlunparse((scheme, parsed.netloc, path_q.split("?", 1)[0], "", path_q.split("?", 1)[1] if "?" in path_q else "", ""))
+                canonical_authority = _format_authority(host, scheme, port)
+                canonical_target_uri = urlunparse(
+                    (
+                        scheme,
+                        canonical_authority,
+                        path_q.split("?", 1)[0],
+                        "",
+                        path_q.split("?", 1)[1] if "?" in path_q else "",
+                        "",
+                    )
+                )
                 auth_hdrs = sign_rfc9421_web_bot_auth(
                     keypair=self.harness.keypair,
                     method="GET",
-                    authority=host,
+                    authority=canonical_authority,
                     target_uri=canonical_target_uri,
                     signature_agent_url="https://bot-directory.c9.test/.well-known/http-message-signatures-directory",
                 )
@@ -3816,16 +3875,8 @@ class ZeroBypassAcquirer:
                 if http_status == 304 and cached_entry is not None:
                     self.rate.record_outcome(host, rtt_s=rtt_s, congested=False, now_ms=now_ms, release_slot=True)
                     slot_released = True
-                    merged_304_lower = {k.lower(): v for k, v in cached_entry.headers.items()}
-                    # Never inherit stale X-TDM-Licensed when 304 asserts TDM-Reservation: 1 without re-confirming license
-                    if "tdm-reservation" in lower_resp and "x-tdm-licensed" not in lower_resp:
-                        merged_304_lower.pop("x-tdm-licensed", None)
-                    for hk, hv in lower_resp.items():
-                        if hk in ("content-signal", "content-usage", "x-robots-tag") and hk in merged_304_lower:
-                            sep = "\n" if hk == "x-robots-tag" else ", "
-                            merged_304_lower[hk] = f"{merged_304_lower[hk]}{sep}{hv}"
-                        else:
-                            merged_304_lower[hk] = hv
+                    merged_304_headers = _merge_304_response_headers(cached_entry.headers, resp_headers)
+                    merged_304_lower = {k.lower(): v for k, v in merged_304_headers.items()}
                     robots_cs_304 = robots.get_content_signal(BOT_PRODUCT_TOKEN)
                     http_cs_304 = merged_304_lower.get("content-signal")
                     merged_cs_304 = ", ".join(part for part in (robots_cs_304, http_cs_304) if part) or None
@@ -3893,14 +3944,7 @@ class ZeroBypassAcquirer:
                     )
                     # Graceful fallback if concurrently evicted or 304 revoked cache storage (no-store/Vary: *)
                     if refreshed is None:
-                        merged_hdrs_out = dict(cached_entry.headers)
-                        existing_low = {k.lower(): k for k in list(merged_hdrs_out.keys())}
-                        for rk, rv in resp_headers.items():
-                            rl = rk.lower()
-                            if rl in existing_low and existing_low[rl] != rk:
-                                del merged_hdrs_out[existing_low[rl]]
-                            merged_hdrs_out[rk] = rv
-                            existing_low[rl] = rk
+                        merged_hdrs_out = _merge_304_response_headers(cached_entry.headers, resp_headers)
                         res_body = cached_entry.body
                         res_ct = cached_entry.content_type
                         res_obs = max(cached_entry.observed_at_ms, now_ms)

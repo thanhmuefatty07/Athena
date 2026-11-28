@@ -1231,33 +1231,51 @@ def _debian13_rustup_bootstrap_snippet(*, install_bolt: bool, toolchains: Sequen
   resolve_merge_fdata >/dev/null"""
         bolt_helpers_block = """
 resolve_llvm_bolt() {
-  local cand
-  for cand in llvm-bolt-19 llvm-bolt /usr/lib/llvm-19/bin/llvm-bolt; do
-    if command -v "${cand}" >/dev/null 2>&1; then
-      command -v "${cand}"
-      return 0
-    fi
-    if [[ -x "${cand}" ]]; then
-      echo "${cand}"
+  local cand resolved bolt_bin_dir
+  bolt_bin_dir="${BOLT_LLVM_BIN_DIR-/usr/lib/llvm-19/bin}"
+  if [[ "${bolt_bin_dir}" != "/" ]]; then
+    bolt_bin_dir="${bolt_bin_dir%/}"
+  fi
+  for cand in llvm-bolt-19 llvm-bolt; do
+    resolved="$(type -P "${cand}" 2>/dev/null || true)"
+    if [[ -n "${resolved}" && -f "${resolved}" && -x "${resolved}" ]]; then
+      echo "${resolved}"
       return 0
     fi
   done
+  if [[ -n "${bolt_bin_dir}" ]]; then
+    for cand in "${bolt_bin_dir}/llvm-bolt-19" "${bolt_bin_dir}/llvm-bolt"; do
+      if [[ -f "${cand}" && -x "${cand}" ]]; then
+        echo "${cand}"
+        return 0
+      fi
+    done
+  fi
   echo "FATAL: neither llvm-bolt-19 nor llvm-bolt found (Debian 13 requires bolt-19)" >&2
   return 1
 }
 
 resolve_merge_fdata() {
-  local cand
-  for cand in merge-fdata-19 merge-fdata /usr/lib/llvm-19/bin/merge-fdata; do
-    if command -v "${cand}" >/dev/null 2>&1; then
-      command -v "${cand}"
-      return 0
-    fi
-    if [[ -x "${cand}" ]]; then
-      echo "${cand}"
+  local cand resolved bolt_bin_dir
+  bolt_bin_dir="${BOLT_LLVM_BIN_DIR-/usr/lib/llvm-19/bin}"
+  if [[ "${bolt_bin_dir}" != "/" ]]; then
+    bolt_bin_dir="${bolt_bin_dir%/}"
+  fi
+  for cand in merge-fdata-19 merge-fdata; do
+    resolved="$(type -P "${cand}" 2>/dev/null || true)"
+    if [[ -n "${resolved}" && -f "${resolved}" && -x "${resolved}" ]]; then
+      echo "${resolved}"
       return 0
     fi
   done
+  if [[ -n "${bolt_bin_dir}" ]]; then
+    for cand in "${bolt_bin_dir}/merge-fdata-19" "${bolt_bin_dir}/merge-fdata"; do
+      if [[ -f "${cand}" && -x "${cand}" ]]; then
+        echo "${cand}"
+        return 0
+      fi
+    done
+  fi
   echo "FATAL: neither merge-fdata-19 nor merge-fdata found (Debian 13 requires bolt-19)" >&2
   return 1
 }
@@ -1270,7 +1288,7 @@ resolve_bolt_rt_instr() {
     "${arch_dir}/llvm-19/lib/libbolt_rt_instr.a" \\
     "/usr/lib/libbolt_rt_instr.a" \\
     "${arch_dir}/libbolt_rt_instr.a"; do
-    if [[ -r "${cand}" ]]; then
+    if [[ -f "${cand}" && -r "${cand}" ]]; then
       echo "${cand}"
       return 0
     fi
@@ -1634,7 +1652,7 @@ for alloc in "${{ALLOCATORS[@]}}"; do
     PSI_BEFORE="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
     cell_rc=0
     if [[ -n "${{ALLOC_SO}}" ]]; then
-      timeout "${{PER_CELL_SOAK_TIMEOUT_S}}" sudo systemd-run --scope \\
+      sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope \\
         -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
         -E "LD_PRELOAD=${{ALLOC_SO}}" \\
         "${{LAST_MODE_A_MEM_BIN}}" \\
@@ -1645,7 +1663,7 @@ for alloc in "${{ALLOCATORS[@]}}"; do
           --threads 1 --pin-cpu 0 --qos interactive \\
           --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json" || cell_rc=$?
     else
-      timeout "${{PER_CELL_SOAK_TIMEOUT_S}}" sudo systemd-run --scope \\
+      sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope \\
         -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
         "${{LAST_MODE_A_MEM_BIN}}" \\
           --contender breakthrough \\
@@ -1656,11 +1674,43 @@ for alloc in "${{ALLOCATORS[@]}}"; do
           --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json" || cell_rc=$?
     fi
     PSI_AFTER="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
-    echo "[${{WAVE_ID}}] soak_done alloc=${{alloc}} mem=${{mem_mib}}MiB cell_rc=${{cell_rc}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+    cell_signal="none"
+    cell_outcome="ok"
+    case "${{cell_rc}}" in
+      0) cell_signal="none"; cell_outcome="ok" ;;
+      124) cell_signal="SIGTERM"; cell_outcome="timeout_sigterm" ;;
+      137) cell_signal="SIGKILL"; cell_outcome="sigkill_oom_or_timeout_kill_after" ;;
+      134) cell_signal="SIGABRT"; cell_outcome="sigabrt_oom_or_abort" ;;
+      *)
+        if [[ "${{cell_rc}}" -gt 128 ]]; then
+          cell_signal="SIG_$((cell_rc - 128))"
+        else
+          cell_signal="exit_${{cell_rc}}"
+        fi
+        cell_outcome="unexpected_error"
+        ;;
+    esac
+    echo "[${{WAVE_ID}}] soak_done alloc=${{alloc}} mem=${{mem_mib}}MiB cell_rc=${{cell_rc}} signal=${{cell_signal}} outcome=${{cell_outcome}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
     python3 - "${{ARTIFACTS_DIR}}/raw/psi_${{alloc}}_${{mem_mib}}m.json" "${{alloc}}" "${{ALLOC_SO}}" "${{mem_mib}}" "${{PSI_BEFORE}}" "${{PSI_AFTER}}" "${{cell_rc}}" <<'__PY_PSI__'
 import json, sys
 from pathlib import Path
 rc = int(sys.argv[7])
+timed_out = rc in (124, 137)
+if rc == 0:
+    exit_signal = None
+    exit_classification = "ok"
+elif rc == 124:
+    exit_signal = "SIGTERM"
+    exit_classification = "timeout_sigterm"
+elif rc == 137:
+    exit_signal = "SIGKILL"
+    exit_classification = "sigkill_oom_or_timeout_kill_after"
+elif rc == 134:
+    exit_signal = "SIGABRT"
+    exit_classification = "sigabrt_oom_or_alloc_abort"
+else:
+    exit_signal = f"SIG_{{rc - 128}}" if rc > 128 else None
+    exit_classification = f"unexpected_exit_{{rc}}"
 Path(sys.argv[1]).write_text(json.dumps({{
     "allocator": sys.argv[2],
     "ld_preload": sys.argv[3],
@@ -1668,13 +1718,17 @@ Path(sys.argv[1]).write_text(json.dumps({{
     "memory_swap_max": 0,
     "exit_code": rc,
     "oom_killed": rc in (137, 134),
-    "timed_out": rc == 124,
+    "timed_out": timed_out,
+    "timeout_sigterm": rc == 124,
+    "timeout_or_oom_sigkill": rc == 137,
+    "exit_signal": exit_signal,
+    "exit_classification": exit_classification,
     "psi_memory_before": sys.argv[5],
     "psi_memory_after": sys.argv[6],
 }}, indent=2), encoding="utf-8")
 __PY_PSI__
     if [[ "${{cell_rc}}" -ne 0 && "${{cell_rc}}" -ne 137 && "${{cell_rc}}" -ne 134 && "${{cell_rc}}" -ne 124 ]]; then
-      echo "FATAL: unexpected soak failure alloc=${{alloc}} mem=${{mem_mib}}MiB rc=${{cell_rc}}" >&2
+      echo "FATAL: unexpected soak failure alloc=${{alloc}} mem=${{mem_mib}}MiB rc=${{cell_rc}} signal=${{cell_signal}} outcome=${{cell_outcome}}" >&2
       exit "${{cell_rc}}"
     fi
   done
@@ -2043,6 +2097,10 @@ emit_sha256_manifest
 
 def render_w5_visual_cdm_script(run_id: str, formula_count: int = 120) -> str:
     """Render W5 n4-standard-16 real TeX Live XeTeX + Poppler 200-DPI Visual CDM script."""
+    if isinstance(formula_count, bool) or int(formula_count) <= 0:
+        raise SpecValidationError(
+            f"W5 formula_count must be a positive integer, got {formula_count!r}"
+        )
     return (
         _common_lssd_mount_prelude()
         + f"""
@@ -2082,12 +2140,17 @@ EOF
 }}
 
 PYTHONPATH="${{REPO_DIR}}" python3 - "${{ARTIFACTS_DIR}}/raw/w5_visual_cdm_results.json" "${{FORMULA_COUNT}}" "${{REPO_DIR}}/cloud_experiments/w5_math_120_corpus.jsonl" <<'__PY_CDM__'
-import json, math, shutil, sys
+import json, math, numbers, shutil, sys
 from pathlib import Path
 from cloud_experiments.oracles_v5 import MathThreeTierOracle
 
 out_path = Path(sys.argv[1])
-expected_n = int(sys.argv[2])
+try:
+    expected_n = int(sys.argv[2])
+except (TypeError, ValueError) as exc:
+    raise SystemExit(f"Invalid expected_n {{sys.argv[2]!r}}: {{exc}}") from exc
+if expected_n <= 0:
+    raise SystemExit(f"Visual CDM expected_n must be > 0, got {{expected_n}}")
 corpus_path = Path(sys.argv[3])
 xel = shutil.which("xelatex")
 ppm = shutil.which("pdftoppm")
@@ -2098,49 +2161,210 @@ if not corpus_path.is_file():
     raise SystemExit(f"Missing staged 120-formula corpus: {{corpus_path}}")
 
 rows = [json.loads(line) for line in corpus_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-if len(rows) < expected_n:
-    raise SystemExit(f"Expected >= {{expected_n}} formulas, found {{len(rows)}}")
+if not rows:
+    raise SystemExit("Visual CDM corpus is empty")
 
 ACCEPTED_SUCCESS_STATUSES = frozenset({{"OK", "MEASURED"}})
 SIX_CONTENDERS = ("athena_core", "clean_html", "trafilatura", "readability", "justext", "resiliparse")
 
 
-def _finite_float_or_none(val):
-    if val is None or isinstance(val, bool):
+def _unit_interval_float_or_none(val):
+    if val is None or isinstance(val, bool) or not isinstance(val, numbers.Real):
         return None
     try:
         f = float(val)
     except (TypeError, ValueError):
         return None
-    return f if math.isfinite(f) else None
+    if not math.isfinite(f) or f < 0.0 or f > 1.0:
+        return None
+    return f
 
 
-selected_rows = rows[:expected_n]
+def _validate_optional_str(val, *, field_name, formula_id):
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise SystemExit(
+            f"Row {{formula_id!r}} field {{field_name!r}} must be str or None, got {{type(val).__name__}}"
+        )
+    return val
+
+
+def _sanitize_for_json(obj):
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, numbers.Real):
+        f = float(obj)
+        return f if math.isfinite(f) else f"INVALID_NON_FINITE:{{obj!r}}"
+    if isinstance(obj, dict):
+        return {{str(k): _sanitize_for_json(v) for k, v in obj.items()}}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_json(v) for v in obj]
+    return str(obj)
+
+
+def _sanitize_metric_error(val):
+    if isinstance(val, numbers.Real) and not isinstance(val, bool):
+        f = float(val)
+        if not math.isfinite(f):
+            return f"INVALID_NON_FINITE:{{val!r}}"
+        return f"INVALID_OUT_OF_RANGE:{{f}}"
+    return f"INVALID_METRIC_TYPE:{{type(val).__name__}}:{{val!r}}"
+
+
+def _validate_oracle_metrics(res, *, allow_none_all):
+    if not isinstance(res, dict):
+        return False, None, {{"status": "INVALID_RESULT", "cdm_f1": f"INVALID_RESULT:{{type(res).__name__}}"}}
+    sanitized = _sanitize_for_json(res)
+    issues = []
+    cdm_raw = res.get("cdm_f1")
+    if cdm_raw is None and allow_none_all:
+        cdm_val = None
+    else:
+        cdm_val = _unit_interval_float_or_none(cdm_raw)
+        if cdm_val is None:
+            issues.append("cdm_f1")
+            sanitized["cdm_f1"] = _sanitize_metric_error(cdm_raw)
+        else:
+            sanitized["cdm_f1"] = cdm_val
+    for m_key in ("precision", "recall"):
+        if m_key in res:
+            m_raw = res[m_key]
+            if m_raw is None and allow_none_all:
+                sanitized[m_key] = None
+            else:
+                m_val = _unit_interval_float_or_none(m_raw)
+                if m_val is None:
+                    issues.append(m_key)
+                    sanitized[m_key] = _sanitize_metric_error(m_raw)
+                else:
+                    sanitized[m_key] = m_val
+    if issues:
+        sanitized["metric_validation_errors"] = issues
+    return len(issues) == 0, cdm_val, sanitized
+
+
+corpus_format = None
+grouped_formulas = {{}}
+for idx, row in enumerate(rows):
+    if not isinstance(row, dict):
+        raise SystemExit(f"Corpus row {{idx}} must be JSON object, got {{type(row).__name__}}")
+    fid = row.get("formula_id")
+    if fid is None or isinstance(fid, (bool, dict, list, float)) or (isinstance(fid, str) and not fid.strip()):
+        raise SystemExit(f"Corpus row {{idx}} has invalid formula_id: {{fid!r}}")
+    fid_key = fid.strip() if isinstance(fid, str) else str(fid)
+    if "reference_latex" not in row:
+        raise SystemExit(f"Row {{fid_key!r}} missing 'reference_latex'")
+    ref_latex = _validate_optional_str(row.get("reference_latex"), field_name="reference_latex", formula_id=fid_key)
+
+    has_wide = "candidates" in row
+    has_long = "candidate_latex" in row
+    if has_wide and has_long:
+        raise SystemExit(f"Row {{fid_key!r}} has both 'candidates' and 'candidate_latex'")
+    if not has_wide and not has_long:
+        raise SystemExit(f"Row {{fid_key!r}} missing 'candidates' map and 'candidate_latex'")
+
+    row_fmt = "wide" if has_wide else "long"
+    if corpus_format is None:
+        corpus_format = row_fmt
+    elif corpus_format != row_fmt:
+        raise SystemExit(f"Row {{fid_key!r}} mixes {{row_fmt}} format with earlier {{corpus_format}} format")
+
+    if row_fmt == "wide":
+        if fid_key in grouped_formulas:
+            raise SystemExit(f"Duplicate formula_id {{fid_key!r}} in wide-format corpus")
+        cand_map = row["candidates"]
+        if not isinstance(cand_map, dict):
+            raise SystemExit(f"Row {{fid_key!r}} has non-dict 'candidates'")
+        validated_cands = {{}}
+        for raw_cid, raw_cand in cand_map.items():
+            if not isinstance(raw_cid, str) or not raw_cid.strip():
+                raise SystemExit(f"Row {{fid_key!r}} has invalid contender key {{raw_cid!r}}")
+            validated_cands[raw_cid] = _validate_optional_str(
+                raw_cand, field_name=f"candidates[{{raw_cid}}]", formula_id=fid_key
+            )
+        grouped_formulas[fid_key] = {{
+            "formula_id": fid,
+            "reference_latex": ref_latex,
+            "candidates": {{cid: validated_cands.get(cid, "") for cid in SIX_CONTENDERS}},
+        }}
+    else:
+        cid_raw = row.get("contender_id")
+        if not isinstance(cid_raw, str) or not cid_raw.strip():
+            raise SystemExit(f"Row {{fid_key!r}} missing or invalid 'contender_id': {{cid_raw!r}}")
+        cid = cid_raw.strip()
+        cand_latex = _validate_optional_str(
+            row["candidate_latex"], field_name="candidate_latex", formula_id=fid_key
+        )
+        if fid_key not in grouped_formulas:
+            grouped_formulas[fid_key] = {{
+                "formula_id": fid,
+                "reference_latex": ref_latex,
+                "candidates": {{}},
+            }}
+        else:
+            if grouped_formulas[fid_key]["reference_latex"] != ref_latex:
+                raise SystemExit(
+                    f"Row {{fid_key!r}} has conflicting reference_latex across long-format rows"
+                )
+            if cid in grouped_formulas[fid_key]["candidates"]:
+                raise SystemExit(
+                    f"Duplicate (formula_id={{fid_key!r}}, contender_id={{cid!r}}) in long-format corpus"
+                )
+        grouped_formulas[fid_key]["candidates"][cid] = cand_latex
+
+if len(grouped_formulas) < expected_n:
+    raise SystemExit(f"Expected >= {{expected_n}} distinct formulas, found {{len(grouped_formulas)}}")
+
+selected_formulas = list(grouped_formulas.values())[:expected_n]
+
+if corpus_format == "long":
+    observed_cids = []
+    seen_cids = set()
+    for f_entry in selected_formulas:
+        for cid in f_entry["candidates"].keys():
+            if cid not in seen_cids:
+                seen_cids.add(cid)
+                observed_cids.append(cid)
+    ordered_cids = [c for c in SIX_CONTENDERS if c in seen_cids] + [
+        c for c in observed_cids if c not in SIX_CONTENDERS
+    ]
+    for f_entry in selected_formulas:
+        missing_cids = [c for c in ordered_cids if c not in f_entry["candidates"]]
+        if missing_cids:
+            raise SystemExit(
+                f"Long-format formula {{f_entry['formula_id']!r}} missing contenders {{missing_cids}}"
+            )
+else:
+    ordered_cids = list(SIX_CONTENDERS)
 
 # Phase 1: Fail-closed 120/120 gold reference_latex self-check
 gold_results = []
 gold_not_run = 0
 gold_compile_errors = 0
+gold_invalid_metrics = 0
 gold_non_ok = 0
-for row in selected_rows:
-    ref_raw = row.get("reference_latex")
-    ref_latex = "" if ref_raw is None else str(ref_raw)
+for f_entry in selected_formulas:
+    ref_latex = f_entry["reference_latex"]
     if not ref_latex.strip():
         res = {{"status": "COMPILE_ERROR", "reason": "empty_reference_latex", "cdm_f1": 0.0}}
     else:
         res = oracle.evaluate_visual_cdm(ref_latex, ref_latex, xelatex_bin=xel, pdftoppm_bin=ppm)
-    status = res.get("status")
-    cdm_val = _finite_float_or_none(res.get("cdm_f1"))
+    status = res.get("status") if isinstance(res, dict) else "INVALID_RESULT"
+    metrics_ok, cdm_val, clean_res = _validate_oracle_metrics(
+        res, allow_none_all=(status in ("NOT_RUN", "COMPILE_ERROR"))
+    )
     if status == "NOT_RUN":
         gold_not_run += 1
     if status == "COMPILE_ERROR":
         gold_compile_errors += 1
-    if status not in ACCEPTED_SUCCESS_STATUSES or cdm_val is None or cdm_val < 0.99:
+    if not metrics_ok:
+        gold_invalid_metrics += 1
+    if (not metrics_ok) or (status not in ACCEPTED_SUCCESS_STATUSES) or (cdm_val is None) or (cdm_val < 0.99):
         gold_non_ok += 1
     gold_results.append({{
-        "formula_id": row.get("formula_id"),
-        **res,
-        "cdm_f1": cdm_val if cdm_val is not None else str(res.get("cdm_f1")),
+        "formula_id": f_entry["formula_id"],
+        **clean_res,
     }})
 
 gold_summary = {{
@@ -2148,6 +2372,7 @@ gold_summary = {{
     "passed_count": len(gold_results) - gold_non_ok,
     "not_run_count": gold_not_run,
     "compile_error_count": gold_compile_errors,
+    "invalid_metric_count": gold_invalid_metrics,
     "non_ok_count": gold_non_ok,
     "not_run_rate": gold_not_run / max(1, len(gold_results)),
     "non_ok_rate": gold_non_ok / max(1, len(gold_results)),
@@ -2155,79 +2380,88 @@ gold_summary = {{
 }}
 
 if gold_non_ok != 0:
-    out_path.write_text(json.dumps({{"formula_count": len(gold_results), "gold_self_check": gold_summary, "candidate_evaluation": None, "not_run_count": gold_not_run, "compile_error_count": gold_compile_errors, "not_run_rate": gold_not_run / max(1, len(gold_results))}}, indent=2), encoding="utf-8")
-    raise SystemExit(f"Visual CDM gold reference_latex self-check fail-closed invariant violated: non_ok={{gold_non_ok}} (not_run={{gold_not_run}}, compile_errors={{gold_compile_errors}})")
+    out_path.write_text(
+        json.dumps(
+            {{
+                "formula_count": len(gold_results),
+                "gold_self_check": gold_summary,
+                "candidate_evaluation": None,
+                "not_run_count": gold_not_run,
+                "compile_error_count": gold_compile_errors,
+                "non_finite_count": gold_invalid_metrics,
+                "not_run_rate": gold_not_run / max(1, len(gold_results)),
+            }},
+            indent=2,
+            allow_nan=False,
+        ),
+        encoding="utf-8",
+    )
+    raise SystemExit(
+        f"Visual CDM gold reference_latex self-check fail-closed invariant violated: non_ok={{gold_non_ok}} (not_run={{gold_not_run}}, compile_errors={{gold_compile_errors}}, invalid_metrics={{gold_invalid_metrics}})"
+    )
 
-# Phase 2: Honest 6-contender candidate evaluation (COMPILE_ERROR -> 0.0; only NOT_RUN or non-finite fails wave)
+# Phase 2: Honest 6-contender candidate evaluation (COMPILE_ERROR -> 0.0; only NOT_RUN or non-finite/out-of-bounds fails wave)
 candidate_results = []
 candidate_not_run = 0
 candidate_compile_errors = 0
 candidate_non_finite = 0
 candidate_fatal = 0
-per_contender_scores = {{}}
-per_contender_counts = {{}}
+per_contender_scores = {{cid: [] for cid in ordered_cids}}
+per_contender_counts = {{
+    cid: {{"measured": 0, "compile_error": 0, "not_run": 0, "non_finite": 0}}
+    for cid in ordered_cids
+}}
 
-for row in selected_rows:
-    ref_latex = str(row["reference_latex"])
-    if "candidates" in row:
-        cand_map = row["candidates"]
-        if not isinstance(cand_map, dict):
-            raise SystemExit(f"Row {{row.get('formula_id')}} has non-dict 'candidates'")
-        eval_pairs = [(cid, cand_map.get(cid, "")) for cid in SIX_CONTENDERS]
-    elif "candidate_latex" in row:
-        eval_pairs = [(str(row.get("contender_id") or "athena_core"), row["candidate_latex"])]
-    else:
-        raise SystemExit(f"Row {{row.get('formula_id')}} missing 'candidates' map and 'candidate_latex'")
-
-    for cid, cand_raw in eval_pairs:
-        per_contender_scores.setdefault(cid, [])
-        per_contender_counts.setdefault(cid, {{"measured": 0, "compile_error": 0, "not_run": 0, "non_finite": 0}})
-        cand_latex = "" if cand_raw is None else str(cand_raw)
+for f_entry in selected_formulas:
+    ref_latex = f_entry["reference_latex"]
+    for cid in ordered_cids:
+        cand_latex = f_entry["candidates"][cid]
         if not cand_latex.strip():
             res = {{"status": "COMPILE_ERROR", "reason": "empty_candidate_latex", "cdm_f1": 0.0}}
         else:
             res = oracle.evaluate_visual_cdm(cand_latex, ref_latex, xelatex_bin=xel, pdftoppm_bin=ppm)
-        status = res.get("status")
-        raw_f1 = res.get("cdm_f1")
+        status = res.get("status") if isinstance(res, dict) else "INVALID_RESULT"
         if status == "NOT_RUN":
             candidate_not_run += 1
             candidate_fatal += 1
             per_contender_counts[cid]["not_run"] += 1
-            recorded_f1 = None
+            metrics_ok, _, clean_res = _validate_oracle_metrics(res, allow_none_all=True)
+            if not metrics_ok:
+                candidate_non_finite += 1
+                per_contender_counts[cid]["non_finite"] += 1
+            else:
+                clean_res["cdm_f1"] = None
         elif status == "COMPILE_ERROR":
             candidate_compile_errors += 1
             per_contender_counts[cid]["compile_error"] += 1
-            if raw_f1 is not None and _finite_float_or_none(raw_f1) is None:
+            metrics_ok, _, clean_res = _validate_oracle_metrics(res, allow_none_all=True)
+            if not metrics_ok:
                 candidate_non_finite += 1
                 candidate_fatal += 1
                 per_contender_counts[cid]["non_finite"] += 1
-                recorded_f1 = str(raw_f1)
             else:
-                recorded_f1 = 0.0
+                clean_res["cdm_f1"] = 0.0
                 per_contender_scores[cid].append(0.0)
         elif status in ACCEPTED_SUCCESS_STATUSES:
-            cdm_val = _finite_float_or_none(raw_f1)
-            if cdm_val is None:
+            metrics_ok, cdm_val, clean_res = _validate_oracle_metrics(res, allow_none_all=False)
+            if (not metrics_ok) or (cdm_val is None):
                 candidate_non_finite += 1
                 candidate_fatal += 1
                 per_contender_counts[cid]["non_finite"] += 1
-                recorded_f1 = str(raw_f1)
             else:
                 per_contender_counts[cid]["measured"] += 1
                 per_contender_scores[cid].append(cdm_val)
-                recorded_f1 = cdm_val
         else:
             candidate_fatal += 1
-            recorded_f1 = _finite_float_or_none(raw_f1)
-            if recorded_f1 is None:
+            metrics_ok, _, clean_res = _validate_oracle_metrics(res, allow_none_all=False)
+            if not metrics_ok:
                 candidate_non_finite += 1
                 per_contender_counts[cid]["non_finite"] += 1
-                recorded_f1 = str(raw_f1)
-        candidate_results.append({{"formula_id": row.get("formula_id"), "contender_id": cid, **res, "cdm_f1": recorded_f1}})
+        candidate_results.append({{"formula_id": f_entry["formula_id"], "contender_id": cid, **clean_res}})
 
 by_contender = {{
     cid: {{
-        "formula_count": len(selected_rows),
+        "formula_count": len(selected_formulas),
         "measured_count": per_contender_counts[cid]["measured"],
         "compile_error_count": per_contender_counts[cid]["compile_error"],
         "not_run_count": per_contender_counts[cid]["not_run"],
@@ -2238,6 +2472,7 @@ by_contender = {{
 }}
 summary = {{
     "formula_count": len(gold_results),
+    "corpus_format": corpus_format,
     "gold_self_check": gold_summary,
     "candidate_evaluation": {{
         "contenders": list(by_contender.keys()),
@@ -2252,9 +2487,10 @@ summary = {{
     }},
     "not_run_count": gold_not_run + candidate_not_run,
     "compile_error_count": candidate_compile_errors,
+    "non_finite_count": gold_invalid_metrics + candidate_non_finite,
     "not_run_rate": (gold_not_run + candidate_not_run) / max(1, len(gold_results) + len(candidate_results)),
 }}
-out_path.write_text(json.dumps(summary, indent=2, allow_nan=(candidate_fatal != 0)), encoding="utf-8")
+out_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
 if candidate_fatal != 0:
     raise SystemExit(f"Visual CDM candidate fail-closed invariant violated: fatal={{candidate_fatal}} (not_run={{candidate_not_run}}, non_finite={{candidate_non_finite}})")
 __PY_CDM__

@@ -1749,5 +1749,416 @@ class MathThreeTierOracle:
         self.assertEqual(psi_err["psi_glibc_128m.json"]["exit_code"], 2)
 
 
+
+
+class Plane3Step2RegressionTests(unittest.TestCase):
+    """Targeted Step-2 regressions for BOLT dir rejection, sudo timeout [A-NC5], and W5 hardening."""
+
+    def test_bolt_resolution_rejects_directories_and_supports_bolt_llvm_bin_dir(self) -> None:
+        plans = p3.build_default_wave_plans("step2-bolt")
+        for wid in ("W1", "W2"):
+            script = plans[wid].remote_scripts["sut"]
+            self.assertIn("type -P", script)
+            self.assertIn("BOLT_LLVM_BIN_DIR", script)
+
+        w1_s = plans["W1"].remote_scripts["sut"]
+        start = w1_s.index("resolve_llvm_bolt() {")
+        end = w1_s.index("bootstrap_debian13_rust_env() {")
+        helpers_sh = w1_s[start:end]
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cwd_dir = td_path / "cwd"
+            cwd_dir.mkdir()
+            dir_path_entry = td_path / "dir_on_path"
+            dir_path_entry.mkdir()
+            for tool in ("llvm-bolt", "llvm-bolt-19", "merge-fdata", "merge-fdata-19"):
+                (cwd_dir / tool).mkdir()
+                (cwd_dir / tool).chmod(0o755)
+                (dir_path_entry / tool).mkdir()
+                (dir_path_entry / tool).chmod(0o755)
+
+            fake_fallback = td_path / "fake_llvm_19"
+            fake_fallback.mkdir()
+            for tool in ("llvm-bolt", "merge-fdata"):
+                (fake_fallback / tool).mkdir()
+                (fake_fallback / tool).chmod(0o755)
+
+            # 1. Directories in CWD, on PATH, and in BOLT_LLVM_BIN_DIR MUST NEVER match
+            r_dirs = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"{helpers_sh}\nresolve_llvm_bolt\n",
+                ],
+                cwd=str(cwd_dir),
+                env={"PATH": f"{dir_path_entry}:/usr/bin:/bin", "BOLT_LLVM_BIN_DIR": str(fake_fallback)},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(r_dirs.returncode, 0)
+            self.assertIn("FATAL:", r_dirs.stderr)
+
+            r_dirs_fdata = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"{helpers_sh}\nresolve_merge_fdata\n",
+                ],
+                cwd=str(cwd_dir),
+                env={"PATH": f"{dir_path_entry}:/usr/bin:/bin", "BOLT_LLVM_BIN_DIR": ""},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(r_dirs_fdata.returncode, 0)
+            self.assertIn("FATAL:", r_dirs_fdata.stderr)
+
+            # 2. Directory first on PATH + real binary second on PATH -> skips directory, picks real file
+            real_bin = td_path / "real_bin"
+            real_bin.mkdir()
+            for tool in ("llvm-bolt", "merge-fdata"):
+                f = real_bin / tool
+                f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                f.chmod(0o755)
+            r_skip = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"{helpers_sh}\nresolve_llvm_bolt\nresolve_merge_fdata\n",
+                ],
+                cwd=str(cwd_dir),
+                env={"PATH": f"{dir_path_entry}:{real_bin}:/usr/bin:/bin", "BOLT_LLVM_BIN_DIR": ""},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_skip.returncode, 0, r_skip.stderr)
+            out_lines = r_skip.stdout.strip().splitlines()
+            self.assertEqual(Path(out_lines[0]), real_bin / "llvm-bolt")
+            self.assertEqual(Path(out_lines[1]), real_bin / "merge-fdata")
+
+            # 3. BOLT_LLVM_BIN_DIR explicit override works when PATH has no bolt binaries
+            custom_llvm = td_path / "custom_llvm"
+            custom_llvm.mkdir()
+            for tool in ("llvm-bolt-19", "merge-fdata-19"):
+                f = custom_llvm / tool
+                f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                f.chmod(0o755)
+            r_custom = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"{helpers_sh}\nresolve_llvm_bolt\nresolve_merge_fdata\n",
+                ],
+                cwd=str(cwd_dir),
+                env={"PATH": f"{dir_path_entry}:/usr/bin:/bin", "BOLT_LLVM_BIN_DIR": f"{custom_llvm}/"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_custom.returncode, 0, r_custom.stderr)
+            custom_lines = r_custom.stdout.strip().splitlines()
+            self.assertEqual(Path(custom_lines[0]), custom_llvm / "llvm-bolt-19")
+            self.assertEqual(Path(custom_lines[1]), custom_llvm / "merge-fdata-19")
+
+            # 4. Empty BOLT_LLVM_BIN_DIR="" disables fallback cleanly
+            r_empty = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"{helpers_sh}\nresolve_llvm_bolt\n",
+                ],
+                env={"PATH": "/usr/bin:/bin", "BOLT_LLVM_BIN_DIR": ""},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(r_empty.returncode, 0)
+
+    def test_anc5_sudo_timeout_privilege_inversion_and_sigterm_vs_sigkill_logging(self) -> None:
+        plans = p3.build_default_wave_plans("step2-anc5")
+        for wid in ("W1", "W2"):
+            s = plans[wid].remote_scripts["sut"]
+            self.assertNotIn('timeout "${PER_CELL_SOAK_TIMEOUT_S}" sudo', s)
+            self.assertEqual(s.count('sudo timeout --kill-after=15 "${PER_CELL_SOAK_TIMEOUT_S}" systemd-run --scope'), 2)
+            self.assertIn("timed_out = rc in (124, 137)", s)
+
+        w1 = plans["W1"].remote_scripts["sut"]
+        sec4_start = w1.index("# 4. 1M-page cgroups v2")
+        sec5_start = w1.index("# 5. cgroups v2 cpu.max")
+        soak_loop = w1[sec4_start:sec5_start]
+
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            art = td / "artifacts"
+            (art / "raw").mkdir(parents=True)
+            fake_bin = td / "bin"
+            fake_bin.mkdir()
+            sudo_log = td / "sudo_calls.log"
+            timeout_log = td / "timeout_calls.log"
+
+            (fake_bin / "sudo").write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "$*" >> "{sudo_log}"\n'
+                'if [[ "${1:-}" != "timeout" ]]; then echo "sudo expected timeout first, got ${1:-}" >&2; exit 88; fi\n'
+                'exec "$@"\n',
+                encoding="utf-8",
+            )
+            (fake_bin / "sudo").chmod(0o755)
+            (fake_bin / "timeout").write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "$*" >> "{timeout_log}"\n'
+                'if [[ "${1:-}" != "--kill-after=15" ]]; then echo "missing --kill-after=15" >&2; exit 89; fi\n'
+                "shift 2\n"
+                'exec "$@"\n',
+                encoding="utf-8",
+            )
+            (fake_bin / "timeout").chmod(0o755)
+            (fake_bin / "systemd-run").write_text(
+                "#!/usr/bin/env bash\n"
+                'for a in "$@"; do\n'
+                '  case "$a" in\n'
+                '    MemoryMax=128M) echo "{}"; exit 124 ;;\n'
+                '    MemoryMax=256M) echo "{}"; exit 137 ;;\n'
+                '    MemoryMax=512M) echo "{}"; exit 0 ;;\n'
+                "  esac\n"
+                "done\n"
+                "exit 97\n",
+                encoding="utf-8",
+            )
+            (fake_bin / "systemd-run").chmod(0o755)
+
+            harness = (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'export PATH="{fake_bin}:$PATH"\n'
+                'WAVE_ID="W1"\n'
+                f'ARTIFACTS_DIR="{art}"\n'
+                'ALLOCATORS=("glibc" "jemalloc" "mimalloc")\n'
+                "CGROUP_MEM_MIBS=(128 256 512)\n"
+                "PER_CELL_SOAK_TIMEOUT_S=60\n"
+                'LAST_MODE_A_MEM_BIN="/bin/true"\n'
+                'REAL_BENCH_URL="https://en.wikipedia.org/wiki/HTML"\n'
+                'BENCH_HTML="/dev/null"\n'
+                'resolve_allocator_so() {\n'
+                '  if [[ "$1" == "glibc" ]]; then echo ""; else echo "/fake/lib$1.so"; fi\n'
+                "}\n"
+                + soak_loop
+            )
+            proc = subprocess.run(["bash", "-c", harness], text=True, capture_output=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            sudo_lines = sudo_log.read_text(encoding="utf-8").splitlines()
+            timeout_lines = timeout_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(sudo_lines), 9)
+            self.assertEqual(len(timeout_lines), 9)
+            for line in sudo_lines:
+                self.assertTrue(line.startswith("timeout --kill-after=15 60 systemd-run --scope"), line)
+
+            steps_log = (art / "raw" / "w1_steps.log").read_text(encoding="utf-8")
+            self.assertIn("cell_rc=124 signal=SIGTERM outcome=timeout_sigterm", steps_log)
+            self.assertIn("cell_rc=137 signal=SIGKILL outcome=sigkill_oom_or_timeout_kill_after", steps_log)
+            self.assertIn("cell_rc=0 signal=none outcome=ok", steps_log)
+
+            for alloc in ("glibc", "jemalloc", "mimalloc"):
+                p128 = json.loads((art / "raw" / f"psi_{alloc}_128m.json").read_text(encoding="utf-8"))
+                self.assertTrue(p128["timed_out"])
+                self.assertFalse(p128["oom_killed"])
+                self.assertTrue(p128["timeout_sigterm"])
+                self.assertFalse(p128["timeout_or_oom_sigkill"])
+                self.assertEqual(p128["exit_signal"], "SIGTERM")
+
+                p256 = json.loads((art / "raw" / f"psi_{alloc}_256m.json").read_text(encoding="utf-8"))
+                self.assertTrue(p256["timed_out"])
+                self.assertTrue(p256["oom_killed"])
+                self.assertFalse(p256["timeout_sigterm"])
+                self.assertTrue(p256["timeout_or_oom_sigkill"])
+                self.assertEqual(p256["exit_signal"], "SIGKILL")
+
+                p512 = json.loads((art / "raw" / f"psi_{alloc}_512m.json").read_text(encoding="utf-8"))
+                self.assertFalse(p512["timed_out"])
+                self.assertFalse(p512["oom_killed"])
+                self.assertIsNone(p512["exit_signal"])
+
+    def test_w5_hardening_wide_and_long_120x6_expected_n_validation_types_and_rfc8259_json(self) -> None:
+        import sys
+
+        for bad_n in (0, -1, -120, True):
+            with self.assertRaises(p3.SpecValidationError):
+                p3.render_w5_visual_cdm_script("step2-w5-bad", formula_count=bad_n)
+
+        w5_script = p3.render_w5_visual_cdm_script("step2-w5", formula_count=120)
+        start_tag = "<<'__PY_CDM__'\n"
+        end_tag = "\n__PY_CDM__"
+        py_start = w5_script.index(start_tag) + len(start_tag)
+        py_end = w5_script.index(end_tag, py_start)
+        embedded_py = w5_script[py_start:py_end]
+
+        def _reject_nan_const(tok: str):
+            raise ValueError(f"Non-RFC-8259 JSON constant forbidden: {tok}")
+
+        def run_embedded(
+            corpus_rows: list[dict],
+            oracle_body: str,
+            expected_n_arg: str,
+        ) -> tuple[subprocess.CompletedProcess[str], dict | None]:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin = td_path / "bin"
+                fake_bin.mkdir()
+                for tool in ("xelatex", "pdftoppm"):
+                    tpath = fake_bin / tool
+                    tpath.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    tpath.chmod(0o755)
+                stub_pkg = td_path / "stub_repo" / "cloud_experiments"
+                stub_pkg.mkdir(parents=True)
+                (stub_pkg / "__init__.py").write_text("", encoding="utf-8")
+                (stub_pkg / "oracles_v5.py").write_text(oracle_body, encoding="utf-8")
+                corpus = td_path / "corpus.jsonl"
+                corpus.write_text("\n".join(json.dumps(r) for r in corpus_rows) + "\n", encoding="utf-8")
+                out_json = td_path / "out.json"
+                script_file = td_path / "w5_eval.py"
+                script_file.write_text(embedded_py, encoding="utf-8")
+                env = dict(os.environ)
+                env["PYTHONPATH"] = str(td_path / "stub_repo")
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+                proc = subprocess.run(
+                    [sys.executable, str(script_file), str(out_json), expected_n_arg, str(corpus)],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                payload = None
+                if out_json.is_file():
+                    payload = json.loads(out_json.read_text(encoding="utf-8"), parse_constant=_reject_nan_const)
+                return proc, payload
+
+        oracle_stub = """
+class MathThreeTierOracle:
+    def evaluate_visual_cdm(self, candidate_latex, reference_latex, *, xelatex_bin=None, pdftoppm_bin=None):
+        if candidate_latex == "GOLD_NAN_PREC":
+            return {"status": "MEASURED", "cdm_f1": 1.0, "precision": float("nan"), "recall": 1.0}
+        if candidate_latex == "GOLD_OOB_F1":
+            return {"status": "MEASURED", "cdm_f1": 1.05, "precision": 1.0, "recall": 1.0}
+        if candidate_latex == "CAND_OOB_PREC":
+            return {"status": "MEASURED", "cdm_f1": 0.9, "precision": 1.2, "recall": 0.8}
+        if candidate_latex == "CAND_NEG_REC":
+            return {"status": "MEASURED", "cdm_f1": 0.9, "precision": 0.9, "recall": -0.1}
+        if candidate_latex == "CAND_INF":
+            return {"status": "MEASURED", "cdm_f1": float("inf"), "precision": float("-inf")}
+        if candidate_latex == "CAND_BOOL_PREC":
+            return {"status": "MEASURED", "cdm_f1": 0.8, "precision": True}
+        if candidate_latex == reference_latex:
+            return {"status": "MEASURED", "cdm_f1": 1.0, "precision": 1.0, "recall": 1.0}
+        return {"status": "MEASURED", "cdm_f1": 0.5, "precision": 0.5, "recall": 0.5}
+"""
+        contenders = ("athena_core", "clean_html", "trafilatura", "readability", "justext", "resiliparse")
+
+        # 1. Wide format 120 rows -> 720 evaluations
+        wide_120 = [
+            {
+                "formula_id": f"w_{i}",
+                "reference_latex": f"x_{{{i}}}",
+                "candidates": {c: (f"x_{{{i}}}" if c == "athena_core" else "other") for c in contenders},
+            }
+            for i in range(120)
+        ]
+        p_wide, out_wide = run_embedded(wide_120, oracle_stub, "120")
+        self.assertEqual(p_wide.returncode, 0, p_wide.stderr)
+        assert out_wide is not None
+        self.assertEqual(out_wide["corpus_format"], "wide")
+        self.assertEqual(out_wide["gold_self_check"]["passed_count"], 120)
+        self.assertEqual(out_wide["candidate_evaluation"]["total_evaluations"], 720)
+
+        # 2. Long format 125 formulas x 6 contenders (750 rows, contender-major ordering) with expected_n=120 -> 720 evaluations!
+        long_rows_contender_major = [
+            {
+                "formula_id": f"l_{i}",
+                "reference_latex": f"y_{{{i}}}",
+                "contender_id": cid,
+                "candidate_latex": (f"y_{{{i}}}" if cid == "athena_core" else (None if cid == "justext" else "other")),
+            }
+            for cid in contenders
+            for i in range(125)
+        ]
+        p_long, out_long = run_embedded(long_rows_contender_major, oracle_stub, "120")
+        self.assertEqual(p_long.returncode, 0, p_long.stderr)
+        assert out_long is not None
+        self.assertEqual(out_long["corpus_format"], "long")
+        self.assertEqual(out_long["gold_self_check"]["formula_count"], 120)
+        self.assertEqual(out_long["gold_self_check"]["passed_count"], 120)
+        self.assertEqual(out_long["candidate_evaluation"]["total_evaluations"], 720)
+        for cid in contenders:
+            self.assertEqual(out_long["candidate_evaluation"]["by_contender"][cid]["formula_count"], 120)
+        self.assertAlmostEqual(out_long["candidate_evaluation"]["by_contender"]["athena_core"]["mean_cdm_f1"], 1.0)
+        self.assertAlmostEqual(out_long["candidate_evaluation"]["by_contender"]["justext"]["mean_cdm_f1"], 0.0)
+        self.assertEqual(out_long["candidate_evaluation"]["by_contender"]["justext"]["compile_error_count"], 120)
+
+        # 3. Long format with 12 rows (2 distinct formulas x 6 contenders) MUST fail when expected_n=6
+        p_short_long, _ = run_embedded(
+            [r for r in long_rows_contender_major if r["formula_id"] in ("l_0", "l_1")],
+            oracle_stub,
+            "6",
+        )
+        self.assertNotEqual(p_short_long.returncode, 0)
+        self.assertIn("distinct formulas", p_short_long.stderr)
+
+        # 4. expected_n <= 0 fails closed
+        for bad_arg in ("0", "-1"):
+            p_bad_n, _ = run_embedded(wide_120[:2], oracle_stub, bad_arg)
+            self.assertNotEqual(p_bad_n.returncode, 0)
+            self.assertIn("expected_n must be > 0", p_bad_n.stderr)
+
+        # 5. Non-(str|None) inputs rejected (bool, int, list, dict)
+        for bad_val in (True, False, 123, ["x"], {"k": "v"}):
+            p_bad_ref, _ = run_embedded(
+                [{"formula_id": "badref", "reference_latex": bad_val, "candidates": {"athena_core": "x"}}],
+                oracle_stub,
+                "1",
+            )
+            self.assertNotEqual(p_bad_ref.returncode, 0)
+            p_bad_cand, _ = run_embedded(
+                [{"formula_id": "badcand", "reference_latex": "x", "candidates": {"athena_core": bad_val}}],
+                oracle_stub,
+                "1",
+            )
+            self.assertNotEqual(p_bad_cand.returncode, 0)
+
+        # 6. Out-of-bounds & NaN/Inf precision/recall/cdm_f1 in BOTH Phase 1 and Phase 2 fail closed AND produce valid RFC 8259 JSON
+        for gold_bad_tok in ("GOLD_NAN_PREC", "GOLD_OOB_F1"):
+            p_g, out_g = run_embedded(
+                [{"formula_id": "gbad", "reference_latex": gold_bad_tok, "candidates": {"athena_core": "x"}}],
+                oracle_stub,
+                "1",
+            )
+            self.assertNotEqual(p_g.returncode, 0)
+            assert out_g is not None
+            self.assertIsNone(out_g["candidate_evaluation"])
+            self.assertEqual(out_g["gold_self_check"]["invalid_metric_count"], 1)
+
+        for cand_bad_tok in ("CAND_OOB_PREC", "CAND_NEG_REC", "CAND_INF", "CAND_BOOL_PREC"):
+            p_c, out_c = run_embedded(
+                [{"formula_id": "cbad", "reference_latex": "x+y", "candidates": {"athena_core": cand_bad_tok}}],
+                oracle_stub,
+                "1",
+            )
+            self.assertNotEqual(p_c.returncode, 0)
+            assert out_c is not None
+            self.assertEqual(out_c["candidate_evaluation"]["non_finite_count"], 1)
+            self.assertEqual(out_c["candidate_evaluation"]["fatal_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

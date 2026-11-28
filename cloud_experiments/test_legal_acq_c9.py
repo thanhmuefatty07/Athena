@@ -14,6 +14,8 @@ import time
 import zlib
 from pathlib import Path
 import socket
+import ssl
+import subprocess
 import tempfile
 import unittest
 
@@ -1652,6 +1654,285 @@ class CouncilC9BlockerRemediationTests(unittest.TestCase):
             r_rob = acq_p.fetch("https://redir-rob.c9.test/page", purpose=c9.Purpose.AI_INPUT)
             self.assertEqual(paused_hits, [])
             self.assertEqual(r_rob.status, c9.AcquisitionStatus.ROBOTS_DISALLOWED)
+
+
+
+class Step2Anc4ClosureTests(unittest.TestCase):
+    """Targeted [A-NC4] tests for IPv6 brackets, RFC 9421 @authority port, and 304 refreshed=None merge."""
+
+    @staticmethod
+    def _install_ipv6_san_cert(harness: c9.MultiOriginLoopbackHarness, ipv6_str: str) -> None:
+        p = Path(harness._tmpdir.name)
+        crt = p / "ipv6_loopback.crt"
+        key = p / "ipv6_loopback.key"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-sha256",
+                "-days",
+                "1",
+                "-nodes",
+                "-keyout",
+                str(key),
+                "-out",
+                str(crt),
+                "-subj",
+                "/CN=c9-ipv6.test",
+                "-addext",
+                f"subjectAltName=DNS:localhost,DNS:*.c9.test,DNS:c9.test,IP:127.0.0.1,IP:{ipv6_str}",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        harness._httpd.socket.context.load_cert_chain(certfile=str(crt), keyfile=str(key))
+        harness.client_ssl_context = ssl.create_default_context(cafile=str(crt))
+        harness.client_ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+
+    def test_anc4_ipv6_bracketed_robots_and_host_headers_and_ssrf_fail_closed(self) -> None:
+        self.assertEqual(c9._canonicalize_host("[2606:4700:4700::1111]"), "2606:4700:4700::1111")
+        self.assertEqual(c9._canonicalize_host("[2001:DB8::1]"), "2001:db8::1")
+        self.assertIsNone(c9._canonicalize_host("[]"))
+        self.assertIsNone(c9._canonicalize_host("[[::1]]"))
+        self.assertIsNone(c9._canonicalize_host("[2001:\uff10::1]"))
+
+        ipv6 = "2606:4700:4700::1111"
+        with c9.MultiOriginLoopbackHarness() as harness:
+            self._install_ipv6_san_cert(harness, ipv6)
+            seen_requests: list[tuple[str, str]] = []
+
+            def _ipv6_origin(method: str, path: str, headers: dict[str, str]) -> c9.MockResponse:
+                seen_requests.append((path, headers.get("Host", "")))
+                if path == "/robots.txt":
+                    return c9.MockResponse(
+                        200,
+                        {"Content-Type": "text/plain"},
+                        b"User-agent: *\nDisallow: /secret/\nAllow: /docs/\n",
+                    )
+                return c9.MockResponse(
+                    200,
+                    {"Content-Type": "text/plain", "Content-Signal": "search=yes, ai-input=yes"},
+                    b"ipv6-ok",
+                )
+
+            harness.register_origin(f"[{ipv6}]", _ipv6_origin)
+            acq = c9.ZeroBypassAcquirer(harness)
+            raw_urls: list[str] = []
+            orig_raw = acq._raw_https_request
+
+            def _spy_raw(url: str, *, headers, timeout_s=5.0):
+                raw_urls.append(url)
+                return orig_raw(url, headers=headers, timeout_s=timeout_s)
+
+            acq._raw_https_request = _spy_raw  # type: ignore[method-assign]
+
+            r_ok = acq.fetch(f"https://[{ipv6}]:8443/docs/page", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_ok.status, c9.AcquisitionStatus.OK)
+            self.assertEqual(r_ok.body, b"ipv6-ok")
+            self.assertIn(f"https://[{ipv6}]:8443/robots.txt", raw_urls)
+            self.assertIn(("/robots.txt", f"[{ipv6}]:8443"), seen_requests)
+            self.assertIn(("/docs/page", f"[{ipv6}]:8443"), seen_requests)
+
+            r_dis = acq.fetch(f"https://[{ipv6}]:8443/secret/hidden", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_dis.status, c9.AcquisitionStatus.ROBOTS_DISALLOWED)
+
+            # Default port 443 preserves brackets without :443
+            r_def = acq.fetch(f"https://[{ipv6}]/docs/default-port", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_def.status, c9.AcquisitionStatus.OK)
+            self.assertIn(f"https://[{ipv6}]/robots.txt", raw_urls)
+            self.assertIn(("/docs/default-port", f"[{ipv6}]"), seen_requests)
+
+            # SSRF checks remain strictly fail-closed on blocked IPv6 literals (zero socket connections / zero packets)
+            before_reqs = sum(harness.requests_by_origin.values())
+            orig_create_conn = socket.create_connection
+            sock_calls: list[tuple] = []
+
+            def _spy_sock(*args, **kwargs):
+                sock_calls.append(args)
+                return orig_create_conn(*args, **kwargs)
+
+            socket.create_connection = _spy_sock  # type: ignore[assignment]
+            try:
+                for blocked_host in ("::1", "[::1]", "[fe80::1]", "[2001:db8::1]", "[::ffff:127.0.0.1]"):
+                    pol = acq._fetch_robots_txt(blocked_host, scheme="https", port=8443)
+                    self.assertFalse(pol.is_allowed("/"))
+                for blocked_url in (
+                    "https://[::1]:8443/doc",
+                    "https://[fe80::1]:8443/doc",
+                    "https://[2001:db8::1]:8443/doc",
+                ):
+                    rb = acq.fetch(blocked_url, purpose=c9.Purpose.AI_INPUT)
+                    self.assertEqual(rb.status, c9.AcquisitionStatus.SSRF_BLOCKED)
+            finally:
+                socket.create_connection = orig_create_conn
+            self.assertEqual(sock_calls, [])
+            self.assertEqual(sum(harness.requests_by_origin.values()), before_reqs)
+            with self.assertRaises(PermissionError):
+                acq._raw_https_request("https://[::1]:8443/robots.txt", headers={})
+
+    def test_anc4_rfc9421_authority_matches_netloc_port_and_ipv6_brackets(self) -> None:
+        ipv6 = "2606:4700:4700::1111"
+        with c9.MultiOriginLoopbackHarness() as harness:
+            self._install_ipv6_san_cert(harness, ipv6)
+            captured_wba: list[dict[str, str]] = []
+            seen_nonces: set[str] = set()
+
+            def _ipv6_wba_origin(method: str, path: str, headers: dict[str, str]) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                captured_wba.append(dict(headers))
+                req_auth = headers.get("Host", "")
+                ok, reason = c9.verify_rfc9421_web_bot_auth(
+                    method=method,
+                    authority=req_auth,
+                    target_uri=f"https://{req_auth}{path}",
+                    headers=headers,
+                    jwks_by_keyid={harness.keypair.keyid: harness.keypair.public_key},
+                    seen_nonces=seen_nonces,
+                    expected_signature_agent="https://bot-directory.c9.test/.well-known/http-message-signatures-directory",
+                )
+                return c9.MockResponse(200 if ok else 401, {"Content-Type": "text/plain"}, reason.encode("utf-8"))
+
+            harness.register_origin(ipv6, _ipv6_wba_origin)
+
+            orig_dispatch = harness._dispatch
+            captured_domain_hdrs: list[dict[str, str]] = []
+
+            def _spy_dispatch(method: str, host: str, path: str, headers: dict[str, str]) -> c9.MockResponse:
+                if host == "webbotauth.c9.test" and path != "/robots.txt":
+                    captured_domain_hdrs.append(dict(headers))
+                return orig_dispatch(method, host, path, headers)
+
+            harness._dispatch = _spy_dispatch  # type: ignore[method-assign]
+
+            acq = c9.ZeroBypassAcquirer(harness, enable_web_bot_auth=True)
+
+            # 1. Non-default port 8443 on domain origin -> @authority is webbotauth.c9.test:8443
+            r_port = acq.fetch("https://webbotauth.c9.test:8443/protected?q=1", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_port.status, c9.AcquisitionStatus.OK)
+            self.assertEqual(r_port.http_status, 200)
+            self.assertEqual(r_port.headers.get("X-Web-Bot-Auth"), "verified")
+            self.assertEqual(captured_domain_hdrs[0]["Host"], "webbotauth.c9.test:8443")
+
+            ok_with_port, _ = c9.verify_rfc9421_web_bot_auth(
+                method="GET",
+                authority="webbotauth.c9.test:8443",
+                target_uri="https://webbotauth.c9.test:8443/protected?q=1",
+                headers=captured_domain_hdrs[0],
+                jwks_by_keyid={harness.keypair.keyid: harness.keypair.public_key},
+                seen_nonces=set(),
+            )
+            self.assertTrue(ok_with_port)
+            ok_without_port, _ = c9.verify_rfc9421_web_bot_auth(
+                method="GET",
+                authority="webbotauth.c9.test",
+                target_uri="https://webbotauth.c9.test:8443/protected?q=1",
+                headers=captured_domain_hdrs[0],
+                jwks_by_keyid={harness.keypair.keyid: harness.keypair.public_key},
+                seen_nonces=set(),
+            )
+            self.assertFalse(ok_without_port)
+
+            # 2. Explicit default port 443 -> normalized to webbotauth.c9.test
+            r_443 = acq.fetch("https://webbotauth.c9.test:443/protected", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_443.status, c9.AcquisitionStatus.OK)
+            self.assertEqual(captured_domain_hdrs[1]["Host"], "webbotauth.c9.test")
+
+            # 3. IPv6 + non-default port 8443 -> @authority is [2606:4700:4700::1111]:8443
+            r_v6 = acq.fetch(f"https://[{ipv6}]:8443/wba?x=2", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_v6.status, c9.AcquisitionStatus.OK)
+            self.assertEqual(r_v6.body, b"verified")
+            self.assertEqual(captured_wba[0]["Host"], f"[{ipv6}]:8443")
+
+    def test_anc4_304_refreshed_none_merges_duplicate_policy_headers_additively(self) -> None:
+        with c9.MultiOriginLoopbackHarness() as harness:
+            step = [0]
+
+            def _origin_304_evict(method: str, path: str, headers: dict[str, str]) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                step[0] += 1
+                if step[0] == 1:
+                    return c9.MockResponse(
+                        200,
+                        {
+                            "Content-Type": "text/plain",
+                            "ETag": '"m1"',
+                            "Content-Signal": "search=yes, ai-input=yes",
+                            "Content-Usage": "search=y",
+                            "X-Robots-Tag": "noarchive",
+                            "TDM-Policy": "https://merge304.c9.test/lic",
+                            "X-TDM-Licensed": "true",
+                        },
+                        b"cached-payload",
+                    )
+                if path == "/nostore":
+                    return c9.MockResponse(
+                        304,
+                        {
+                            "ETag": '"m1"',
+                            "Cache-Control": "no-store",
+                            "content-signal": "ai-train=no",
+                            "content-usage": "train-ai=n",
+                            "x-robots-tag": "nofollow",
+                            "TDM-Reservation": "0",
+                        },
+                        b"",
+                    )
+                return c9.MockResponse(
+                    304,
+                    {
+                        "ETag": '"m1"',
+                        "Content-Signal": "ai-train=no",
+                        "Content-Usage": "train-ai=n",
+                        "X-Robots-Tag": "nofollow",
+                    },
+                    b"",
+                )
+
+            harness.register_origin("merge304.c9.test", _origin_304_evict)
+            acq = c9.ZeroBypassAcquirer(harness)
+
+            # Case 1: 304 with Cache-Control: no-store causes refresh_304 to evict & return None
+            r1 = acq.fetch("https://merge304.c9.test/nostore", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r1.status, c9.AcquisitionStatus.OK)
+            r2 = acq.fetch("https://merge304.c9.test/nostore", purpose=c9.Purpose.AI_INPUT, revalidate_cached=True)
+            self.assertEqual(r2.status, c9.AcquisitionStatus.REVALIDATED_304)
+            self.assertEqual(r2.body, b"cached-payload")
+            self.assertIsNone(acq.cache.get("https://merge304.c9.test/nostore", c9.Purpose.AI_INPUT, "html"))
+
+            low2 = {k.lower(): v for k, v in r2.headers.items()}
+            self.assertIn("search=yes", low2["content-signal"])
+            self.assertIn("ai-input=yes", low2["content-signal"])
+            self.assertIn("ai-train=no", low2["content-signal"])
+            self.assertIn("search=y", low2["content-usage"])
+            self.assertIn("train-ai=n", low2["content-usage"])
+            self.assertEqual(low2["x-robots-tag"].splitlines(), ["noarchive", "nofollow"])
+            self.assertNotIn("x-tdm-licensed", low2)
+
+            # Case 2: Concurrent eviction where refresh_304 returns None directly also merges additively
+            step[0] = 0
+            r3 = acq.fetch("https://merge304.c9.test/race", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r3.status, c9.AcquisitionStatus.OK)
+            orig_refresh = acq.cache.refresh_304
+
+            def _evicted_refresh(*args, **kwargs):
+                orig_refresh(*args, **kwargs)
+                return None
+
+            acq.cache.refresh_304 = _evicted_refresh  # type: ignore[method-assign]
+            r4 = acq.fetch("https://merge304.c9.test/race", purpose=c9.Purpose.AI_INPUT, revalidate_cached=True)
+            self.assertEqual(r4.status, c9.AcquisitionStatus.REVALIDATED_304)
+            low4 = {k.lower(): v for k, v in r4.headers.items()}
+            self.assertIn("search=yes, ai-input=yes", low4["content-signal"])
+            self.assertIn("ai-train=no", low4["content-signal"])
+            self.assertIn("search=y", low4["content-usage"])
+            self.assertIn("train-ai=n", low4["content-usage"])
+            self.assertEqual(low4["x-robots-tag"].splitlines(), ["noarchive", "nofollow"])
+
 
 if __name__ == "__main__":
     unittest.main()
