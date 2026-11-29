@@ -1694,10 +1694,12 @@ class Step2Anc4ClosureTests(unittest.TestCase):
 
     def test_anc4_ipv6_bracketed_robots_and_host_headers_and_ssrf_fail_closed(self) -> None:
         self.assertEqual(c9._canonicalize_host("[2606:4700:4700::1111]"), "2606:4700:4700::1111")
+        self.assertEqual(c9._canonicalize_host("[2606:4700:4700:0:0:0:0:1111]"), "2606:4700:4700::1111")
         self.assertEqual(c9._canonicalize_host("[2001:DB8::1]"), "2001:db8::1")
-        self.assertIsNone(c9._canonicalize_host("[]"))
-        self.assertIsNone(c9._canonicalize_host("[[::1]]"))
-        self.assertIsNone(c9._canonicalize_host("[2001:\uff10::1]"))
+        for bad_h in ("[]", "[[::1]]", "[[::1]", "::1]", "[::1", "[::1]:8443", "evil.com:80", "[2001:db8::1].", "[not-an-ip]", "[2001:\uff10::1]"):
+            self.assertIsNone(c9._canonicalize_host(bad_h), f"Expected None for {bad_h!r}")
+            with self.assertRaises(ValueError):
+                c9._format_host_for_authority(bad_h)
 
         ipv6 = "2606:4700:4700::1111"
         with c9.MultiOriginLoopbackHarness() as harness:
@@ -1745,6 +1747,11 @@ class Step2Anc4ClosureTests(unittest.TestCase):
             self.assertIn(f"https://[{ipv6}]/robots.txt", raw_urls)
             self.assertIn(("/docs/default-port", f"[{ipv6}]"), seen_requests)
 
+            # Uncompressed IPv6 canonicalizes to RFC 5952 compressed form & matches registered origin + Host header
+            r_uncomp = acq.fetch("https://[2606:4700:4700:0:0:0:0:1111]:8443/docs/uncomp", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_uncomp.status, c9.AcquisitionStatus.OK)
+            self.assertIn(("/docs/uncomp", f"[{ipv6}]:8443"), seen_requests)
+
             # SSRF checks remain strictly fail-closed on blocked IPv6 literals (zero socket connections / zero packets)
             before_reqs = sum(harness.requests_by_origin.values())
             orig_create_conn = socket.create_connection
@@ -1756,7 +1763,7 @@ class Step2Anc4ClosureTests(unittest.TestCase):
 
             socket.create_connection = _spy_sock  # type: ignore[assignment]
             try:
-                for blocked_host in ("::1", "[::1]", "[fe80::1]", "[2001:db8::1]", "[::ffff:127.0.0.1]"):
+                for blocked_host in ("::1", "[::1]", "[fe80::1]", "[fe80::1%25eth0]", "[2001:db8::1]", "[::ffff:127.0.0.1]", "[::1]:8443", "evil.com:80"):
                     pol = acq._fetch_robots_txt(blocked_host, scheme="https", port=8443)
                     self.assertFalse(pol.is_allowed("/"))
                 for blocked_url in (
@@ -1932,6 +1939,15 @@ class Step2Anc4ClosureTests(unittest.TestCase):
             self.assertIn("search=y", low4["content-usage"])
             self.assertIn("train-ai=n", low4["content-usage"])
             self.assertEqual(low4["x-robots-tag"].splitlines(), ["noarchive", "nofollow"])
+
+        # Case 3: _merge_304_response_headers folds case-variant base keys & ignores empty strings cleanly
+        folded = c9._merge_304_response_headers(
+            {"Content-Signal": "search=yes", "content-signal": "ai-input=yes", "X-Robots-Tag": ""},
+            {"Content-Signal": "ai-train=no", "X-Robots-Tag": "nofollow"},
+        )
+        folded_low = {k.lower(): v for k, v in folded.items()}
+        self.assertEqual(folded_low["content-signal"], "search=yes, ai-input=yes, ai-train=no")
+        self.assertEqual(folded_low["x-robots-tag"], "nofollow")
 
 
 if __name__ == "__main__":

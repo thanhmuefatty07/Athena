@@ -1231,20 +1231,31 @@ def _debian13_rustup_bootstrap_snippet(*, install_bolt: bool, toolchains: Sequen
   resolve_merge_fdata >/dev/null"""
         bolt_helpers_block = """
 resolve_llvm_bolt() {
-  local cand resolved bolt_bin_dir
-  bolt_bin_dir="${BOLT_LLVM_BIN_DIR-/usr/lib/llvm-19/bin}"
-  if [[ "${bolt_bin_dir}" != "/" ]]; then
-    bolt_bin_dir="${bolt_bin_dir%/}"
+  local cand resolved bolt_bin_dir prefix
+  if [[ -n "${BOLT_LLVM_BIN_DIR:-}" ]]; then
+    bolt_bin_dir="${BOLT_LLVM_BIN_DIR}"
+    while [[ "${bolt_bin_dir}" != "/" && "${bolt_bin_dir}" == */ ]]; do
+      bolt_bin_dir="${bolt_bin_dir%/}"
+    done
+    prefix="${bolt_bin_dir}"
+    [[ "${prefix}" == "/" ]] && prefix=""
+    for cand in "${prefix}/llvm-bolt-19" "${prefix}/llvm-bolt"; do
+      if [[ -f "${cand}" && -x "${cand}" ]]; then
+        echo "${cand}"
+        return 0
+      fi
+    done
   fi
   for cand in llvm-bolt-19 llvm-bolt; do
-    resolved="$(type -P "${cand}" 2>/dev/null || true)"
-    if [[ -n "${resolved}" && -f "${resolved}" && -x "${resolved}" ]]; then
-      echo "${resolved}"
-      return 0
-    fi
+    while IFS= read -r resolved; do
+      if [[ -n "${resolved}" && -f "${resolved}" && -x "${resolved}" ]]; then
+        echo "${resolved}"
+        return 0
+      fi
+    done < <(type -aP "${cand}" 2>/dev/null)
   done
-  if [[ -n "${bolt_bin_dir}" ]]; then
-    for cand in "${bolt_bin_dir}/llvm-bolt-19" "${bolt_bin_dir}/llvm-bolt"; do
+  if [[ -z "${BOLT_LLVM_BIN_DIR+set}" ]]; then
+    for cand in "/usr/lib/llvm-19/bin/llvm-bolt-19" "/usr/lib/llvm-19/bin/llvm-bolt"; do
       if [[ -f "${cand}" && -x "${cand}" ]]; then
         echo "${cand}"
         return 0
@@ -1256,20 +1267,31 @@ resolve_llvm_bolt() {
 }
 
 resolve_merge_fdata() {
-  local cand resolved bolt_bin_dir
-  bolt_bin_dir="${BOLT_LLVM_BIN_DIR-/usr/lib/llvm-19/bin}"
-  if [[ "${bolt_bin_dir}" != "/" ]]; then
-    bolt_bin_dir="${bolt_bin_dir%/}"
+  local cand resolved bolt_bin_dir prefix
+  if [[ -n "${BOLT_LLVM_BIN_DIR:-}" ]]; then
+    bolt_bin_dir="${BOLT_LLVM_BIN_DIR}"
+    while [[ "${bolt_bin_dir}" != "/" && "${bolt_bin_dir}" == */ ]]; do
+      bolt_bin_dir="${bolt_bin_dir%/}"
+    done
+    prefix="${bolt_bin_dir}"
+    [[ "${prefix}" == "/" ]] && prefix=""
+    for cand in "${prefix}/merge-fdata-19" "${prefix}/merge-fdata"; do
+      if [[ -f "${cand}" && -x "${cand}" ]]; then
+        echo "${cand}"
+        return 0
+      fi
+    done
   fi
   for cand in merge-fdata-19 merge-fdata; do
-    resolved="$(type -P "${cand}" 2>/dev/null || true)"
-    if [[ -n "${resolved}" && -f "${resolved}" && -x "${resolved}" ]]; then
-      echo "${resolved}"
-      return 0
-    fi
+    while IFS= read -r resolved; do
+      if [[ -n "${resolved}" && -f "${resolved}" && -x "${resolved}" ]]; then
+        echo "${resolved}"
+        return 0
+      fi
+    done < <(type -aP "${cand}" 2>/dev/null)
   done
-  if [[ -n "${bolt_bin_dir}" ]]; then
-    for cand in "${bolt_bin_dir}/merge-fdata-19" "${bolt_bin_dir}/merge-fdata"; do
+  if [[ -z "${BOLT_LLVM_BIN_DIR+set}" ]]; then
+    for cand in "/usr/lib/llvm-19/bin/merge-fdata-19" "/usr/lib/llvm-19/bin/merge-fdata"; do
       if [[ -f "${cand}" && -x "${cand}" ]]; then
         echo "${cand}"
         return 0
@@ -1323,18 +1345,20 @@ resolve_bolt_rt_instr() {
 
 resolve_llvm_profdata() {{
   local tc="$1"
-  local sysroot host_triple cand
+  local sysroot host_triple cand resolved
   sysroot="$(RUSTUP_TOOLCHAIN="${{tc}}" rustc --print sysroot)"
   host_triple="$(RUSTUP_TOOLCHAIN="${{tc}}" rustc -vV | awk '/^host:/ {{print $2}}')"
   cand="${{sysroot}}/lib/rustlib/${{host_triple}}/bin/llvm-profdata"
-  if [[ -x "${{cand}}" ]]; then
+  if [[ -f "${{cand}}" && -x "${{cand}}" ]]; then
     echo "${{cand}}"
     return 0
   fi
-  if command -v llvm-profdata >/dev/null 2>&1; then
-    command -v llvm-profdata
-    return 0
-  fi
+  while IFS= read -r resolved; do
+    if [[ -n "${{resolved}}" && -f "${{resolved}}" && -x "${{resolved}}" ]]; then
+      echo "${{resolved}}"
+      return 0
+    fi
+  done < <(type -aP llvm-profdata 2>/dev/null)
   echo "FATAL: llvm-profdata not found for Rust toolchain ${{tc}}" >&2
   return 1
 }}
@@ -2097,7 +2121,7 @@ emit_sha256_manifest
 
 def render_w5_visual_cdm_script(run_id: str, formula_count: int = 120) -> str:
     """Render W5 n4-standard-16 real TeX Live XeTeX + Poppler 200-DPI Visual CDM script."""
-    if isinstance(formula_count, bool) or int(formula_count) <= 0:
+    if isinstance(formula_count, bool) or not isinstance(formula_count, int) or formula_count <= 0:
         raise SpecValidationError(
             f"W5 formula_count must be a positive integer, got {formula_count!r}"
         )
@@ -2160,7 +2184,14 @@ oracle = MathThreeTierOracle()
 if not corpus_path.is_file():
     raise SystemExit(f"Missing staged 120-formula corpus: {{corpus_path}}")
 
-rows = [json.loads(line) for line in corpus_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+rows = []
+for line_no, raw_line in enumerate(corpus_path.read_text(encoding="utf-8").splitlines(), start=1):
+    if not raw_line.strip():
+        continue
+    try:
+        rows.append(json.loads(raw_line))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid JSON on corpus line {{line_no}}: {{exc}}") from exc
 if not rows:
     raise SystemExit("Visual CDM corpus is empty")
 
@@ -2177,7 +2208,7 @@ def _unit_interval_float_or_none(val):
         return None
     if not math.isfinite(f) or f < 0.0 or f > 1.0:
         return None
-    return f
+    return 0.0 if f == 0.0 else f
 
 
 def _validate_optional_str(val, *, field_name, formula_id):
@@ -2280,7 +2311,10 @@ for idx, row in enumerate(rows):
         for raw_cid, raw_cand in cand_map.items():
             if not isinstance(raw_cid, str) or not raw_cid.strip():
                 raise SystemExit(f"Row {{fid_key!r}} has invalid contender key {{raw_cid!r}}")
-            validated_cands[raw_cid] = _validate_optional_str(
+            cid_norm = raw_cid.strip()
+            if cid_norm in validated_cands:
+                raise SystemExit(f"Row {{fid_key!r}} has duplicate contender key {{cid_norm!r}}")
+            validated_cands[cid_norm] = _validate_optional_str(
                 raw_cand, field_name=f"candidates[{{raw_cid}}]", formula_id=fid_key
             )
         grouped_formulas[fid_key] = {{
@@ -2363,8 +2397,8 @@ for f_entry in selected_formulas:
     if (not metrics_ok) or (status not in ACCEPTED_SUCCESS_STATUSES) or (cdm_val is None) or (cdm_val < 0.99):
         gold_non_ok += 1
     gold_results.append({{
-        "formula_id": f_entry["formula_id"],
         **clean_res,
+        "formula_id": f_entry["formula_id"],
     }})
 
 gold_summary = {{
@@ -2384,6 +2418,7 @@ if gold_non_ok != 0:
         json.dumps(
             {{
                 "formula_count": len(gold_results),
+                "corpus_format": corpus_format,
                 "gold_self_check": gold_summary,
                 "candidate_evaluation": None,
                 "not_run_count": gold_not_run,
@@ -2457,7 +2492,7 @@ for f_entry in selected_formulas:
             if not metrics_ok:
                 candidate_non_finite += 1
                 per_contender_counts[cid]["non_finite"] += 1
-        candidate_results.append({{"formula_id": f_entry["formula_id"], "contender_id": cid, **clean_res}})
+        candidate_results.append({{**clean_res, "formula_id": f_entry["formula_id"], "contender_id": cid}})
 
 by_contender = {{
     cid: {{

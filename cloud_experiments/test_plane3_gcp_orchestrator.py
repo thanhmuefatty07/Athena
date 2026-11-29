@@ -6,6 +6,7 @@ import hashlib
 import contextlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -1758,7 +1759,7 @@ class Plane3Step2RegressionTests(unittest.TestCase):
         plans = p3.build_default_wave_plans("step2-bolt")
         for wid in ("W1", "W2"):
             script = plans[wid].remote_scripts["sut"]
-            self.assertIn("type -P", script)
+            self.assertIn("type -aP", script)
             self.assertIn("BOLT_LLVM_BIN_DIR", script)
 
         w1_s = plans["W1"].remote_scripts["sut"]
@@ -1887,6 +1888,49 @@ class Plane3Step2RegressionTests(unittest.TestCase):
             )
             self.assertNotEqual(r_empty.returncode, 0)
 
+            # 5. Explicit BOLT_LLVM_BIN_DIR overrides PATH even when PATH also contains llvm-bolt/merge-fdata,
+            #    and trailing slashes + non-regular FIFO entries on PATH are handled cleanly
+            fifo_dir = td_path / "fifo_on_path"
+            fifo_dir.mkdir()
+            os.mkfifo(fifo_dir / "llvm-bolt-19")
+            (fifo_dir / "llvm-bolt-19").chmod(0o755)
+            r_ovr = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"{helpers_sh}\nresolve_llvm_bolt\nresolve_merge_fdata\n",
+                ],
+                cwd=str(cwd_dir),
+                env={"PATH": f"{fifo_dir}:{real_bin}:/usr/bin:/bin", "BOLT_LLVM_BIN_DIR": f"{custom_llvm}///"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_ovr.returncode, 0, r_ovr.stderr)
+            ovr_lines = r_ovr.stdout.strip().splitlines()
+            self.assertEqual(Path(ovr_lines[0]), custom_llvm / "llvm-bolt-19")
+            self.assertEqual(Path(ovr_lines[1]), custom_llvm / "merge-fdata-19")
+
+            # 6. FIFO earlier on PATH does not stop resolution from finding real binary later on PATH
+            r_fifo = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"{helpers_sh}\nresolve_llvm_bolt\n",
+                ],
+                cwd=str(cwd_dir),
+                env={"PATH": f"{fifo_dir}:{real_bin}:/usr/bin:/bin", "BOLT_LLVM_BIN_DIR": ""},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_fifo.returncode, 0, r_fifo.stderr)
+            self.assertEqual(Path(r_fifo.stdout.strip()), real_bin / "llvm-bolt")
+
     def test_anc5_sudo_timeout_privilege_inversion_and_sigterm_vs_sigkill_logging(self) -> None:
         plans = p3.build_default_wave_plans("step2-anc5")
         for wid in ("W1", "W2"):
@@ -1994,9 +2038,9 @@ class Plane3Step2RegressionTests(unittest.TestCase):
     def test_w5_hardening_wide_and_long_120x6_expected_n_validation_types_and_rfc8259_json(self) -> None:
         import sys
 
-        for bad_n in (0, -1, -120, True):
+        for bad_n in (0, -1, -120, True, 1.9, "bad", None):
             with self.assertRaises(p3.SpecValidationError):
-                p3.render_w5_visual_cdm_script("step2-w5-bad", formula_count=bad_n)
+                p3.render_w5_visual_cdm_script("step2-w5-bad", formula_count=bad_n)  # type: ignore[arg-type]
 
         w5_script = p3.render_w5_visual_cdm_script("step2-w5", formula_count=120)
         start_tag = "<<'__PY_CDM__'\n"
@@ -2158,6 +2202,50 @@ class MathThreeTierOracle:
             assert out_c is not None
             self.assertEqual(out_c["candidate_evaluation"]["non_finite_count"], 1)
             self.assertEqual(out_c["candidate_evaluation"]["fatal_count"], 1)
+
+        # 7. Wide contender key whitespace trimming, duplicate trimmed key rejection, -0.0 normalization, and anti-spoof
+        spoof_oracle = """
+class MathThreeTierOracle:
+    def evaluate_visual_cdm(self, candidate_latex, reference_latex, *, xelatex_bin=None, pdftoppm_bin=None):
+        f1 = -0.0 if candidate_latex == "NEG_ZERO" else 1.0
+        return {
+            "status": "MEASURED",
+            "cdm_f1": f1,
+            "precision": -0.0 if candidate_latex == "NEG_ZERO" else 1.0,
+            "recall": 1.0,
+            "formula_id": "SPOOF_FID",
+            "contender_id": "SPOOF_CID",
+        }
+"""
+        p_trim, out_trim = run_embedded(
+            [{"formula_id": "real_fid", "reference_latex": "x+1", "candidates": {" athena_core ": "NEG_ZERO"}}],
+            spoof_oracle,
+            "1",
+        )
+        self.assertEqual(p_trim.returncode, 0, p_trim.stderr)
+        assert out_trim is not None
+        self.assertEqual(out_trim["gold_self_check"]["results"][0]["formula_id"], "real_fid")
+        first_cand = out_trim["candidate_evaluation"]["results"][0]
+        self.assertEqual(first_cand["formula_id"], "real_fid")
+        self.assertEqual(first_cand["contender_id"], "athena_core")
+        self.assertEqual(math.copysign(1.0, first_cand["cdm_f1"]), 1.0)
+        self.assertEqual(math.copysign(1.0, first_cand["precision"]), 1.0)
+
+        p_dup_trim, _ = run_embedded(
+            [{"formula_id": "dup_trim", "reference_latex": "x+1", "candidates": {"athena_core": "a", " athena_core ": "b"}}],
+            spoof_oracle,
+            "1",
+        )
+        self.assertNotEqual(p_dup_trim.returncode, 0)
+
+        p_gfail, out_gfail = run_embedded(
+            [{"formula_id": "g_fail", "reference_latex": "GOLD_NAN_PREC", "candidates": {"athena_core": "x"}}],
+            oracle_stub,
+            "1",
+        )
+        self.assertNotEqual(p_gfail.returncode, 0)
+        assert out_gfail is not None
+        self.assertEqual(out_gfail["corpus_format"], "wide")
 
 
 if __name__ == "__main__":

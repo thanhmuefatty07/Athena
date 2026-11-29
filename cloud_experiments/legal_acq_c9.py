@@ -950,44 +950,58 @@ _FORBIDDEN_HOSTNAMES = frozenset(
 )
 
 
+def _canonicalize_ipv6_literal(raw_v6: str) -> str | None:
+    """Validate and canonicalize an IPv6 literal (with optional %zone) to RFC 5952 compressed form."""
+    if not raw_v6 or any(c in "[]\r\n\t \\" for c in raw_v6):
+        return None
+    try:
+        raw_v6.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    addr_part, sep, zone = raw_v6.lower().partition("%")
+    if sep and (not zone or not all(c.isalnum() or c in "-._%" for c in zone)):
+        return None
+    try:
+        ip_obj = ipaddress.IPv6Address(addr_part)
+    except ValueError:
+        return None
+    return f"{ip_obj.compressed}%{zone}" if sep else ip_obj.compressed
+
+
 def _canonicalize_host(raw_host: str) -> str | None:
-    """Normalize hostname via IDNA/fullwidth folding, strip trailing dots, reject control/backslash chars."""
+    """Normalize hostname via IDNA/fullwidth folding, strip trailing dots, validate IPv6 literals strictly."""
     if not raw_host:
         return None
     if any(ord(c) < 32 or ord(c) == 127 or c in " \t\\" for c in raw_host):
         return None
     stripped = raw_host.strip()
-    if stripped.startswith("[") and stripped.endswith("]"):
-        inner = stripped[1:-1].strip().lower()
-        if not inner or "[" in inner or "]" in inner:
+    if not stripped:
+        return None
+    if "[" in stripped or "]" in stripped:
+        if not (stripped.startswith("[") and stripped.endswith("]")):
             return None
-        try:
-            inner.encode("ascii")
-        except UnicodeEncodeError:
-            return None
-        return inner
+        inner = stripped[1:-1].strip()
+        return _canonicalize_ipv6_literal(inner)
     if ":" in stripped:
-        try:
-            stripped.encode("ascii")
-        except UnicodeEncodeError:
-            return None
-        return stripped.lower()
+        return _canonicalize_ipv6_literal(stripped)
     try:
         ascii_host = stripped.encode("idna").decode("ascii").lower()
     except (UnicodeError, ValueError):
         return None
     ascii_host = ascii_host.rstrip(".")
-    if not ascii_host or ".." in ascii_host:
+    if not ascii_host or ".." in ascii_host or any(c in ascii_host for c in ":[]"):
         return None
     return ascii_host
 
 
 def _format_host_for_authority(host: str) -> str:
     """Preserve brackets around IPv6 literals when formatting URL netloc, Host, or @authority."""
-    clean = (_canonicalize_host(host) or host.strip().lower()).strip("[]")
-    if ":" in clean:
-        return f"[{clean}]"
-    return clean
+    canon = _canonicalize_host(host)
+    if not canon:
+        raise ValueError(f"Invalid host for authority formatting: {host!r}")
+    if ":" in canon:
+        return f"[{canon}]"
+    return canon
 
 
 def _format_authority(host: str, scheme: str, port: int | None) -> str:
@@ -1991,15 +2005,33 @@ def _entry_requires_revalidation(headers: Mapping[str, str]) -> bool:
     return False
 
 
+def _join_policy_header_values(header_lower: str, prev_val: str, new_val: str) -> str:
+    sep = "\n" if header_lower == "x-robots-tag" else ", "
+    parts = [p for p in (prev_val, new_val) if p != ""]
+    return sep.join(parts)
+
+
 def _merge_304_response_headers(
     base_headers: Mapping[str, str],
     updated_headers: Mapping[str, str],
 ) -> dict[str, str]:
     """Case-insensitively merge 304 headers over cached headers, merging policy headers additively."""
-    merged = dict(base_headers)
+    merged: dict[str, str] = {}
+    existing_by_low: dict[str, str] = {}
+    for bk, bv in base_headers.items():
+        bl = bk.lower()
+        if bl in ("content-signal", "content-usage", "x-robots-tag") and bl in existing_by_low:
+            prev_k = existing_by_low[bl]
+            prev_v = merged.pop(prev_k)
+            merged[bk] = _join_policy_header_values(bl, prev_v, bv)
+            existing_by_low[bl] = bk
+        else:
+            if bl in existing_by_low and existing_by_low[bl] != bk:
+                del merged[existing_by_low[bl]]
+            merged[bk] = bv
+            existing_by_low[bl] = bk
     if not updated_headers:
         return merged
-    existing_by_low = {k.lower(): k for k in list(merged.keys())}
     updated_low = {k.lower() for k in updated_headers.keys()}
     if "tdm-reservation" in updated_low and "x-tdm-licensed" not in updated_low:
         if "x-tdm-licensed" in existing_by_low:
@@ -2009,8 +2041,7 @@ def _merge_304_response_headers(
         if ul in ("content-signal", "content-usage", "x-robots-tag") and ul in existing_by_low:
             prev_k = existing_by_low[ul]
             prev_v = merged.pop(prev_k)
-            sep = "\n" if ul == "x-robots-tag" else ", "
-            merged[uk] = f"{prev_v}{sep}{uv}"
+            merged[uk] = _join_policy_header_values(ul, prev_v, uv)
             existing_by_low[ul] = uk
         else:
             if ul in existing_by_low and existing_by_low[ul] != uk:
@@ -2749,7 +2780,13 @@ class MultiOriginLoopbackHarness:
             def do_GET(self) -> None:
                 raw_host_hdr = (self.headers.get("Host") or "localhost").strip()
                 if raw_host_hdr.startswith("[") and "]" in raw_host_hdr:
-                    raw_host_only = raw_host_hdr[: raw_host_hdr.index("]") + 1]
+                    end_idx = raw_host_hdr.index("]")
+                    suffix = raw_host_hdr[end_idx + 1 :]
+                    raw_host_only = (
+                        raw_host_hdr[: end_idx + 1]
+                        if (suffix == "" or (suffix.startswith(":") and suffix[1:].isdigit()))
+                        else raw_host_hdr
+                    )
                 elif raw_host_hdr.count(":") == 1:
                     raw_host_only = raw_host_hdr.split(":", 1)[0].strip()
                 else:
@@ -3384,8 +3421,8 @@ class ZeroBypassAcquirer:
         for _hop in range(MAX_REDIRECT_HOPS + 1):
             try:
                 cur_parsed = urlparse(current_url)
-                cur_host = _canonicalize_host(cur_parsed.hostname or "") or (cur_parsed.hostname or "").lower()
-                if is_gated_platform_host(cur_host):
+                cur_host = _canonicalize_host(cur_parsed.hostname or "")
+                if not cur_host or is_gated_platform_host(cur_host):
                     status, body = 503, b""
                     break
                 if self.rate.check_pause_ms(cur_host, self._clock_ms()) > 0:
@@ -3664,7 +3701,20 @@ class ZeroBypassAcquirer:
                     now_ms=now_ms,
                     cost_usd=cost_usd,
                 )
-            host = _canonicalize_host(parsed.hostname or "") or (parsed.hostname or "").lower()
+            host = _canonicalize_host(parsed.hostname or "")
+            if not host:
+                return self._finalize_denied(
+                    task_id=task_id,
+                    url=url,
+                    origin="",
+                    purpose=purpose,
+                    status=AcquisitionStatus.SSRF_BLOCKED,
+                    http_status=0,
+                    reason="empty_or_invalid_hostname",
+                    t0=t0,
+                    now_ms=now_ms,
+                    cost_usd=cost_usd,
+                )
             raw_path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
             path_q = _canonicalize_request_path(raw_path_q)
             cur_origin = (scheme, host, port if port is not None else (443 if scheme == "https" else 80))
