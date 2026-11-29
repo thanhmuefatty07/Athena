@@ -7,22 +7,84 @@ permissions:
   contents: read
 jobs:
   audit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
         with:
           toolchain: '1.99.1'
           components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo test --locked --all-targets --features research-probes
-      - run: cargo clippy --locked --all-targets --features research-probes -- -D warnings
+      - name: Verify Phase A src/ immutability
+        shell: bash
+        run: |
+          set -euo pipefail
+          PHASE_A_SHA="61a9cad911a05cdaf593db87ddbfdf2161d37481"
+          if ! git merge-base --is-ancestor "${PHASE_A_SHA}" HEAD; then
+            echo "Phase A freeze commit ${PHASE_A_SHA} is not an ancestor of HEAD ($(git rev-parse HEAD))" >&2
+            exit 1
+          fi
+          git diff --exit-code "${PHASE_A_SHA}..HEAD" -- src/
+          git diff --exit-code HEAD -- src/
+          test -z "$(git status --porcelain -- src/)"
+      - name: Check formatting across all 4 Cargo manifests and standalone probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          for manifest in \
+            Cargo.toml \
+            cloud_experiments/lexbor_adapter/Cargo.toml \
+            cloud_experiments/mcp_sdk/rust/Cargo.toml \
+            cloud_experiments/athena_cloudbench/Cargo.toml; do
+            cargo fmt --manifest-path "$manifest" --all -- --check
+          done
+          rustfmt --edition 2024 --check \
+            cloud_experiments/bench.rs \
+            cloud_experiments/core_probe.rs \
+            cloud_experiments/service_probe.rs
+      - name: Build pinned Lexbor static library and export environment for audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/athena-lexbor-audit
+          bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-audit
+          lib_dir="/tmp/athena-lexbor-audit/install-none/lib"
+          if [[ ! -f "${lib_dir}/liblexbor_static.a" && -f "/tmp/athena-lexbor-audit/install-none/lib64/liblexbor_static.a" ]]; then
+            lib_dir="/tmp/athena-lexbor-audit/install-none/lib64"
+          fi
+          inc_dir="/tmp/athena-lexbor-audit/install-none/include"
+          archive="/tmp/athena-lexbor-audit/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
+          test -f "${lib_dir}/liblexbor_static.a"
+          test -d "${inc_dir}/lexbor"
+          test -f "${archive}"
+          {
+            echo "ATHENA_LEXBOR_LIB_DIR=${lib_dir}"
+            echo "ATHENA_LEXBOR_INCLUDE_DIR=${inc_dir}"
+            echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
+          } >> "$GITHUB_ENV"
+      - name: Run Clippy (-D warnings) across all 4 Cargo manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-targets --features research-probes -- -D warnings
+          cargo clippy --locked --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml --all-targets -- -D warnings
+      - name: Run locked Rust test suites across all 4 Cargo manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-targets --features research-probes
+          cargo test --locked --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml
+          cargo test --locked --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml
+          cargo test --locked --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml
       - run: cargo build --locked --release --features research-probes
 
   linux-platform-gates:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -30,6 +92,9 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.21.1'
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
         with:
           toolchain: '1.99.1'
@@ -44,14 +109,34 @@ jobs:
         run: timeout --kill-after=15s 300s python -m pip install --disable-pip-version-check --no-input --no-cache-dir numpy==1.26.4
       - name: Check Linux entrypoint syntax
         run: bash -n cloud_experiments/bootstrap.sh cloud_experiments/finish.sh cloud_experiments/lexbor/build_and_smoke.sh
-      - name: Build probe, Lexbor, and MCP SDK fixtures for zero-skip Linux harness
+      - name: Build probe, Lexbor, CloudBench twins, and MCP SDK fixtures for zero-skip Linux harness
         shell: bash
         run: |
           set -euo pipefail
+          rm -rf /tmp/athena-lexbor-ci
+          timeout --kill-after=15s 300s bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-ci
+          lib_dir="/tmp/athena-lexbor-ci/install-none/lib"
+          if [[ ! -f "${lib_dir}/liblexbor_static.a" && -f "/tmp/athena-lexbor-ci/install-none/lib64/liblexbor_static.a" ]]; then
+            lib_dir="/tmp/athena-lexbor-ci/install-none/lib64"
+          fi
+          inc_dir="/tmp/athena-lexbor-ci/install-none/include"
+          archive="/tmp/athena-lexbor-ci/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
+          test -f "${lib_dir}/liblexbor_static.a"
+          test -d "${inc_dir}/lexbor"
+          test -f "${archive}"
+          export ATHENA_LEXBOR_LIB_DIR="${lib_dir}"
+          export ATHENA_LEXBOR_INCLUDE_DIR="${inc_dir}"
+          export ATHENA_LEXBOR_ARCHIVE="${archive}"
+          {
+            echo "ATHENA_LEXBOR_LIB_DIR=${lib_dir}"
+            echo "ATHENA_LEXBOR_INCLUDE_DIR=${inc_dir}"
+            echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
+          } >> "$GITHUB_ENV"
+          timeout --kill-after=15s 300s cargo fetch --locked
           timeout --kill-after=15s 600s cargo build --locked --release --features research-probes --bin core_probe
           timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --locked --release
+          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml --locked --release
           timeout --kill-after=15s 300s npm --prefix cloud_experiments/mcp_sdk/typescript ci --ignore-scripts --no-audit --no-fund
-          timeout --kill-after=15s 300s bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-ci
       - name: Run Linux-only process and service boundaries
         shell: bash
         run: |
@@ -121,8 +206,8 @@ jobs:
           set -euo pipefail
           timeout --kill-after=10s 120s python -B -m cloud_experiments.campaign audit-decisions > linux-audit.json
           timeout --kill-after=10s 120s python -B -m cloud_experiments.research inventory > linux-inventory.json
-          timeout --kill-after=10s 30s rustc +1.99.1 -Vv > rust-version.txt
-          timeout --kill-after=10s 120s cargo +1.99.1 metadata --locked --format-version 1 > cargo-metadata.json
+          timeout --kill-after=10s 30s rustc -Vv > rust-version.txt
+          timeout --kill-after=10s 120s cargo metadata --locked --format-version 1 > cargo-metadata.json
       - name: Upload Linux gate evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -138,3 +223,132 @@ jobs:
             linux-inventory.json
             rust-version.txt
             cargo-metadata.json
+
+  linux-arm64-gate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
+        with:
+          toolchain: '1.99.1'
+          components: rustfmt, clippy
+      - name: Verify native aarch64-unknown-linux-gnu Lexbor smoke and 4-manifest tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/athena-lexbor-arm64
+          bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-arm64
+          lib_dir="/tmp/athena-lexbor-arm64/install-none/lib"
+          if [[ ! -f "${lib_dir}/liblexbor_static.a" && -f "/tmp/athena-lexbor-arm64/install-none/lib64/liblexbor_static.a" ]]; then
+            lib_dir="/tmp/athena-lexbor-arm64/install-none/lib64"
+          fi
+          inc_dir="/tmp/athena-lexbor-arm64/install-none/include"
+          archive="/tmp/athena-lexbor-arm64/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
+          test -f "${lib_dir}/liblexbor_static.a"
+          test -d "${inc_dir}/lexbor"
+          test -f "${archive}"
+          export ATHENA_LEXBOR_LIB_DIR="${lib_dir}"
+          export ATHENA_LEXBOR_INCLUDE_DIR="${inc_dir}"
+          export ATHENA_LEXBOR_ARCHIVE="${archive}"
+          {
+            echo "ATHENA_LEXBOR_LIB_DIR=${lib_dir}"
+            echo "ATHENA_LEXBOR_INCLUDE_DIR=${inc_dir}"
+            echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
+          } >> "$GITHUB_ENV"
+          cargo test --locked --all-targets --features research-probes
+          cargo test --locked --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml
+          cargo test --locked --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml
+          cargo test --locked --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml
+
+  nightly-sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-10-24
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
+        with:
+          toolchain: 'nightly-2026-10-24'
+          components: miri, rust-src, llvm-tools-preview
+      - name: Run C + Rust ASAN/UBSAN and TSAN smoke on Lexbor shim
+        shell: bash
+        env:
+          CC: clang
+          CARGO_BUILD_JOBS: '3'
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/athena-lexbor-asan /tmp/athena-lexbor-tsan
+          ATHENA_LEXBOR_SANITIZER=address_undefined bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-asan
+          archive="/tmp/athena-lexbor-asan/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
+          test -f "${archive}"
+          ATHENA_LEXBOR_ARCHIVE_CACHE="${archive}" ATHENA_LEXBOR_SANITIZER=thread bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-tsan
+          asan_lib_dir="/tmp/athena-lexbor-asan/install-address_undefined/lib"
+          if [[ ! -f "${asan_lib_dir}/liblexbor_static.a" && -f "/tmp/athena-lexbor-asan/install-address_undefined/lib64/liblexbor_static.a" ]]; then
+            asan_lib_dir="/tmp/athena-lexbor-asan/install-address_undefined/lib64"
+          fi
+          asan_inc_dir="/tmp/athena-lexbor-asan/install-address_undefined/include"
+          tsan_lib_dir="/tmp/athena-lexbor-tsan/install-thread/lib"
+          if [[ ! -f "${tsan_lib_dir}/liblexbor_static.a" && -f "/tmp/athena-lexbor-tsan/install-thread/lib64/liblexbor_static.a" ]]; then
+            tsan_lib_dir="/tmp/athena-lexbor-tsan/install-thread/lib64"
+          fi
+          tsan_inc_dir="/tmp/athena-lexbor-tsan/install-thread/include"
+          test -f "${asan_lib_dir}/liblexbor_static.a"
+          test -d "${asan_inc_dir}/lexbor"
+          test -f "${tsan_lib_dir}/liblexbor_static.a"
+          test -d "${tsan_inc_dir}/lexbor"
+          {
+            echo "ATHENA_LEXBOR_LIB_DIR=${asan_lib_dir}"
+            echo "ATHENA_LEXBOR_INCLUDE_DIR=${asan_inc_dir}"
+            echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
+            echo "ATHENA_LEXBOR_TSAN_LIB_DIR=${tsan_lib_dir}"
+            echo "ATHENA_LEXBOR_TSAN_INCLUDE_DIR=${tsan_inc_dir}"
+          } >> "$GITHUB_ENV"
+      - name: Run AddressSanitizer + LeakSanitizer on Lexbor FFI adapter and CloudBench
+        shell: bash
+        env:
+          CC: clang
+          ATHENA_LEXBOR_SANITIZER: address_undefined
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker=clang -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          cargo test --locked --target x86_64-unknown-linux-gnu \
+            --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml \
+            --all-targets
+          cargo test --locked --target x86_64-unknown-linux-gnu \
+            --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml \
+            --lib --bins
+      - name: Run ThreadSanitizer on SingleFlight, SourceCache, and Bandit concurrency primitives
+        shell: bash
+        env:
+          CC: clang
+          ATHENA_LEXBOR_LIB_DIR: ${{ env.ATHENA_LEXBOR_TSAN_LIB_DIR }}
+          ATHENA_LEXBOR_INCLUDE_DIR: ${{ env.ATHENA_LEXBOR_TSAN_INCLUDE_DIR }}
+          ATHENA_LEXBOR_ARCHIVE: ${{ env.ATHENA_LEXBOR_ARCHIVE }}
+          ATHENA_LEXBOR_SANITIZER: thread
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker=clang -Zsanitizer=thread
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          set -euo pipefail
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- singleflight
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- bandit
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- orchestrator
+      - name: Run pure-Rust Miri undefined-behavior gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          MIRIFLAGS="-Zmiri-disable-isolation" cargo miri test \
+            --locked \
+            --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml \
+            --no-default-features \
+            --lib
