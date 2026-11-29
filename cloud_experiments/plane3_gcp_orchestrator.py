@@ -1,0 +1,3773 @@
+"""Plane-3 GCP GCE Orchestrator for Athena-Bench v5 (Waves W1-W5).
+
+Production-grade orchestrator enforcing verified live `athena-core-research-261017`
+(`us-central1`) quotas, machine-family hardware/PMU contracts, zero-service-account
+private-VPC security hygiene, sequential wave isolation, automatic C4 turbo-mode
+fallback, 3-phase concurrent 2-VM VPC synchronization (W3/W4 real `h2_torture_origin`
++ `mcp_sdk/rust` SUT daemons + SUT-filtered `tc prio` Load-Gen + clean SUT stop),
+optional IAP-SCP repo bundle staging, IAP-SCP artifact retrieval with strict
+bidirectional SHA-256 verification and clean `pulled_dir` teardown/reset, guaranteed
+zero-orphan VM deletion & failure audit receipt persistence in `finally`, GCS `rsync`
+archive upload matching exact BigQuery zero-egress Parquet URIs (supporting BOTH
+`sut` and `loadgen` Parquet artifacts with BigQuery `TIMESTAMP`/`JSON` logical-type
+normalization) with DAK attribution labels, explicit `--budget-cap-usd` (unbounded by
+default) with exact USD logging, and hardened Wave-0 idempotent provisioning.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import datetime as dt
+import hashlib
+import json
+import logging
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Authorized GCP Project, Network, Storage & Telemetry Constants
+# ---------------------------------------------------------------------------
+
+AUTHORIZED_PROJECT_ID = "athena-core-research-261017"
+AUTHORIZED_REGION = "us-central1"
+DEFAULT_ZONE = "us-central1-a"
+VPC_NETWORK = "athena-research"
+SUBNET_NAME = "athena-research-us"
+SUBNET_CIDR = "10.72.0.0/24"
+ROUTER_NAME = "athena-research-router"
+NAT_NAME = "athena-research-nat"
+IAP_SSH_TAG = "athena-research"
+LOADGEN_TAG = "athena-loadgen"
+SUT_TAG = "athena-sut"
+FIREWALL_LOADGEN_TO_SUT = "athena-research-loadgen-to-sut"
+FIREWALL_SUT_TO_LOADGEN = "athena-research-sut-to-loadgen"
+GCS_ARCHIVE_BUCKET = "gs://athena-bench-evidence-261017"
+BQ_DATASET = "athena_telemetry_v5"
+BQ_LOCATION = "us-central1"
+
+DAK_GCLOUD_METRICS_TAG = "datacloud.antigravity"
+DAK_BQ_LABEL = "datacloud:antigravity"
+
+CANONICAL_BQ_TABLES: tuple[str, ...] = (
+    "runs_v5",
+    "page_observations_v5",
+    "macroblock_timings_v5",
+    "confirmation_family_v5",
+    "causal_shapley_v5",
+    "rsm_surfaces_v5",
+    "cart_failure_rules_v5",
+    "pareto_6d_v5",
+)
+
+# Exact BigQuery column type mappings from cloud_experiments/telemetry_schema_v5.sql
+BQ_TIMESTAMP_COLUMNS: Mapping[str, frozenset[str]] = {
+    tbl: frozenset({"recorded_at"}) for tbl in CANONICAL_BQ_TABLES
+}
+BQ_JSON_COLUMNS: Mapping[str, frozenset[str]] = {
+    "runs_v5": frozenset({"config_json"}),
+    "page_observations_v5": frozenset(),
+    "macroblock_timings_v5": frozenset(),
+    "confirmation_family_v5": frozenset(),
+    "causal_shapley_v5": frozenset({"interaction_json"}),
+    "rsm_surfaces_v5": frozenset(
+        {"factor_names_json", "linear_json", "quadratic_json", "stationary_point_json"}
+    ),
+    "cart_failure_rules_v5": frozenset(),
+    "pareto_6d_v5": frozenset(),
+}
+BQ_BOOL_COLUMNS: Mapping[str, frozenset[str]] = {
+    "runs_v5": frozenset(),
+    "page_observations_v5": frozenset(),
+    "macroblock_timings_v5": frozenset({"is_warmup"}),
+    "confirmation_family_v5": frozenset(),
+    "causal_shapley_v5": frozenset(),
+    "rsm_surfaces_v5": frozenset(),
+    "cart_failure_rules_v5": frozenset(),
+    "pareto_6d_v5": frozenset({"feasible", "is_pareto_optimal"}),
+}
+
+BQ_LABEL_SUPPORTED_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"mk", "load", "query", "update", "cp", "extract"}
+)
+BQ_LABEL_FORBIDDEN_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"ls", "show", "rm", "head", "version", "cancel"}
+)
+
+MACHINE_CATALOG: Mapping[str, Mapping[str, Any]] = {
+    "c4-standard-24-lssd": {
+        "family": "c4",
+        "arch": "x86_64",
+        "vcpus": 24,
+        "ram_gb": 90,
+        "has_builtin_lssd": True,
+        "local_ssd_gb": 1500,
+        "hourly_usd_est": 1.3260,
+    },
+    "c4-standard-16-lssd": {
+        "family": "c4",
+        "arch": "x86_64",
+        "vcpus": 16,
+        "ram_gb": 60,
+        "has_builtin_lssd": True,
+        "local_ssd_gb": 750,
+        "hourly_usd_est": 0.8580,
+    },
+    "c4a-standard-16-lssd": {
+        "family": "c4a",
+        "arch": "arm64",
+        "vcpus": 16,
+        "ram_gb": 64,
+        "has_builtin_lssd": True,
+        "local_ssd_gb": 1500,
+        "hourly_usd_est": 0.7820,
+    },
+    "n4-standard-16": {
+        "family": "n4",
+        "arch": "x86_64",
+        "vcpus": 16,
+        "ram_gb": 64,
+        "has_builtin_lssd": False,
+        "local_ssd_gb": 0,
+        "hourly_usd_est": 0.7616,
+    },
+}
+
+HDB_USD_PER_GB_HOUR_EST = 0.08 / 730.0
+CLOUD_NAT_USD_PER_HOUR_EST = 0.044
+
+MIN_MAX_RUN_DURATION_S = 120
+MAX_MAX_RUN_DURATION_S = 7 * 86400
+EXEC_TIMEOUT_SAFETY_MARGIN_S = 1200  # Strict 20m margin before GCE VM termination
+SOAK_MATRIX_CELLS = 9  # 3 allocators x 3 cgroup memory limits
+
+# Real non-placeholder URL required by athena_cloudbench (forbids *.invalid / example.*)
+REAL_BENCH_URL = "https://en.wikipedia.org/wiki/HTML"
+
+_RFC1035_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DURATION_RE = re.compile(r"^(?:(?P<d>\d+)d)?(?:(?P<h>\d+)h)?(?:(?P<m>\d+)m)?(?:(?P<s>\d+)s)?$")
+_RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
+_BQ_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_TURBO_REJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"turbo[_-]?mode", re.IGNORECASE),
+    re.compile(r"ALL_CORE_MAX", re.IGNORECASE),
+    re.compile(r"advancedMachineFeatures\.turboMode", re.IGNORECASE),
+)
+
+_NOT_FOUND_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bnot\s+found\b", re.IGNORECASE),
+    re.compile(r"\b404\b"),
+    re.compile(r"matched\s+no\s+objects", re.IGNORECASE),
+    re.compile(r"does\s+not\s+exist", re.IGNORECASE),
+    re.compile(r"no\s+urls\s+matched", re.IGNORECASE),
+)
+
+
+class OrchestratorError(RuntimeError):
+    """Base error for Plane-3 GCP orchestration failures."""
+
+
+class QuotaViolationError(OrchestratorError):
+    """Raised when a wave or VM spec exceeds verified GCP project quotas."""
+
+
+class SpecValidationError(OrchestratorError):
+    """Raised when a VM or wave spec violates hardware/security invariants."""
+
+
+class ManifestVerificationError(OrchestratorError):
+    """Raised when retrieved artifacts fail SHA-256 or path-safety verification."""
+
+
+class BudgetExceededError(OrchestratorError):
+    """Raised when projected or actual USD spend exceeds an explicit --budget-cap-usd."""
+
+
+class CommandExecutionError(OrchestratorError):
+    """Raised when an external gcloud/bq subprocess returns a non-zero exit code."""
+
+    def __init__(self, cmd: Sequence[str], returncode: int, stdout: str, stderr: str) -> None:
+        self.cmd = tuple(cmd)
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+        super().__init__(
+            f"Command failed (rc={returncode}): {' '.join(cmd)}\nSTDERR: {stderr.strip()}"
+        )
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+CommandRunner = Callable[[Sequence[str], Mapping[str, str], float | None], CommandResult]
+
+
+@dataclass(frozen=True)
+class QuotaLimits:
+    """Verified live quotas for athena-core-research-261017 (us-central1)."""
+
+    cpus_all_regions: int = 32
+    c4_cpus: int = 24
+    c4a_cpus: int = 24
+    n4_cpus: int = 200
+    hdb_gb: int = 500
+    local_ssd_gb: int = 6000
+    preemptible_cpus: int = 0
+
+
+VERIFIED_QUOTAS = QuotaLimits()
+
+
+@dataclass(frozen=True)
+class VmSpec:
+    """Validated GCE VM specification with strict family and security invariants."""
+
+    name: str
+    role: str
+    machine_type: str
+    zone: str = DEFAULT_ZONE
+    boot_disk_gb: int = 120
+    boot_disk_type: str = "hyperdisk-balanced"
+    image_project: str = "debian-cloud"
+    image_family: str = "debian-13"
+    performance_monitoring_unit: str | None = None
+    threads_per_core: int | None = None
+    turbo_mode: str | None = None
+    max_run_duration: str = "3h"
+    instance_termination_action: str = "DELETE"
+    provisioning_model: str = "STANDARD"
+    no_service_account: bool = True
+    no_scopes: bool = True
+    no_address: bool = True
+    network: str = VPC_NETWORK
+    subnet: str = SUBNET_NAME
+    tags: tuple[str, ...] = (IAP_SSH_TAG, SUT_TAG)
+    labels: tuple[tuple[str, str], ...] = ()
+    explicit_local_ssd_count: int = 0
+
+    @property
+    def catalog_entry(self) -> Mapping[str, Any]:
+        if self.machine_type not in MACHINE_CATALOG:
+            raise SpecValidationError(f"Unsupported Plane-3 machine_type: {self.machine_type!r}")
+        return MACHINE_CATALOG[self.machine_type]
+
+    @property
+    def family(self) -> str:
+        return str(self.catalog_entry["family"])
+
+    @property
+    def arch(self) -> str:
+        return str(self.catalog_entry["arch"])
+
+    @property
+    def vcpus(self) -> int:
+        return int(self.catalog_entry["vcpus"])
+
+    @property
+    def local_ssd_gb(self) -> int:
+        return int(self.catalog_entry["local_ssd_gb"])
+
+    @property
+    def hourly_usd_est(self) -> float:
+        return float(self.catalog_entry["hourly_usd_est"]) + (
+            self.boot_disk_gb * HDB_USD_PER_GB_HOUR_EST
+        )
+
+
+@dataclass(frozen=True)
+class WavePlan:
+    """Complete sequential Plane-3 wave specification."""
+
+    wave_id: str
+    title: str
+    description: str
+    vms: tuple[VmSpec, ...]
+    workloads: tuple[str, ...]
+    estimated_hours: float
+    remote_scripts: Mapping[str, str]
+    expected_parquet_tables: tuple[str, ...] = ("runs_v5", "macroblock_timings_v5")
+    requires_two_vm_vpc: bool = False
+    soak_timeout_s: int = 0
+    cdm_formula_count: int = 0
+
+
+@dataclass
+class WaveReceipt:
+    """Structured audit receipt emitted after running (or dry-running) a wave."""
+
+    run_id: str
+    wave_id: str
+    status: str
+    started_at_utc: str
+    finished_at_utc: str
+    elapsed_s: float
+    vms_requested: list[str]
+    vms_deleted: list[str]
+    orphan_vms_after_cleanup: list[str]
+    turbo_mode_fallback_used: dict[str, bool] = field(default_factory=dict)
+    verified_artifacts: dict[str, str] = field(default_factory=dict)
+    gcs_uri: str | None = None
+    bq_loaded_tables: list[str] = field(default_factory=list)
+    bq_loaded_uris: list[str] = field(default_factory=list)
+    missing_parquet_tables: list[str] = field(default_factory=list)
+    estimated_cost_usd: float = 0.0
+    actual_runtime_cost_usd_est: float = 0.0
+    commands_recorded: list[list[str]] = field(default_factory=list)
+    error: str | None = None
+
+
+def build_gcloud_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return subprocess env with DAK attribution appended to CLOUDSDK_METRICS_ENVIRONMENT."""
+    env = dict(os.environ if base_env is None else base_env)
+    existing = env.get("CLOUDSDK_METRICS_ENVIRONMENT", "").strip()
+    tokens = existing.split() if existing else []
+    if DAK_GCLOUD_METRICS_TAG not in tokens:
+        tokens.append(DAK_GCLOUD_METRICS_TAG)
+    env["CLOUDSDK_METRICS_ENVIRONMENT"] = " ".join(tokens)
+    return env
+
+
+def build_bq_command(
+    subcommand: str,
+    args: Sequence[str],
+    *,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+    extra_labels: Sequence[str] = (),
+    global_flags: Sequence[str] = (),
+) -> list[str]:
+    """Construct a `bq` CLI invocation with strict DAK `--label` and global-flag placement."""
+    _validate_project_id(project_id)
+    sub = subcommand.strip().lower()
+    if sub not in BQ_LABEL_SUPPORTED_SUBCOMMANDS and sub not in BQ_LABEL_FORBIDDEN_SUBCOMMANDS:
+        raise SpecValidationError(f"Unknown or unvalidated bq subcommand: {subcommand!r}")
+
+    has_user_label = any(
+        a == "--label" or a.startswith("--label=") for a in (*args, *global_flags)
+    ) or bool(extra_labels)
+    prefix = ["bq", f"--project_id={project_id}", *global_flags, sub]
+    if sub in BQ_LABEL_FORBIDDEN_SUBCOMMANDS:
+        if has_user_label:
+            raise SpecValidationError(
+                f"bq subcommand {sub!r} does NOT accept --label flags; refusing invalid invocation."
+            )
+        return [*prefix, *args]
+
+    cmd = list(prefix)
+    labels_to_add: list[str] = []
+    if not any(a == DAK_BQ_LABEL or a == f"--label={DAK_BQ_LABEL}" for a in args):
+        labels_to_add.append(DAK_BQ_LABEL)
+    for lbl in extra_labels:
+        if lbl != DAK_BQ_LABEL:
+            labels_to_add.append(lbl)
+    for lbl in labels_to_add:
+        cmd.extend(["--label", lbl])
+    cmd.extend(args)
+    return cmd
+
+
+def default_command_runner(
+    cmd: Sequence[str],
+    env: Mapping[str, str],
+    timeout_s: float | None = None,
+) -> CommandResult:
+    """Execute a subprocess safely with shell=False."""
+    completed = subprocess.run(
+        list(cmd),
+        env=dict(env),
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    return CommandResult(
+        returncode=completed.returncode,
+        stdout=completed.stdout,
+        stderr=completed.stderr,
+    )
+
+
+def _validate_project_id(project_id: str) -> None:
+    if project_id != AUTHORIZED_PROJECT_ID:
+        raise SpecValidationError(
+            f"Refusing unauthorized GCP project {project_id!r}; expected {AUTHORIZED_PROJECT_ID!r}."
+        )
+
+
+def _validate_budget_cap(budget_cap_usd: float | None) -> float | None:
+    if budget_cap_usd is None:
+        return None
+    cap = float(budget_cap_usd)
+    if not math.isfinite(cap) or cap <= 0.0:
+        raise SpecValidationError(
+            f"--budget-cap-usd must be a finite positive number (or None for unbounded), got {budget_cap_usd!r}."
+        )
+    return round(cap, 6)
+
+
+def parse_gce_duration_seconds(duration: str) -> int:
+    """Parse a GCE duration string (e.g. '3h', '30m', '1d2h') into seconds."""
+    if not duration:
+        raise SpecValidationError("Empty GCE duration string.")
+    match = _DURATION_RE.match(duration)
+    if not match or not any(match.group(k) for k in ("d", "h", "m", "s")):
+        raise SpecValidationError(f"Invalid GCE duration string: {duration!r}")
+    return (
+        int(match.group("d") or 0) * 86400
+        + int(match.group("h") or 0) * 3600
+        + int(match.group("m") or 0) * 60
+        + int(match.group("s") or 0)
+    )
+
+
+def compute_safe_exec_timeout_s(
+    wave: WavePlan,
+    *,
+    safety_margin_s: int = EXEC_TIMEOUT_SAFETY_MARGIN_S,
+) -> float:
+    """Compute SSH execution timeout strictly < min(max_run_duration) - 20m.
+
+    Guarantees at least `safety_margin_s` (default 1200s = 20 minutes) remains before
+    GCE auto-deletes the VM so IAP-SCP artifact pull and clean teardown can finish.
+    """
+    if not wave.vms:
+        raise SpecValidationError(f"Wave {wave.wave_id} has zero VMs.")
+    min_vm_dur_s = min(parse_gce_duration_seconds(vm.max_run_duration) for vm in wave.vms)
+    hard_limit_s = min_vm_dur_s - int(safety_margin_s)
+    if hard_limit_s <= 60:
+        raise SpecValidationError(
+            f"Wave {wave.wave_id} min max_run_duration ({min_vm_dur_s}s) does not leave "
+            f"a safe {safety_margin_s}s margin before GCE termination."
+        )
+    if wave.soak_timeout_s < 0:
+        raise SpecValidationError(
+            f"Wave {wave.wave_id} soak_timeout_s must be non-negative, got {wave.soak_timeout_s}."
+        )
+    if wave.soak_timeout_s >= hard_limit_s:
+        raise SpecValidationError(
+            f"Wave {wave.wave_id} total soak_timeout_s ({wave.soak_timeout_s}s) MUST be strictly "
+            f"less than max_run_duration - {safety_margin_s}s ({hard_limit_s}s)."
+        )
+    if wave.soak_timeout_s > 0:
+        desired = float(wave.soak_timeout_s) + 1800.0
+    else:
+        desired = max(3600.0, float(wave.estimated_hours) * 3600.0)
+    safe_cap = float(hard_limit_s - 60)
+    return min(desired, safe_cap)
+
+
+def compute_per_cell_soak_timeout_s(total_soak_timeout_s: int, cells: int = SOAK_MATRIX_CELLS) -> int:
+    """Divide total soak timeout budget cleanly across all allocator x cgroup cells."""
+    if total_soak_timeout_s <= 0:
+        raise SpecValidationError(f"soak_timeout_s must be positive, got {total_soak_timeout_s}")
+    if cells <= 0:
+        raise SpecValidationError(f"cells must be positive, got {cells}")
+    return max(1, total_soak_timeout_s // cells)
+
+def validate_vm_spec(spec: VmSpec) -> None:
+    """Strictly validate hardware family rules, disk type, and security hygiene."""
+    if not _RFC1035_RE.match(spec.name):
+        raise SpecValidationError(f"Invalid GCE instance name (RFC 1035): {spec.name!r}")
+    if spec.role not in {"sut", "loadgen", "cdm"}:
+        raise SpecValidationError(f"Invalid VM role: {spec.role!r}")
+
+    entry = spec.catalog_entry
+    family = str(entry["family"])
+    has_builtin_lssd = bool(entry["has_builtin_lssd"])
+
+    if not spec.no_service_account or not spec.no_scopes:
+        raise SpecValidationError(
+            f"VM {spec.name} MUST enforce --no-service-account AND --no-scopes."
+        )
+    if not spec.no_address:
+        raise SpecValidationError(
+            f"VM {spec.name} MUST enforce --no-address (private VPC + Cloud NAT + IAP only)."
+        )
+    if spec.provisioning_model != "STANDARD":
+        raise SpecValidationError(
+            f"VM {spec.name} MUST use STANDARD on-demand provisioning (PREEMPTIBLE_CPUS=0)."
+        )
+    if spec.instance_termination_action != "DELETE":
+        raise SpecValidationError(
+            f"VM {spec.name} MUST set --instance-termination-action=DELETE."
+        )
+    dur_s = parse_gce_duration_seconds(spec.max_run_duration)
+    if dur_s < MIN_MAX_RUN_DURATION_S or dur_s > MAX_MAX_RUN_DURATION_S:
+        raise SpecValidationError(
+            f"VM {spec.name} --max-run-duration={spec.max_run_duration!r} ({dur_s}s) "
+            f"outside safe GCE bounds [{MIN_MAX_RUN_DURATION_S}s, {MAX_MAX_RUN_DURATION_S}s]."
+        )
+    if spec.boot_disk_type != "hyperdisk-balanced":
+        raise SpecValidationError(
+            f"VM {spec.name} MUST use --boot-disk-type=hyperdisk-balanced, got {spec.boot_disk_type!r}."
+        )
+    if spec.boot_disk_gb < 20 or spec.boot_disk_gb > VERIFIED_QUOTAS.hdb_gb:
+        raise SpecValidationError(
+            f"VM {spec.name} boot_disk_gb={spec.boot_disk_gb} out of allowed [20, {VERIFIED_QUOTAS.hdb_gb}]."
+        )
+    if spec.network != VPC_NETWORK or spec.subnet != SUBNET_NAME:
+        raise SpecValidationError(
+            f"VM {spec.name} MUST attach to {VPC_NETWORK}/{SUBNET_NAME}, got {spec.network}/{spec.subnet}."
+        )
+    if IAP_SSH_TAG not in spec.tags:
+        raise SpecValidationError(
+            f"VM {spec.name} MUST include tag {IAP_SSH_TAG!r} for IAP SSH/SCP reachability."
+        )
+    if has_builtin_lssd and spec.explicit_local_ssd_count != 0:
+        raise SpecValidationError(
+            f"VM {spec.name} ({spec.machine_type}) uses built-in -lssd and MUST NEVER pass --local-ssd."
+        )
+    if spec.explicit_local_ssd_count != 0:
+        raise SpecValidationError(
+            f"VM {spec.name} MUST NEVER pass explicit --local-ssd flag."
+        )
+
+    if family == "c4":
+        if spec.image_family != "debian-13":
+            raise SpecValidationError(f"C4 VM {spec.name} requires --image-family=debian-13.")
+        if spec.performance_monitoring_unit != "standard":
+            raise SpecValidationError(
+                f"C4 VM {spec.name} requires --performance-monitoring-unit=standard."
+            )
+        if spec.threads_per_core != 1:
+            raise SpecValidationError(f"C4 VM {spec.name} requires --threads-per-core=1.")
+        if spec.turbo_mode not in (None, "ALL_CORE_MAX"):
+            raise SpecValidationError(
+                f"C4 VM {spec.name} only supports turbo_mode='ALL_CORE_MAX' or None, got {spec.turbo_mode!r}."
+            )
+    elif family == "c4a":
+        if spec.image_family != "debian-13-arm64":
+            raise SpecValidationError(
+                f"C4A ARM64 VM {spec.name} requires --image-family=debian-13-arm64."
+            )
+        if spec.performance_monitoring_unit != "standard":
+            raise SpecValidationError(
+                f"C4A VM {spec.name} requires --performance-monitoring-unit=standard."
+            )
+        if spec.threads_per_core is not None:
+            raise SpecValidationError(
+                f"C4A ARM64 VM {spec.name} MUST OMIT --threads-per-core (got {spec.threads_per_core!r})."
+            )
+        if spec.turbo_mode is not None:
+            raise SpecValidationError(
+                f"C4A ARM64 VM {spec.name} MUST OMIT --turbo-mode (got {spec.turbo_mode!r})."
+            )
+    elif family == "n4":
+        if spec.image_family != "debian-13":
+            raise SpecValidationError(f"N4 VM {spec.name} requires --image-family=debian-13.")
+        if spec.turbo_mode is not None:
+            raise SpecValidationError(f"N4 VM {spec.name} MUST OMIT --turbo-mode.")
+    else:
+        raise SpecValidationError(f"Unhandled machine family {family!r}")
+
+
+def validate_wave_quotas(wave: WavePlan, quotas: QuotaLimits = VERIFIED_QUOTAS) -> dict[str, int]:
+    """Validate every VM in a wave, timeout safety margin, and peak concurrent quotas."""
+    if not wave.vms:
+        raise SpecValidationError(f"Wave {wave.wave_id} has zero VMs.")
+
+    seen_names: set[str] = set()
+    total_vcpus = 0
+    c4_vcpus = 0
+    c4a_vcpus = 0
+    n4_vcpus = 0
+    total_hdb_gb = 0
+    total_lssd_gb = 0
+
+    for vm in wave.vms:
+        validate_vm_spec(vm)
+        if vm.name in seen_names:
+            raise SpecValidationError(f"Duplicate VM name {vm.name!r} in wave {wave.wave_id}.")
+        seen_names.add(vm.name)
+        total_vcpus += vm.vcpus
+        if vm.family == "c4":
+            c4_vcpus += vm.vcpus
+        elif vm.family == "c4a":
+            c4a_vcpus += vm.vcpus
+        elif vm.family == "n4":
+            n4_vcpus += vm.vcpus
+        total_hdb_gb += vm.boot_disk_gb
+        total_lssd_gb += vm.local_ssd_gb
+
+    if wave.requires_two_vm_vpc:
+        roles = {vm.role for vm in wave.vms}
+        if roles != {"loadgen", "sut"}:
+            raise SpecValidationError(
+                f"2-VM VPC wave {wave.wave_id} requires roles {{'loadgen', 'sut'}}, got {roles}."
+            )
+        loadgen_vm = next(vm for vm in wave.vms if vm.role == "loadgen")
+        sut_vm = next(vm for vm in wave.vms if vm.role == "sut")
+        if LOADGEN_TAG not in loadgen_vm.tags or SUT_TAG not in sut_vm.tags:
+            raise SpecValidationError(
+                f"2-VM VPC wave {wave.wave_id} requires {LOADGEN_TAG!r} on loadgen and {SUT_TAG!r} on SUT."
+            )
+
+    # Validate timeout safety margin (< max_run_duration - 20m)
+    compute_safe_exec_timeout_s(wave)
+
+    violations: list[str] = []
+    if total_vcpus > quotas.cpus_all_regions:
+        violations.append(f"CPUS_ALL_REGIONS {total_vcpus} > {quotas.cpus_all_regions}")
+    if c4_vcpus > quotas.c4_cpus:
+        violations.append(f"C4_CPUS {c4_vcpus} > {quotas.c4_cpus}")
+    if c4a_vcpus > quotas.c4a_cpus:
+        violations.append(f"C4A_CPUS {c4a_vcpus} > {quotas.c4a_cpus}")
+    if n4_vcpus > quotas.n4_cpus:
+        violations.append(f"N4_CPUS {n4_vcpus} > {quotas.n4_cpus}")
+    if total_hdb_gb > quotas.hdb_gb:
+        violations.append(f"HDB_GB {total_hdb_gb} > {quotas.hdb_gb}")
+    if total_lssd_gb > quotas.local_ssd_gb:
+        violations.append(f"LOCAL_SSD_GB {total_lssd_gb} > {quotas.local_ssd_gb}")
+    if violations:
+        raise QuotaViolationError(
+            f"Wave {wave.wave_id} violates live quotas: {'; '.join(violations)}"
+        )
+
+    return {
+        "total_vcpus": total_vcpus,
+        "c4_vcpus": c4_vcpus,
+        "c4a_vcpus": c4a_vcpus,
+        "n4_vcpus": n4_vcpus,
+        "total_hdb_gb": total_hdb_gb,
+        "total_lssd_gb": total_lssd_gb,
+    }
+
+
+def estimate_wave_cost_usd(wave: WavePlan, hours_override: float | None = None) -> float:
+    """Compute transparent estimated on-demand USD cost for a wave (VMs + HDB + NAT)."""
+    hours = wave.estimated_hours if hours_override is None else max(0.0, hours_override)
+    vm_hourly = sum(vm.hourly_usd_est for vm in wave.vms)
+    return round((vm_hourly + CLOUD_NAT_USD_PER_HOUR_EST) * hours, 4)
+
+
+# ---------------------------------------------------------------------------
+# BigQuery Parquet TIMESTAMP/JSON Compatibility Normalization & Validation
+# ---------------------------------------------------------------------------
+
+
+def _parse_bool_for_bigquery(value: Any, col_label: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        raise SpecValidationError(f"Invalid integer boolean {value!r} for BigQuery BOOL column {col_label}")
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "t", "yes"):
+            return True
+        if low in ("false", "0", "f", "no"):
+            return False
+        raise SpecValidationError(f"Invalid string boolean {value!r} for BigQuery BOOL column {col_label}")
+    raise SpecValidationError(
+        f"Unsupported value {value!r} (type {type(value).__name__}) for BigQuery BOOL column {col_label}"
+    )
+
+
+def _parse_iso_timestamp_utc(value: Any) -> dt.datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, dt.datetime):
+        return value.astimezone(dt.timezone.utc) if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+    if not isinstance(value, str):
+        raise SpecValidationError(f"Invalid timestamp value type: {type(value).__name__}")
+    raw = value.strip()
+    if not raw:
+        raise SpecValidationError("Empty timestamp string for BigQuery TIMESTAMP column.")
+    if raw.endswith("Z") or raw.endswith("z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise SpecValidationError(f"Invalid ISO-8601 timestamp for BigQuery: {value!r}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def normalize_parquet_for_bigquery(
+    parquet_path: Path,
+    table_name: str,
+    *,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """Normalize Parquet column types for BigQuery `TIMESTAMP` (UTC MICROS), `JSON`, and `BOOL`.
+
+    - Converts ISO-8601 string or naive/non-microsecond `recorded_at` -> `pa.timestamp("us", tz="UTC")`.
+    - Validates JSON syntax in every `*_json` column and converts -> `pa.json_()` (Parquet `LogicalType::JSON`).
+    - Converts integer 0/1 boolean columns (`is_warmup`, `feasible`, `is_pareto_optimal`) -> `pa.bool_()`.
+    """
+    if table_name not in CANONICAL_BQ_TABLES:
+        raise SpecValidationError(f"Non-canonical BigQuery table name: {table_name!r}")
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise OrchestratorError("pyarrow is required for BigQuery Parquet normalization.") from exc
+
+    src = Path(parquet_path)
+    dst = src if out_path is None else Path(out_path)
+    try:
+        table = pq.read_table(src)
+    except Exception as exc:
+        raise ManifestVerificationError(f"Corrupt or unreadable Parquet file {src}: {exc}") from exc
+
+    ts_cols = BQ_TIMESTAMP_COLUMNS.get(table_name, frozenset())
+    json_cols = BQ_JSON_COLUMNS.get(table_name, frozenset())
+    bool_cols = BQ_BOOL_COLUMNS.get(table_name, frozenset())
+
+    has_pa_json = hasattr(pa, "json_")
+    new_fields: list[Any] = []
+    new_arrays: list[Any] = []
+    converted_ts: list[str] = []
+    converted_json: list[str] = []
+    converted_bool: list[str] = []
+
+    for idx, field_obj in enumerate(table.schema):
+        cname = field_obj.name
+        col = table.column(idx)
+        nullable = field_obj.nullable
+        if cname in ts_cols:
+            target_type = pa.timestamp("us", tz="UTC")
+            if col.null_count > 0:
+                raise SpecValidationError(
+                    f"NULL value refused in BigQuery NOT NULL TIMESTAMP column {table_name}.{cname}"
+                )
+            if pa.types.is_timestamp(field_obj.type):
+                if field_obj.type != target_type:
+                    raw_vals = [_parse_iso_timestamp_utc(v) for v in col.to_pylist()]
+                    arr = pa.array(raw_vals, type=target_type)
+                    converted_ts.append(cname)
+                else:
+                    arr = col.combine_chunks()
+            elif pa.types.is_string(field_obj.type) or pa.types.is_large_string(field_obj.type):
+                raw_vals = [_parse_iso_timestamp_utc(v) for v in col.to_pylist()]
+                arr = pa.array(raw_vals, type=target_type)
+                converted_ts.append(cname)
+            else:
+                raise SpecValidationError(
+                    f"Unsupported type {field_obj.type} for BigQuery TIMESTAMP column {table_name}.{cname}"
+                )
+            new_fields.append(pa.field(cname, target_type, nullable=False))
+            new_arrays.append(arr)
+        elif cname in json_cols:
+            py_vals = col.to_pylist()
+            validated_strs: list[str] = []
+            for v in py_vals:
+                if v is None:
+                    raise SpecValidationError(
+                        f"NULL value refused in BigQuery NOT NULL JSON column {table_name}.{cname}"
+                    )
+                if isinstance(v, str):
+                    try:
+                        json.loads(v)
+                    except json.JSONDecodeError as exc:
+                        raise SpecValidationError(
+                            f"Invalid JSON payload in {table_name}.{cname}: {exc}"
+                        ) from exc
+                    validated_strs.append(v)
+                else:
+                    raise SpecValidationError(
+                        f"Unsupported JSON cell type {type(v).__name__} in {table_name}.{cname}"
+                    )
+            if has_pa_json:
+                json_type = pa.json_()
+                if field_obj.type != json_type:
+                    converted_json.append(cname)
+                arr = pa.array(validated_strs, type=json_type)
+                new_fields.append(pa.field(cname, json_type, nullable=False))
+            else:
+                arr = pa.array(validated_strs, type=pa.string())
+                new_fields.append(pa.field(cname, pa.string(), nullable=False))
+            new_arrays.append(arr)
+        elif cname in bool_cols:
+            if col.null_count > 0:
+                raise SpecValidationError(
+                    f"NULL value refused in BigQuery NOT NULL BOOL column {table_name}.{cname}"
+                )
+            if pa.types.is_boolean(field_obj.type):
+                arr = col.combine_chunks()
+            else:
+                py_vals = [_parse_bool_for_bigquery(v, f"{table_name}.{cname}") for v in col.to_pylist()]
+                arr = pa.array(py_vals, type=pa.bool_())
+                converted_bool.append(cname)
+            new_fields.append(pa.field(cname, pa.bool_(), nullable=False))
+            new_arrays.append(arr)
+        else:
+            new_fields.append(field_obj)
+            new_arrays.append(col.combine_chunks())
+
+    out_table = pa.Table.from_arrays(new_arrays, schema=pa.schema(new_fields))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.parent / f".{dst.name}.bqtmp.{os.getpid()}"
+    pq.write_table(out_table, tmp_dst, compression="zstd")
+    os.replace(tmp_dst, dst)
+    return {
+        "table_name": table_name,
+        "row_count": out_table.num_rows,
+        "converted_timestamp_cols": converted_ts,
+        "converted_json_cols": converted_json,
+        "converted_bool_cols": converted_bool,
+        "native_parquet_json": has_pa_json,
+        "output_path": str(dst),
+    }
+
+
+def validate_parquet_bq_compatibility(parquet_path: Path, table_name: str) -> tuple[bool, list[str]]:
+    """Inspect a Parquet file's physical/logical schema for BigQuery TIMESTAMP/JSON/BOOL readiness."""
+    if table_name not in CANONICAL_BQ_TABLES:
+        raise SpecValidationError(f"Non-canonical BigQuery table name: {table_name!r}")
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise OrchestratorError("pyarrow is required for Parquet schema validation.") from exc
+
+    try:
+        pf = pq.ParquetFile(parquet_path)
+    except Exception as exc:
+        raise ManifestVerificationError(f"Corrupt or unreadable Parquet file {parquet_path}: {exc}") from exc
+
+    p_schema = pf.schema
+    col_map = {p_schema.column(i).name: p_schema.column(i) for i in range(len(p_schema))}
+    issues: list[str] = []
+
+    for col in BQ_TIMESTAMP_COLUMNS.get(table_name, frozenset()):
+        if col not in col_map:
+            continue
+        c = col_map[col]
+        ltype = str(c.logical_type)
+        if "Timestamp(isAdjustedToUTC=true" not in ltype or "microseconds" not in ltype:
+            issues.append(f"{col}: expected UTC TIMESTAMP_MICROS, got {c.physical_type}/{ltype}")
+
+    for col in BQ_JSON_COLUMNS.get(table_name, frozenset()):
+        if col not in col_map:
+            continue
+        c = col_map[col]
+        if str(c.logical_type) != "JSON" and str(c.converted_type) != "JSON":
+            issues.append(f"{col}: expected Parquet LogicalType::JSON, got {c.physical_type}/{c.logical_type}")
+
+    for col in BQ_BOOL_COLUMNS.get(table_name, frozenset()):
+        if col not in col_map:
+            continue
+        c = col_map[col]
+        if str(c.physical_type) != "BOOLEAN":
+            issues.append(f"{col}: expected BOOLEAN, got {c.physical_type}")
+
+    return len(issues) == 0, issues
+
+
+# ---------------------------------------------------------------------------
+# Command Builders (Syntax Verified Against Live gcloud & bq Help)
+# ---------------------------------------------------------------------------
+
+
+def build_wave0_commands(
+    *,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+    region: str = AUTHORIZED_REGION,
+) -> dict[str, list[str]]:
+    """Build Wave-0 network, GCS, and BigQuery provisioning commands."""
+    _validate_project_id(project_id)
+    return {
+        "create_router": [
+            "gcloud",
+            "compute",
+            "routers",
+            "create",
+            ROUTER_NAME,
+            f"--network={VPC_NETWORK}",
+            f"--region={region}",
+            f"--project={project_id}",
+            "--quiet",
+        ],
+        "create_nat": [
+            "gcloud",
+            "compute",
+            "routers",
+            "nats",
+            "create",
+            NAT_NAME,
+            f"--router={ROUTER_NAME}",
+            f"--region={region}",
+            "--auto-allocate-nat-external-ips",
+            f"--nat-custom-subnet-ip-ranges={SUBNET_NAME}",
+            f"--project={project_id}",
+            "--quiet",
+        ],
+        "create_fw_loadgen_to_sut": [
+            "gcloud",
+            "compute",
+            "firewall-rules",
+            "create",
+            FIREWALL_LOADGEN_TO_SUT,
+            f"--network={VPC_NETWORK}",
+            "--direction=INGRESS",
+            "--priority=1000",
+            "--allow=tcp,udp,icmp",
+            f"--source-tags={LOADGEN_TAG}",
+            f"--target-tags={SUT_TAG}",
+            "--description=East-west Plane-3 loadgen to SUT traffic (tag-only)",
+            f"--project={project_id}",
+            "--quiet",
+        ],
+        "create_fw_sut_to_loadgen": [
+            "gcloud",
+            "compute",
+            "firewall-rules",
+            "create",
+            FIREWALL_SUT_TO_LOADGEN,
+            f"--network={VPC_NETWORK}",
+            "--direction=INGRESS",
+            "--priority=1000",
+            "--allow=tcp,udp,icmp",
+            f"--source-tags={SUT_TAG}",
+            f"--target-tags={LOADGEN_TAG}",
+            "--description=East-west Plane-3 SUT to loadgen traffic (tag-only)",
+            f"--project={project_id}",
+            "--quiet",
+        ],
+        "create_gcs_bucket": [
+            "gcloud",
+            "storage",
+            "buckets",
+            "create",
+            GCS_ARCHIVE_BUCKET,
+            f"--location={region}",
+            "--uniform-bucket-level-access",
+            "--public-access-prevention",
+            f"--project={project_id}",
+            "--quiet",
+        ],
+        "create_bq_dataset": build_bq_command(
+            "mk",
+            [
+                "--dataset",
+                f"--data_location={BQ_LOCATION}",
+                "--description=Athena-Bench v5 telemetry dataset (us-central1)",
+                f"{project_id}:{BQ_DATASET}",
+            ],
+            project_id=project_id,
+        ),
+    }
+
+
+def build_vm_create_command(
+    spec: VmSpec,
+    *,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+    omit_turbo_mode: bool = False,
+) -> list[str]:
+    """Build verified `gcloud compute instances create` argv for a Plane-3 VM."""
+    _validate_project_id(project_id)
+    validate_vm_spec(spec)
+
+    cmd = [
+        "gcloud",
+        "compute",
+        "instances",
+        "create",
+        spec.name,
+        f"--project={project_id}",
+        f"--zone={spec.zone}",
+        f"--machine-type={spec.machine_type}",
+        f"--provisioning-model={spec.provisioning_model}",
+        f"--image-project={spec.image_project}",
+        f"--image-family={spec.image_family}",
+        f"--boot-disk-type={spec.boot_disk_type}",
+        f"--boot-disk-size={spec.boot_disk_gb}GB",
+        f"--network={spec.network}",
+        f"--subnet={spec.subnet}",
+        "--no-address",
+        "--no-service-account",
+        "--no-scopes",
+        f"--max-run-duration={spec.max_run_duration}",
+        f"--instance-termination-action={spec.instance_termination_action}",
+        "--no-restart-on-failure",
+        f"--tags={','.join(spec.tags)}",
+    ]
+
+    if spec.performance_monitoring_unit is not None:
+        cmd.append(f"--performance-monitoring-unit={spec.performance_monitoring_unit}")
+    if spec.threads_per_core is not None:
+        cmd.append(f"--threads-per-core={spec.threads_per_core}")
+    if spec.turbo_mode is not None and not omit_turbo_mode:
+        cmd.append(f"--turbo-mode={spec.turbo_mode}")
+
+    if spec.labels:
+        label_str = ",".join(f"{k}={v}" for k, v in spec.labels)
+        cmd.append(f"--labels={label_str}")
+
+    cmd.append("--quiet")
+    return cmd
+
+
+def build_vm_delete_command(
+    vm_names: Sequence[str],
+    *,
+    zone: str = DEFAULT_ZONE,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+) -> list[str]:
+    """Build verified `gcloud compute instances delete` argv deleting all disks."""
+    _validate_project_id(project_id)
+    if not vm_names:
+        raise SpecValidationError("vm_names must be non-empty.")
+    for name in vm_names:
+        if not _RFC1035_RE.match(name):
+            raise SpecValidationError(f"Invalid instance name for delete: {name!r}")
+    return [
+        "gcloud",
+        "compute",
+        "instances",
+        "delete",
+        *vm_names,
+        f"--project={project_id}",
+        f"--zone={zone}",
+        "--delete-disks=all",
+        "--quiet",
+    ]
+
+
+def build_iap_ssh_command(
+    vm_name: str,
+    remote_command: str,
+    *,
+    zone: str = DEFAULT_ZONE,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+) -> list[str]:
+    """Build IAP-tunneled `gcloud compute ssh` command."""
+    _validate_project_id(project_id)
+    if not _RFC1035_RE.match(vm_name):
+        raise SpecValidationError(f"Invalid instance name for SSH: {vm_name!r}")
+    return [
+        "gcloud",
+        "compute",
+        "ssh",
+        vm_name,
+        f"--project={project_id}",
+        f"--zone={zone}",
+        "--tunnel-through-iap",
+        "--strict-host-key-checking=no",
+        f"--command={remote_command}",
+        "--quiet",
+    ]
+
+
+def build_iap_scp_command(
+    source: str,
+    destination: str,
+    *,
+    zone: str = DEFAULT_ZONE,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+    recurse: bool = True,
+    compress: bool = True,
+) -> list[str]:
+    """Build IAP-tunneled `gcloud compute scp` command."""
+    _validate_project_id(project_id)
+    cmd = [
+        "gcloud",
+        "compute",
+        "scp",
+        f"--project={project_id}",
+        f"--zone={zone}",
+        "--tunnel-through-iap",
+        "--strict-host-key-checking=no",
+    ]
+    if recurse:
+        cmd.append("--recurse")
+    if compress:
+        cmd.append("--compress")
+    cmd.extend([source, destination, "--quiet"])
+    return cmd
+
+
+def build_gcs_upload_command(
+    local_dir: Path,
+    gcs_dest_uri: str,
+    *,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+) -> list[str]:
+    """Build verified `gcloud storage rsync --recursive` upload command.
+
+    Mirrors contents of `local_dir` directly under `gcs_dest_uri` without nesting the
+    local directory basename (`artifacts/`), guaranteeing exact path alignment with `bq load`.
+    """
+    _validate_project_id(project_id)
+    dest_clean = gcs_dest_uri.rstrip("/")
+    if not dest_clean.startswith(f"{GCS_ARCHIVE_BUCKET}/"):
+        raise SpecValidationError(
+            f"GCS destination {gcs_dest_uri!r} MUST reside under {GCS_ARCHIVE_BUCKET}/."
+        )
+    return [
+        "gcloud",
+        "storage",
+        "rsync",
+        "--recursive",
+        str(local_dir),
+        dest_clean,
+        f"--project={project_id}",
+        "--quiet",
+    ]
+
+
+def build_bq_load_command(
+    table_name: str,
+    gcs_parquet_uri: str,
+    *,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+    dataset: str = BQ_DATASET,
+) -> list[str]:
+    """Build zero-egress `bq load` command from colocated us-central1 GCS to BigQuery."""
+    _validate_project_id(project_id)
+    if not _BQ_IDENT_RE.match(table_name) or table_name not in CANONICAL_BQ_TABLES:
+        raise SpecValidationError(f"Non-canonical BigQuery table name: {table_name!r}")
+    if not gcs_parquet_uri.startswith(f"{GCS_ARCHIVE_BUCKET}/"):
+        raise SpecValidationError(
+            f"BigQuery load URI {gcs_parquet_uri!r} MUST reside under {GCS_ARCHIVE_BUCKET}/."
+        )
+    return build_bq_command(
+        "load",
+        [
+            "--source_format=PARQUET",
+            f"{project_id}:{dataset}.{table_name}",
+            gcs_parquet_uri,
+        ],
+        project_id=project_id,
+        global_flags=(f"--location={BQ_LOCATION}",),
+    )
+
+
+def is_turbo_mode_rejection(stderr: str) -> bool:
+    """Detect Compute Engine API rejection specifically caused by --turbo-mode."""
+    if not stderr:
+        return False
+    lowered = stderr.lower()
+    if any(tok in lowered for tok in ("quota_exceeded", "zone_resource_pool_exhausted", "permission_denied")):
+        return False
+    return any(pat.search(stderr) for pat in _TURBO_REJECTION_PATTERNS)
+
+
+def _is_not_found_result(res: CommandResult) -> bool:
+    combined = f"{res.stdout}\n{res.stderr}"
+    return any(pat.search(combined) for pat in _NOT_FOUND_PATTERNS)
+
+# ---------------------------------------------------------------------------
+# Remote Wave Runner Script Generators (W1 - W5)
+# ---------------------------------------------------------------------------
+
+
+def _common_lssd_mount_prelude() -> str:
+    return """#!/usr/bin/env bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+export PATH="${PATH}:/usr/sbin:/sbin"
+ARTIFACTS_DIR="/var/tmp/athena_artifacts"
+REPO_DIR="${ATHENA_REPO_DIR:-/var/tmp/athena_repo}"
+mkdir -p "${ARTIFACTS_DIR}/parquet" "${ARTIFACTS_DIR}/raw"
+
+mount_lssd() {
+  local devs=(/dev/disk/by-id/google-local-nvme-ssd-*)
+  if [[ -e "${devs[0]}" ]]; then
+    sudo mkdir -p /mnt/lssd
+    if ! mountpoint -q /mnt/lssd; then
+      if [[ "${#devs[@]}" -gt 1 ]]; then
+        if ! command -v mdadm >/dev/null 2>&1; then
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mdadm
+        fi
+        sudo mdadm --create /dev/md0 --level=0 --raid-devices="${#devs[@]}" "${devs[@]}" --force --run
+        sudo mkfs.ext4 -F -m 0 /dev/md0
+        sudo mount -o discard,defaults /dev/md0 /mnt/lssd
+      else
+        sudo mkfs.ext4 -F -m 0 "${devs[0]}"
+        sudo mount -o discard,defaults "${devs[0]}" /mnt/lssd
+      fi
+      sudo chmod 0777 /mnt/lssd
+    fi
+  fi
+}
+
+emit_sha256_manifest() {
+  (
+    cd "${ARTIFACTS_DIR}"
+    find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\\./||' | sort | while IFS= read -r rel; do
+      sha256sum "${rel}"
+    done > SHA256SUMS.txt
+  )
+}
+"""
+
+
+def _debian13_rustup_bootstrap_snippet(*, install_bolt: bool, toolchains: Sequence[str]) -> str:
+    tc_list = " ".join(shlex.quote(tc) for tc in toolchains)
+    default_tc = shlex.quote(toolchains[0])
+    if install_bolt:
+        bolt_install_block = """
+  if ! sudo apt-get install -y --no-install-recommends bolt-19 libbolt-19-dev 2>/dev/null; then
+    if ! sudo apt-get install -y --no-install-recommends bolt-19 2>/dev/null; then
+      # Debian 13 `bolt` is Thunderbolt 3 `boltd`, NOT LLVM BOLT.
+      # Only fall back to `bolt` when an LLVM BOLT binary exists or the apt pkg provides LLVM BOLT.
+      if ! resolve_llvm_bolt >/dev/null 2>&1; then
+        if apt-cache show bolt 2>/dev/null | grep -qiE 'llvm|binary optimization|post-link optimizer'; then
+          sudo apt-get install -y --no-install-recommends bolt
+        fi
+      fi
+    fi
+  fi
+  resolve_llvm_bolt >/dev/null
+  resolve_merge_fdata >/dev/null"""
+        bolt_helpers_block = """
+resolve_llvm_bolt() {
+  local cand resolved bolt_bin_dir prefix
+  if [[ -n "${BOLT_LLVM_BIN_DIR:-}" ]]; then
+    bolt_bin_dir="${BOLT_LLVM_BIN_DIR}"
+    while [[ "${bolt_bin_dir}" != "/" && "${bolt_bin_dir}" == */ ]]; do
+      bolt_bin_dir="${bolt_bin_dir%/}"
+    done
+    prefix="${bolt_bin_dir}"
+    [[ "${prefix}" == "/" ]] && prefix=""
+    for cand in "${prefix}/llvm-bolt-19" "${prefix}/llvm-bolt"; do
+      if [[ -f "${cand}" && -x "${cand}" ]]; then
+        echo "${cand}"
+        return 0
+      fi
+    done
+  fi
+  for cand in llvm-bolt-19 llvm-bolt; do
+    while IFS= read -r resolved; do
+      if [[ -n "${resolved}" && -f "${resolved}" && -x "${resolved}" ]]; then
+        echo "${resolved}"
+        return 0
+      fi
+    done < <(type -aP "${cand}" 2>/dev/null)
+  done
+  if [[ -z "${BOLT_LLVM_BIN_DIR+set}" ]]; then
+    for cand in "/usr/lib/llvm-19/bin/llvm-bolt-19" "/usr/lib/llvm-19/bin/llvm-bolt"; do
+      if [[ -f "${cand}" && -x "${cand}" ]]; then
+        echo "${cand}"
+        return 0
+      fi
+    done
+  fi
+  echo "FATAL: neither llvm-bolt-19 nor llvm-bolt found (Debian 13 requires bolt-19)" >&2
+  return 1
+}
+
+resolve_merge_fdata() {
+  local cand resolved bolt_bin_dir prefix
+  if [[ -n "${BOLT_LLVM_BIN_DIR:-}" ]]; then
+    bolt_bin_dir="${BOLT_LLVM_BIN_DIR}"
+    while [[ "${bolt_bin_dir}" != "/" && "${bolt_bin_dir}" == */ ]]; do
+      bolt_bin_dir="${bolt_bin_dir%/}"
+    done
+    prefix="${bolt_bin_dir}"
+    [[ "${prefix}" == "/" ]] && prefix=""
+    for cand in "${prefix}/merge-fdata-19" "${prefix}/merge-fdata"; do
+      if [[ -f "${cand}" && -x "${cand}" ]]; then
+        echo "${cand}"
+        return 0
+      fi
+    done
+  fi
+  for cand in merge-fdata-19 merge-fdata; do
+    while IFS= read -r resolved; do
+      if [[ -n "${resolved}" && -f "${resolved}" && -x "${resolved}" ]]; then
+        echo "${resolved}"
+        return 0
+      fi
+    done < <(type -aP "${cand}" 2>/dev/null)
+  done
+  if [[ -z "${BOLT_LLVM_BIN_DIR+set}" ]]; then
+    for cand in "/usr/lib/llvm-19/bin/merge-fdata-19" "/usr/lib/llvm-19/bin/merge-fdata"; do
+      if [[ -f "${cand}" && -x "${cand}" ]]; then
+        echo "${cand}"
+        return 0
+      fi
+    done
+  fi
+  echo "FATAL: neither merge-fdata-19 nor merge-fdata found (Debian 13 requires bolt-19)" >&2
+  return 1
+}
+
+resolve_bolt_rt_instr() {
+  local arch_dir="/usr/lib/$(uname -m)-linux-gnu"
+  local cand
+  for cand in \\
+    "/usr/lib/llvm-19/lib/libbolt_rt_instr.a" \\
+    "${arch_dir}/llvm-19/lib/libbolt_rt_instr.a" \\
+    "/usr/lib/libbolt_rt_instr.a" \\
+    "${arch_dir}/libbolt_rt_instr.a"; do
+    if [[ -f "${cand}" && -r "${cand}" ]]; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+"""
+    else:
+        bolt_install_block = ""
+        bolt_helpers_block = ""
+
+    return f"""
+{bolt_helpers_block}bootstrap_debian13_rust_env() {{
+  sudo apt-get update -qq
+  sudo apt-get install -y --no-install-recommends \\
+    build-essential pkg-config cmake clang lld llvm linux-perf \\
+    iproute2 ethtool curl ca-certificates git openssl unzip \\
+    python3 python3-pyarrow libjemalloc2
+  if ! sudo apt-get install -y --no-install-recommends libmimalloc3 2>/dev/null; then
+    sudo apt-get install -y --no-install-recommends libmimalloc2.0
+  fi{bolt_install_block}
+  export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
+  if ! command -v rustup >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \\
+      sh -s -- -y --profile minimal --default-toolchain {default_tc}
+    export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
+  fi
+  for _tc in {tc_list}; do
+    rustup toolchain install "${{_tc}}" --profile minimal --component llvm-tools-preview
+  done
+}}
+
+resolve_llvm_profdata() {{
+  local tc="$1"
+  local sysroot host_triple cand resolved
+  sysroot="$(RUSTUP_TOOLCHAIN="${{tc}}" rustc --print sysroot)"
+  host_triple="$(RUSTUP_TOOLCHAIN="${{tc}}" rustc -vV | awk '/^host:/ {{print $2}}')"
+  cand="${{sysroot}}/lib/rustlib/${{host_triple}}/bin/llvm-profdata"
+  if [[ -f "${{cand}}" && -x "${{cand}}" ]]; then
+    echo "${{cand}}"
+    return 0
+  fi
+  while IFS= read -r resolved; do
+    if [[ -n "${{resolved}}" && -f "${{resolved}}" && -x "${{resolved}}" ]]; then
+      echo "${{resolved}}"
+      return 0
+    fi
+  done < <(type -aP llvm-profdata 2>/dev/null)
+  echo "FATAL: llvm-profdata not found for Rust toolchain ${{tc}}" >&2
+  return 1
+}}
+
+resolve_allocator_so() {{
+  local alloc="$1"
+  local arch_dir="/usr/lib/$(uname -m)-linux-gnu"
+  if [[ "${{alloc}}" == "glibc" ]]; then
+    echo ""
+    return 0
+  elif [[ "${{alloc}}" == "jemalloc" ]]; then
+    local found
+    found="$(ldconfig -p | awk '/libjemalloc\\.so\\.2/ {{print $NF; exit}}')"
+    [[ -n "${{found}}" && -r "${{found}}" ]] || found="${{arch_dir}}/libjemalloc.so.2"
+    [[ -r "${{found}}" ]] || {{ echo "FATAL: libjemalloc.so.2 not found" >&2; return 1; }}
+    echo "${{found}}"
+    return 0
+  elif [[ "${{alloc}}" == "mimalloc" ]]; then
+    local found
+    found="$(ldconfig -p | awk '/libmimalloc\\.so/ {{print $NF; exit}}')"
+    if [[ -z "${{found}}" || ! -r "${{found}}" ]]; then
+      for cand in "${{arch_dir}}/libmimalloc.so.3" "${{arch_dir}}/libmimalloc.so.2" "${{arch_dir}}/libmimalloc.so"; do
+        if [[ -r "${{cand}}" ]]; then
+          found="${{cand}}"
+          break
+        fi
+      done
+    fi
+    [[ -n "${{found}}" && -r "${{found}}" ]] || {{ echo "FATAL: libmimalloc shared library not found" >&2; return 1; }}
+    echo "${{found}}"
+    return 0
+  fi
+  echo "FATAL: unsupported allocator ${{alloc}}" >&2
+  return 1
+}}
+"""
+
+
+def _render_cpu_mem_pmu_wave_script(
+    *,
+    wave_id: str,
+    arch: str,
+    machine_type: str,
+    perf_events: str,
+    target_cpus: Sequence[str],
+    extra_rustflags: str,
+    run_id: str,
+    soak_timeout_s: int,
+) -> str:
+    quoted_run = shlex.quote(run_id)
+    cpus_bash = " ".join(shlex.quote(c) for c in target_cpus)
+    cpus_json = json.dumps(list(target_cpus))
+    enable_bolt = arch in {"x86_64", "arm64"}
+    per_cell_soak_s = compute_per_cell_soak_timeout_s(soak_timeout_s, SOAK_MATRIX_CELLS)
+    opt_flags = ["FatLTO+CGU1", "PGO", "llvm-bolt --instrument"] if enable_bolt else ["FatLTO+CGU1", "PGO"]
+    opt_flags_json = json.dumps(opt_flags)
+
+    if enable_bolt:
+        bolt_stage_block = """
+    # Stage 3 (x86_64 & ARM64): llvm-bolt/llvm-bolt-19 --instrument + real training + merge-fdata + relink
+    LLVM_BOLT_BIN="$(resolve_llvm_bolt)"
+    MERGE_FDATA_BIN="$(resolve_merge_fdata)"
+    BOLT_RT_LIB=""
+    if _rt_cand="$(resolve_bolt_rt_instr 2>/dev/null)"; then
+      BOLT_RT_LIB="${_rt_cand}"
+    fi
+    BOLT_FDATA_DIR="/mnt/lssd/bolt_${tc}_${cpu}_fdata"
+    BOLT_DATA="/mnt/lssd/bolt_${tc}_${cpu}_mode_a_cpu.fdata"
+    rm -rf "${BOLT_FDATA_DIR}" "${BOLT_DATA}" "${MODE_A_CPU_BIN}.inst" "${MODE_A_CPU_BIN}.bolt"
+    mkdir -p "${BOLT_FDATA_DIR}"
+    BOLT_INST_ARGS=(--instrument --instrumentation-file="${BOLT_FDATA_DIR}/mode_a_cpu.fdata" --instrumentation-file-append-pid)
+    if [[ -n "${BOLT_RT_LIB}" ]]; then
+      BOLT_INST_ARGS+=(--runtime-instrumentation-lib="${BOLT_RT_LIB}")
+    fi
+    "${LLVM_BOLT_BIN}" "${MODE_A_CPU_BIN}" "${BOLT_INST_ARGS[@]}" -o "${MODE_A_CPU_BIN}.inst"
+    "${MODE_A_CPU_BIN}.inst" \\
+      --arm-a legacy --arm-b breakthrough \\
+      --url "${REAL_BENCH_URL}" \\
+      --boilerplate-policy main_content_v1 \\
+      --charset-mode sniffing_enabled \\
+      --threads 1 --pin-cpu 0 --qos interactive \\
+      --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
+      --html-file "${BENCH_HTML}" > "${ARTIFACTS_DIR}/raw/bolt_train_mode_a_cpu_${tc}_${cpu}.json"
+    FDATA_FILES=()
+    while IFS= read -r -d '' _fd; do
+      FDATA_FILES+=("${_fd}")
+    done < <(find "${BOLT_FDATA_DIR}" -maxdepth 1 -type f -name '*.fdata*' -size +0c -print0 | sort -z)
+    [[ "${#FDATA_FILES[@]}" -gt 0 ]] || { echo "FATAL: no non-empty BOLT .fdata files in ${BOLT_FDATA_DIR}" >&2; exit 1; }
+    "${MERGE_FDATA_BIN}" "${FDATA_FILES[@]}" -o "${BOLT_DATA}"
+    [[ -s "${BOLT_DATA}" ]] || { echo "FATAL: empty BOLT profile ${BOLT_DATA}" >&2; exit 1; }
+    "${LLVM_BOLT_BIN}" "${MODE_A_CPU_BIN}" -o "${MODE_A_CPU_BIN}.bolt" -data="${BOLT_DATA}" \\
+      -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats
+    [[ -x "${MODE_A_CPU_BIN}.bolt" ]] || { echo "FATAL: BOLT relinked binary missing" >&2; exit 1; }
+    MODE_A_CPU_EVAL_BIN="${MODE_A_CPU_BIN}.bolt"
+"""
+    else:
+        bolt_stage_block = """
+    # Non-BOLT arch: evaluate PGO+FatLTO+CGU1 binary directly
+    MODE_A_CPU_EVAL_BIN="${MODE_A_CPU_BIN}"
+"""
+
+    pgo_emit_relocs_flag = " -Clink-arg=-Wl,--emit-relocs" if enable_bolt else ""
+
+    return (
+        _common_lssd_mount_prelude()
+        + _debian13_rustup_bootstrap_snippet(install_bolt=enable_bolt, toolchains=("1.99.1", "1.100.0"))
+        + f"""
+RUN_ID={quoted_run}
+WAVE_ID={shlex.quote(wave_id)}
+SOAK_TIMEOUT_S={int(soak_timeout_s)}
+PER_CELL_SOAK_TIMEOUT_S={int(per_cell_soak_s)}
+REAL_BENCH_URL={shlex.quote(REAL_BENCH_URL)}
+mount_lssd
+bootstrap_debian13_rust_env
+
+# 1. System & PMU capability verification
+uname -a > "${{ARTIFACTS_DIR}}/raw/uname.txt"
+lscpu > "${{ARTIFACTS_DIR}}/raw/lscpu.txt"
+sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 || true
+if command -v perf >/dev/null 2>&1; then
+  perf list > "${{ARTIFACTS_DIR}}/raw/perf_list.txt" 2>&1 || true
+fi
+
+# 2. Hardware PMU counters: Core / IPC / L1 / L2 / Branch / dTLB / iTLB
+PERF_EVENTS={shlex.quote(perf_events)}
+
+# 3. Compiler / Optimization Matrix: Rust 1.99.1 vs 1.100.0, FatLTO+CGU1, PGO{" + llvm-bolt --instrument (bolt-19)" if enable_bolt else ""}
+RUST_TOOLCHAINS=("1.99.1" "1.100.0")
+TARGET_CPUS=({cpus_bash})
+EXTRA_RUSTFLAGS={shlex.quote(extra_rustflags)}
+ALLOCATORS=("glibc" "jemalloc" "mimalloc")
+CGROUP_MEM_MIBS=(128 256 512)
+CPU_MAX_SLICES=("100000 100000:100%" "75000 100000:75%" "50000 100000:50%" "25000 100000:25%")
+
+cat > "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_execution_plan.json" <<EOF
+{{
+  "run_id": "${{RUN_ID}}",
+  "wave_id": "{wave_id}",
+  "arch": "{arch}",
+  "machine_type": "{machine_type}",
+  "perf_events": "${{PERF_EVENTS}}",
+  "rust_toolchains": ["1.99.1", "1.100.0"],
+  "optimization_flags": {opt_flags_json},
+  "bolt_enabled": {"true" if enable_bolt else "false"},
+  "target_cpus": {cpus_json},
+  "extra_rustflags": "{extra_rustflags}",
+  "real_bench_url": "{REAL_BENCH_URL}",
+  "cgroup_v2_memory_mib": [128, 256, 512],
+  "cgroup_v2_memory_swap_max": 0,
+  "cgroup_v2_psi_enabled": true,
+  "soak_pages": 1000000,
+  "soak_timeout_s": ${{SOAK_TIMEOUT_S}},
+  "per_cell_soak_timeout_s": ${{PER_CELL_SOAK_TIMEOUT_S}},
+  "allocators": ["glibc", "jemalloc", "mimalloc"],
+  "allocator_preload_mechanism": "LD_PRELOAD",
+  "cpu_max_noisy_neighbor_slices": ["100000 100000", "75000 100000", "50000 100000", "25000 100000"]
+}}
+EOF
+
+WORK_SRC="/mnt/lssd/athena"
+if [[ -d "${{REPO_DIR}}" && ! -d "${{WORK_SRC}}" ]]; then
+  mkdir -p "${{WORK_SRC}}"
+  cp -a "${{REPO_DIR}}/." "${{WORK_SRC}}/"
+fi
+[[ -f "${{WORK_SRC}}/Cargo.toml" ]] || {{ echo "FATAL: missing ${{WORK_SRC}}/Cargo.toml" >&2; exit 1; }}
+CLOUDBENCH_MANIFEST="${{WORK_SRC}}/cloud_experiments/athena_cloudbench/Cargo.toml"
+[[ -f "${{CLOUDBENCH_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{CLOUDBENCH_MANIFEST}}" >&2; exit 1; }}
+
+BENCH_HTML="/mnt/lssd/bench_corpus_real.html"
+if [[ -f "${{WORK_SRC}}/fixtures/sample_article.html" ]]; then
+  cp "${{WORK_SRC}}/fixtures/sample_article.html" "${{BENCH_HTML}}"
+else
+  cat > "${{BENCH_HTML}}" <<'__HTML__'
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>HTML - Athena Plane-3 Corpus</title></head>
+<body>
+  <header><nav><a href="/wiki/Main_Page">Main Page</a></nav></header>
+  <main>
+    <article>
+      <h1>HyperText Markup Language</h1>
+      <p>HTML is the standard markup language for documents designed to be displayed in a web browser.</p>
+      <table>
+        <thead><tr><th>Standard</th><th>Year</th><th>Organization</th></tr></thead>
+        <tbody>
+          <tr><td>HTML 4.01</td><td>1999</td><td>W3C</td></tr>
+          <tr><td>HTML5</td><td>2014</td><td>WHATWG</td></tr>
+        </tbody>
+      </table>
+      <pre><code class="language-rust">fn extract(bytes: &amp;[u8]) -&gt; usize {{ bytes.len() }}</code></pre>
+    </article>
+  </main>
+</body>
+</html>
+__HTML__
+fi
+
+LAST_MODE_A_CPU_BIN=""
+LAST_MODE_A_MEM_BIN=""
+LAST_MODE_B_POOL_BIN=""
+LAST_CORE_PROBE_BIN=""
+
+for tc in "${{RUST_TOOLCHAINS[@]}}"; do
+  LLVM_PROFDATA="$(resolve_llvm_profdata "${{tc}}")"
+  for cpu in "${{TARGET_CPUS[@]}}"; do
+    export RUSTUP_TOOLCHAIN="${{tc}}"
+    export CARGO_PROFILE_RELEASE_LTO=fat
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+    TARGET_DIR="/mnt/lssd/target_${{tc}}_${{cpu}}"
+    CB_TARGET_DIR="/mnt/lssd/cb_target_${{tc}}_${{cpu}}"
+    PGO_DIR="/mnt/lssd/pgo_${{tc}}_${{cpu}}"
+    rm -rf "${{PGO_DIR}}" && mkdir -p "${{PGO_DIR}}"
+
+    echo "[${{WAVE_ID}}] toolchain=${{tc}} target_cpu=${{cpu}} FatLTO+CGU1 PGO" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+
+    # Stage 1: FatLTO+CGU1 + PGO profile-generate (core_probe --features research-probes + athena_cloudbench)
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-generate=${{PGO_DIR}}" \\
+      cargo build --manifest-path "${{WORK_SRC}}/Cargo.toml" --release \\
+        --features research-probes --bin core_probe --target-dir "${{TARGET_DIR}}"
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-generate=${{PGO_DIR}}" \\
+      cargo build --manifest-path "${{CLOUDBENCH_MANIFEST}}" --release \\
+        --features engine --bin mode_a_cpu --bin mode_a_mem --bin mode_b_pool --target-dir "${{CB_TARGET_DIR}}"
+
+    CORE_PROBE_BIN="${{TARGET_DIR}}/release/core_probe"
+    MODE_A_CPU_BIN="${{CB_TARGET_DIR}}/release/mode_a_cpu"
+    MODE_A_MEM_BIN="${{CB_TARGET_DIR}}/release/mode_a_mem"
+    MODE_B_POOL_BIN="${{CB_TARGET_DIR}}/release/mode_b_pool"
+
+    # Real PGO training runs (STRICT fail-closed: ZERO || true profile poisoning!)
+    LLVM_PROFILE_FILE="${{PGO_DIR}}/mode_a_cpu_%p_%m.profraw" \\
+      "${{MODE_A_CPU_BIN}}" \\
+        --arm-a legacy --arm-b breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode sniffing_enabled \\
+        --threads 1 --pin-cpu 0 --qos interactive \\
+        --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
+        --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_a_cpu_${{tc}}_${{cpu}}.json"
+
+    LLVM_PROFILE_FILE="${{PGO_DIR}}/mode_a_mem_%p_%m.profraw" \\
+      "${{MODE_A_MEM_BIN}}" \\
+        --contender breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode sniffing_enabled \\
+        --threads 1 --pin-cpu 0 --qos interactive \\
+        --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_a_mem_${{tc}}_${{cpu}}.json"
+
+    LLVM_PROFILE_FILE="${{PGO_DIR}}/mode_b_pool_%p_%m.profraw" \\
+      "${{MODE_B_POOL_BIN}}" \\
+        --contender breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode sniffing_enabled \\
+        --workers 4 --pin-cpu 0 --qos worker \\
+        --soft-budget-ms 50 --watchdog-ms 250 \\
+        --jsonl-out "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_b_${{tc}}_${{cpu}}.jsonl" \\
+        --summary-out "${{ARTIFACTS_DIR}}/raw/pgo_train_mode_b_${{tc}}_${{cpu}}_summary.json" \\
+        < "${{BENCH_HTML}}"
+
+    LLVM_PROFILE_FILE="${{PGO_DIR}}/core_probe_%p_%m.profraw" \\
+      "${{CORE_PROBE_BIN}}" theory-matrix - 20 > "${{ARTIFACTS_DIR}}/raw/pgo_train_core_probe_${{tc}}_${{cpu}}.json"
+
+    # Fail-closed check: non-empty .profraw files MUST exist before llvm-profdata merge
+    find "${{PGO_DIR}}" -maxdepth 1 -name '*.profraw' -size +0c | grep -q . || {{
+      echo "FATAL: no non-empty .profraw files generated in ${{PGO_DIR}}" >&2
+      exit 1
+    }}
+    "${{LLVM_PROFDATA}}" merge -o "${{PGO_DIR}}/merged.profdata" "${{PGO_DIR}}"/*.profraw
+    [[ -s "${{PGO_DIR}}/merged.profdata" ]] || {{ echo "FATAL: merged.profdata is empty" >&2; exit 1; }}
+
+    # Stage 2: PGO profile-use rebuild
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-use=${{PGO_DIR}}/merged.profdata{pgo_emit_relocs_flag}" \\
+      cargo build --manifest-path "${{WORK_SRC}}/Cargo.toml" --release \\
+        --features research-probes --bin core_probe --target-dir "${{TARGET_DIR}}"
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-use=${{PGO_DIR}}/merged.profdata{pgo_emit_relocs_flag}" \\
+      cargo build --manifest-path "${{CLOUDBENCH_MANIFEST}}" --release \\
+        --features engine --bin mode_a_cpu --bin mode_a_mem --bin mode_b_pool --target-dir "${{CB_TARGET_DIR}}"
+{bolt_stage_block}
+    # Measure Hardware PMU counters on optimized mode_a_cpu, mode_a_mem, and core_probe
+    perf stat -x, -e "${{PERF_EVENTS}}" -o "${{ARTIFACTS_DIR}}/raw/perf_mode_a_cpu_${{tc}}_${{cpu}}.csv" -- \\
+      "${{MODE_A_CPU_EVAL_BIN}}" \\
+        --arm-a legacy --arm-b breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode sniffing_enabled \\
+        --threads 1 --pin-cpu 0 --qos interactive \\
+        --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
+        --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/mode_a_cpu_${{tc}}_${{cpu}}.json"
+
+    perf stat -x, -e "${{PERF_EVENTS}}" -o "${{ARTIFACTS_DIR}}/raw/perf_mode_a_mem_${{tc}}_${{cpu}}.csv" -- \\
+      "${{MODE_A_MEM_BIN}}" \\
+        --contender breakthrough \\
+        --url "${{REAL_BENCH_URL}}" \\
+        --boilerplate-policy main_content_v1 \\
+        --charset-mode sniffing_enabled \\
+        --threads 1 --pin-cpu 0 --qos interactive \\
+        --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/mode_a_mem_${{tc}}_${{cpu}}.json"
+
+    perf stat -x, -e "${{PERF_EVENTS}}" -o "${{ARTIFACTS_DIR}}/raw/perf_core_probe_${{tc}}_${{cpu}}.csv" -- \\
+      "${{CORE_PROBE_BIN}}" theory-matrix - 25 > "${{ARTIFACTS_DIR}}/raw/core_probe_${{tc}}_${{cpu}}.json"
+
+    LAST_MODE_A_CPU_BIN="${{MODE_A_CPU_EVAL_BIN}}"
+    LAST_MODE_A_MEM_BIN="${{MODE_A_MEM_BIN}}"
+    LAST_MODE_B_POOL_BIN="${{MODE_B_POOL_BIN}}"
+    LAST_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}"
+  done
+done
+
+# 4. 1M-page cgroups v2 (128/256/512 MiB, MemorySwapMax=0, PSI) LD_PRELOAD glibc/jemalloc/mimalloc soak
+for alloc in "${{ALLOCATORS[@]}}"; do
+  ALLOC_SO="$(resolve_allocator_so "${{alloc}}")"
+  for mem_mib in "${{CGROUP_MEM_MIBS[@]}}"; do
+    echo "[${{WAVE_ID}}] soak alloc=${{alloc}} ld_preload=${{ALLOC_SO:-none}} mem=${{mem_mib}}MiB MemorySwapMax=0 pages=1000000 per_cell_timeout_s=${{PER_CELL_SOAK_TIMEOUT_S}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+    PSI_BEFORE="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
+    cell_rc=0
+    if [[ -n "${{ALLOC_SO}}" ]]; then
+      sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope \\
+        -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
+        -E "LD_PRELOAD=${{ALLOC_SO}}" \\
+        "${{LAST_MODE_A_MEM_BIN}}" \\
+          --contender breakthrough \\
+          --url "${{REAL_BENCH_URL}}" \\
+          --boilerplate-policy main_content_v1 \\
+          --charset-mode sniffing_enabled \\
+          --threads 1 --pin-cpu 0 --qos interactive \\
+          --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json" || cell_rc=$?
+    else
+      sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope \\
+        -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
+        "${{LAST_MODE_A_MEM_BIN}}" \\
+          --contender breakthrough \\
+          --url "${{REAL_BENCH_URL}}" \\
+          --boilerplate-policy main_content_v1 \\
+          --charset-mode sniffing_enabled \\
+          --threads 1 --pin-cpu 0 --qos interactive \\
+          --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json" || cell_rc=$?
+    fi
+    PSI_AFTER="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
+    cell_signal="none"
+    cell_outcome="ok"
+    case "${{cell_rc}}" in
+      0) cell_signal="none"; cell_outcome="ok" ;;
+      124) cell_signal="SIGTERM"; cell_outcome="timeout_sigterm" ;;
+      137) cell_signal="SIGKILL"; cell_outcome="sigkill_oom_or_timeout_kill_after" ;;
+      134) cell_signal="SIGABRT"; cell_outcome="sigabrt_oom_or_abort" ;;
+      *)
+        if [[ "${{cell_rc}}" -gt 128 ]]; then
+          cell_signal="SIG_$((cell_rc - 128))"
+        else
+          cell_signal="exit_${{cell_rc}}"
+        fi
+        cell_outcome="unexpected_error"
+        ;;
+    esac
+    echo "[${{WAVE_ID}}] soak_done alloc=${{alloc}} mem=${{mem_mib}}MiB cell_rc=${{cell_rc}} signal=${{cell_signal}} outcome=${{cell_outcome}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+    python3 - "${{ARTIFACTS_DIR}}/raw/psi_${{alloc}}_${{mem_mib}}m.json" "${{alloc}}" "${{ALLOC_SO}}" "${{mem_mib}}" "${{PSI_BEFORE}}" "${{PSI_AFTER}}" "${{cell_rc}}" <<'__PY_PSI__'
+import json, sys
+from pathlib import Path
+rc = int(sys.argv[7])
+timed_out = rc in (124, 137)
+if rc == 0:
+    exit_signal = None
+    exit_classification = "ok"
+elif rc == 124:
+    exit_signal = "SIGTERM"
+    exit_classification = "timeout_sigterm"
+elif rc == 137:
+    exit_signal = "SIGKILL"
+    exit_classification = "sigkill_oom_or_timeout_kill_after"
+elif rc == 134:
+    exit_signal = "SIGABRT"
+    exit_classification = "sigabrt_oom_or_alloc_abort"
+else:
+    exit_signal = f"SIG_{{rc - 128}}" if rc > 128 else None
+    exit_classification = f"unexpected_exit_{{rc}}"
+Path(sys.argv[1]).write_text(json.dumps({{
+    "allocator": sys.argv[2],
+    "ld_preload": sys.argv[3],
+    "memory_max_mib": int(sys.argv[4]),
+    "memory_swap_max": 0,
+    "exit_code": rc,
+    "oom_killed": rc in (137, 134),
+    "timed_out": timed_out,
+    "timeout_sigterm": rc == 124,
+    "timeout_or_oom_sigkill": rc == 137,
+    "exit_signal": exit_signal,
+    "exit_classification": exit_classification,
+    "psi_memory_before": sys.argv[5],
+    "psi_memory_after": sys.argv[6],
+}}, indent=2), encoding="utf-8")
+__PY_PSI__
+    if [[ "${{cell_rc}}" -ne 0 && "${{cell_rc}}" -ne 137 && "${{cell_rc}}" -ne 134 && "${{cell_rc}}" -ne 124 ]]; then
+      echo "FATAL: unexpected soak failure alloc=${{alloc}} mem=${{mem_mib}}MiB rc=${{cell_rc}} signal=${{cell_signal}} outcome=${{cell_outcome}}" >&2
+      exit "${{cell_rc}}"
+    fi
+  done
+done
+
+# 5. cgroups v2 cpu.max noisy-neighbor tail sweep
+for spec in "${{CPU_MAX_SLICES[@]}}"; do
+  slice="${{spec%%:*}}"
+  quota="${{spec##*:}}"
+  echo "[${{WAVE_ID}}] cpu.max=${{slice}} CPUQuota=${{quota}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+  sudo systemd-run --scope -p "CPUAccounting=yes" -p "CPUQuota=${{quota}}" \\
+    "${{LAST_MODE_A_CPU_BIN}}" \\
+      --arm-a legacy --arm-b breakthrough \\
+      --url "${{REAL_BENCH_URL}}" \\
+      --boilerplate-policy main_content_v1 \\
+      --charset-mode sniffing_enabled \\
+      --threads 1 --pin-cpu 0 --qos interactive \\
+      --macroblocks 64 --warmup-blocks 8 --inner-iters 2 \\
+      --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/cpumax_${{quota%%%}}.json"
+done
+
+emit_sha256_manifest
+"""
+    )
+
+
+def render_w1_x86_sut_script(run_id: str, soak_timeout_s: int = 7200) -> str:
+    """Render W1 c4-standard-24-lssd x86_64 CPU/Mem/PMU/Toolchain/PGO/BOLT/cgroup soak script."""
+    return _render_cpu_mem_pmu_wave_script(
+        wave_id="W1",
+        arch="x86_64",
+        machine_type="c4-standard-24-lssd",
+        perf_events=(
+            "cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,"
+            "L1-icache-load-misses,l2_rqsts.references,l2_rqsts.miss,"
+            "branches,branch-misses,dTLB-loads,dTLB-load-misses,iTLB-loads,iTLB-load-misses"
+        ),
+        target_cpus=("x86-64-v3", "x86-64-v4"),
+        extra_rustflags="",
+        run_id=run_id,
+        soak_timeout_s=soak_timeout_s,
+    )
+
+
+def render_w2_arm64_sut_script(run_id: str, soak_timeout_s: int = 7200) -> str:
+    """Render W2 c4a-standard-16-lssd ARM64 Axion Neoverse-V2 LSE + BOLT-19 full Linux mirror."""
+    return _render_cpu_mem_pmu_wave_script(
+        wave_id="W2",
+        arch="arm64",
+        machine_type="c4a-standard-16-lssd",
+        perf_events=(
+            "cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,"
+            "L1-icache-load-misses,l2d_cache,l2d_cache_refill,"
+            "branch-instructions,branch-misses,dTLB-loads,dTLB-load-misses,iTLB-loads,iTLB-load-misses"
+        ),
+        target_cpus=("neoverse-v2",),
+        extra_rustflags="-Ctarget-feature=+lse",
+        run_id=run_id,
+        soak_timeout_s=soak_timeout_s,
+    )
+
+def render_two_vm_sut_script(wave_id: str, arch: str, machine_type: str, run_id: str) -> str:
+    """Render 2-phase (start/stop) SUT daemon script running real `h2_torture_origin` + `mcp_sdk/rust`."""
+    return (
+        _common_lssd_mount_prelude()
+        + _debian13_rustup_bootstrap_snippet(install_bolt=False, toolchains=("1.99.1",))
+        + f"""
+RUN_ID={shlex.quote(run_id)}
+WAVE_ID={shlex.quote(wave_id)}
+SUT_PHASE="${{SUT_PHASE:-start}}"
+SUT_PORT="${{SUT_PORT:-18080}}"
+MCP_PORT="${{MCP_PORT:-18081}}"
+H2_PID_FILE="/var/tmp/athena_sut_h2_${{WAVE_ID}}.pid"
+MCP_PID_FILE="/var/tmp/athena_sut_mcp_${{WAVE_ID}}.pid"
+WORK_SRC="/mnt/lssd/athena"
+
+detect_primary_nic() {{
+  local detected
+  detected="$(ip -o -4 route show to default | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
+  if [[ -z "${{detected}}" ]]; then
+    detected="$(ip -o link show | awk -F': ' '$2 != "lo" {{print $2; exit}}')"
+  fi
+  [[ -n "${{detected}}" ]] || {{ echo "FATAL: unable to detect primary VPC NIC" >&2; return 1; }}
+  echo "${{detected}}"
+}}
+
+detect_nic_ipv4() {{
+  local nic="$1"
+  local ip4
+  ip4="$(ip -o -4 addr show dev "${{nic}}" | awk '{{print $4}}' | cut -d/ -f1 | head -n1)"
+  [[ -n "${{ip4}}" ]] || {{ echo "FATAL: unable to detect VPC IPv4 on ${{nic}}" >&2; return 1; }}
+  echo "${{ip4}}"
+}}
+
+start_sut_daemon() {{
+  mount_lssd
+  bootstrap_debian13_rust_env
+
+  NIC="$(detect_primary_nic)"
+  SUT_BIND_IP="$(detect_nic_ipv4 "${{NIC}}")"
+  ip -j addr show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_addr.json" || true
+  ip -s -j link show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_stats_before.json" || true
+
+  if [[ -d "${{REPO_DIR}}" && ! -d "${{WORK_SRC}}" ]]; then
+    mkdir -p "${{WORK_SRC}}"
+    cp -a "${{REPO_DIR}}/." "${{WORK_SRC}}/"
+  fi
+  H2_MANIFEST="${{WORK_SRC}}/cloud_experiments/h2_torture_origin/Cargo.toml"
+  MCP_MANIFEST="${{WORK_SRC}}/cloud_experiments/mcp_sdk/rust/Cargo.toml"
+  [[ -f "${{WORK_SRC}}/Cargo.toml" ]] || {{ echo "FATAL: missing ${{WORK_SRC}}/Cargo.toml" >&2; exit 1; }}
+  [[ -f "${{H2_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{H2_MANIFEST}}" >&2; exit 1; }}
+  [[ -f "${{MCP_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{MCP_MANIFEST}}" >&2; exit 1; }}
+
+  export RUSTUP_TOOLCHAIN="1.99.1"
+  cargo build --manifest-path "${{WORK_SRC}}/Cargo.toml" --release --features research-probes --bin core_probe
+  cargo build --manifest-path "${{H2_MANIFEST}}" --release
+  cargo build --manifest-path "${{MCP_MANIFEST}}" --release
+
+  CORE_PROBE_BIN="${{WORK_SRC}}/target/release/core_probe"
+  H2_BIN="${{WORK_SRC}}/cloud_experiments/h2_torture_origin/target/release/h2_torture_origin"
+  MCP_BIN="${{WORK_SRC}}/cloud_experiments/mcp_sdk/rust/target/release/athena-mcp-rust-fixture"
+  [[ -x "${{H2_BIN}}" ]] || {{ echo "FATAL: h2_torture_origin binary missing at ${{H2_BIN}}" >&2; exit 1; }}
+  [[ -x "${{MCP_BIN}}" ]] || {{ echo "FATAL: athena-mcp-rust-fixture binary missing at ${{MCP_BIN}}" >&2; exit 1; }}
+
+  MCP_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:-athena-plane3-${{RUN_ID}}-${{WAVE_ID}}}}"
+
+  cat > "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_sut_plan.json" <<EOF
+{{
+  "run_id": "${{RUN_ID}}",
+  "wave_id": "${{WAVE_ID}}",
+  "role": "sut",
+  "arch": "{arch}",
+  "machine_type": "{machine_type}",
+  "nic": "${{NIC}}",
+  "sut_bind_ip": "${{SUT_BIND_IP}}",
+  "h2_listen_addr": "${{SUT_BIND_IP}}:${{SUT_PORT}}",
+  "mcp_listen_addr": "${{SUT_BIND_IP}}:${{MCP_PORT}}",
+  "mcp_allowed_origins": "http://${{SUT_BIND_IP}}:${{MCP_PORT}}",
+  "workloads": [
+    "C2_200k_to_1M_hawkes_poisson",
+    "C7_1_to_512_mcp_sessions",
+    "sch_netem_wan_1ms_60ms_180ms_gemodel_tbf",
+    "tls13_cold_vs_resumed",
+    "dns_saturation_dualstack_netns_happy_eyeballs"
+  ]
+}}
+EOF
+
+  # 1. Start real h2_torture_origin bound directly to the SUT VPC interface IP
+  nohup "${{H2_BIN}}" --bind "${{SUT_BIND_IP}}:${{SUT_PORT}}" --alpn "h2,http/1.1" --wire-mode auto \\
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/h2_torture_origin_banner.jsonl" \\
+    2> "${{ARTIFACTS_DIR}}/raw/h2_torture_origin.err.log" &
+  echo $! > "${{H2_PID_FILE}}"
+
+  # 2. Start real mcp_sdk/rust (athena-mcp-rust-fixture) with strict VPC OriginPolicy env vars
+  #    matching wt-cloud-suites/cloud_experiments/mcp_sdk/rust/src/main.rs:
+  #    ATHENA_MCP_BIND_HOST=<specific VPC IP> + ATHENA_MCP_ALLOWED_ORIGINS=http://<ip>:<port>
+  nohup env \\
+    ATHENA_MCP_BIND_HOST="${{SUT_BIND_IP}}" \\
+    ATHENA_MCP_ALLOWED_ORIGINS="http://${{SUT_BIND_IP}}:${{MCP_PORT}}" \\
+    ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY="512" \\
+    ATHENA_L03_AUTH_TOKEN="${{MCP_AUTH_TOKEN}}" \\
+    ATHENA_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}" \\
+    "${{MCP_BIN}}" http-persistent "${{MCP_PORT}}" \\
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/mcp_rust_server.out.log" \\
+    2> "${{ARTIFACTS_DIR}}/raw/mcp_rust_server.err.log" &
+  echo $! > "${{MCP_PID_FILE}}"
+
+  H2_READY=0
+  MCP_READY=0
+  for _i in $(seq 1 45); do
+    if [[ "${{H2_READY}}" -eq 0 ]] && python3 -c "import socket; s=socket.create_connection(('${{SUT_BIND_IP}}', int('${{SUT_PORT}}')), 1); s.close()" 2>/dev/null; then
+      H2_READY=1
+    fi
+    if [[ "${{MCP_READY}}" -eq 0 ]] && python3 -c "import socket; s=socket.create_connection(('${{SUT_BIND_IP}}', int('${{MCP_PORT}}')), 1); s.close()" 2>/dev/null; then
+      MCP_READY=1
+    fi
+    if [[ "${{H2_READY}}" -eq 1 && "${{MCP_READY}}" -eq 1 ]]; then
+      echo "[${{WAVE_ID}}] SUT daemons ready: h2=${{SUT_BIND_IP}}:${{SUT_PORT}} (pid=$(cat "${{H2_PID_FILE}}")) mcp=${{SUT_BIND_IP}}:${{MCP_PORT}} (pid=$(cat "${{MCP_PID_FILE}}"))" >> "${{ARTIFACTS_DIR}}/raw/sut_lifecycle.log"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "[${{WAVE_ID}}] FATAL: SUT daemons failed readiness (h2=${{H2_READY}}, mcp=${{MCP_READY}})" >&2
+  _stop_pid_file "${{MCP_PID_FILE}}"
+  _stop_pid_file "${{H2_PID_FILE}}"
+  return 1
+}}
+
+_stop_pid_file() {{
+  local pf="$1"
+  if [[ -f "${{pf}}" ]]; then
+    local pid
+    pid="$(cat "${{pf}}")"
+    if kill -0 "${{pid}}" 2>/dev/null; then
+      kill -TERM "${{pid}}" || true
+      for _i in $(seq 1 15); do
+        kill -0 "${{pid}}" 2>/dev/null || break
+        sleep 1
+      done
+      kill -KILL "${{pid}}" 2>/dev/null || true
+    fi
+    rm -f "${{pf}}"
+  fi
+}}
+
+stop_sut_daemon() {{
+  _stop_pid_file "${{MCP_PID_FILE}}"
+  _stop_pid_file "${{H2_PID_FILE}}"
+  NIC="$(detect_primary_nic || true)"
+  if [[ -n "${{NIC}}" ]]; then
+    ip -s -j link show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_stats_after.json" || true
+  fi
+  echo "[${{WAVE_ID}}] SUT daemons stopped cleanly" >> "${{ARTIFACTS_DIR}}/raw/sut_lifecycle.log"
+  emit_sha256_manifest
+}}
+
+case "${{SUT_PHASE}}" in
+  start)
+    start_sut_daemon
+    ;;
+  stop)
+    stop_sut_daemon
+    ;;
+  *)
+    echo "Unknown SUT_PHASE: ${{SUT_PHASE}}" >&2
+    exit 2
+    ;;
+esac
+"""
+    )
+
+
+def render_two_vm_loadgen_script(wave_id: str, sut_arch: str, run_id: str) -> str:
+    """Render Load-Gen script with dynamic NIC detection, SUT-filtered `tc prio`, `tso/gso off`, `burst >= 256kb`."""
+    return (
+        _common_lssd_mount_prelude()
+        + f"""
+RUN_ID={shlex.quote(run_id)}
+WAVE_ID={shlex.quote(wave_id)}
+SUT_INTERNAL_IP="${{SUT_INTERNAL_IP:?SUT_INTERNAL_IP must be injected by orchestrator}}"
+SUT_PORT="${{SUT_PORT:-18080}}"
+MCP_PORT="${{MCP_PORT:-18081}}"
+
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends iproute2 ethtool iputils-ping python3 python3-pyarrow
+
+NIC="$(ip -o route get "${{SUT_INTERNAL_IP}}" | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
+if [[ -z "${{NIC}}" ]]; then
+  NIC="$(ip -o -4 route show to default | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
+fi
+[[ -n "${{NIC}}" ]] || {{ echo "FATAL: unable to detect route NIC to ${{SUT_INTERNAL_IP}}" >&2; exit 1; }}
+
+cleanup_network_emulation() {{
+  sudo tc qdisc del dev "${{NIC}}" root 2>/dev/null || true
+  sudo ethtool -K "${{NIC}}" tso on gso on 2>/dev/null || true
+  sudo ip netns del athena_he_client 2>/dev/null || true
+  sudo ip netns del athena_he_server 2>/dev/null || true
+}}
+trap cleanup_network_emulation EXIT
+
+# Fail-closed readiness check for BOTH SUT h2_torture_origin and mcp_sdk/rust ports
+SUT_REACHABLE=0
+for _i in $(seq 1 45); do
+  if python3 -c "import socket; s1=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{SUT_PORT}}')), 2); s1.close(); s2=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{MCP_PORT}}')), 2); s2.close()" 2>/dev/null; then
+    SUT_REACHABLE=1
+    break
+  fi
+  sleep 1
+done
+[[ "${{SUT_REACHABLE}}" -eq 1 ]] || {{
+  echo "FATAL: SUT ${{SUT_INTERNAL_IP}}:${{SUT_PORT}} / :${{MCP_PORT}} unreachable from Load-Gen" >&2
+  exit 1
+}}
+
+# Disable TSO/GSO offloads so TBF never drops 64KiB super-packets; every burst >= 256kb
+sudo ethtool -K "${{NIC}}" tso off gso off
+
+WAN_PROFILES=(
+  "wan_1ms|delay 1ms 0.2ms loss gemodel 0.01% 50% 0% 0%|rate 10gbit burst 1mb latency 20ms"
+  "wan_60ms|delay 60ms 5ms distribution normal loss gemodel 0.5% 25% 15% 0.1%|rate 500mbit burst 512kb latency 120ms"
+  "wan_180ms|delay 180ms 18ms distribution normal loss gemodel 2.0% 20% 25% 0.2%|rate 100mbit burst 256kb latency 400ms"
+)
+
+setup_happy_eyeballs_netns() {{
+  sudo ip netns del athena_he_client 2>/dev/null || true
+  sudo ip netns del athena_he_server 2>/dev/null || true
+  sudo ip netns add athena_he_client
+  sudo ip netns add athena_he_server
+  sudo ip link add veth_he_c type veth peer name veth_he_s
+  sudo ip link set veth_he_c netns athena_he_client
+  sudo ip link set veth_he_s netns athena_he_server
+  sudo ip -n athena_he_client link set lo up
+  sudo ip -n athena_he_server link set lo up
+  sudo ip -n athena_he_client link set veth_he_c up
+  sudo ip -n athena_he_server link set veth_he_s up
+  sudo ip -n athena_he_client addr add 198.18.0.2/24 dev veth_he_c
+  sudo ip -n athena_he_client addr add fd00:72:4845::2/64 dev veth_he_c nodad
+  sudo ip -n athena_he_server addr add 198.18.0.1/24 dev veth_he_s
+  sudo ip -n athena_he_server addr add fd00:72:4845::1/64 dev veth_he_s nodad
+  sudo ip netns exec athena_he_client ping -c 1 -W 2 198.18.0.1 > "${{ARTIFACTS_DIR}}/raw/he_v4_ping.txt"
+  sudo ip netns exec athena_he_client ping -6 -c 1 -W 2 fd00:72:4845::1 > "${{ARTIFACTS_DIR}}/raw/he_v6_ping.txt"
+}}
+
+cat > "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_loadgen_plan.json" <<EOF
+{{
+  "run_id": "${{RUN_ID}}",
+  "wave_id": "${{WAVE_ID}}",
+  "role": "loadgen",
+  "sut_arch": "{sut_arch}",
+  "sut_internal_ip": "${{SUT_INTERNAL_IP}}",
+  "sut_port": ${{SUT_PORT}},
+  "mcp_port": ${{MCP_PORT}},
+  "nic": "${{NIC}}",
+  "tc_filter_scope": "sut_dst_only_prio_band_1_3",
+  "tso_gso_disabled": true,
+  "min_tbf_burst": "256kb",
+  "c2_requests_range": [200000, 1000000],
+  "c2_arrival_models": ["hawkes", "poisson"],
+  "c7_mcp_concurrency_sweep": [1, 4, 16, 64, 128, 256, 512],
+  "netem_profiles_ms": [1, 60, 180],
+  "netem_loss_model": "gemodel",
+  "netem_shaper": "tbf",
+  "tls13_modes": ["cold_handshake", "session_resumed_psk"],
+  "dns_saturation": true,
+  "dual_stack_netns_happy_eyeballs": true,
+  "happy_eyeballs_ula_prefix": "fd00:72:4845::/64"
+}}
+EOF
+
+setup_happy_eyeballs_netns
+
+[[ -f "${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" ]] || {{
+  echo "FATAL: missing ${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" >&2
+  exit 1
+}}
+
+for entry in "${{WAN_PROFILES[@]}}"; do
+  IFS='|' read -r prof_name netem_args tbf_args <<< "${{entry}}"
+  sudo tc qdisc del dev "${{NIC}}" root 2>/dev/null || true
+  # Classful prio root: default traffic (IAP SSH / Cloud NAT) stays unshaped in band 1:1;
+  # ONLY packets destined for SUT_INTERNAL_IP/32 enter band 1:3 (netem + tbf).
+  sudo tc qdisc add dev "${{NIC}}" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  sudo tc qdisc add dev "${{NIC}}" parent 1:3 handle 30: netem ${{netem_args}}
+  sudo tc qdisc add dev "${{NIC}}" parent 30:1 handle 31: tbf ${{tbf_args}}
+  sudo tc filter add dev "${{NIC}}" protocol ip parent 1:0 prio 1 u32 match ip dst "${{SUT_INTERNAL_IP}}/32" flowid 1:3
+  tc -s qdisc show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/qdisc_${{prof_name}}.txt"
+  tc -s filter show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/filter_${{prof_name}}.txt"
+  echo "[${{WAVE_ID}}] profile=${{prof_name}} target=${{SUT_INTERNAL_IP}}:${{SUT_PORT}} mcp=${{SUT_INTERNAL_IP}}:${{MCP_PORT}} nic=${{NIC}}" >> "${{ARTIFACTS_DIR}}/raw/loadgen_steps.log"
+
+  PYTHONPATH="${{REPO_DIR}}" \\
+  ATHENA_L03_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:-athena-plane3-${{RUN_ID}}-${{WAVE_ID}}}}" \\
+  SUT_URL="https://${{SUT_INTERNAL_IP}}:${{SUT_PORT}}" \\
+  SUT_MCP_URL="http://${{SUT_INTERNAL_IP}}:${{MCP_PORT}}/mcp" \\
+  WAN_PROFILE="${{prof_name}}" \\
+    python3 "${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" \\
+      --suite C2 --suite C7 \\
+      --jsonl-out "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_${{prof_name}}_suites.jsonl"
+done
+
+sudo tc qdisc del dev "${{NIC}}" root 2>/dev/null || true
+emit_sha256_manifest
+"""
+    )
+
+
+def render_w5_visual_cdm_script(run_id: str, formula_count: int = 120) -> str:
+    """Render W5 n4-standard-16 real TeX Live XeTeX + Poppler 200-DPI Visual CDM script."""
+    if isinstance(formula_count, bool) or not isinstance(formula_count, int) or formula_count <= 0:
+        raise SpecValidationError(
+            f"W5 formula_count must be a positive integer, got {formula_count!r}"
+        )
+    return (
+        _common_lssd_mount_prelude()
+        + f"""
+RUN_ID={shlex.quote(run_id)}
+FORMULA_COUNT={int(formula_count)}
+
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends \\
+  texlive-xetex texlive-latex-extra texlive-science lmodern poppler-utils \\
+  python3-numpy python3-scipy python3-pil \\
+  python3-html5lib python3-regex python3-lxml python3-pyarrow
+
+xelatex --version | head -n 2 > "${{ARTIFACTS_DIR}}/raw/xelatex_version.txt"
+pdftoppm -v 2>&1 | head -n 2 > "${{ARTIFACTS_DIR}}/raw/poppler_version.txt"
+
+cat > "${{ARTIFACTS_DIR}}/raw/w5_cdm_plan.json" <<EOF
+{{
+  "run_id": "${{RUN_ID}}",
+  "wave_id": "W5",
+  "machine_type": "n4-standard-16",
+  "renderer": "texlive-xetex + lmodern + poppler-utils (pdftoppm -r 200)",
+  "dpi": 200,
+  "alignment": "per-token RGB Hungarian + 2D affine RANSAC",
+  "corpora": ["Wikimedia_MathML", "WebMainBench_Math"],
+  "formula_count": ${{FORMULA_COUNT}},
+  "contenders": ["athena_core", "clean_html", "trafilatura", "readability", "justext", "resiliparse"],
+  "max_not_run_rate": 0.0,
+  "gold_reference_self_check_fail_closed": true,
+  "candidate_compile_error_score": 0.0,
+  "candidate_fail_closed_statuses": ["NOT_RUN", "NON_FINITE"]
+}}
+EOF
+
+[[ -f "${{REPO_DIR}}/cloud_experiments/oracles_v5.py" ]] || {{
+  echo "FATAL: missing ${{REPO_DIR}}/cloud_experiments/oracles_v5.py" >&2
+  exit 1
+}}
+
+PYTHONPATH="${{REPO_DIR}}" python3 - "${{ARTIFACTS_DIR}}/raw/w5_visual_cdm_results.json" "${{FORMULA_COUNT}}" "${{REPO_DIR}}/cloud_experiments/w5_math_120_corpus.jsonl" <<'__PY_CDM__'
+import json, math, numbers, shutil, sys
+from pathlib import Path
+from cloud_experiments.oracles_v5 import MathThreeTierOracle
+
+out_path = Path(sys.argv[1])
+try:
+    expected_n = int(sys.argv[2])
+except (TypeError, ValueError) as exc:
+    raise SystemExit(f"Invalid expected_n {{sys.argv[2]!r}}: {{exc}}") from exc
+if expected_n <= 0:
+    raise SystemExit(f"Visual CDM expected_n must be > 0, got {{expected_n}}")
+corpus_path = Path(sys.argv[3])
+xel = shutil.which("xelatex")
+ppm = shutil.which("pdftoppm")
+assert xel and ppm, f"Missing xelatex ({{xel}}) or pdftoppm ({{ppm}})"
+
+oracle = MathThreeTierOracle()
+if not corpus_path.is_file():
+    raise SystemExit(f"Missing staged 120-formula corpus: {{corpus_path}}")
+
+rows = []
+for line_no, raw_line in enumerate(corpus_path.read_text(encoding="utf-8").splitlines(), start=1):
+    if not raw_line.strip():
+        continue
+    try:
+        rows.append(json.loads(raw_line))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid JSON on corpus line {{line_no}}: {{exc}}") from exc
+if not rows:
+    raise SystemExit("Visual CDM corpus is empty")
+
+ACCEPTED_SUCCESS_STATUSES = frozenset({{"OK", "MEASURED"}})
+SIX_CONTENDERS = ("athena_core", "clean_html", "trafilatura", "readability", "justext", "resiliparse")
+
+
+def _unit_interval_float_or_none(val):
+    if val is None or isinstance(val, bool) or not isinstance(val, numbers.Real):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f < 0.0 or f > 1.0:
+        return None
+    return 0.0 if f == 0.0 else f
+
+
+def _validate_optional_str(val, *, field_name, formula_id):
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise SystemExit(
+            f"Row {{formula_id!r}} field {{field_name!r}} must be str or None, got {{type(val).__name__}}"
+        )
+    return val
+
+
+def _sanitize_for_json(obj):
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, numbers.Real):
+        f = float(obj)
+        return f if math.isfinite(f) else f"INVALID_NON_FINITE:{{obj!r}}"
+    if isinstance(obj, dict):
+        return {{str(k): _sanitize_for_json(v) for k, v in obj.items()}}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_json(v) for v in obj]
+    return str(obj)
+
+
+def _sanitize_metric_error(val):
+    if isinstance(val, numbers.Real) and not isinstance(val, bool):
+        f = float(val)
+        if not math.isfinite(f):
+            return f"INVALID_NON_FINITE:{{val!r}}"
+        return f"INVALID_OUT_OF_RANGE:{{f}}"
+    return f"INVALID_METRIC_TYPE:{{type(val).__name__}}:{{val!r}}"
+
+
+def _validate_oracle_metrics(res, *, allow_none_all):
+    if not isinstance(res, dict):
+        return False, None, {{"status": "INVALID_RESULT", "cdm_f1": f"INVALID_RESULT:{{type(res).__name__}}"}}
+    sanitized = _sanitize_for_json(res)
+    issues = []
+    cdm_raw = res.get("cdm_f1")
+    if cdm_raw is None and allow_none_all:
+        cdm_val = None
+    else:
+        cdm_val = _unit_interval_float_or_none(cdm_raw)
+        if cdm_val is None:
+            issues.append("cdm_f1")
+            sanitized["cdm_f1"] = _sanitize_metric_error(cdm_raw)
+        else:
+            sanitized["cdm_f1"] = cdm_val
+    for m_key in ("precision", "recall"):
+        if m_key in res:
+            m_raw = res[m_key]
+            if m_raw is None and allow_none_all:
+                sanitized[m_key] = None
+            else:
+                m_val = _unit_interval_float_or_none(m_raw)
+                if m_val is None:
+                    issues.append(m_key)
+                    sanitized[m_key] = _sanitize_metric_error(m_raw)
+                else:
+                    sanitized[m_key] = m_val
+    if issues:
+        sanitized["metric_validation_errors"] = issues
+    return len(issues) == 0, cdm_val, sanitized
+
+
+corpus_format = None
+grouped_formulas = {{}}
+for idx, row in enumerate(rows):
+    if not isinstance(row, dict):
+        raise SystemExit(f"Corpus row {{idx}} must be JSON object, got {{type(row).__name__}}")
+    fid = row.get("formula_id")
+    if fid is None or isinstance(fid, (bool, dict, list, float)) or (isinstance(fid, str) and not fid.strip()):
+        raise SystemExit(f"Corpus row {{idx}} has invalid formula_id: {{fid!r}}")
+    fid_key = fid.strip() if isinstance(fid, str) else str(fid)
+    if "reference_latex" not in row:
+        raise SystemExit(f"Row {{fid_key!r}} missing 'reference_latex'")
+    ref_latex = _validate_optional_str(row.get("reference_latex"), field_name="reference_latex", formula_id=fid_key)
+
+    has_wide = "candidates" in row
+    has_long = "candidate_latex" in row
+    if has_wide and has_long:
+        raise SystemExit(f"Row {{fid_key!r}} has both 'candidates' and 'candidate_latex'")
+    if not has_wide and not has_long:
+        raise SystemExit(f"Row {{fid_key!r}} missing 'candidates' map and 'candidate_latex'")
+
+    row_fmt = "wide" if has_wide else "long"
+    if corpus_format is None:
+        corpus_format = row_fmt
+    elif corpus_format != row_fmt:
+        raise SystemExit(f"Row {{fid_key!r}} mixes {{row_fmt}} format with earlier {{corpus_format}} format")
+
+    if row_fmt == "wide":
+        if fid_key in grouped_formulas:
+            raise SystemExit(f"Duplicate formula_id {{fid_key!r}} in wide-format corpus")
+        cand_map = row["candidates"]
+        if not isinstance(cand_map, dict):
+            raise SystemExit(f"Row {{fid_key!r}} has non-dict 'candidates'")
+        validated_cands = {{}}
+        for raw_cid, raw_cand in cand_map.items():
+            if not isinstance(raw_cid, str) or not raw_cid.strip():
+                raise SystemExit(f"Row {{fid_key!r}} has invalid contender key {{raw_cid!r}}")
+            cid_norm = raw_cid.strip()
+            if cid_norm in validated_cands:
+                raise SystemExit(f"Row {{fid_key!r}} has duplicate contender key {{cid_norm!r}}")
+            validated_cands[cid_norm] = _validate_optional_str(
+                raw_cand, field_name=f"candidates[{{raw_cid}}]", formula_id=fid_key
+            )
+        grouped_formulas[fid_key] = {{
+            "formula_id": fid,
+            "reference_latex": ref_latex,
+            "candidates": {{cid: validated_cands.get(cid, "") for cid in SIX_CONTENDERS}},
+        }}
+    else:
+        cid_raw = row.get("contender_id")
+        if not isinstance(cid_raw, str) or not cid_raw.strip():
+            raise SystemExit(f"Row {{fid_key!r}} missing or invalid 'contender_id': {{cid_raw!r}}")
+        cid = cid_raw.strip()
+        cand_latex = _validate_optional_str(
+            row["candidate_latex"], field_name="candidate_latex", formula_id=fid_key
+        )
+        if fid_key not in grouped_formulas:
+            grouped_formulas[fid_key] = {{
+                "formula_id": fid,
+                "reference_latex": ref_latex,
+                "candidates": {{}},
+            }}
+        else:
+            if grouped_formulas[fid_key]["reference_latex"] != ref_latex:
+                raise SystemExit(
+                    f"Row {{fid_key!r}} has conflicting reference_latex across long-format rows"
+                )
+            if cid in grouped_formulas[fid_key]["candidates"]:
+                raise SystemExit(
+                    f"Duplicate (formula_id={{fid_key!r}}, contender_id={{cid!r}}) in long-format corpus"
+                )
+        grouped_formulas[fid_key]["candidates"][cid] = cand_latex
+
+if len(grouped_formulas) < expected_n:
+    raise SystemExit(f"Expected >= {{expected_n}} distinct formulas, found {{len(grouped_formulas)}}")
+
+selected_formulas = list(grouped_formulas.values())[:expected_n]
+
+if corpus_format == "long":
+    observed_cids = []
+    seen_cids = set()
+    for f_entry in selected_formulas:
+        for cid in f_entry["candidates"].keys():
+            if cid not in seen_cids:
+                seen_cids.add(cid)
+                observed_cids.append(cid)
+    ordered_cids = [c for c in SIX_CONTENDERS if c in seen_cids] + [
+        c for c in observed_cids if c not in SIX_CONTENDERS
+    ]
+    for f_entry in selected_formulas:
+        missing_cids = [c for c in ordered_cids if c not in f_entry["candidates"]]
+        if missing_cids:
+            raise SystemExit(
+                f"Long-format formula {{f_entry['formula_id']!r}} missing contenders {{missing_cids}}"
+            )
+else:
+    ordered_cids = list(SIX_CONTENDERS)
+
+# Phase 1: Fail-closed 120/120 gold reference_latex self-check
+gold_results = []
+gold_not_run = 0
+gold_compile_errors = 0
+gold_invalid_metrics = 0
+gold_non_ok = 0
+for f_entry in selected_formulas:
+    ref_latex = f_entry["reference_latex"]
+    if not ref_latex.strip():
+        res = {{"status": "COMPILE_ERROR", "reason": "empty_reference_latex", "cdm_f1": 0.0}}
+    else:
+        res = oracle.evaluate_visual_cdm(ref_latex, ref_latex, xelatex_bin=xel, pdftoppm_bin=ppm)
+    status = res.get("status") if isinstance(res, dict) else "INVALID_RESULT"
+    metrics_ok, cdm_val, clean_res = _validate_oracle_metrics(
+        res, allow_none_all=(status in ("NOT_RUN", "COMPILE_ERROR"))
+    )
+    if status == "NOT_RUN":
+        gold_not_run += 1
+    if status == "COMPILE_ERROR":
+        gold_compile_errors += 1
+    if not metrics_ok:
+        gold_invalid_metrics += 1
+    if (not metrics_ok) or (status not in ACCEPTED_SUCCESS_STATUSES) or (cdm_val is None) or (cdm_val < 0.99):
+        gold_non_ok += 1
+    gold_results.append({{
+        **clean_res,
+        "formula_id": f_entry["formula_id"],
+    }})
+
+gold_summary = {{
+    "formula_count": len(gold_results),
+    "passed_count": len(gold_results) - gold_non_ok,
+    "not_run_count": gold_not_run,
+    "compile_error_count": gold_compile_errors,
+    "invalid_metric_count": gold_invalid_metrics,
+    "non_ok_count": gold_non_ok,
+    "not_run_rate": gold_not_run / max(1, len(gold_results)),
+    "non_ok_rate": gold_non_ok / max(1, len(gold_results)),
+    "results": gold_results,
+}}
+
+if gold_non_ok != 0:
+    out_path.write_text(
+        json.dumps(
+            {{
+                "formula_count": len(gold_results),
+                "corpus_format": corpus_format,
+                "gold_self_check": gold_summary,
+                "candidate_evaluation": None,
+                "not_run_count": gold_not_run,
+                "compile_error_count": gold_compile_errors,
+                "non_finite_count": gold_invalid_metrics,
+                "not_run_rate": gold_not_run / max(1, len(gold_results)),
+            }},
+            indent=2,
+            allow_nan=False,
+        ),
+        encoding="utf-8",
+    )
+    raise SystemExit(
+        f"Visual CDM gold reference_latex self-check fail-closed invariant violated: non_ok={{gold_non_ok}} (not_run={{gold_not_run}}, compile_errors={{gold_compile_errors}}, invalid_metrics={{gold_invalid_metrics}})"
+    )
+
+# Phase 2: Honest 6-contender candidate evaluation (COMPILE_ERROR -> 0.0; only NOT_RUN or non-finite/out-of-bounds fails wave)
+candidate_results = []
+candidate_not_run = 0
+candidate_compile_errors = 0
+candidate_non_finite = 0
+candidate_fatal = 0
+per_contender_scores = {{cid: [] for cid in ordered_cids}}
+per_contender_counts = {{
+    cid: {{"measured": 0, "compile_error": 0, "not_run": 0, "non_finite": 0}}
+    for cid in ordered_cids
+}}
+
+for f_entry in selected_formulas:
+    ref_latex = f_entry["reference_latex"]
+    for cid in ordered_cids:
+        cand_latex = f_entry["candidates"][cid]
+        if not cand_latex.strip():
+            res = {{"status": "COMPILE_ERROR", "reason": "empty_candidate_latex", "cdm_f1": 0.0}}
+        else:
+            res = oracle.evaluate_visual_cdm(cand_latex, ref_latex, xelatex_bin=xel, pdftoppm_bin=ppm)
+        status = res.get("status") if isinstance(res, dict) else "INVALID_RESULT"
+        if status == "NOT_RUN":
+            candidate_not_run += 1
+            candidate_fatal += 1
+            per_contender_counts[cid]["not_run"] += 1
+            metrics_ok, _, clean_res = _validate_oracle_metrics(res, allow_none_all=True)
+            if not metrics_ok:
+                candidate_non_finite += 1
+                per_contender_counts[cid]["non_finite"] += 1
+            else:
+                clean_res["cdm_f1"] = None
+        elif status == "COMPILE_ERROR":
+            candidate_compile_errors += 1
+            per_contender_counts[cid]["compile_error"] += 1
+            metrics_ok, _, clean_res = _validate_oracle_metrics(res, allow_none_all=True)
+            if not metrics_ok:
+                candidate_non_finite += 1
+                candidate_fatal += 1
+                per_contender_counts[cid]["non_finite"] += 1
+            else:
+                clean_res["cdm_f1"] = 0.0
+                per_contender_scores[cid].append(0.0)
+        elif status in ACCEPTED_SUCCESS_STATUSES:
+            metrics_ok, cdm_val, clean_res = _validate_oracle_metrics(res, allow_none_all=False)
+            if (not metrics_ok) or (cdm_val is None):
+                candidate_non_finite += 1
+                candidate_fatal += 1
+                per_contender_counts[cid]["non_finite"] += 1
+            else:
+                per_contender_counts[cid]["measured"] += 1
+                per_contender_scores[cid].append(cdm_val)
+        else:
+            candidate_fatal += 1
+            metrics_ok, _, clean_res = _validate_oracle_metrics(res, allow_none_all=False)
+            if not metrics_ok:
+                candidate_non_finite += 1
+                per_contender_counts[cid]["non_finite"] += 1
+        candidate_results.append({{**clean_res, "formula_id": f_entry["formula_id"], "contender_id": cid}})
+
+by_contender = {{
+    cid: {{
+        "formula_count": len(selected_formulas),
+        "measured_count": per_contender_counts[cid]["measured"],
+        "compile_error_count": per_contender_counts[cid]["compile_error"],
+        "not_run_count": per_contender_counts[cid]["not_run"],
+        "non_finite_count": per_contender_counts[cid]["non_finite"],
+        "mean_cdm_f1": (sum(scores) / len(scores)) if scores else 0.0,
+    }}
+    for cid, scores in per_contender_scores.items()
+}}
+summary = {{
+    "formula_count": len(gold_results),
+    "corpus_format": corpus_format,
+    "gold_self_check": gold_summary,
+    "candidate_evaluation": {{
+        "contenders": list(by_contender.keys()),
+        "total_evaluations": len(candidate_results),
+        "not_run_count": candidate_not_run,
+        "compile_error_count": candidate_compile_errors,
+        "non_finite_count": candidate_non_finite,
+        "fatal_count": candidate_fatal,
+        "not_run_rate": candidate_not_run / max(1, len(candidate_results)),
+        "by_contender": by_contender,
+        "results": candidate_results,
+    }},
+    "not_run_count": gold_not_run + candidate_not_run,
+    "compile_error_count": candidate_compile_errors,
+    "non_finite_count": gold_invalid_metrics + candidate_non_finite,
+    "not_run_rate": (gold_not_run + candidate_not_run) / max(1, len(gold_results) + len(candidate_results)),
+}}
+out_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+if candidate_fatal != 0:
+    raise SystemExit(f"Visual CDM candidate fail-closed invariant violated: fatal={{candidate_fatal}} (not_run={{candidate_not_run}}, non_finite={{candidate_non_finite}})")
+__PY_CDM__
+
+emit_sha256_manifest
+"""
+    )
+
+# ---------------------------------------------------------------------------
+# Default Wave Plan Factory (W1 - W5)
+# ---------------------------------------------------------------------------
+
+
+def _slug_run_id(run_id: str) -> str:
+    if not _RUN_ID_RE.match(run_id):
+        raise SpecValidationError(
+            f"Invalid run_id {run_id!r}; must match {_RUN_ID_RE.pattern}"
+        )
+    return run_id.replace("_", "-")[:20].rstrip("-")
+
+
+def build_default_wave_plans(
+    run_id: str,
+    *,
+    zone: str = DEFAULT_ZONE,
+    soak_timeout_s: int = 7200,
+) -> dict[str, WavePlan]:
+    """Build all 5 quota-compliant sequential Plane-3 wave plans (W1-W5)."""
+    slug = _slug_run_id(run_id)
+    base_labels = (
+        ("suite", "athena-v5"),
+        ("plane", "plane3"),
+        ("datacloud", "antigravity"),
+    )
+
+    w1 = WavePlan(
+        wave_id="W1",
+        title="x86_64 C4-24-LSSD CPU/Mem/PMU/Toolchain/PGO+BOLT/cgroups-v2 Soak",
+        description=(
+            "c4-standard-24-lssd (SMT-off, ALL_CORE_MAX turbo with fallback, standard PMU): "
+            "Mode A-CPU/Mem + Mode B-Pool + core_probe, perf stat Core/IPC/L1/L2/Branch/dTLB/iTLB, "
+            "Rust 1.99.1 vs 1.100.0, FatLTO+CGU1, PGO + x86_64 llvm-bolt --instrument, x86-64-v3/v4, "
+            "1M-page cgroups v2 (128/256/512 MiB, MemorySwapMax=0, PSI) LD_PRELOAD glibc/jemalloc/mimalloc "
+            "soak (total 7200s across 9 cells), and cpu.max noisy-neighbor tail sweep."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w1-c4-{slug}",
+                role="sut",
+                machine_type="c4-standard-24-lssd",
+                zone=zone,
+                boot_disk_gb=120,
+                image_family="debian-13",
+                performance_monitoring_unit="standard",
+                threads_per_core=1,
+                turbo_mode="ALL_CORE_MAX",
+                max_run_duration="4h",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*base_labels, ("wave", "w1"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "mode_a_cpu_mem_mode_b_pool_core_probe",
+            "perf_stat_core_ipc_l1_l2_branch_dtlb_itlb",
+            "rust_1_99_1_vs_1_100_0",
+            "fatlto_cgu1",
+            "pgo_llvm_bolt_instrument_x86_64",
+            "x86_64_v3_v4",
+            "cgroup_v2_1m_soak_128_256_512_noswap_psi_ld_preload_glibc_jemalloc_mimalloc",
+            "cpu_max_noisy_neighbor_tail_sweep",
+        ),
+        estimated_hours=3.0,
+        remote_scripts={"sut": render_w1_x86_sut_script(run_id, soak_timeout_s=soak_timeout_s)},
+        expected_parquet_tables=("runs_v5", "macroblock_timings_v5", "page_observations_v5"),
+        requires_two_vm_vpc=False,
+        soak_timeout_s=soak_timeout_s,
+    )
+
+    w2 = WavePlan(
+        wave_id="W2",
+        title="ARM64 C4A-16-LSSD Axion Neoverse-V2 LSE Full Linux Mirror",
+        description=(
+            "c4a-standard-16-lssd (debian-13-arm64, standard PMU, neoverse-v2 +lse, PGO + bolt-19 "
+            "llvm-bolt --instrument, omitting --threads-per-core and --turbo-mode): full ARM64 Linux mirror of W1."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w2-c4a-{slug}",
+                role="sut",
+                machine_type="c4a-standard-16-lssd",
+                zone=zone,
+                boot_disk_gb=120,
+                image_family="debian-13-arm64",
+                performance_monitoring_unit="standard",
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="4h",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*base_labels, ("wave", "w2"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "mode_a_cpu_mem_mode_b_pool_core_probe_arm64",
+            "perf_stat_neoverse_v2_core_ipc_l1_l2_branch_dtlb_itlb",
+            "rust_1_99_1_vs_1_100_0_arm64",
+            "fatlto_cgu1_pgo_llvm_bolt_instrument_neoverse_v2_lse",
+            "cgroup_v2_1m_soak_128_256_512_noswap_psi_ld_preload_glibc_jemalloc_mimalloc_arm64",
+            "cpu_max_noisy_neighbor_tail_sweep_arm64",
+        ),
+        estimated_hours=3.0,
+        remote_scripts={"sut": render_w2_arm64_sut_script(run_id, soak_timeout_s=soak_timeout_s)},
+        expected_parquet_tables=("runs_v5", "macroblock_timings_v5", "page_observations_v5"),
+        requires_two_vm_vpc=False,
+        soak_timeout_s=soak_timeout_s,
+    )
+
+    w3 = WavePlan(
+        wave_id="W3",
+        title="2-VM VPC Separated Network/MCP/WAN/TLS/DNS/Happy-Eyeballs (x86_64 SUT)",
+        description=(
+            "n4-standard-16 Load-Gen <-> c4-standard-16-lssd SUT over dynamically detected VPC NIC "
+            "(32/32 vCPU, 200/500 GB HDB): real h2_torture_origin + mcp_sdk/rust VPC bind, "
+            "C2 200k-1M Hawkes/Poisson, C7 1..512 MCP, SUT-filtered tc prio + netem 1/60/180ms "
+            "+ gemodel + tbf (burst>=256kb, tso/gso off), TLS 1.3 cold vs resumed, DNS saturation "
+            "+ dual-stack netns Happy Eyeballs."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w3-lg-{slug}",
+                role="loadgen",
+                machine_type="n4-standard-16",
+                zone=zone,
+                boot_disk_gb=80,
+                image_family="debian-13",
+                performance_monitoring_unit=None,
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="3h",
+                tags=(IAP_SSH_TAG, LOADGEN_TAG),
+                labels=(*base_labels, ("wave", "w3"), ("role", "loadgen")),
+            ),
+            VmSpec(
+                name=f"athena-w3-c4-{slug}",
+                role="sut",
+                machine_type="c4-standard-16-lssd",
+                zone=zone,
+                boot_disk_gb=120,
+                image_family="debian-13",
+                performance_monitoring_unit="standard",
+                threads_per_core=1,
+                turbo_mode="ALL_CORE_MAX",
+                max_run_duration="3h",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*base_labels, ("wave", "w3"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "c2_200k_1m_hawkes_poisson",
+            "c7_1_512_mcp",
+            "sch_netem_wan_1_60_180ms_gemodel_tbf_sut_filtered_prio",
+            "tls13_cold_vs_resumed",
+            "dns_saturation_dualstack_netns_happy_eyeballs",
+        ),
+        estimated_hours=2.0,
+        remote_scripts={
+            "sut": render_two_vm_sut_script("W3", "x86_64", "c4-standard-16-lssd", run_id),
+            "loadgen": render_two_vm_loadgen_script("W3", "x86_64", run_id),
+        },
+        expected_parquet_tables=("runs_v5", "macroblock_timings_v5"),
+        requires_two_vm_vpc=True,
+    )
+
+    w4 = WavePlan(
+        wave_id="W4",
+        title="2-VM VPC Separated Network/MCP/WAN/TLS/DNS/Happy-Eyeballs (ARM64 SUT)",
+        description=(
+            "n4-standard-16 Load-Gen <-> c4a-standard-16-lssd ARM64 SUT over dynamically detected VPC NIC "
+            "(32/32 vCPU, 200/500 GB HDB): real h2_torture_origin + mcp_sdk/rust VPC bind, "
+            "C2 200k-1M Hawkes/Poisson, C7 1..512 MCP, SUT-filtered tc prio + netem 1/60/180ms "
+            "+ gemodel + tbf (burst>=256kb, tso/gso off), TLS 1.3 cold vs resumed, DNS saturation "
+            "+ dual-stack netns Happy Eyeballs."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w4-lg-{slug}",
+                role="loadgen",
+                machine_type="n4-standard-16",
+                zone=zone,
+                boot_disk_gb=80,
+                image_family="debian-13",
+                performance_monitoring_unit=None,
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="3h",
+                tags=(IAP_SSH_TAG, LOADGEN_TAG),
+                labels=(*base_labels, ("wave", "w4"), ("role", "loadgen")),
+            ),
+            VmSpec(
+                name=f"athena-w4-c4a-{slug}",
+                role="sut",
+                machine_type="c4a-standard-16-lssd",
+                zone=zone,
+                boot_disk_gb=120,
+                image_family="debian-13-arm64",
+                performance_monitoring_unit="standard",
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="3h",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*base_labels, ("wave", "w4"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "c2_200k_1m_hawkes_poisson_arm64",
+            "c7_1_512_mcp_arm64",
+            "sch_netem_wan_1_60_180ms_gemodel_tbf_sut_filtered_prio_arm64",
+            "tls13_cold_vs_resumed_arm64",
+            "dns_saturation_dualstack_netns_happy_eyeballs_arm64",
+        ),
+        estimated_hours=2.0,
+        remote_scripts={
+            "sut": render_two_vm_sut_script("W4", "arm64", "c4a-standard-16-lssd", run_id),
+            "loadgen": render_two_vm_loadgen_script("W4", "arm64", run_id),
+        },
+        expected_parquet_tables=("runs_v5", "macroblock_timings_v5"),
+        requires_two_vm_vpc=True,
+    )
+
+    w5 = WavePlan(
+        wave_id="W5",
+        title="Visual CDM Real XeTeX + Poppler 200-DPI Math Oracle (120 Formulas)",
+        description=(
+            "n4-standard-16 running real texlive-xetex + lmodern + poppler-utils Visual CDM "
+            "(200-DPI + per-token RGB Hungarian + affine RANSAC): fail-closed 120/120 gold "
+            "reference_latex self-check + honest 6-contender candidate evaluation (candidate "
+            "COMPILE_ERROR scores 0.0; 0% NOT_RUN and 0% non-finite)."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w5-cdm-{slug}",
+                role="cdm",
+                machine_type="n4-standard-16",
+                zone=zone,
+                boot_disk_gb=120,
+                image_family="debian-13",
+                performance_monitoring_unit=None,
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="2h",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*base_labels, ("wave", "w5"), ("role", "cdm")),
+            ),
+        ),
+        workloads=(
+            "texlive_xetex_lmodern_poppler_200dpi_visual_cdm",
+            "per_token_rgb_hungarian_affine_ransac",
+            "wikimedia_mathml_plus_webmainbench_120_gold_selfcheck_and_6_contender_eval",
+        ),
+        estimated_hours=1.5,
+        remote_scripts={"cdm": render_w5_visual_cdm_script(run_id, formula_count=120)},
+        expected_parquet_tables=("runs_v5", "page_observations_v5"),
+        requires_two_vm_vpc=False,
+        cdm_formula_count=120,
+    )
+
+    plans = {"W1": w1, "W2": w2, "W3": w3, "W4": w4, "W5": w5}
+    for plan in plans.values():
+        validate_wave_quotas(plan)
+    return plans
+
+
+# ---------------------------------------------------------------------------
+# Strict Bidirectional SHA-256 Artifact Manifest Verification
+# ---------------------------------------------------------------------------
+
+
+def verify_sha256_manifest(artifact_dir: Path, manifest_name: str = "SHA256SUMS.txt") -> dict[str, str]:
+    """Bidirectionally verify SHA256SUMS.txt against actual bytes & files on disk."""
+    raw_dir = Path(artifact_dir)
+    if raw_dir.is_symlink() or not raw_dir.is_dir():
+        raise ManifestVerificationError(f"Artifact directory missing or symlink: {artifact_dir}")
+    root = raw_dir.resolve()
+    manifest_path = root / manifest_name
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ManifestVerificationError(f"Missing or non-file SHA-256 manifest: {manifest_path}")
+
+    verified: dict[str, str] = {}
+    lines = manifest_path.read_text(encoding="utf-8").splitlines()
+    for line_no, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "\x00" in line:
+            raise ManifestVerificationError(f"NUL byte refused in SHA256SUMS line {line_no}")
+        match = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+        if not match:
+            raise ManifestVerificationError(
+                f"Malformed SHA256SUMS line {line_no}: {raw_line!r}"
+            )
+        expected_hex = match.group(1).lower()
+        rel_str = match.group(2).strip()
+        if not _SHA256_HEX_RE.match(expected_hex):
+            raise ManifestVerificationError(f"Invalid SHA-256 digest on line {line_no}")
+        if not rel_str or "\\" in rel_str:
+            raise ManifestVerificationError(
+                f"Unsafe path in SHA256SUMS line {line_no}: {rel_str!r}"
+            )
+
+        rel_posix = PurePosixPath(rel_str)
+        if (
+            rel_posix.is_absolute()
+            or not rel_posix.parts
+            or ".." in rel_posix.parts
+            or "." in rel_posix.parts
+        ):
+            raise ManifestVerificationError(
+                f"Unsafe path in SHA256SUMS line {line_no}: {rel_str!r}"
+            )
+        normalized_rel = rel_posix.as_posix()
+        if normalized_rel == manifest_name:
+            raise ManifestVerificationError(
+                f"Manifest file {manifest_name!r} must not list itself."
+            )
+        if normalized_rel in verified:
+            raise ManifestVerificationError(
+                f"Duplicate entry in SHA256SUMS: {normalized_rel!r}"
+            )
+
+        cur = root
+        for part in rel_posix.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ManifestVerificationError(
+                    f"Symlink refused in artifact bundle: {normalized_rel!r}"
+                )
+
+        resolved = cur.resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise ManifestVerificationError(
+                f"Artifact path escapes bundle root: {normalized_rel!r}"
+            ) from exc
+        if not resolved.is_file():
+            raise ManifestVerificationError(f"Listed artifact missing on disk: {normalized_rel!r}")
+
+        hasher = hashlib.sha256()
+        with resolved.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                hasher.update(chunk)
+        actual_hex = hasher.hexdigest()
+        if actual_hex != expected_hex:
+            raise ManifestVerificationError(
+                f"SHA-256 mismatch for {normalized_rel!r}: expected {expected_hex}, got {actual_hex}"
+            )
+        verified[normalized_rel] = actual_hex
+
+    if not verified:
+        raise ManifestVerificationError(f"SHA-256 manifest {manifest_path} contains zero entries.")
+
+    # Reverse pass: detect ANY unlisted file or symlink on disk
+    disk_files: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_dir = Path(dirpath)
+        for dname in dirnames:
+            dpath = cur_dir / dname
+            if dpath.is_symlink():
+                raise ManifestVerificationError(
+                    f"Unlisted directory symlink refused in artifact bundle: {dpath.relative_to(root).as_posix()!r}"
+                )
+        for fname in filenames:
+            fpath = cur_dir / fname
+            rel_on_disk = fpath.relative_to(root).as_posix()
+            if fpath.is_symlink():
+                raise ManifestVerificationError(
+                    f"Unlisted file symlink refused in artifact bundle: {rel_on_disk!r}"
+                )
+            if rel_on_disk == manifest_name:
+                continue
+            if not fpath.is_file():
+                raise ManifestVerificationError(
+                    f"Non-regular file refused in artifact bundle: {rel_on_disk!r}"
+                )
+            disk_files.add(rel_on_disk)
+
+    extra_on_disk = sorted(disk_files - set(verified.keys()))
+    if extra_on_disk:
+        raise ManifestVerificationError(
+            f"Bidirectional SHA-256 manifest mismatch: unlisted file(s) present on disk: {extra_on_disk}"
+        )
+
+    return verified
+
+# ---------------------------------------------------------------------------
+# Plane-3 Orchestrator Engine
+# ---------------------------------------------------------------------------
+
+
+def _clean_directory_safely(target_dir: Path) -> None:
+    """Remove any pre-existing stale directory (refusing symlinks) and recreate empty."""
+    if target_dir.is_symlink():
+        raise ManifestVerificationError(f"Refusing to operate on symlink directory: {target_dir}")
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+
+class Plane3Orchestrator:
+    """Sequential GCE orchestrator with strict quotas, attribution, and zero-orphan cleanup."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str = AUTHORIZED_PROJECT_ID,
+        region: str = AUTHORIZED_REGION,
+        zone: str = DEFAULT_ZONE,
+        quotas: QuotaLimits = VERIFIED_QUOTAS,
+        runner: CommandRunner = default_command_runner,
+        clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        dry_run: bool = False,
+        budget_cap_usd: float | None = None,
+    ) -> None:
+        _validate_project_id(project_id)
+        self.project_id = project_id
+        self.region = region
+        self.zone = zone
+        self.quotas = quotas
+        self.runner = runner
+        self.clock = clock
+        self.sleep_fn = sleep_fn
+        self.dry_run = dry_run
+        self.budget_cap_usd = _validate_budget_cap(budget_cap_usd)
+
+    def _exec(
+        self,
+        cmd: Sequence[str],
+        *,
+        timeout_s: float | None = 600.0,
+        allow_fail: bool = False,
+        recorded: list[list[str]] | None = None,
+    ) -> CommandResult:
+        cmd_list = list(cmd)
+        if recorded is not None:
+            recorded.append(cmd_list)
+        if self.dry_run:
+            return CommandResult(returncode=0, stdout="[]", stderr="")
+        env = build_gcloud_env() if cmd_list and cmd_list[0] == "gcloud" else dict(os.environ)
+        res = self.runner(cmd_list, env, timeout_s)
+        if res.returncode != 0 and not allow_fail:
+            raise CommandExecutionError(cmd_list, res.returncode, res.stdout, res.stderr)
+        return res
+
+    def list_active_instances(
+        self,
+        *,
+        name_prefix: str | None = None,
+        recorded: list[list[str]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List Compute Engine instances with mandatory data reduction flags."""
+        cmd = [
+            "gcloud",
+            "compute",
+            "instances",
+            "list",
+            f"--project={self.project_id}",
+            "--format=json(name,zone,status,machineType)",
+            "--limit=100",
+            "--quiet",
+        ]
+        if name_prefix:
+            cmd.append(f"--filter=name:{name_prefix}*")
+        res = self._exec(cmd, timeout_s=120.0, recorded=recorded)
+        if not res.stdout.strip():
+            return []
+        try:
+            parsed = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            raise OrchestratorError(f"Malformed instances list JSON: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise OrchestratorError(f"Unexpected instances list payload: {type(parsed).__name__}")
+        return parsed
+
+    def verify_zero_orphan_vms(self, recorded: list[list[str]] | None = None) -> list[dict[str, Any]]:
+        """Return currently running/provisioned instances (expected empty list `[]`)."""
+        return self.list_active_instances(recorded=recorded)
+
+    def ensure_wave0_ready(self) -> dict[str, Any]:
+        """Idempotently verify/provision Wave-0 router, NAT, tag firewalls, GCS, and BigQuery."""
+        recorded: list[list[str]] = []
+        cmds = build_wave0_commands(project_id=self.project_id, region=self.region)
+        actions: dict[str, str] = {}
+
+        routers_res = self._exec(
+            [
+                "gcloud",
+                "compute",
+                "routers",
+                "list",
+                f"--project={self.project_id}",
+                f"--regions={self.region}",
+                "--format=json(name,network,nats)",
+                "--limit=50",
+                "--quiet",
+            ],
+            recorded=recorded,
+        )
+        try:
+            routers = json.loads(routers_res.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise OrchestratorError(f"Malformed routers list JSON: {exc}") from exc
+        if not isinstance(routers, list):
+            raise OrchestratorError(f"Unexpected routers payload: {type(routers).__name__}")
+
+        router_obj = next((r for r in routers if isinstance(r, dict) and r.get("name") == ROUTER_NAME), None)
+        if router_obj is None:
+            self._exec(cmds["create_router"], recorded=recorded)
+            actions["router"] = "created" if not self.dry_run else "planned"
+            existing_nats: list[dict[str, Any]] = []
+        else:
+            r_net = router_obj.get("network")
+            if (
+                not r_net
+                or (
+                    not str(r_net).rstrip("/").endswith(f"/networks/{VPC_NETWORK}")
+                    and str(r_net) != VPC_NETWORK
+                )
+            ):
+                raise SpecValidationError(
+                    f"Existing router {ROUTER_NAME!r} attached to missing or wrong network {r_net!r}; expected {VPC_NETWORK!r}."
+                )
+            actions["router"] = "exists"
+            existing_nats = list(router_obj.get("nats") or [])
+
+        if any(isinstance(n, dict) and n.get("name") == NAT_NAME for n in existing_nats):
+            actions["nat"] = "exists"
+        else:
+            self._exec(cmds["create_nat"], recorded=recorded)
+            actions["nat"] = "created" if not self.dry_run else "planned"
+
+        fw_res = self._exec(
+            [
+                "gcloud",
+                "compute",
+                "firewall-rules",
+                "list",
+                f"--project={self.project_id}",
+                f'--filter=network~"/networks/{VPC_NETWORK}$"',
+                "--format=json(name,network,sourceTags,targetTags,sourceRanges,sourceServiceAccounts,targetServiceAccounts)",
+                "--limit=50",
+                "--quiet",
+            ],
+            recorded=recorded,
+        )
+        try:
+            fw_list = json.loads(fw_res.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise OrchestratorError(f"Malformed firewall-rules list JSON: {exc}") from exc
+        if not isinstance(fw_list, list):
+            raise OrchestratorError(f"Unexpected firewall-rules payload: {type(fw_list).__name__}")
+        fw_by_name = {f.get("name"): f for f in fw_list if isinstance(f, dict) and f.get("name")}
+
+        for fw_key, fw_name, exp_src_tag, exp_tgt_tag in (
+            ("create_fw_loadgen_to_sut", FIREWALL_LOADGEN_TO_SUT, LOADGEN_TAG, SUT_TAG),
+            ("create_fw_sut_to_loadgen", FIREWALL_SUT_TO_LOADGEN, SUT_TAG, LOADGEN_TAG),
+        ):
+            if fw_name in fw_by_name:
+                fw_obj = fw_by_name[fw_name]
+                if fw_obj.get("sourceRanges"):
+                    raise SpecValidationError(
+                        f"Existing east-west firewall {fw_name!r} MUST be tag-only, found sourceRanges={fw_obj['sourceRanges']!r}."
+                    )
+                if fw_obj.get("sourceServiceAccounts") or fw_obj.get("targetServiceAccounts"):
+                    raise SpecValidationError(
+                        f"Existing east-west firewall {fw_name!r} MUST be tag-only (no service accounts)."
+                    )
+                if set(fw_obj.get("sourceTags") or []) != {exp_src_tag}:
+                    raise SpecValidationError(
+                        f"Existing firewall {fw_name!r} has missing or wrong sourceTags={fw_obj.get('sourceTags')!r}; expected [{exp_src_tag!r}]."
+                    )
+                if set(fw_obj.get("targetTags") or []) != {exp_tgt_tag}:
+                    raise SpecValidationError(
+                        f"Existing firewall {fw_name!r} has missing or wrong targetTags={fw_obj.get('targetTags')!r}; expected [{exp_tgt_tag!r}]."
+                    )
+                actions[fw_name] = "exists"
+            else:
+                self._exec(cmds[fw_key], recorded=recorded)
+                actions[fw_name] = "created" if not self.dry_run else "planned"
+
+        bkt_list_cmd = [
+            "gcloud",
+            "storage",
+            "buckets",
+            "list",
+            GCS_ARCHIVE_BUCKET,
+            f"--project={self.project_id}",
+            "--format=json(name,storage_url,location,uniform_bucket_level_access)",
+            "--limit=5",
+            "--quiet",
+        ]
+        bkt_res = self._exec(bkt_list_cmd, allow_fail=True, recorded=recorded)
+        if bkt_res.returncode != 0:
+            if not _is_not_found_result(bkt_res):
+                raise CommandExecutionError(bkt_list_cmd, bkt_res.returncode, bkt_res.stdout, bkt_res.stderr)
+            buckets: list[dict[str, Any]] = []
+        else:
+            try:
+                buckets = json.loads(bkt_res.stdout or "[]")
+            except json.JSONDecodeError as exc:
+                raise OrchestratorError(f"Malformed GCS buckets list JSON: {exc}") from exc
+            if not isinstance(buckets, list):
+                raise OrchestratorError(f"Unexpected GCS buckets payload: {type(buckets).__name__}")
+
+        expected_bkt_name = GCS_ARCHIVE_BUCKET.removeprefix("gs://")
+        bkt_obj = next(
+            (
+                b
+                for b in buckets
+                if isinstance(b, dict)
+                and (
+                    b.get("name") == expected_bkt_name
+                    or str(b.get("storage_url", "")).rstrip("/") == GCS_ARCHIVE_BUCKET
+                )
+            ),
+            None,
+        )
+        if bkt_obj is not None:
+            bkt_loc = bkt_obj.get("location")
+            if not bkt_loc or str(bkt_loc).lower() != self.region.lower():
+                raise SpecValidationError(
+                    f"Existing GCS bucket {GCS_ARCHIVE_BUCKET} has missing or wrong location {bkt_loc!r}, expected {self.region!r} (zero-egress requirement)."
+                )
+            ubla = bkt_obj.get("uniform_bucket_level_access")
+            if ubla is not True:
+                raise SpecValidationError(
+                    f"Existing GCS bucket {GCS_ARCHIVE_BUCKET} must have uniform_bucket_level_access=True, got {ubla!r}."
+                )
+            actions["gcs_bucket"] = "exists"
+        else:
+            self._exec(cmds["create_gcs_bucket"], recorded=recorded)
+            actions["gcs_bucket"] = "created" if not self.dry_run else "planned"
+
+        bq_show_cmd = build_bq_command(
+            "show",
+            [f"{self.project_id}:{BQ_DATASET}"],
+            project_id=self.project_id,
+            global_flags=("--format=prettyjson",),
+        )
+        bq_res = self._exec(bq_show_cmd, allow_fail=True, recorded=recorded)
+        if self.dry_run:
+            self._exec(cmds["create_bq_dataset"], recorded=recorded)
+            actions["bq_dataset"] = "planned"
+        elif bq_res.returncode == 0:
+            try:
+                bq_meta = json.loads(bq_res.stdout or "{}")
+            except json.JSONDecodeError as exc:
+                raise OrchestratorError(f"Malformed bq show JSON: {exc}") from exc
+            if not isinstance(bq_meta, dict):
+                raise OrchestratorError(f"Unexpected bq show payload: {type(bq_meta).__name__}")
+            ds_loc = bq_meta.get("location")
+            if not ds_loc or str(ds_loc).lower() != BQ_LOCATION.lower():
+                raise SpecValidationError(
+                    f"Existing BigQuery dataset {BQ_DATASET} has missing or wrong location {ds_loc!r}, expected {BQ_LOCATION!r}."
+                )
+            actions["bq_dataset"] = "exists"
+        else:
+            if not _is_not_found_result(bq_res):
+                raise CommandExecutionError(bq_show_cmd, bq_res.returncode, bq_res.stdout, bq_res.stderr)
+            self._exec(cmds["create_bq_dataset"], recorded=recorded)
+            actions["bq_dataset"] = "created"
+
+        return {"actions": actions, "commands": recorded}
+
+    def provision_vm(
+        self,
+        spec: VmSpec,
+        *,
+        recorded: list[list[str]] | None = None,
+    ) -> tuple[bool, CommandResult]:
+        """Provision a VM with automatic single fallback omitting --turbo-mode on C4 API rejection."""
+        cmd = build_vm_create_command(spec, project_id=self.project_id, omit_turbo_mode=False)
+        res = self._exec(cmd, allow_fail=True, timeout_s=600.0, recorded=recorded)
+        if res.returncode == 0:
+            return False, res
+
+        if spec.family == "c4" and spec.turbo_mode is not None and is_turbo_mode_rejection(res.stderr):
+            fallback_cmd = build_vm_create_command(
+                spec, project_id=self.project_id, omit_turbo_mode=True
+            )
+            fallback_res = self._exec(fallback_cmd, allow_fail=False, timeout_s=600.0, recorded=recorded)
+            return True, fallback_res
+
+        raise CommandExecutionError(cmd, res.returncode, res.stdout, res.stderr)
+
+    def wait_for_iap_ssh(
+        self,
+        vm: VmSpec,
+        *,
+        max_attempts: int = 12,
+        backoff_s: float = 5.0,
+        recorded: list[list[str]] | None = None,
+    ) -> None:
+        """Poll IAP-tunneled SSH readiness on a freshly provisioned VM."""
+        cmd = build_iap_ssh_command(
+            vm.name, "true", zone=vm.zone, project_id=self.project_id
+        )
+        last_err = ""
+        for attempt in range(1, max_attempts + 1):
+            res = self._exec(cmd, timeout_s=60.0, allow_fail=True, recorded=recorded)
+            if res.returncode == 0:
+                return
+            last_err = res.stderr.strip()
+            if attempt < max_attempts:
+                self.sleep_fn(backoff_s)
+        raise OrchestratorError(
+            f"IAP SSH on {vm.name} did not become ready after {max_attempts} attempts: {last_err}"
+        )
+
+    def get_internal_ip(
+        self,
+        vm: VmSpec,
+        *,
+        recorded: list[list[str]] | None = None,
+    ) -> str:
+        """Resolve internal VPC IPv4 address of a running VM."""
+        cmd = [
+            "gcloud",
+            "compute",
+            "instances",
+            "describe",
+            vm.name,
+            f"--project={self.project_id}",
+            f"--zone={vm.zone}",
+            "--format=value(networkInterfaces[0].networkIP)",
+            "--quiet",
+        ]
+        res = self._exec(cmd, timeout_s=60.0, recorded=recorded)
+        ip_str = res.stdout.strip()
+        if self.dry_run:
+            return "10.72.0.10"
+        if not ip_str:
+            raise OrchestratorError(f"Could not determine internal IP for VM {vm.name}")
+        return ip_str
+
+    def stage_repo_bundle(
+        self,
+        vm: VmSpec,
+        repo_bundle_tarball: Path,
+        *,
+        recorded: list[list[str]] | None = None,
+    ) -> None:
+        """Upload and extract a local repo tarball via IAP-SCP onto a --no-service-account VM."""
+        if not self.dry_run and not repo_bundle_tarball.is_file():
+            raise SpecValidationError(f"Repo bundle tarball not found: {repo_bundle_tarball}")
+        scp_cmd = build_iap_scp_command(
+            str(repo_bundle_tarball),
+            f"{vm.name}:/tmp/athena_repo.tar.gz",
+            zone=vm.zone,
+            project_id=self.project_id,
+            recurse=False,
+            compress=False,
+        )
+        self._exec(scp_cmd, timeout_s=300.0, recorded=recorded)
+        unpack_cmd = build_iap_ssh_command(
+            vm.name,
+            "rm -rf /var/tmp/athena_repo && mkdir -p /var/tmp/athena_repo && "
+            "tar -xzf /tmp/athena_repo.tar.gz -C /var/tmp/athena_repo && rm -f /tmp/athena_repo.tar.gz",
+            zone=vm.zone,
+            project_id=self.project_id,
+        )
+        self._exec(unpack_cmd, timeout_s=180.0, recorded=recorded)
+
+    def _delete_vms_resilient(
+        self,
+        vms: Sequence[VmSpec],
+        recorded: list[list[str]] | None = None,
+    ) -> list[str]:
+        deleted: list[str] = []
+        by_zone: dict[str, list[str]] = {}
+        for vm in vms:
+            by_zone.setdefault(vm.zone, []).append(vm.name)
+        for z, names in by_zone.items():
+            del_cmd = build_vm_delete_command(names, zone=z, project_id=self.project_id)
+            del_res = self._exec(del_cmd, timeout_s=600.0, allow_fail=True, recorded=recorded)
+            if del_res.returncode == 0:
+                deleted.extend(names)
+            else:
+                force_cmd = [*del_cmd[:-1], "--no-graceful-shutdown", "--quiet"]
+                force_res = self._exec(force_cmd, timeout_s=600.0, allow_fail=True, recorded=recorded)
+                if force_res.returncode == 0:
+                    deleted.extend(names)
+        return deleted
+
+    def _push_script(
+        self,
+        vm: VmSpec,
+        wave: WavePlan,
+        scripts_dir: Path,
+        recorded: list[list[str]],
+    ) -> Path:
+        script_text = wave.remote_scripts[vm.role]
+        local_script = scripts_dir / f"{wave.wave_id}_{vm.role}.sh"
+        local_script.write_text(script_text, encoding="utf-8", newline="\n")
+        scp_push = build_iap_scp_command(
+            str(local_script),
+            f"{vm.name}:/tmp/{local_script.name}",
+            zone=vm.zone,
+            project_id=self.project_id,
+            recurse=False,
+            compress=False,
+        )
+        self._exec(scp_push, timeout_s=180.0, recorded=recorded)
+        return local_script
+
+    def run_wave(
+        self,
+        wave: WavePlan,
+        *,
+        run_id: str,
+        local_work_root: Path,
+        upload_to_gcs: bool = True,
+        load_to_bq: bool = True,
+        repo_bundle_tarball: Path | None = None,
+    ) -> WaveReceipt:
+        """Execute one Plane-3 wave end-to-end with guaranteed zero-orphan VM teardown."""
+        _slug_run_id(run_id)
+        validate_wave_quotas(wave, self.quotas)
+
+        started_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+        t0 = self.clock()
+        recorded: list[list[str]] = []
+        attempted_vms: list[VmSpec] = []
+        created_vms: list[VmSpec] = []
+        deleted_names: list[str] = []
+        orphan_names: list[str] = []
+        turbo_fallbacks: dict[str, bool] = {}
+        verified_artifacts: dict[str, str] = {}
+        gcs_uri: str | None = None
+        bq_loaded: list[str] = []
+        bq_loaded_uris: list[str] = []
+        missing_parquet: list[str] = []
+        error_msg: str | None = None
+
+        wave_local_dir = Path(local_work_root) / run_id / wave.wave_id
+        scripts_dir = wave_local_dir / "scripts"
+        pulled_dir = wave_local_dir / "artifacts"
+        bq_norm_dir = wave_local_dir / "bq_normalized"
+        scripts_dir.mkdir(parents=True, exist_ok=True)
+        # Always wipe stale pulled_dir & sibling bq_norm_dir before pulling fresh artifacts
+        _clean_directory_safely(pulled_dir)
+        _clean_directory_safely(bq_norm_dir)
+
+        pre_existing = self.list_active_instances(recorded=recorded)
+        if pre_existing and not self.dry_run:
+            names = [str(i.get("name", "?")) for i in pre_existing]
+            raise QuotaViolationError(
+                f"Sequential wave isolation violated: {len(names)} active VM(s) exist before {wave.wave_id}: {names}"
+            )
+
+        exec_timeout = compute_safe_exec_timeout_s(wave)
+        wave_failed = False
+
+        try:
+            for vm in wave.vms:
+                attempted_vms.append(vm)
+                used_fallback, _ = self.provision_vm(vm, recorded=recorded)
+                created_vms.append(vm)
+                turbo_fallbacks[vm.name] = used_fallback
+
+            for vm in created_vms:
+                self.wait_for_iap_ssh(vm, recorded=recorded)
+                if repo_bundle_tarball is not None:
+                    self.stage_repo_bundle(vm, repo_bundle_tarball, recorded=recorded)
+
+            ordered_vms = sorted(
+                created_vms, key=lambda v: 0 if v.role in {"sut", "cdm"} else 1
+            )
+
+            if wave.requires_two_vm_vpc:
+                sut_vm = next(vm for vm in created_vms if vm.role == "sut")
+                lg_vm = next(vm for vm in created_vms if vm.role == "loadgen")
+                sut_internal_ip = self.get_internal_ip(sut_vm, recorded=recorded)
+
+                sut_script = self._push_script(sut_vm, wave, scripts_dir, recorded)
+                lg_script = self._push_script(lg_vm, wave, scripts_dir, recorded)
+
+                # Phase 1: Start SUT daemons (h2_torture_origin + mcp_sdk/rust) & verify readiness
+                sut_start_exec = (
+                    f"chmod +x /tmp/{shlex.quote(sut_script.name)} && "
+                    f"SUT_PHASE=start bash /tmp/{shlex.quote(sut_script.name)}"
+                )
+                self._exec(
+                    build_iap_ssh_command(
+                        sut_vm.name, sut_start_exec, zone=sut_vm.zone, project_id=self.project_id
+                    ),
+                    timeout_s=min(1200.0, exec_timeout),
+                    recorded=recorded,
+                )
+
+                # Phase 2 & 3: Drive Load-Gen while SUT is live, ALWAYS stop SUT cleanly in finally
+                try:
+                    lg_exec = (
+                        f"chmod +x /tmp/{shlex.quote(lg_script.name)} && "
+                        f"SUT_INTERNAL_IP={shlex.quote(sut_internal_ip)} "
+                        f"bash /tmp/{shlex.quote(lg_script.name)}"
+                    )
+                    self._exec(
+                        build_iap_ssh_command(
+                            lg_vm.name, lg_exec, zone=lg_vm.zone, project_id=self.project_id
+                        ),
+                        timeout_s=exec_timeout,
+                        recorded=recorded,
+                    )
+                finally:
+                    sut_stop_exec = f"SUT_PHASE=stop bash /tmp/{shlex.quote(sut_script.name)}"
+                    self._exec(
+                        build_iap_ssh_command(
+                            sut_vm.name, sut_stop_exec, zone=sut_vm.zone, project_id=self.project_id
+                        ),
+                        timeout_s=300.0,
+                        allow_fail=True,
+                        recorded=recorded,
+                    )
+            else:
+                for vm in ordered_vms:
+                    local_script = self._push_script(vm, wave, scripts_dir, recorded)
+                    remote_exec = (
+                        f"chmod +x /tmp/{shlex.quote(local_script.name)} && "
+                        f"bash /tmp/{shlex.quote(local_script.name)}"
+                    )
+                    ssh_cmd = build_iap_ssh_command(
+                        vm.name, remote_exec, zone=vm.zone, project_id=self.project_id
+                    )
+                    self._exec(ssh_cmd, timeout_s=exec_timeout, recorded=recorded)
+
+            for vm in ordered_vms:
+                vm_pull_dir = pulled_dir if len(ordered_vms) == 1 else (pulled_dir / vm.role)
+                _clean_directory_safely(vm_pull_dir)
+                scp_pull = build_iap_scp_command(
+                    f"{vm.name}:/var/tmp/athena_artifacts/*",
+                    str(vm_pull_dir),
+                    zone=vm.zone,
+                    project_id=self.project_id,
+                    recurse=True,
+                    compress=True,
+                )
+                self._exec(scp_pull, timeout_s=600.0, recorded=recorded)
+                if not self.dry_run:
+                    role_verified = verify_sha256_manifest(vm_pull_dir)
+                    prefix = "" if len(ordered_vms) == 1 else f"{vm.role}/"
+                    for rel_path, digest_hex in role_verified.items():
+                        verified_artifacts[f"{prefix}{rel_path}"] = digest_hex
+        except Exception as exc:
+            wave_failed = True
+            error_msg = str(exc)
+            raise
+        finally:
+            if attempted_vms:
+                deleted_names = self._delete_vms_resilient(attempted_vms, recorded=recorded)
+            try:
+                orphans_raw = self.verify_zero_orphan_vms(recorded=recorded)
+                orphan_names = [str(item.get("name", "?")) for item in orphans_raw]
+            except Exception as orphan_exc:
+                orphan_names = [f"orphan_check_error:{orphan_exc}"]
+
+            if wave_failed:
+                elapsed_fail_s = max(0.0, self.clock() - t0)
+                fail_receipt = WaveReceipt(
+                    run_id=run_id,
+                    wave_id=wave.wave_id,
+                    status="failed",
+                    started_at_utc=started_utc,
+                    finished_at_utc=dt.datetime.now(dt.timezone.utc).isoformat(),
+                    elapsed_s=round(elapsed_fail_s, 3),
+                    vms_requested=[vm.name for vm in wave.vms],
+                    vms_deleted=deleted_names,
+                    orphan_vms_after_cleanup=orphan_names,
+                    turbo_mode_fallback_used=turbo_fallbacks,
+                    verified_artifacts=verified_artifacts,
+                    gcs_uri=None,
+                    bq_loaded_tables=[],
+                    bq_loaded_uris=[],
+                    missing_parquet_tables=list(wave.expected_parquet_tables),
+                    estimated_cost_usd=estimate_wave_cost_usd(wave),
+                    actual_runtime_cost_usd_est=estimate_wave_cost_usd(
+                        wave, hours_override=elapsed_fail_s / 3600.0
+                    ),
+                    commands_recorded=recorded,
+                    error=error_msg,
+                )
+                (wave_local_dir / f"receipt_{wave.wave_id}.json").write_text(
+                    json.dumps(asdict(fail_receipt), indent=2, sort_keys=True), encoding="utf-8"
+                )
+
+        if orphan_names and not self.dry_run:
+            raise OrchestratorError(
+                f"Orphan VM cleanup verification failed after {wave.wave_id}: {orphan_names}"
+            )
+
+        # Discover & BigQuery-normalize ALL present Parquet files across single-VM, sut/, AND loadgen/
+        # Stage normalized Parquet strictly in sibling `bq_norm_dir` OUTSIDE `pulled_dir` so
+        # `verify_sha256_manifest(pulled_dir)` stays intact after normalization.
+        bq_load_plan: list[tuple[str, str]] = []
+        has_normalized_parquet = False
+        if load_to_bq and upload_to_gcs:
+            for tbl in wave.expected_parquet_tables:
+                if self.dry_run:
+                    if wave.requires_two_vm_vpc:
+                        bq_load_plan.append((tbl, f"sut/parquet/{tbl}.parquet"))
+                        bq_load_plan.append((tbl, f"loadgen/parquet/{tbl}.parquet"))
+                    else:
+                        bq_load_plan.append((tbl, f"parquet/{tbl}.parquet"))
+                    continue
+
+                candidates = [
+                    ("", pulled_dir / "parquet" / f"{tbl}.parquet"),
+                    ("sut/", pulled_dir / "sut" / "parquet" / f"{tbl}.parquet"),
+                    ("loadgen/", pulled_dir / "loadgen" / "parquet" / f"{tbl}.parquet"),
+                ]
+                matched_any = False
+                for role_prefix, cand in candidates:
+                    if not cand.is_file():
+                        continue
+                    matched_any = True
+                    compat_ok, _issues = validate_parquet_bq_compatibility(cand, tbl)
+                    if compat_ok:
+                        rel_uri = cand.relative_to(pulled_dir).as_posix()
+                    else:
+                        norm_subpath = f"{role_prefix}{tbl}.parquet"
+                        norm_dest = bq_norm_dir / norm_subpath
+                        normalize_parquet_for_bigquery(cand, tbl, out_path=norm_dest)
+                        rel_uri = f"bq_normalized/{norm_subpath}"
+                        has_normalized_parquet = True
+                    bq_load_plan.append((tbl, rel_uri))
+                if not matched_any:
+                    missing_parquet.append(tbl)
+
+        if upload_to_gcs:
+            gcs_uri = f"{GCS_ARCHIVE_BUCKET}/plane3/{run_id}/{wave.wave_id}"
+            upload_cmd = build_gcs_upload_command(
+                pulled_dir, gcs_uri, project_id=self.project_id
+            )
+            self._exec(upload_cmd, timeout_s=600.0, recorded=recorded)
+            if has_normalized_parquet:
+                norm_upload_cmd = build_gcs_upload_command(
+                    bq_norm_dir,
+                    f"{gcs_uri.rstrip('/')}/bq_normalized",
+                    project_id=self.project_id,
+                )
+                self._exec(norm_upload_cmd, timeout_s=600.0, recorded=recorded)
+
+        if load_to_bq and gcs_uri:
+            for tbl, rel_uri in bq_load_plan:
+                pq_uri = f"{gcs_uri.rstrip('/')}/{rel_uri}"
+                bq_cmd = build_bq_load_command(tbl, pq_uri, project_id=self.project_id)
+                self._exec(bq_cmd, timeout_s=300.0, recorded=recorded)
+                bq_loaded_uris.append(pq_uri)
+                if tbl not in bq_loaded:
+                    bq_loaded.append(tbl)
+
+        elapsed_s = max(0.0, self.clock() - t0)
+        finished_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+        est_usd = estimate_wave_cost_usd(wave)
+        act_usd = estimate_wave_cost_usd(wave, hours_override=elapsed_s / 3600.0)
+        logger.info(
+            "Wave %s finished (%s): estimated_cost_usd=$%.4f actual_runtime_cost_usd_est=$%.4f elapsed_s=%.2f",
+            wave.wave_id,
+            "dry_run" if self.dry_run else "completed",
+            est_usd,
+            act_usd,
+            elapsed_s,
+        )
+        receipt = WaveReceipt(
+            run_id=run_id,
+            wave_id=wave.wave_id,
+            status="dry_run" if self.dry_run else "completed",
+            started_at_utc=started_utc,
+            finished_at_utc=finished_utc,
+            elapsed_s=round(elapsed_s, 3),
+            vms_requested=[vm.name for vm in wave.vms],
+            vms_deleted=deleted_names,
+            orphan_vms_after_cleanup=orphan_names,
+            turbo_mode_fallback_used=turbo_fallbacks,
+            verified_artifacts=verified_artifacts,
+            gcs_uri=gcs_uri,
+            bq_loaded_tables=bq_loaded,
+            bq_loaded_uris=bq_loaded_uris,
+            missing_parquet_tables=missing_parquet,
+            estimated_cost_usd=est_usd,
+            actual_runtime_cost_usd_est=act_usd,
+            commands_recorded=recorded,
+            error=error_msg,
+        )
+        receipt_path = wave_local_dir / f"receipt_{wave.wave_id}.json"
+        receipt_path.write_text(json.dumps(asdict(receipt), indent=2, sort_keys=True), encoding="utf-8")
+        return receipt
+
+    def run_campaign(
+        self,
+        *,
+        run_id: str,
+        wave_ids: Sequence[str] = ("W1", "W2", "W3", "W4", "W5"),
+        local_work_root: Path = Path("plane3_runs"),
+        ensure_wave0: bool = True,
+        repo_bundle_tarball: Path | None = None,
+        budget_cap_usd: float | None = None,
+    ) -> dict[str, Any]:
+        """Run selected Plane-3 waves strictly sequentially with consolidated cost & audit report."""
+        plans = build_default_wave_plans(run_id, zone=self.zone)
+        unknown = [w for w in wave_ids if w not in plans]
+        if unknown:
+            raise SpecValidationError(f"Unknown wave IDs: {unknown}; valid={sorted(plans)}")
+
+        effective_cap = (
+            self.budget_cap_usd
+            if budget_cap_usd is None
+            else _validate_budget_cap(budget_cap_usd)
+        )
+        planned_total_est_usd = round(sum(estimate_wave_cost_usd(plans[w]) for w in wave_ids), 4)
+        logger.info(
+            "Starting Plane-3 campaign run_id=%s waves=%s planned_total_est_usd=$%.4f budget_cap_usd=%s",
+            run_id,
+            ",".join(wave_ids),
+            planned_total_est_usd,
+            "unbounded" if effective_cap is None else f"${effective_cap:.4f}",
+        )
+
+        wave0_report = self.ensure_wave0_ready() if ensure_wave0 else None
+        receipts: list[dict[str, Any]] = []
+        cost_log: list[dict[str, Any]] = []
+        total_est_usd = 0.0
+        total_actual_usd = 0.0
+
+        for wid in wave_ids:
+            plan = plans[wid]
+            wave_est = estimate_wave_cost_usd(plan)
+            projected_spend = round(total_actual_usd + wave_est, 6)
+            if effective_cap is not None and projected_spend > effective_cap:
+                raise BudgetExceededError(
+                    f"Refusing to launch wave {wid}: projected spend ${projected_spend:.4f} "
+                    f"(spent ${total_actual_usd:.4f} + wave_est ${wave_est:.4f}) exceeds "
+                    f"--budget-cap-usd=${effective_cap:.4f}."
+                )
+            receipt = self.run_wave(
+                plan,
+                run_id=run_id,
+                local_work_root=local_work_root,
+                repo_bundle_tarball=repo_bundle_tarball,
+            )
+            receipts.append(asdict(receipt))
+            total_est_usd = round(total_est_usd + receipt.estimated_cost_usd, 4)
+            total_actual_usd = round(total_actual_usd + receipt.actual_runtime_cost_usd_est, 4)
+            cost_log.append(
+                {
+                    "wave_id": wid,
+                    "estimated_cost_usd": receipt.estimated_cost_usd,
+                    "actual_runtime_cost_usd_est": receipt.actual_runtime_cost_usd_est,
+                    "cumulative_estimated_usd": total_est_usd,
+                    "cumulative_actual_runtime_usd_est": total_actual_usd,
+                }
+            )
+            if effective_cap is not None and total_actual_usd > effective_cap:
+                raise BudgetExceededError(
+                    f"Campaign actual spend ${total_actual_usd:.4f} exceeded --budget-cap-usd=${effective_cap:.4f} after wave {wid}."
+                )
+
+        summary = {
+            "run_id": run_id,
+            "project_id": self.project_id,
+            "region": self.region,
+            "zone": self.zone,
+            "dry_run": self.dry_run,
+            "budget_cap_usd": effective_cap,
+            "budget_unbounded": effective_cap is None,
+            "planned_total_estimated_cost_usd": planned_total_est_usd,
+            "quotas": asdict(self.quotas),
+            "wave0": wave0_report,
+            "waves": receipts,
+            "cost_log": cost_log,
+            "total_estimated_cost_usd": round(total_est_usd, 4),
+            "total_actual_runtime_cost_usd_est": round(total_actual_usd, 4),
+        }
+        out_dir = Path(local_work_root) / run_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "plane3_campaign_summary.json").write_text(
+            json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        return summary
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Athena-Bench v5 Plane-3 GCP Orchestrator")
+    parser.add_argument("--run-id", default="plane3-v5-plan")
+    parser.add_argument("--zone", default=DEFAULT_ZONE)
+    parser.add_argument("--waves", default="W1,W2,W3,W4,W5")
+    parser.add_argument("--work-root", default="plane3_runs")
+    parser.add_argument("--repo-bundle", default="", help="Optional .tar.gz repo bundle staged via IAP-SCP")
+    parser.add_argument(
+        "--budget-cap-usd",
+        type=float,
+        default=None,
+        help="Optional hard USD spend cap (default: unbounded/None; exact USD always logged)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Plan and emit commands without live GCP calls")
+    parser.add_argument("--skip-wave0", action="store_true")
+    parser.add_argument("--print-plan-json", action="store_true")
+    args = parser.parse_args(argv)
+
+    cap = _validate_budget_cap(args.budget_cap_usd)
+    wave_ids = [w.strip().upper() for w in args.waves.split(",") if w.strip()]
+    if args.print_plan_json:
+        plans = build_default_wave_plans(args.run_id, zone=args.zone)
+        payload = {
+            wid: {
+                "title": plans[wid].title,
+                "quotas_used": validate_wave_quotas(plans[wid]),
+                "estimated_cost_usd": estimate_wave_cost_usd(plans[wid]),
+                "safe_exec_timeout_s": compute_safe_exec_timeout_s(plans[wid]),
+                "budget_cap_usd": cap,
+                "vms": [asdict(vm) for vm in plans[wid].vms],
+                "create_commands": [build_vm_create_command(vm) for vm in plans[wid].vms],
+            }
+            for wid in wave_ids
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+
+    orch = Plane3Orchestrator(zone=args.zone, dry_run=args.dry_run, budget_cap_usd=cap)
+    bundle = Path(args.repo_bundle) if args.repo_bundle else None
+    summary = orch.run_campaign(
+        run_id=args.run_id,
+        wave_ids=wave_ids,
+        local_work_root=Path(args.work_root),
+        ensure_wave0=not args.skip_wave0,
+        repo_bundle_tarball=bundle,
+        budget_cap_usd=cap,
+    )
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
