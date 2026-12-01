@@ -1674,5 +1674,155 @@ class TestStatsAndCausalDiscoveryV5(unittest.TestCase):
                         os.environ["TIKTOKEN_CACHE_DIR"] = saved_env
 
 
+    def test_16_bigquery_native_parquet_schema_compatibility(self) -> None:
+        import pyarrow as pa
+        from cloud_experiments.plane3_gcp_orchestrator import (
+            BQ_BOOL_COLUMNS,
+            BQ_JSON_COLUMNS,
+            BQ_TIMESTAMP_COLUMNS,
+            CANONICAL_BQ_TABLES,
+            validate_parquet_bq_compatibility,
+        )
+
+        self.assertIsNone(causal_v5._parse_timestamp_utc_for_parquet(None, "t.recorded_at"))
+        dt_iso = causal_v5._parse_timestamp_utc_for_parquet("2026-11-11T14:00:00.123456+02:00", "t.recorded_at")
+        self.assertEqual(dt_iso.hour, 12)
+        self.assertEqual(dt_iso.microsecond, 123456)
+        dt_ep = causal_v5._parse_timestamp_utc_for_parquet("1794400000.25", "t.recorded_at")
+        self.assertEqual(dt_ep.microsecond, 250000)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sqlite_path = td_path / "bq_schema_v5.sqlite"
+            parquet_dir = td_path / "parquet_bq_v5"
+            engine = causal_v5.CausalDiscoveryEngine(sqlite_path=sqlite_path, parquet_dir=parquet_dir)
+            try:
+                run_id = "run_bq_parquet_native_001"
+                engine.register_run(
+                    run_id=run_id,
+                    plane="gcp_c4",
+                    host_arch="x86_64-unknown-linux-gnu",
+                    git_commit="61a9cad911a05cdaf593db87ddbfdf2161d37481",
+                    track="TrackB",
+                    mode="ModeA",
+                    split="dev_discovery",
+                    seed=20261201,
+                    config={"m_family": 24, "b_draws": 2000},
+                    recorded_at="2026-11-11T12:00:00.500000Z",
+                )
+                engine.record_page_observations(
+                    run_id=run_id,
+                    plane="gcp_c4",
+                    observations=[
+                        {
+                            "contender_id": "athena_core",
+                            "corpus": "wikimedia",
+                            "split": "dev_discovery",
+                            "doc_id": "wikimedia:math:enwikibooks:104525",
+                            "psu_id": "https://en.wikibooks.org/wiki/Statistical_Mechanics",
+                            "script_family": "Latin",
+                            "metric_id": "math_d2_mathml_recursive",
+                            "numerator": 0.95,
+                            "denominator": 1.0,
+                            "value": 0.95,
+                            "tokens_o200k": 180,
+                            "bytes_out": 720,
+                            "status": "OK",
+                            "recorded_at": "1794400000.5",
+                        }
+                    ],
+                )
+                rng = np.random.default_rng(42)
+                b_vals = 25.0 + rng.normal(0.0, 0.2, size=16)
+                c_vals = b_vals - 3.0 + rng.normal(0.0, 0.2, size=16)
+                orders = ["ABBA" if i % 2 == 0 else "BAAB" for i in range(16)]
+                warm = [i < 4 for i in range(16)]
+                engine.record_macroblock_timings(
+                    run_id=run_id,
+                    plane="gcp_c4",
+                    mode="ModeA",
+                    cohort_id="cohort_bq",
+                    baseline_id="clean_html",
+                    candidate_id="athena_core",
+                    metric_id="mode_a_cpu_us_per_kib_p50",
+                    baseline_vals=b_vals,
+                    candidate_vals=c_vals,
+                    block_orders=orders,
+                    is_warmup=warm,
+                    orientation_sign=+1,
+                )
+                conf_rep = stats_v5.evaluate_confirmation_family(
+                    lhs={"math_d2_mathml_recursive": np.full(20, 0.60)},
+                    rhs={"math_d2_mathml_recursive": np.full(20, 0.85) + rng.normal(0.0, 0.01, size=20)},
+                    psu_ids=[f"https://en.wikibooks.org/wiki/Doc_{i // 2}" for i in range(20)],
+                    orientation_signs={"math_d2_mathml_recursive": -1},
+                    m_family=24,
+                    b_draws=400,
+                    seed=20261201,
+                    r_lag1_by_metric={"math_d2_mathml_recursive": 0.05},
+                )
+                engine.record_confirmation_report(
+                    run_id=run_id,
+                    plane="gcp_c4",
+                    baseline_id="clean_html",
+                    candidate_id="athena_core",
+                    report=conf_rep,
+                )
+                engine.run_and_record_shapley(
+                    run_id=run_id,
+                    metric_id="math_d2_mathml_recursive",
+                    factors=("parser", "mathml"),
+                    characteristic_fn=lambda s: 0.4 + 0.25 * len(s),
+                    precedence_prereqs={"parser": (), "mathml": ("parser",)},
+                    union_groups={"parser": "front", "mathml": "semantic"},
+                )
+                x_rsm = rng.uniform(-1.0, 1.0, size=(24, 2))
+                y_rsm = 0.85 - 0.1 * x_rsm[:, 0] ** 2 - 0.2 * x_rsm[:, 1] ** 2
+                engine.run_and_record_rsm(
+                    run_id=run_id,
+                    surface_id="RSM-BQ",
+                    split="dev_discovery",
+                    metric_id="math_d2_mathml_recursive",
+                    factor_names=["alpha", "beta"],
+                    X=x_rsm,
+                    y=y_rsm,
+                    maximize=True,
+                )
+                feats = np.linspace(1.0, 20.0, 40)
+                engine.run_and_record_cart(
+                    run_id=run_id,
+                    metric_id="math_d2_mathml_recursive",
+                    features={"dom_depth": feats},
+                    residual_regrets=np.where(feats > 12.0, 0.30, 0.03),
+                    max_depth=4,
+                    min_samples_leaf=6,
+                )
+                engine.run_and_record_pareto_6d(
+                    run_id=run_id,
+                    candidates=[
+                        causal_v5.ParetoCandidateInput("clean_html", 0.65, 0.64, 0.72, 42.0, 9e6, 0.14, 0.0),
+                        causal_v5.ParetoCandidateInput("athena_core", 0.88, 0.86, 0.84, 18.0, 5e6, 0.06, 0.0),
+                    ],
+                    baseline_id="clean_html",
+                )
+                pq_paths = engine.export_all_parquet_zstd()
+            finally:
+                engine.close()
+
+            self.assertEqual(set(pq_paths.keys()), set(CANONICAL_BQ_TABLES))
+            for tbl in CANONICAL_BQ_TABLES:
+                pq_file = pq_paths[tbl]
+                ok, issues = validate_parquet_bq_compatibility(pq_file, tbl)
+                self.assertTrue(ok, f"BigQuery Parquet compatibility issues on {tbl}: {issues}")
+                self.assertEqual(issues, [])
+                arrow_tbl = pq.read_table(pq_file)
+                for ts_col in BQ_TIMESTAMP_COLUMNS[tbl]:
+                    self.assertEqual(arrow_tbl.schema.field(ts_col).type, pa.timestamp("us", tz="UTC"))
+                for json_col in BQ_JSON_COLUMNS[tbl]:
+                    self.assertEqual(arrow_tbl.schema.field(json_col).type, pa.json_())
+                for bool_col in BQ_BOOL_COLUMNS[tbl]:
+                    self.assertEqual(arrow_tbl.schema.field(bool_col).type, pa.bool_())
+
+
 if __name__ == "__main__":
     unittest.main()

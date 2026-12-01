@@ -1137,6 +1137,75 @@ _BOOL_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
     "pareto_6d_v5": frozenset({"feasible", "is_pareto_optimal"}),
 }
 
+_TIMESTAMP_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
+    "runs_v5": frozenset({"recorded_at"}),
+    "page_observations_v5": frozenset({"recorded_at"}),
+    "macroblock_timings_v5": frozenset({"recorded_at"}),
+    "confirmation_family_v5": frozenset({"recorded_at"}),
+    "causal_shapley_v5": frozenset({"recorded_at"}),
+    "rsm_surfaces_v5": frozenset({"recorded_at"}),
+    "cart_failure_rules_v5": frozenset({"recorded_at"}),
+    "pareto_6d_v5": frozenset({"recorded_at"}),
+}
+
+_JSON_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
+    "runs_v5": frozenset({"config_json"}),
+    "page_observations_v5": frozenset(),
+    "macroblock_timings_v5": frozenset(),
+    "confirmation_family_v5": frozenset(),
+    "causal_shapley_v5": frozenset({"interaction_json"}),
+    "rsm_surfaces_v5": frozenset(
+        {"factor_names_json", "linear_json", "quadratic_json", "stationary_point_json"}
+    ),
+    "cart_failure_rules_v5": frozenset(),
+    "pareto_6d_v5": frozenset(),
+}
+
+_NUMERIC_EPOCH_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+
+
+def _parse_timestamp_utc_for_parquet(val: Any, col_label: str) -> datetime | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.astimezone(timezone.utc) if val.tzinfo else val.replace(tzinfo=timezone.utc)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError(f"Non-finite numeric timestamp {val!r} in {col_label}")
+        av = abs(f)
+        if av >= 1e14:
+            sec = f / 1_000_000.0
+        elif av >= 1e11:
+            sec = f / 1_000.0
+        else:
+            sec = f
+        return datetime.fromtimestamp(sec, tz=timezone.utc)
+    if isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            raise ValueError(f"Empty timestamp string in {col_label}")
+        if _NUMERIC_EPOCH_RE.match(raw):
+            return _parse_timestamp_utc_for_parquet(float(raw), col_label)
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        dt_obj = datetime.fromisoformat(raw)
+        if dt_obj.tzinfo is None:
+            dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+        return dt_obj.astimezone(timezone.utc)
+    raise TypeError(f"Unsupported timestamp type {type(val).__name__} in {col_label}")
+
+
+def _normalize_json_for_parquet(val: Any, col_label: str) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, (dict, list, tuple, int, float, bool)):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, str):
+        json.loads(val)
+        return val
+    raise TypeError(f"Unsupported JSON cell type {type(val).__name__} in {col_label}")
+
 _ALL_TELEMETRY_TABLES: tuple[str, ...] = (
     "runs_v5",
     "page_observations_v5",
@@ -1603,7 +1672,10 @@ class CausalDiscoveryEngine:
         target_dir.mkdir(parents=True, exist_ok=True)
 
         col_info = self.conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        ts_cols = _TIMESTAMP_COLUMNS_BY_TABLE.get(table_name, frozenset())
+        json_cols = _JSON_COLUMNS_BY_TABLE.get(table_name, frozenset())
         bool_cols = _BOOL_COLUMNS_BY_TABLE.get(table_name, frozenset())
+        json_type: pa.DataType = pa.json_() if hasattr(pa, "json_") else pa.string()
         fields: list[pa.Field] = []
         col_names: list[str] = []
         for ci in col_info:
@@ -1611,7 +1683,11 @@ class CausalDiscoveryEngine:
             ctype = str(ci["type"]).upper()
             nullable = int(ci["notnull"]) == 0
             col_names.append(cname)
-            if cname in bool_cols:
+            if cname in ts_cols:
+                pa_t = pa.timestamp("us", tz="UTC")
+            elif cname in json_cols:
+                pa_t = json_type
+            elif cname in bool_cols:
                 pa_t = pa.bool_()
             elif ctype == "INTEGER":
                 pa_t = pa.int64()
@@ -1626,7 +1702,11 @@ class CausalDiscoveryEngine:
         col_arrays: list[pa.Array] = []
         for pos, cname in enumerate(col_names):
             vals = [row[pos] for row in fetched]
-            if cname in bool_cols:
+            if cname in ts_cols:
+                vals = [_parse_timestamp_utc_for_parquet(v, f"{table_name}.{cname}") for v in vals]
+            elif cname in json_cols:
+                vals = [_normalize_json_for_parquet(v, f"{table_name}.{cname}") for v in vals]
+            elif cname in bool_cols:
                 vals = [None if v is None else bool(v) for v in vals]
             col_arrays.append(pa.array(vals, type=schema.field(pos).type))
 
