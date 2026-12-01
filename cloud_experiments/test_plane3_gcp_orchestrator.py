@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -97,7 +98,9 @@ def _make_parquet_bytes(table_name: str, *, string_encoded: bool = True) -> byte
 class Plane3QuotaAndSpecTests(unittest.TestCase):
     def test_default_wave_plans_fit_live_quotas_and_specs(self) -> None:
         plans = p3.build_default_wave_plans("v5-test-01", zone="us-central1-a")
-        self.assertEqual(set(plans.keys()), {"W1", "W2", "W3", "W4", "W5"})
+        self.assertEqual(set(plans.keys()), {"W1", "W2", "W3", "W4", "W5", "W6"})
+        self.assertEqual(plans["W2"].vms[0].zone, p3.DEFAULT_C4A_ZONE)
+        self.assertEqual(next(vm for vm in plans["W4"].vms if vm.role == "sut").zone, p3.DEFAULT_C4A_ZONE)
 
         # W1: c4-standard-24-lssd (24/32 vCPU, 24/24 C4)
         q1 = p3.validate_wave_quotas(plans["W1"])
@@ -148,6 +151,12 @@ class Plane3QuotaAndSpecTests(unittest.TestCase):
         q5 = p3.validate_wave_quotas(plans["W5"])
         self.assertEqual(q5["total_vcpus"], 16)
         self.assertEqual(plans["W5"].cdm_formula_count, 120)
+
+        # W6: c4-standard-16-lssd Linux hardening + C9 verification
+        q6 = p3.validate_wave_quotas(plans["W6"])
+        self.assertEqual(q6["total_vcpus"], 16)
+        self.assertEqual(q6["c4_vcpus"], 16)
+        self.assertEqual(plans["W6"].vms[0].machine_type, "c4-standard-16-lssd")
 
     def test_spec_validation_rejects_illegal_configurations(self) -> None:
         base_c4a = p3.VmSpec(
@@ -876,7 +885,7 @@ class AdversarialHardeningRegressionTests(unittest.TestCase):
                 any(c[:3] == ["gcloud", "compute", "scp"] and ":/tmp/athena_repo.tar.gz" in c[-2] for c in cmds)
             )
             self.assertTrue(
-                any(c[:3] == ["gcloud", "compute", "ssh"] and any("tar -xzf /tmp/athena_repo.tar.gz" in a for a in c) for c in cmds)
+                any(c[:3] == ["gcloud", "compute", "ssh"] and any("sha256sum -c -" in a and "tar --no-same-owner -xzf /tmp/athena_repo.tar.gz" in a for a in c) for c in cmds)
             )
 
 
@@ -1018,7 +1027,7 @@ class Plane3CouncilBlockerRemediationTests(unittest.TestCase):
                     f"bash -n failed for {wid}/{role}: {proc.stderr}",
                 )
                 checked += 1
-        self.assertEqual(checked, 7)
+        self.assertEqual(checked, 8)
 
     def test_p3_b3_bidirectional_manifest_pulled_dir_cleanup_both_roles_and_bq_parquet(self) -> None:
         # 1. Bidirectional verify_sha256_manifest rejects unlisted extra file & unlisted symlink
@@ -1552,7 +1561,7 @@ class Plane3AuditRemediationTests(unittest.TestCase):
         py_end = w5_script.index(end_tag, py_start)
         embedded_py = w5_script[py_start:py_end]
 
-        def run_embedded(corpus_rows: list[dict], oracle_body: str) -> tuple[subprocess.CompletedProcess[str], dict | None]:
+        def run_embedded(corpus_rows: list[dict], oracle_body: str, expected_n: str | None = None) -> tuple[subprocess.CompletedProcess[str], dict | None]:
             with tempfile.TemporaryDirectory() as td:
                 td_path = Path(td)
                 fake_bin = td_path / "bin"
@@ -1577,7 +1586,7 @@ class Plane3AuditRemediationTests(unittest.TestCase):
                 env["PYTHONPATH"] = str(td_path / "stub_repo")
                 env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
                 proc = subprocess.run(
-                    [sys.executable, str(script_file), str(out_json), str(len(corpus_rows)), str(corpus)],
+                    [sys.executable, str(script_file), str(out_json), expected_n or str(len(corpus_rows)), str(corpus)],
                     env=env,
                     text=True,
                     capture_output=True,
@@ -1632,11 +1641,17 @@ class MathThreeTierOracle:
             self.assertEqual(cand_eval["by_contender"][broken_cid]["mean_cdm_f1"], 0.0)
             self.assertEqual(cand_eval["by_contender"][broken_cid]["compile_error_count"], 3)
 
+        def _full_six(first_val: str = "x+1", other_val: str = "x+1") -> dict[str, str]:
+            return {
+                c: (first_val if c == "athena_core" else other_val)
+                for c in ("athena_core", "clean_html", "trafilatura", "readability", "justext", "resiliparse")
+            }
+
         # Case 2: Gold reference_latex fails compile -> MUST fail closed before Phase 2
         rows_bad_gold = [
-            {"formula_id": "g0", "reference_latex": "x+1", "candidates": {"athena_core": "x+1"}},
-            {"formula_id": "g1", "reference_latex": "BROKEN_TEX", "candidates": {"athena_core": "x+1"}},
-            {"formula_id": "g2", "reference_latex": "y+2", "candidates": {"athena_core": "y+2"}},
+            {"formula_id": "g0", "reference_latex": "x+1", "candidates": _full_six("x+1")},
+            {"formula_id": "g1", "reference_latex": "BROKEN_TEX", "candidates": _full_six("x+1")},
+            {"formula_id": "g2", "reference_latex": "y+2", "candidates": _full_six("y+2", "y+2")},
         ]
         proc2, out2 = run_embedded(rows_bad_gold, oracle_stub)
         self.assertNotEqual(proc2.returncode, 0)
@@ -1647,11 +1662,7 @@ class MathThreeTierOracle:
 
         # Case 3: Candidate NOT_RUN -> MUST fail wave closed
         rows_not_run = [
-            {
-                "formula_id": "n0",
-                "reference_latex": "a+b",
-                "candidates": {"athena_core": "TRIGGER_NOT_RUN"},
-            }
+            {"formula_id": "n0", "reference_latex": "a+b", "candidates": _full_six("TRIGGER_NOT_RUN", "a+b")}
         ]
         proc3, _ = run_embedded(rows_not_run, oracle_stub)
         self.assertNotEqual(proc3.returncode, 0)
@@ -1659,15 +1670,30 @@ class MathThreeTierOracle:
 
         # Case 4: Candidate non-finite cdm_f1 (NaN) -> MUST fail wave closed
         rows_nan = [
-            {
-                "formula_id": "nan0",
-                "reference_latex": "a+b",
-                "candidates": {"athena_core": "TRIGGER_NAN"},
-            }
+            {"formula_id": "nan0", "reference_latex": "a+b", "candidates": _full_six("TRIGGER_NAN", "a+b")}
         ]
         proc4, _ = run_embedded(rows_nan, oracle_stub)
         self.assertNotEqual(proc4.returncode, 0)
         self.assertIn("non_finite=1", proc4.stderr)
+
+        # Case 5 ([A-NC1]): Partial contender maps in wide OR long corpus MUST fail closed (never fallback to ""/0.0)
+        proc_partial_wide, _ = run_embedded(
+            [{"formula_id": "pw0", "reference_latex": "a+b", "candidates": {"athena_core": "a+b"}}],
+            oracle_stub,
+            expected_n="1",
+        )
+        self.assertNotEqual(proc_partial_wide.returncode, 0)
+        self.assertIn("missing required contenders", proc_partial_wide.stderr)
+        proc_partial_long, _ = run_embedded(
+            [
+                {"formula_id": "pl0", "reference_latex": "a+b", "contender_id": c, "candidate_latex": "a+b"}
+                for c in ("athena_core", "clean_html")
+            ],
+            oracle_stub,
+            expected_n="1",
+        )
+        self.assertNotEqual(proc_partial_long.returncode, 0)
+        self.assertIn("missing required contenders", proc_partial_long.stderr)
 
     def test_a_nc5_systemd_run_oom_soak_does_not_abort_under_set_euo_pipefail(self) -> None:
         plans = p3.build_default_wave_plans("audit-anc5")
@@ -1676,80 +1702,92 @@ class MathThreeTierOracle:
             self.assertIn("cell_rc=0", script)
             self.assertEqual(script.count("|| cell_rc=$?"), 2)
             self.assertIn('"exit_code": rc', script)
-            self.assertIn('"oom_killed": rc in (137, 134)', script)
+            self.assertIn('"oom_killed": oom_killed', script)
+            self.assertIn('"cgroup_oom_kill_count": oom_kill_count', script)
 
-        # Extract the real Section 4 soak loop from W1 and run it under bash -euo pipefail
         w1 = plans["W1"].remote_scripts["sut"]
-        sec4_start = w1.index("# 4. 1M-page cgroups v2")
-        sec5_start = w1.index("# 5. cgroups v2 cpu.max")
-        soak_loop = w1[sec4_start:sec5_start]
+        soak_loop = w1[w1.index("# 4. 1M-page cgroups v2"):w1.index("# 5. cgroups v2 cpu.max")]
 
-        def run_soak_sim(rc_128: int, rc_256: int, rc_512: int) -> tuple[subprocess.CompletedProcess[str], dict[str, dict]]:
+        def run_soak_sim(
+            rc_128: int,
+            rc_256: int,
+            rc_512: int,
+            *,
+            ok128: str = "1",
+            ok256: str = "0",
+            sr128: str = "oom-kill",
+            sr256: str = "timeout",
+        ) -> tuple[subprocess.CompletedProcess[str], dict[str, dict]]:
             with tempfile.TemporaryDirectory() as td_str:
                 td = Path(td_str)
                 art = td / "artifacts"
                 (art / "raw").mkdir(parents=True)
                 fake_bin = td / "bin"
                 fake_bin.mkdir()
-                (fake_bin / "timeout").write_text("#!/usr/bin/env bash\nshift\nexec \"$@\"\n", encoding="utf-8")
+                (fake_bin / "timeout").write_text("#!/usr/bin/env bash\nshift 2\nexec \"$@\"\n", encoding="utf-8")
                 (fake_bin / "timeout").chmod(0o755)
+                (fake_bin / "systemctl").write_text(
+                    "#!/usr/bin/env bash\nprop=\"\"; unit=\"\"\n"
+                    "for a in \"$@\"; do case \"$a\" in --property=*) prop=\"${a#--property=}\";; *.scope) unit=\"$a\";; esac; done\n"
+                    f"if [[ \"${{1:-}}\" == \"show\" && \"$prop\" == \"Result\" ]]; then case \"$unit\" in *-128-*) echo \"{sr128}\";; *-256-*) echo \"{sr256}\";; *) echo \"success\";; esac; fi\nexit 0\n",
+                    encoding="utf-8",
+                )
+                (fake_bin / "systemctl").chmod(0o755)
                 (fake_bin / "sudo").write_text(
                     "#!/usr/bin/env bash\n"
-                    'for a in "$@"; do\n'
-                    '  case "$a" in\n'
-                    f"    MemoryMax=128M) echo '{{}}'; exit {rc_128} ;;\n"
-                    f"    MemoryMax=256M) echo '{{}}'; exit {rc_256} ;;\n"
-                    f"    MemoryMax=512M) echo '{{}}'; exit {rc_512} ;;\n"
-                    "  esac\n"
+                    "if [[ \"${1:-}\" == \"systemctl\" ]]; then exit 0; fi\n"
+                    "mem=\"\"; ev=\"\"; take=0\n"
+                    "for a in \"$@\"; do\n"
+                    "  if [[ \"$take\" -eq 1 ]]; then ev=\"$a\"; take=2; continue; fi\n"
+                    "  if [[ \"$a\" == \"_\" && \"$take\" -eq 0 ]]; then take=1; continue; fi\n"
+                    "  case \"$a\" in MemoryMax=*) mem=\"${a#MemoryMax=}\";; esac\n"
                     "done\n"
-                    "exit 99\n",
+                    f"case \"$mem\" in\n"
+                    f"  128M) [[ -n \"$ev\" ]] && printf \"oom_kill {ok128}\n\" > \"$ev\"; echo '{{}}'; exit {rc_128};;\n"
+                    f"  256M) [[ -n \"$ev\" ]] && printf \"oom_kill {ok256}\n\" > \"$ev\"; echo '{{}}'; exit {rc_256};;\n"
+                    f"  512M) [[ -n \"$ev\" ]] && printf \"oom_kill 0\n\" > \"$ev\"; echo '{{}}'; exit {rc_512};;\n"
+                    "esac\nexit 99\n",
                     encoding="utf-8",
                 )
                 (fake_bin / "sudo").chmod(0o755)
-
                 harness = (
-                    "#!/usr/bin/env bash\n"
-                    "set -euo pipefail\n"
-                    f'export PATH="{fake_bin}:$PATH"\n'
-                    'WAVE_ID="W1"\n'
-                    f'ARTIFACTS_DIR="{art}"\n'
-                    'ALLOCATORS=("glibc" "jemalloc" "mimalloc")\n'
-                    "CGROUP_MEM_MIBS=(128 256 512)\n"
-                    "PER_CELL_SOAK_TIMEOUT_S=60\n"
-                    'LAST_MODE_A_MEM_BIN="/bin/true"\n'
-                    'REAL_BENCH_URL="https://en.wikipedia.org/wiki/HTML"\n'
-                    'BENCH_HTML="/dev/null"\n'
-                    'resolve_allocator_so() {\n'
-                    '  if [[ "$1" == "glibc" ]]; then echo ""; else echo "/fake/lib$1.so"; fi\n'
-                    "}\n"
+                    f"#!/usr/bin/env bash\nset -euo pipefail\nexport PATH=\"{fake_bin}:$PATH\"\n"
+                    f"WAVE_ID=\"W1\"\nARTIFACTS_DIR=\"{art}\"\nALLOCATORS=(\"glibc\" \"jemalloc\" \"mimalloc\")\n"
+                    "CGROUP_MEM_MIBS=(128 256 512)\nPER_CELL_SOAK_TIMEOUT_S=60\nLAST_MODE_A_MEM_BIN=\"/bin/true\"\n"
+                    "REAL_BENCH_URL=\"https://en.wikipedia.org/wiki/HTML\"\nBENCH_HTML=\"/dev/null\"\n"
+                    "resolve_allocator_so() { if [[ \"$1\" == \"glibc\" ]]; then echo \"\"; else echo \"/fake/lib$1.so\"; fi; }\n"
                     + soak_loop
                 )
                 proc = subprocess.run(["bash", "-c", harness], text=True, capture_output=True, check=False)
-                psi_files = {
-                    p.name: json.loads(p.read_text(encoding="utf-8"))
-                    for p in sorted((art / "raw").glob("psi_*.json"))
-                }
+                psi_files = {p.name: json.loads(p.read_text(encoding="utf-8")) for p in sorted((art / "raw").glob("psi_*.json"))}
                 return proc, psi_files
 
-        # 128 MiB -> OOM rc=137, 256 MiB -> alloc abort rc=134, 512 MiB -> rc=0: MUST NOT abort & completes all 9 cells
-        proc_oom, psi_oom = run_soak_sim(137, 134, 0)
+        proc_oom, psi_oom = run_soak_sim(137, 134, 0, ok128="1", sr128="oom-kill")
         self.assertEqual(proc_oom.returncode, 0, proc_oom.stderr)
         self.assertEqual(len(psi_oom), 9)
         for alloc in ("glibc", "jemalloc", "mimalloc"):
             self.assertEqual(psi_oom[f"psi_{alloc}_128m.json"]["exit_code"], 137)
             self.assertTrue(psi_oom[f"psi_{alloc}_128m.json"]["oom_killed"])
+            self.assertFalse(psi_oom[f"psi_{alloc}_128m.json"]["timed_out"])
+            self.assertEqual(psi_oom[f"psi_{alloc}_128m.json"]["exit_classification"], "cgroup_oom_kill")
             self.assertEqual(psi_oom[f"psi_{alloc}_256m.json"]["exit_code"], 134)
             self.assertTrue(psi_oom[f"psi_{alloc}_256m.json"]["oom_killed"])
             self.assertEqual(psi_oom[f"psi_{alloc}_512m.json"]["exit_code"], 0)
             self.assertFalse(psi_oom[f"psi_{alloc}_512m.json"]["oom_killed"])
 
-        # Unexpected non-OOM failure (e.g., CLI error rc=2) MUST still fail closed!
+        proc_disamb, psi_disamb = run_soak_sim(137, 137, 0, ok128="1", ok256="0", sr128="oom-kill", sr256="timeout")
+        self.assertEqual(proc_disamb.returncode, 0, proc_disamb.stderr)
+        for alloc in ("glibc", "jemalloc", "mimalloc"):
+            self.assertTrue(psi_disamb[f"psi_{alloc}_128m.json"]["oom_killed"])
+            self.assertFalse(psi_disamb[f"psi_{alloc}_128m.json"]["timed_out"])
+            self.assertFalse(psi_disamb[f"psi_{alloc}_256m.json"]["oom_killed"])
+            self.assertTrue(psi_disamb[f"psi_{alloc}_256m.json"]["timed_out"])
+            self.assertEqual(psi_disamb[f"psi_{alloc}_256m.json"]["exit_classification"], "timeout_sigkill")
+
         proc_err, psi_err = run_soak_sim(2, 0, 0)
         self.assertEqual(proc_err.returncode, 2)
         self.assertIn("FATAL: unexpected soak failure", proc_err.stderr)
         self.assertEqual(psi_err["psi_glibc_128m.json"]["exit_code"], 2)
-
-
 
 
 class Plane3Step2RegressionTests(unittest.TestCase):
@@ -1937,103 +1975,99 @@ class Plane3Step2RegressionTests(unittest.TestCase):
             s = plans[wid].remote_scripts["sut"]
             self.assertNotIn('timeout "${PER_CELL_SOAK_TIMEOUT_S}" sudo', s)
             self.assertEqual(s.count('sudo timeout --kill-after=15 "${PER_CELL_SOAK_TIMEOUT_S}" systemd-run --scope'), 2)
-            self.assertIn("timed_out = rc in (124, 137)", s)
+            self.assertIn('exit_classification = "cgroup_oom_kill"', s)
+            self.assertIn('exit_classification = "timeout_sigkill"', s)
 
         w1 = plans["W1"].remote_scripts["sut"]
-        sec4_start = w1.index("# 4. 1M-page cgroups v2")
-        sec5_start = w1.index("# 5. cgroups v2 cpu.max")
-        soak_loop = w1[sec4_start:sec5_start]
+        soak_loop = w1[w1.index("# 4. 1M-page cgroups v2"):w1.index("# 5. cgroups v2 cpu.max")]
 
-        with tempfile.TemporaryDirectory() as td_str:
-            td = Path(td_str)
+        def run_case(oom_256: str, scope_256: str) -> tuple[Path, Path, Path, Path]:
+            td = Path(tempfile.mkdtemp())
             art = td / "artifacts"
             (art / "raw").mkdir(parents=True)
             fake_bin = td / "bin"
             fake_bin.mkdir()
             sudo_log = td / "sudo_calls.log"
             timeout_log = td / "timeout_calls.log"
-
+            (fake_bin / "systemctl").write_text(
+                "#!/usr/bin/env bash\nprop=\"\"; unit=\"\"\n"
+                "for a in \"$@\"; do case \"$a\" in --property=*) prop=\"${a#--property=}\";; *.scope) unit=\"$a\";; esac; done\n"
+                f"if [[ \"${{1:-}}\" == \"show\" && \"$prop\" == \"Result\" ]]; then case \"$unit\" in *-128-*) echo \"timeout\";; *-256-*) echo \"{scope_256}\";; *) echo \"success\";; esac; fi\nexit 0\n",
+                encoding="utf-8",
+            )
+            (fake_bin / "systemctl").chmod(0o755)
             (fake_bin / "sudo").write_text(
                 "#!/usr/bin/env bash\n"
-                f'echo "$*" >> "{sudo_log}"\n'
-                'if [[ "${1:-}" != "timeout" ]]; then echo "sudo expected timeout first, got ${1:-}" >&2; exit 88; fi\n'
-                'exec "$@"\n',
+                "if [[ \"${1:-}\" == \"systemctl\" && \"${2:-}\" == \"reset-failed\" ]]; then exit 0; fi\n"
+                f"echo \"$*\" >> \"{sudo_log}\"\n"
+                "if [[ \"${1:-}\" != \"timeout\" ]]; then echo \"sudo expected timeout, got ${1:-}\" >&2; exit 88; fi\nexec \"$@\"\n",
                 encoding="utf-8",
             )
             (fake_bin / "sudo").chmod(0o755)
             (fake_bin / "timeout").write_text(
-                "#!/usr/bin/env bash\n"
-                f'echo "$*" >> "{timeout_log}"\n'
-                'if [[ "${1:-}" != "--kill-after=15" ]]; then echo "missing --kill-after=15" >&2; exit 89; fi\n'
-                "shift 2\n"
-                'exec "$@"\n',
+                f"#!/usr/bin/env bash\necho \"$*\" >> \"{timeout_log}\"\nif [[ \"${{1:-}}\" != \"--kill-after=15\" ]]; then exit 89; fi\nshift 2\nexec \"$@\"\n",
                 encoding="utf-8",
             )
             (fake_bin / "timeout").chmod(0o755)
             (fake_bin / "systemd-run").write_text(
-                "#!/usr/bin/env bash\n"
-                'for a in "$@"; do\n'
-                '  case "$a" in\n'
-                '    MemoryMax=128M) echo "{}"; exit 124 ;;\n'
-                '    MemoryMax=256M) echo "{}"; exit 137 ;;\n'
-                '    MemoryMax=512M) echo "{}"; exit 0 ;;\n'
-                "  esac\n"
+                "#!/usr/bin/env bash\nmem=\"\"; ev=\"\"; take=0\n"
+                "for a in \"$@\"; do\n"
+                "  if [[ \"$take\" -eq 1 ]]; then ev=\"$a\"; take=2; continue; fi\n"
+                "  if [[ \"$a\" == \"_\" && \"$take\" -eq 0 ]]; then take=1; continue; fi\n"
+                "  case \"$a\" in MemoryMax=*) mem=\"${a#MemoryMax=}\";; esac\n"
                 "done\n"
-                "exit 97\n",
+                f"case \"$mem\" in\n"
+                f"  128M) [[ -n \"$ev\" ]] && printf \"oom_kill 0\n\" > \"$ev\"; echo '{{}}'; exit 124;;\n"
+                f"  256M) [[ -n \"$ev\" ]] && printf \"oom_kill {oom_256}\n\" > \"$ev\"; echo '{{}}'; exit 137;;\n"
+                f"  512M) [[ -n \"$ev\" ]] && printf \"oom_kill 0\n\" > \"$ev\"; echo '{{}}'; exit 0;;\n"
+                "esac\nexit 97\n",
                 encoding="utf-8",
             )
             (fake_bin / "systemd-run").chmod(0o755)
-
             harness = (
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                f'export PATH="{fake_bin}:$PATH"\n'
-                'WAVE_ID="W1"\n'
-                f'ARTIFACTS_DIR="{art}"\n'
-                'ALLOCATORS=("glibc" "jemalloc" "mimalloc")\n'
-                "CGROUP_MEM_MIBS=(128 256 512)\n"
-                "PER_CELL_SOAK_TIMEOUT_S=60\n"
-                'LAST_MODE_A_MEM_BIN="/bin/true"\n'
-                'REAL_BENCH_URL="https://en.wikipedia.org/wiki/HTML"\n'
-                'BENCH_HTML="/dev/null"\n'
-                'resolve_allocator_so() {\n'
-                '  if [[ "$1" == "glibc" ]]; then echo ""; else echo "/fake/lib$1.so"; fi\n'
-                "}\n"
+                f"#!/usr/bin/env bash\nset -euo pipefail\nexport PATH=\"{fake_bin}:$PATH\"\n"
+                f"WAVE_ID=\"W1\"\nARTIFACTS_DIR=\"{art}\"\nALLOCATORS=(\"glibc\" \"jemalloc\" \"mimalloc\")\n"
+                "CGROUP_MEM_MIBS=(128 256 512)\nPER_CELL_SOAK_TIMEOUT_S=60\nLAST_MODE_A_MEM_BIN=\"/bin/true\"\n"
+                "REAL_BENCH_URL=\"https://en.wikipedia.org/wiki/HTML\"\nBENCH_HTML=\"/dev/null\"\n"
+                "resolve_allocator_so() { if [[ \"$1\" == \"glibc\" ]]; then echo \"\"; else echo \"/fake/lib$1.so\"; fi; }\n"
                 + soak_loop
             )
             proc = subprocess.run(["bash", "-c", harness], text=True, capture_output=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
+            return td, art, sudo_log, timeout_log
+
+        td1, art1, sudo_log, timeout_log = run_case("1", "oom-kill")
+        try:
             sudo_lines = sudo_log.read_text(encoding="utf-8").splitlines()
             timeout_lines = timeout_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(sudo_lines), 9)
             self.assertEqual(len(timeout_lines), 9)
             for line in sudo_lines:
                 self.assertTrue(line.startswith("timeout --kill-after=15 60 systemd-run --scope"), line)
-
-            steps_log = (art / "raw" / "w1_steps.log").read_text(encoding="utf-8")
+            steps_log = (art1 / "raw" / "w1_steps.log").read_text(encoding="utf-8")
             self.assertIn("cell_rc=124 signal=SIGTERM outcome=timeout_sigterm", steps_log)
-            self.assertIn("cell_rc=137 signal=SIGKILL outcome=sigkill_oom_or_timeout_kill_after", steps_log)
+            self.assertIn("cell_rc=137 signal=SIGKILL outcome=sigkill_disambiguated", steps_log)
             self.assertIn("cell_rc=0 signal=none outcome=ok", steps_log)
-
             for alloc in ("glibc", "jemalloc", "mimalloc"):
-                p128 = json.loads((art / "raw" / f"psi_{alloc}_128m.json").read_text(encoding="utf-8"))
-                self.assertTrue(p128["timed_out"])
-                self.assertFalse(p128["oom_killed"])
-                self.assertTrue(p128["timeout_sigterm"])
-                self.assertFalse(p128["timeout_or_oom_sigkill"])
-                self.assertEqual(p128["exit_signal"], "SIGTERM")
+                p128 = json.loads((art1 / "raw" / f"psi_{alloc}_128m.json").read_text(encoding="utf-8"))
+                self.assertTrue(p128["timed_out"] and not p128["oom_killed"] and p128["timeout_sigterm"])
+                p256 = json.loads((art1 / "raw" / f"psi_{alloc}_256m.json").read_text(encoding="utf-8"))
+                self.assertTrue(not p256["timed_out"] and p256["oom_killed"] and p256["cgroup_oom_kill_count"] == 1)
+                self.assertEqual(p256["exit_classification"], "cgroup_oom_kill")
+                p512 = json.loads((art1 / "raw" / f"psi_{alloc}_512m.json").read_text(encoding="utf-8"))
+                self.assertTrue(not p512["timed_out"] and not p512["oom_killed"] and p512["exit_signal"] is None)
+        finally:
+            shutil.rmtree(td1, ignore_errors=True)
 
-                p256 = json.loads((art / "raw" / f"psi_{alloc}_256m.json").read_text(encoding="utf-8"))
-                self.assertTrue(p256["timed_out"])
-                self.assertTrue(p256["oom_killed"])
-                self.assertFalse(p256["timeout_sigterm"])
-                self.assertTrue(p256["timeout_or_oom_sigkill"])
-                self.assertEqual(p256["exit_signal"], "SIGKILL")
-
-                p512 = json.loads((art / "raw" / f"psi_{alloc}_512m.json").read_text(encoding="utf-8"))
-                self.assertFalse(p512["timed_out"])
-                self.assertFalse(p512["oom_killed"])
-                self.assertIsNone(p512["exit_signal"])
+        td2, art2, _, _ = run_case("0", "timeout")
+        try:
+            for alloc in ("glibc", "jemalloc", "mimalloc"):
+                p256_to = json.loads((art2 / "raw" / f"psi_{alloc}_256m.json").read_text(encoding="utf-8"))
+                self.assertTrue(p256_to["timed_out"] and not p256_to["oom_killed"])
+                self.assertEqual(p256_to["cgroup_oom_kill_count"], 0)
+                self.assertEqual(p256_to["exit_classification"], "timeout_sigkill")
+        finally:
+            shutil.rmtree(td2, ignore_errors=True)
 
     def test_w5_hardening_wide_and_long_120x6_expected_n_validation_types_and_rfc8259_json(self) -> None:
         import sys
@@ -2165,16 +2199,23 @@ class MathThreeTierOracle:
             self.assertNotEqual(p_bad_n.returncode, 0)
             self.assertIn("expected_n must be > 0", p_bad_n.stderr)
 
+        def _six(first_key: str = "athena_core", first_val: str | object = "x", other_val: str = "x") -> dict:
+            out_m: dict = {first_key: first_val}
+            for c in contenders:
+                if c != first_key.strip():
+                    out_m[c] = other_val
+            return out_m
+
         # 5. Non-(str|None) inputs rejected (bool, int, list, dict)
         for bad_val in (True, False, 123, ["x"], {"k": "v"}):
             p_bad_ref, _ = run_embedded(
-                [{"formula_id": "badref", "reference_latex": bad_val, "candidates": {"athena_core": "x"}}],
+                [{"formula_id": "badref", "reference_latex": bad_val, "candidates": _six()}],
                 oracle_stub,
                 "1",
             )
             self.assertNotEqual(p_bad_ref.returncode, 0)
             p_bad_cand, _ = run_embedded(
-                [{"formula_id": "badcand", "reference_latex": "x", "candidates": {"athena_core": bad_val}}],
+                [{"formula_id": "badcand", "reference_latex": "x", "candidates": _six("athena_core", bad_val)}],
                 oracle_stub,
                 "1",
             )
@@ -2183,7 +2224,7 @@ class MathThreeTierOracle:
         # 6. Out-of-bounds & NaN/Inf precision/recall/cdm_f1 in BOTH Phase 1 and Phase 2 fail closed AND produce valid RFC 8259 JSON
         for gold_bad_tok in ("GOLD_NAN_PREC", "GOLD_OOB_F1"):
             p_g, out_g = run_embedded(
-                [{"formula_id": "gbad", "reference_latex": gold_bad_tok, "candidates": {"athena_core": "x"}}],
+                [{"formula_id": "gbad", "reference_latex": gold_bad_tok, "candidates": _six()}],
                 oracle_stub,
                 "1",
             )
@@ -2194,7 +2235,7 @@ class MathThreeTierOracle:
 
         for cand_bad_tok in ("CAND_OOB_PREC", "CAND_NEG_REC", "CAND_INF", "CAND_BOOL_PREC"):
             p_c, out_c = run_embedded(
-                [{"formula_id": "cbad", "reference_latex": "x+y", "candidates": {"athena_core": cand_bad_tok}}],
+                [{"formula_id": "cbad", "reference_latex": "x+y", "candidates": _six("athena_core", cand_bad_tok, "x+y")}],
                 oracle_stub,
                 "1",
             )
@@ -2218,7 +2259,7 @@ class MathThreeTierOracle:
         }
 """
         p_trim, out_trim = run_embedded(
-            [{"formula_id": "real_fid", "reference_latex": "x+1", "candidates": {" athena_core ": "NEG_ZERO"}}],
+            [{"formula_id": "real_fid", "reference_latex": "x+1", "candidates": _six(" athena_core ", "NEG_ZERO")}],
             spoof_oracle,
             "1",
         )
@@ -2231,21 +2272,166 @@ class MathThreeTierOracle:
         self.assertEqual(math.copysign(1.0, first_cand["cdm_f1"]), 1.0)
         self.assertEqual(math.copysign(1.0, first_cand["precision"]), 1.0)
 
+        dup_map = _six()
+        dup_map[" athena_core "] = "b"
         p_dup_trim, _ = run_embedded(
-            [{"formula_id": "dup_trim", "reference_latex": "x+1", "candidates": {"athena_core": "a", " athena_core ": "b"}}],
+            [{"formula_id": "dup_trim", "reference_latex": "x+1", "candidates": dup_map}],
             spoof_oracle,
             "1",
         )
         self.assertNotEqual(p_dup_trim.returncode, 0)
 
         p_gfail, out_gfail = run_embedded(
-            [{"formula_id": "g_fail", "reference_latex": "GOLD_NAN_PREC", "candidates": {"athena_core": "x"}}],
+            [{"formula_id": "g_fail", "reference_latex": "GOLD_NAN_PREC", "candidates": _six()}],
             oracle_stub,
             "1",
         )
         self.assertNotEqual(p_gfail.returncode, 0)
         assert out_gfail is not None
         self.assertEqual(out_gfail["corpus_format"], "wide")
+
+
+class Plane3FOrch01AndW6Tests(unittest.TestCase):
+    """Verify F-ORCH-01 orchestrator security hardening and Wave W6 real Linux verification."""
+
+    def test_f_orch_01_host_key_lssd_rustup_tls_auth_and_quarantine(self) -> None:
+        kh = Path("/tmp/test-run-kh/iap_known_hosts")
+        ssh_cmd = p3.build_iap_ssh_command(
+            "athena-w1", "true", zone="us-central1-c",
+            project_id=p3.AUTHORIZED_PROJECT_ID, known_hosts_file=kh,
+        )
+        scp_cmd = p3.build_iap_scp_command(
+            "/a", "/b", zone="us-central1-c",
+            project_id=p3.AUTHORIZED_PROJECT_ID, known_hosts_file=kh,
+        )
+        for cmd in (ssh_cmd, scp_cmd):
+            joined = " ".join(cmd)
+            self.assertNotIn("strict-host-key-checking=no", joined)
+            self.assertIn("-oStrictHostKeyChecking=accept-new", joined)
+            self.assertIn(f"-oUserKnownHostsFile={kh}", joined)
+
+        plans = p3.build_default_wave_plans("forch01-audit", c4a_zone="us-central1-a")
+        self.assertEqual(plans["W4"].vms[0].zone, "us-central1-a")
+        self.assertEqual(plans["W6"].vms[0].machine_type, "c4-standard-16-lssd")
+        self.assertEqual(sum(v.vcpus for v in plans["W6"].vms), 16)
+
+        for wid, plan in plans.items():
+            for role, script in plan.remote_scripts.items():
+                self.assertNotIn("0777", script, f"{wid}:{role} leaked chmod 0777")
+                if "RUSTUP_VERSION=" in script:
+                    self.assertIn('RUSTUP_VERSION="1.29.1"', script)
+                    self.assertIn("sha256sum -c -", script)
+                    self.assertNotIn("sh.rustup.rs", script)
+                self.assertNotIn("athena-plane3-", script, f"{wid}:{role} has predictable token fallback")
+
+        for wid in ("W3", "W4"):
+            sut_s = plans[wid].remote_scripts["sut"]
+            lg_s = plans[wid].remote_scripts["loadgen"]
+            self.assertIn('ATHENA_MCP_MAX_INFLIGHT="64"', sut_s)
+            self.assertIn("sut_ca.pem", sut_s)
+            self.assertIn("--ca-pem", sut_s)
+            self.assertIn('SUT_URL="https://', lg_s)
+            self.assertIn('SUT_MCP_URL="https://', lg_s)
+            self.assertIn('SUT_CA_PEM_PATH="${SUT_CA_PEM_PATH}"', lg_s)
+            self.assertIn('ATHENA_L03_AUTH_TOKEN="${MCP_AUTH_TOKEN}"', lg_s)
+            self.assertIn("--timeout-s 60", lg_s)
+
+        w5_s = plans["W5"].remote_scripts["cdm"]
+        self.assertIn("w5_f_oracles_01_validation.json", w5_s)
+        self.assertIn('"kpsewhich", "-var-value=openin_any"', w5_s)
+        self.assertIn('"kpsewhich", "-var-value=openout_any"', w5_s)
+        self.assertIn("MathThreeTierOracle", w5_s)
+
+        w6_s = plans["W6"].remote_scripts["sut"]
+        for needle in (
+            "g19_11",
+            "1.100.0",
+            'CARGO_TARGET_DIR="/mnt/lssd/test_target_new"',
+            "mode_b_pool",
+            "--budget-clock thread_cpu",
+            "50000 100000",
+            "--isolate-arms",
+            "legal_acq_c9.py",
+            "20261124",
+            "memory.events",
+            "emit_sha256_manifest",
+        ):
+            self.assertIn(needle, w6_s)
+
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            fake_runner = lambda cmd, env=None, timeout_s=60.0: p3.CommandResult(0, "", "")
+            orch = p3.Plane3Orchestrator(dry_run=True, runner=fake_runner)
+            receipt = orch.run_wave(
+                plans["W3"], run_id="forch01-dry", local_work_root=td,
+                upload_to_gcs=False, load_to_bq=False,
+            )
+            self.assertEqual(receipt.status, "dry_run")
+            cmds_joined = "\n".join(" ".join(c) if isinstance(c, (list, tuple)) else str(c) for c in receipt.commands_recorded)
+            self.assertIn(".athena_l03_token", cmds_joined)
+            self.assertIn("athena_sut_ca.pem", cmds_joined)
+            self.assertIn("iap_known_hosts", cmds_joined)
+            self.assertNotIn("strict-host-key-checking=no", cmds_joined)
+            self.assertFalse((td / "forch01-dry" / "W3" / "scripts" / ".athena_l03_token_W3").exists())
+
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            poison = [True]
+
+            def mock_runner(cmd: list[str], env: dict[str, str] | None = None, timeout_s: float = 60.0) -> p3.CommandResult:
+                joined = " ".join(cmd)
+                if "instances" in cmd and "list" in cmd:
+                    return p3.CommandResult(0, "[]", "")
+                if "compute" in cmd and "scp" in cmd and "athena_artifacts/*" in joined:
+                    dest = Path(cmd[-2])
+                    (dest / "raw").mkdir(parents=True, exist_ok=True)
+                    payload = b"verified-content\n"
+                    (dest / "raw" / "probe.txt").write_bytes(payload)
+                    digest = ("0" * 64) if poison[0] else hashlib.sha256(payload).hexdigest()
+                    (dest / "SHA256SUMS.txt").write_text(f"{digest}  raw/probe.txt\n", encoding="utf-8")
+                return p3.CommandResult(0, "", "")
+
+            orch = p3.Plane3Orchestrator(dry_run=False, runner=mock_runner)
+            with self.assertRaises(RuntimeError):
+                orch.run_wave(plans["W5"], run_id="poison-test", local_work_root=td, upload_to_gcs=False, load_to_bq=False)
+            w_bad = td / "poison-test" / "W5"
+            self.assertFalse((w_bad / "artifacts" / "raw" / "probe.txt").exists())
+            self.assertFalse((w_bad / ".quarantine_W5").exists())
+            self.assertEqual(json.loads((w_bad / "receipt_W5.json").read_text(encoding="utf-8"))["status"], "failed")
+
+            poison[0] = False
+            ok_rcpt = orch.run_wave(plans["W5"], run_id="valid-test", local_work_root=td, upload_to_gcs=False, load_to_bq=False)
+            w_ok = td / "valid-test" / "W5"
+            self.assertEqual(ok_rcpt.status, "completed")
+            self.assertTrue((w_ok / "artifacts" / "raw" / "probe.txt").exists())
+            self.assertFalse((w_ok / ".quarantine_W5").exists())
+            self.assertIn("raw/probe.txt", ok_rcpt.verified_artifacts)
+
+    def test_w6_cli_plan_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc_plan = p3.main([
+                    "--run-id", "w6-cli-check", "--waves", "W6", "--print-plan-json",
+                ])
+            self.assertEqual(rc_plan, 0)
+            pj = json.loads(out_buf.getvalue())
+            self.assertEqual(list(pj.keys()), ["W6"])
+            self.assertEqual(pj["W6"]["vms"][0]["machine_type"], "c4-standard-16-lssd")
+
+            dry_buf = io.StringIO()
+            with redirect_stdout(dry_buf):
+                rc_dry = p3.main([
+                    "--run-id", "w6-dry-check", "--work-root", str(td),
+                    "--waves", "W6", "--dry-run",
+                ])
+            self.assertEqual(rc_dry, 0)
+            dj = json.loads(dry_buf.getvalue())
+            self.assertTrue(dj["dry_run"])
+            waves = dj["waves"]
+            wave_ids = list(waves.keys()) if isinstance(waves, dict) else [w["wave_id"] for w in waves]
+            self.assertEqual(wave_ids, ["W6"])
 
 
 if __name__ == "__main__":

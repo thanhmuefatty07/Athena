@@ -29,7 +29,7 @@ jobs:
           git diff --exit-code "${PHASE_A_SHA}..HEAD" -- src/
           git diff --exit-code HEAD -- src/
           test -z "$(git status --porcelain -- src/)"
-      - name: Check formatting across all 4 Cargo manifests and standalone probes
+      - name: Check formatting across all 5 Cargo manifests and standalone probes
         shell: bash
         run: |
           set -euo pipefail
@@ -37,7 +37,8 @@ jobs:
             Cargo.toml \
             cloud_experiments/lexbor_adapter/Cargo.toml \
             cloud_experiments/mcp_sdk/rust/Cargo.toml \
-            cloud_experiments/athena_cloudbench/Cargo.toml; do
+            cloud_experiments/athena_cloudbench/Cargo.toml \
+            cloud_experiments/h2_torture_origin/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" --all -- --check
           done
           rustfmt --edition 2024 --check \
@@ -64,7 +65,7 @@ jobs:
             echo "ATHENA_LEXBOR_INCLUDE_DIR=${inc_dir}"
             echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
           } >> "$GITHUB_ENV"
-      - name: Run Clippy (-D warnings) across all 4 Cargo manifests
+      - name: Run Clippy (-D warnings) across all 5 Cargo manifests
         shell: bash
         run: |
           set -euo pipefail
@@ -72,7 +73,32 @@ jobs:
           cargo clippy --locked --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml --all-targets -- -D warnings
-      - name: Run locked Rust test suites across all 4 Cargo manifests
+          cargo clippy --locked --manifest-path cloud_experiments/h2_torture_origin/Cargo.toml --all-targets -- -D warnings
+      - name: Run cargo-deny (0.22.2) policy checks across all 5 Cargo manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          DENY_VER="0.22.2"
+          DENY_TAR="cargo-deny-${DENY_VER}-x86_64-unknown-linux-musl.tar.gz"
+          DENY_SHA256="9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
+          mkdir -p /tmp/athena-cargo-deny "${HOME}/.cargo/bin"
+          curl -sSfL --proto '=https' --tlsv1.2 \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VER}/${DENY_TAR}" \
+            -o "/tmp/athena-cargo-deny/${DENY_TAR}"
+          echo "${DENY_SHA256}  /tmp/athena-cargo-deny/${DENY_TAR}" | sha256sum -c -
+          tar -xzf "/tmp/athena-cargo-deny/${DENY_TAR}" -C /tmp/athena-cargo-deny
+          install -m 0755 "/tmp/athena-cargo-deny/cargo-deny-${DENY_VER}-x86_64-unknown-linux-musl/cargo-deny" "${HOME}/.cargo/bin/cargo-deny"
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          cargo deny --version
+          for manifest in \
+            Cargo.toml \
+            cloud_experiments/lexbor_adapter/Cargo.toml \
+            cloud_experiments/mcp_sdk/rust/Cargo.toml \
+            cloud_experiments/athena_cloudbench/Cargo.toml \
+            cloud_experiments/h2_torture_origin/Cargo.toml; do
+            cargo deny --manifest-path "$manifest" check advisories bans licenses sources
+          done
+      - name: Run locked Rust test suites across all 5 Cargo manifests
         shell: bash
         run: |
           set -euo pipefail
@@ -80,6 +106,7 @@ jobs:
           cargo test --locked --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml
           cargo test --locked --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml
           cargo test --locked --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml
+          cargo test --locked --manifest-path cloud_experiments/h2_torture_origin/Cargo.toml
       - run: cargo build --locked --release --features research-probes
 
   linux-platform-gates:
@@ -238,7 +265,7 @@ jobs:
         with:
           toolchain: '1.99.1'
           components: rustfmt, clippy
-      - name: Verify native aarch64-unknown-linux-gnu Lexbor smoke and 4-manifest tests
+      - name: Verify native aarch64-unknown-linux-gnu Lexbor smoke and 5-manifest tests
         shell: bash
         run: |
           set -euo pipefail
@@ -265,6 +292,7 @@ jobs:
           cargo test --locked --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml
           cargo test --locked --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml
           cargo test --locked --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml
+          cargo test --locked --manifest-path cloud_experiments/h2_torture_origin/Cargo.toml
 
   nightly-sanitizers:
     runs-on: ubuntu-24.04
@@ -352,3 +380,106 @@ jobs:
             --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml \
             --no-default-features \
             --lib
+
+  v5-security-and-suites-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.21.1'
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
+        with:
+          toolchain: '1.99.1'
+      - name: Verify Phase A src/ immutability
+        shell: bash
+        run: |
+          set -euo pipefail
+          PHASE_A_SHA="61a9cad911a05cdaf593db87ddbfdf2161d37481"
+          git merge-base --is-ancestor "${PHASE_A_SHA}" HEAD
+          git diff --exit-code "${PHASE_A_SHA}..HEAD" -- src/
+          git diff --exit-code HEAD -- src/
+          test -z "$(git status --porcelain -- src/)"
+      - name: Install pinned Python v5 test dependencies
+        run: |
+          timeout --kill-after=15s 300s python -m pip install --disable-pip-version-check --no-input --no-cache-dir \
+            numpy==2.5.4 pyarrow==26.0.1 scipy==1.18.1 sympy==1.14.0 \
+            html5lib==1.1 regex==2026.11.9 brotli==1.2.1 zstandard==0.25.0 \
+            lxml==6.1.3 lxml_html_clean==0.4.6
+      - name: Build Lexbor, Rust probes, and MCP SDK fixtures for v5 suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/athena-lexbor-v5
+          timeout --kill-after=15s 300s bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-v5
+          lib_dir="/tmp/athena-lexbor-v5/install-none/lib"
+          if [[ ! -f "${lib_dir}/liblexbor_static.a" && -f "/tmp/athena-lexbor-v5/install-none/lib64/liblexbor_static.a" ]]; then
+            lib_dir="/tmp/athena-lexbor-v5/install-none/lib64"
+          fi
+          inc_dir="/tmp/athena-lexbor-v5/install-none/include"
+          archive="/tmp/athena-lexbor-v5/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
+          export ATHENA_LEXBOR_LIB_DIR="${lib_dir}"
+          export ATHENA_LEXBOR_INCLUDE_DIR="${inc_dir}"
+          export ATHENA_LEXBOR_ARCHIVE="${archive}"
+          {
+            echo "ATHENA_LEXBOR_LIB_DIR=${lib_dir}"
+            echo "ATHENA_LEXBOR_INCLUDE_DIR=${inc_dir}"
+            echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
+          } >> "$GITHUB_ENV"
+          timeout --kill-after=15s 600s cargo build --locked --release --features research-probes --bin core_probe
+          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --locked --release
+          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml --locked --release
+          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml --locked --release --features engine
+          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/h2_torture_origin/Cargo.toml --locked --release
+          timeout --kill-after=15s 300s npm --prefix cloud_experiments/mcp_sdk/typescript ci --ignore-scripts --no-audit --no-fund
+      - name: Check GCE W1-W6 scripts bash -n and embedded Python AST syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import ast, re, subprocess, sys
+          sys.path.insert(0, "cloud_experiments")
+          import plane3_gcp_orchestrator as p3
+          plans = p3.build_default_wave_plans("ci-syntax-check")
+          pat = re.compile(r"<<'(__PY_[A-Z0-9_]+__)'\n(.*?)\n\1", re.DOTALL)
+          for wid, plan in sorted(plans.items()):
+              for role, script in sorted(plan.remote_scripts.items()):
+                  proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+                  assert proc.returncode == 0, f"{wid}/{role} bash -n failed: {proc.stderr}"
+                  for m in pat.finditer(script):
+                      ast.parse(m.group(2))
+          PY
+      - name: Run v5 security and verification test suites with -W error -X dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=30s 900s python -B -W error -X dev -m unittest \
+            cloud_experiments.test_oracles_v5 \
+            cloud_experiments.test_stats_v5 \
+            cloud_experiments.test_runner_ledger_v5 \
+            cloud_experiments.test_cloud_suites_v5 \
+            cloud_experiments.test_legal_acq_c9 \
+            cloud_experiments.test_plane3_gcp_orchestrator \
+            cloud_experiments.mcp_sdk.test_driver -v 2>&1 | tee v5-harness.log
+      - name: Verify zero skipped tests in v5 security and suites harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq '^OK \(skipped=[1-9][0-9]*\)' v5-harness.log; then
+            echo 'A v5 security/suites gate test was skipped.' >&2
+            exit 1
+          fi
+      - name: Upload v5 gate evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: athena-v5-gates-${{ github.run_id }}
+          if-no-files-found: warn
+          retention-days: 14
+          path: v5-harness.log

@@ -111,6 +111,7 @@ CLOUD_EXPERIMENT_BUNDLE_FILES = (
     "cloud_experiments/h2_torture_origin/src/main.rs",
     "cloud_experiments/http_transport.py",
     "cloud_experiments/leakage.py",
+    "cloud_experiments/legal_acq_c9.py",
     "cloud_experiments/lexbor/build_and_smoke.sh",
     "cloud_experiments/lexbor/canary.c",
     "cloud_experiments/lexbor_adapter/Cargo.lock",
@@ -149,6 +150,7 @@ CLOUD_EXPERIMENT_BUNDLE_FILES = (
     "cloud_experiments/nim.py",
     "cloud_experiments/oracles_v5.py",
     "cloud_experiments/parser_study.py",
+    "cloud_experiments/plane3_gcp_orchestrator.py",
     "cloud_experiments/process_isolation.py",
     "cloud_experiments/render_plan_section.py",
     "cloud_experiments/research.py",
@@ -163,8 +165,10 @@ CLOUD_EXPERIMENT_BUNDLE_FILES = (
     "cloud_experiments/test_campaign.py",
     "cloud_experiments/test_cloud_suites_v5.py",
     "cloud_experiments/test_leakage.py",
+    "cloud_experiments/test_legal_acq_c9.py",
     "cloud_experiments/test_lifecycle.py",
     "cloud_experiments/test_oracles_v5.py",
+    "cloud_experiments/test_plane3_gcp_orchestrator.py",
     "cloud_experiments/test_runner_ledger_v5.py",
     "cloud_experiments/test_stats_v5.py",
     "cloud_experiments/test_tier_a.py",
@@ -180,12 +184,18 @@ CLOUD_EXPERIMENT_BUNDLE_FILES = (
     "cloud_experiments/vendor/html5ever-0.39.0.crate",
     "cloud_experiments/vendor/html5ever-0.40.1.crate",
     "cloud_experiments/verify_discovery_ledger.py",
+    "cloud_experiments/w5_math_120_corpus.jsonl",
     "cloud_experiments/warc_ingest.py",
     "cloud_experiments/wceb.py",
     "cloud_experiments/wceb_runner.py",
     "cloud_experiments/wceb_v1_tree_manifest.json",
     "cloud_experiments/workloads.py",
 )
+
+# Staged cross-stream corpus created on sister branch s3/oracles-w5; bundled automatically whenever present.
+_PENDING_CROSS_STREAM_BUNDLE_FILES = frozenset({
+    "cloud_experiments/w5_math_120_corpus.jsonl",
+})
 
 
 def audit_decision_map(root, spec):
@@ -473,10 +483,10 @@ def reviewed_cloud_experiment_sources(root):
                 raise ValueError("Unreviewed cloud experiment file: " + name)
             discovered.add(name)
 
-    missing = sorted(allowed - discovered)
+    missing = sorted((allowed - _PENDING_CROSS_STREAM_BUNDLE_FILES) - discovered)
     if missing:
         raise ValueError("Reviewed cloud experiment source is missing: " + missing[0])
-    return sorted(allowed)
+    return sorted(discovered)
 
 
 def paired_rows(rows, case, phase, blocks, iterations, *, order_offset=0):

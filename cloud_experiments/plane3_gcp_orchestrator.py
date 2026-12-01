@@ -25,6 +25,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 AUTHORIZED_PROJECT_ID = "athena-core-research-261017"
 AUTHORIZED_REGION = "us-central1"
 DEFAULT_ZONE = "us-central1-a"
+DEFAULT_C4A_ZONE = "us-central1-b"
 VPC_NETWORK = "athena-research"
 SUBNET_NAME = "athena-research-us"
 SUBNET_CIDR = "10.72.0.0/24"
@@ -1041,17 +1043,28 @@ def build_vm_delete_command(
     ]
 
 
+def _resolve_known_hosts_path(known_hosts_file: Path | str | None = None) -> str:
+    if known_hosts_file is not None:
+        return str(known_hosts_file)
+    return os.environ.get(
+        "ATHENA_IAP_KNOWN_HOSTS",
+        str(Path.home() / ".ssh" / "athena_plane3_known_hosts"),
+    )
+
+
 def build_iap_ssh_command(
     vm_name: str,
     remote_command: str,
     *,
     zone: str = DEFAULT_ZONE,
     project_id: str = AUTHORIZED_PROJECT_ID,
+    known_hosts_file: Path | str | None = None,
 ) -> list[str]:
-    """Build IAP-tunneled `gcloud compute ssh` command."""
+    """Build IAP-tunneled `gcloud compute ssh` command with per-run `accept-new` host-key verification."""
     _validate_project_id(project_id)
     if not _RFC1035_RE.match(vm_name):
         raise SpecValidationError(f"Invalid instance name for SSH: {vm_name!r}")
+    kh = _resolve_known_hosts_path(known_hosts_file)
     return [
         "gcloud",
         "compute",
@@ -1060,7 +1073,8 @@ def build_iap_ssh_command(
         f"--project={project_id}",
         f"--zone={zone}",
         "--tunnel-through-iap",
-        "--strict-host-key-checking=no",
+        "--ssh-flag=-oStrictHostKeyChecking=accept-new",
+        f"--ssh-flag=-oUserKnownHostsFile={kh}",
         f"--command={remote_command}",
         "--quiet",
     ]
@@ -1074,9 +1088,11 @@ def build_iap_scp_command(
     project_id: str = AUTHORIZED_PROJECT_ID,
     recurse: bool = True,
     compress: bool = True,
+    known_hosts_file: Path | str | None = None,
 ) -> list[str]:
-    """Build IAP-tunneled `gcloud compute scp` command."""
+    """Build IAP-tunneled `gcloud compute scp` command with per-run `accept-new` host-key verification."""
     _validate_project_id(project_id)
+    kh = _resolve_known_hosts_path(known_hosts_file)
     cmd = [
         "gcloud",
         "compute",
@@ -1084,7 +1100,8 @@ def build_iap_scp_command(
         f"--project={project_id}",
         f"--zone={zone}",
         "--tunnel-through-iap",
-        "--strict-host-key-checking=no",
+        "--scp-flag=-oStrictHostKeyChecking=accept-new",
+        f"--scp-flag=-oUserKnownHostsFile={kh}",
     ]
     if recurse:
         cmd.append("--recurse")
@@ -1195,7 +1212,8 @@ mount_lssd() {
         sudo mkfs.ext4 -F -m 0 "${devs[0]}"
         sudo mount -o discard,defaults "${devs[0]}" /mnt/lssd
       fi
-      sudo chmod 0777 /mnt/lssd
+      sudo chown "$(id -u):$(id -g)" /mnt/lssd
+      sudo chmod 0750 /mnt/lssd
     fi
   fi
 }
@@ -1334,13 +1352,36 @@ resolve_bolt_rt_instr() {
   fi{bolt_install_block}
   export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
   if ! command -v rustup >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \\
-      sh -s -- -y --profile minimal --default-toolchain {default_tc}
+    local _arch _rustup_target _rustup_sha256 _rustup_url _rustup_bin
+    _arch="$(uname -m)"
+    case "${{_arch}}" in
+      x86_64|amd64)
+        _rustup_target="x86_64-unknown-linux-gnu"
+        _rustup_sha256="dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71"
+        ;;
+      aarch64|arm64)
+        _rustup_target="aarch64-unknown-linux-gnu"
+        _rustup_sha256="15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433"
+        ;;
+      *)
+        echo "FATAL: unsupported architecture for pinned rustup-init: ${{_arch}}" >&2
+        return 1
+        ;;
+    esac
+    _rustup_url="https://static.rust-lang.org/rustup/archive/1.29.1/${{_rustup_target}}/rustup-init"
+    _rustup_bin="$(mktemp /tmp/athena_rustup_init.XXXXXX)"
+    curl --proto '=https' --tlsv1.2 --fail -sSLo "${{_rustup_bin}}" "${{_rustup_url}}"
+    test -s "${{_rustup_bin}}"
+    echo "${{_rustup_sha256}}  ${{_rustup_bin}}" | sha256sum -c -
+    chmod 0700 "${{_rustup_bin}}"
+    "${{_rustup_bin}}" -y --no-modify-path --profile minimal --default-toolchain none
+    rm -f "${{_rustup_bin}}"
     export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
   fi
   for _tc in {tc_list}; do
     rustup toolchain install "${{_tc}}" --profile minimal --component llvm-tools-preview
   done
+  rustup default {default_tc}
 }}
 
 resolve_llvm_profdata() {{
@@ -1674,36 +1715,54 @@ for alloc in "${{ALLOCATORS[@]}}"; do
   for mem_mib in "${{CGROUP_MEM_MIBS[@]}}"; do
     echo "[${{WAVE_ID}}] soak alloc=${{alloc}} ld_preload=${{ALLOC_SO:-none}} mem=${{mem_mib}}MiB MemorySwapMax=0 pages=1000000 per_cell_timeout_s=${{PER_CELL_SOAK_TIMEOUT_S}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
     PSI_BEFORE="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
+    SOAK_UNIT="athena-soak-{wave_id.lower()}-${{alloc}}-${{mem_mib}}-$$"
+    MEM_EVENTS_FILE="${{ARTIFACTS_DIR}}/raw/memory_events_${{alloc}}_${{mem_mib}}m.txt"
+    rm -f "${{MEM_EVENTS_FILE}}"
     cell_rc=0
     if [[ -n "${{ALLOC_SO}}" ]]; then
-      sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope \\
-        -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
-        -E "LD_PRELOAD=${{ALLOC_SO}}" \\
-        "${{LAST_MODE_A_MEM_BIN}}" \\
-          --contender breakthrough \\
-          --url "${{REAL_BENCH_URL}}" \\
-          --boilerplate-policy main_content_v1 \\
-          --charset-mode sniffing_enabled \\
-          --threads 1 --pin-cpu 0 --qos interactive \\
+      sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope --unit="${{SOAK_UNIT}}" \
+        -p "CollectMode=inactive-or-failed" -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \
+        -E "LD_PRELOAD=${{ALLOC_SO}}" \
+        bash -c 'ev="$1"; shift; cg="$(grep "^0::" /proc/self/cgroup 2>/dev/null | cut -d: -f3- || true)"; rc=0; "$@" || rc=$?; if [[ -n "$cg" && -r "/sys/fs/cgroup${{cg}}/memory.events" ]]; then cat "/sys/fs/cgroup${{cg}}/memory.events" > "$ev" 2>/dev/null || true; fi; exit "$rc"' _ "${{MEM_EVENTS_FILE}}" \
+        "${{LAST_MODE_A_MEM_BIN}}" \
+          --contender breakthrough \
+          --url "${{REAL_BENCH_URL}}" \
+          --boilerplate-policy main_content_v1 \
+          --charset-mode sniffing_enabled \
+          --threads 1 --pin-cpu 0 --qos interactive \
           --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json" || cell_rc=$?
     else
-      sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope \\
-        -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \\
-        "${{LAST_MODE_A_MEM_BIN}}" \\
-          --contender breakthrough \\
-          --url "${{REAL_BENCH_URL}}" \\
-          --boilerplate-policy main_content_v1 \\
-          --charset-mode sniffing_enabled \\
-          --threads 1 --pin-cpu 0 --qos interactive \\
+      sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope --unit="${{SOAK_UNIT}}" \
+        -p "CollectMode=inactive-or-failed" -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \
+        bash -c 'ev="$1"; shift; cg="$(grep "^0::" /proc/self/cgroup 2>/dev/null | cut -d: -f3- || true)"; rc=0; "$@" || rc=$?; if [[ -n "$cg" && -r "/sys/fs/cgroup${{cg}}/memory.events" ]]; then cat "/sys/fs/cgroup${{cg}}/memory.events" > "$ev" 2>/dev/null || true; fi; exit "$rc"' _ "${{MEM_EVENTS_FILE}}" \
+        "${{LAST_MODE_A_MEM_BIN}}" \
+          --contender breakthrough \
+          --url "${{REAL_BENCH_URL}}" \
+          --boilerplate-policy main_content_v1 \
+          --charset-mode sniffing_enabled \
+          --threads 1 --pin-cpu 0 --qos interactive \
           --html-file "${{BENCH_HTML}}" > "${{ARTIFACTS_DIR}}/raw/soak_${{alloc}}_${{mem_mib}}m.json" || cell_rc=$?
     fi
+    SYSTEMD_SCOPE_RESULT=""
+    SYSTEMD_CGROUP_PATH=""
+    if command -v systemctl >/dev/null 2>&1; then
+      SYSTEMD_SCOPE_RESULT="$(systemctl show --property=Result --value "${{SOAK_UNIT}}.scope" 2>/dev/null || true)"
+      SYSTEMD_CGROUP_PATH="$(systemctl show --property=ControlGroup --value "${{SOAK_UNIT}}.scope" 2>/dev/null || true)"
+      if [[ ! -s "${{MEM_EVENTS_FILE}}" && -n "${{SYSTEMD_CGROUP_PATH}}" && -r "/sys/fs/cgroup${{SYSTEMD_CGROUP_PATH}}/memory.events" ]]; then
+        cat "/sys/fs/cgroup${{SYSTEMD_CGROUP_PATH}}/memory.events" > "${{MEM_EVENTS_FILE}}" 2>/dev/null || true
+      fi
+      if [[ -n "${{SYSTEMD_SCOPE_RESULT}}" ]]; then
+        sudo systemctl reset-failed "${{SOAK_UNIT}}.scope" 2>/dev/null || true
+      fi
+    fi
+    CGROUP_MEM_EVENTS="$(cat "${{MEM_EVENTS_FILE}}" 2>/dev/null || true)"
     PSI_AFTER="$(cat /proc/pressure/memory 2>/dev/null || echo 'unavailable')"
     cell_signal="none"
     cell_outcome="ok"
     case "${{cell_rc}}" in
       0) cell_signal="none"; cell_outcome="ok" ;;
       124) cell_signal="SIGTERM"; cell_outcome="timeout_sigterm" ;;
-      137) cell_signal="SIGKILL"; cell_outcome="sigkill_oom_or_timeout_kill_after" ;;
+      137) cell_signal="SIGKILL"; cell_outcome="sigkill_disambiguated" ;;
       134) cell_signal="SIGABRT"; cell_outcome="sigabrt_oom_or_abort" ;;
       *)
         if [[ "${{cell_rc}}" -gt 128 ]]; then
@@ -1714,25 +1773,54 @@ for alloc in "${{ALLOCATORS[@]}}"; do
         cell_outcome="unexpected_error"
         ;;
     esac
-    echo "[${{WAVE_ID}}] soak_done alloc=${{alloc}} mem=${{mem_mib}}MiB cell_rc=${{cell_rc}} signal=${{cell_signal}} outcome=${{cell_outcome}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
-    python3 - "${{ARTIFACTS_DIR}}/raw/psi_${{alloc}}_${{mem_mib}}m.json" "${{alloc}}" "${{ALLOC_SO}}" "${{mem_mib}}" "${{PSI_BEFORE}}" "${{PSI_AFTER}}" "${{cell_rc}}" <<'__PY_PSI__'
+    echo "[${{WAVE_ID}}] soak_done alloc=${{alloc}} mem=${{mem_mib}}MiB cell_rc=${{cell_rc}} signal=${{cell_signal}} outcome=${{cell_outcome}} scope_result=${{SYSTEMD_SCOPE_RESULT:-none}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_id.lower()}_steps.log"
+    python3 - "${{ARTIFACTS_DIR}}/raw/psi_${{alloc}}_${{mem_mib}}m.json" "${{alloc}}" "${{ALLOC_SO}}" "${{mem_mib}}" "${{PSI_BEFORE}}" "${{PSI_AFTER}}" "${{cell_rc}}" "${{CGROUP_MEM_EVENTS}}" "${{SYSTEMD_SCOPE_RESULT}}" <<'__PY_PSI__'
 import json, sys
 from pathlib import Path
 rc = int(sys.argv[7])
-timed_out = rc in (124, 137)
+mem_events_raw = sys.argv[8]
+scope_result = sys.argv[9].strip()
+oom_kill_count = None
+for line in mem_events_raw.splitlines():
+    parts = line.strip().split()
+    if len(parts) >= 2 and parts[0] == "oom_kill":
+        try:
+            oom_kill_count = int(parts[1])
+        except ValueError:
+            oom_kill_count = None
+        break
 if rc == 0:
+    oom_killed = False
+    timed_out = False
     exit_signal = None
     exit_classification = "ok"
 elif rc == 124:
+    oom_killed = False
+    timed_out = True
     exit_signal = "SIGTERM"
     exit_classification = "timeout_sigterm"
-elif rc == 137:
-    exit_signal = "SIGKILL"
-    exit_classification = "sigkill_oom_or_timeout_kill_after"
 elif rc == 134:
+    oom_killed = True
+    timed_out = False
     exit_signal = "SIGABRT"
     exit_classification = "sigabrt_oom_or_alloc_abort"
+elif rc == 137:
+    exit_signal = "SIGKILL"
+    if (oom_kill_count is not None and oom_kill_count > 0) or scope_result == "oom-kill":
+        oom_killed = True
+        timed_out = False
+        exit_classification = "cgroup_oom_kill"
+    elif (oom_kill_count is not None and oom_kill_count == 0) or (scope_result and scope_result != "oom-kill"):
+        oom_killed = False
+        timed_out = True
+        exit_classification = "timeout_sigkill"
+    else:
+        oom_killed = False
+        timed_out = True
+        exit_classification = "sigkill_timeout_unconfirmed_oom"
 else:
+    oom_killed = False
+    timed_out = False
     exit_signal = f"SIG_{{rc - 128}}" if rc > 128 else None
     exit_classification = f"unexpected_exit_{{rc}}"
 Path(sys.argv[1]).write_text(json.dumps({{
@@ -1741,10 +1829,12 @@ Path(sys.argv[1]).write_text(json.dumps({{
     "memory_max_mib": int(sys.argv[4]),
     "memory_swap_max": 0,
     "exit_code": rc,
-    "oom_killed": rc in (137, 134),
+    "oom_killed": oom_killed,
     "timed_out": timed_out,
     "timeout_sigterm": rc == 124,
     "timeout_or_oom_sigkill": rc == 137,
+    "cgroup_oom_kill_count": oom_kill_count,
+    "systemd_scope_result": scope_result or None,
     "exit_signal": exit_signal,
     "exit_classification": exit_classification,
     "psi_memory_before": sys.argv[5],
@@ -1815,7 +1905,7 @@ def render_w2_arm64_sut_script(run_id: str, soak_timeout_s: int = 7200) -> str:
     )
 
 def render_two_vm_sut_script(wave_id: str, arch: str, machine_type: str, run_id: str) -> str:
-    """Render 2-phase (start/stop) SUT daemon script running real `h2_torture_origin` + `mcp_sdk/rust`."""
+    """Render 2-phase (start/stop) SUT daemon script running real TLS `h2_torture_origin` + TLS-fronted `mcp_sdk/rust`."""
     return (
         _common_lssd_mount_prelude()
         + _debian13_rustup_bootstrap_snippet(install_bolt=False, toolchains=("1.99.1",))
@@ -1825,8 +1915,12 @@ WAVE_ID={shlex.quote(wave_id)}
 SUT_PHASE="${{SUT_PHASE:-start}}"
 SUT_PORT="${{SUT_PORT:-18080}}"
 MCP_PORT="${{MCP_PORT:-18081}}"
+MCP_INNER_PORT="${{MCP_INNER_PORT:-18082}}"
 H2_PID_FILE="/var/tmp/athena_sut_h2_${{WAVE_ID}}.pid"
 MCP_PID_FILE="/var/tmp/athena_sut_mcp_${{WAVE_ID}}.pid"
+MCP_TLS_PID_FILE="/var/tmp/athena_sut_mcp_tls_${{WAVE_ID}}.pid"
+TLS_DIR="/var/tmp/athena_sut_tls"
+TOKEN_FILE="/var/tmp/.athena_l03_token"
 WORK_SRC="/mnt/lssd/athena"
 
 detect_primary_nic() {{
@@ -1850,6 +1944,12 @@ detect_nic_ipv4() {{
 start_sut_daemon() {{
   mount_lssd
   bootstrap_debian13_rust_env
+
+  if [[ -z "${{ATHENA_L03_AUTH_TOKEN:-}}" && -f "${{TOKEN_FILE}}" ]]; then
+    chmod 0600 "${{TOKEN_FILE}}"
+    ATHENA_L03_AUTH_TOKEN="$(tr -d '\\r\\n' < "${{TOKEN_FILE}}")"
+  fi
+  MCP_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:?FATAL: ATHENA_L03_AUTH_TOKEN must be set (fail-closed)}}"
 
   NIC="$(detect_primary_nic)"
   SUT_BIND_IP="$(detect_nic_ipv4 "${{NIC}}")"
@@ -1877,7 +1977,32 @@ start_sut_daemon() {{
   [[ -x "${{H2_BIN}}" ]] || {{ echo "FATAL: h2_torture_origin binary missing at ${{H2_BIN}}" >&2; exit 1; }}
   [[ -x "${{MCP_BIN}}" ]] || {{ echo "FATAL: athena-mcp-rust-fixture binary missing at ${{MCP_BIN}}" >&2; exit 1; }}
 
-  MCP_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:-athena-plane3-${{RUN_ID}}-${{WAVE_ID}}}}"
+  rm -rf "${{TLS_DIR}}"
+  mkdir -p "${{TLS_DIR}}"
+  chmod 0700 "${{TLS_DIR}}"
+  (
+    umask 077
+    openssl req -x509 -newkey rsa:2048 -nodes \
+      -keyout "${{TLS_DIR}}/sut_ca.key" -out "${{TLS_DIR}}/sut_ca.pem" \
+      -days 1 -subj "/CN=AthenaPlane3SUTCA-${{RUN_ID}}" \
+      -addext "basicConstraints=critical,CA:TRUE" \
+      -addext "keyUsage=critical,keyCertSign,cRLSign"
+    cat > "${{TLS_DIR}}/leaf_ext.cnf" <<EXTEOF
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:origin.athena.test,DNS:localhost,IP:${{SUT_BIND_IP}},IP:127.0.0.1
+EXTEOF
+    openssl req -newkey rsa:2048 -nodes \
+      -keyout "${{TLS_DIR}}/sut_key.pem" -out "${{TLS_DIR}}/sut_leaf.csr" \
+      -subj "/CN=origin.athena.test"
+    openssl x509 -req -in "${{TLS_DIR}}/sut_leaf.csr" \
+      -CA "${{TLS_DIR}}/sut_ca.pem" -CAkey "${{TLS_DIR}}/sut_ca.key" -CAcreateserial \
+      -out "${{TLS_DIR}}/sut_cert.pem" -days 1 -extfile "${{TLS_DIR}}/leaf_ext.cnf"
+  )
+  chmod 0644 "${{TLS_DIR}}/sut_ca.pem" "${{TLS_DIR}}/sut_cert.pem"
+  chmod 0600 "${{TLS_DIR}}/sut_ca.key" "${{TLS_DIR}}/sut_key.pem"
+  cp "${{TLS_DIR}}/sut_ca.pem" "${{ARTIFACTS_DIR}}/raw/sut_ca.pem"
 
   cat > "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_sut_plan.json" <<EOF
 {{
@@ -1890,7 +2015,9 @@ start_sut_daemon() {{
   "sut_bind_ip": "${{SUT_BIND_IP}}",
   "h2_listen_addr": "${{SUT_BIND_IP}}:${{SUT_PORT}}",
   "mcp_listen_addr": "${{SUT_BIND_IP}}:${{MCP_PORT}}",
-  "mcp_allowed_origins": "http://${{SUT_BIND_IP}}:${{MCP_PORT}}",
+  "mcp_tls_enabled": true,
+  "mcp_max_inflight": 64,
+  "mcp_allowed_origins": "https://${{SUT_BIND_IP}}:${{MCP_PORT}}",
   "workloads": [
     "C2_200k_to_1M_hawkes_poisson",
     "C7_1_to_512_mcp_sessions",
@@ -1901,42 +2028,89 @@ start_sut_daemon() {{
 }}
 EOF
 
-  # 1. Start real h2_torture_origin bound directly to the SUT VPC interface IP
-  nohup "${{H2_BIN}}" --bind "${{SUT_BIND_IP}}:${{SUT_PORT}}" --alpn "h2,http/1.1" --wire-mode auto \\
-    </dev/null > "${{ARTIFACTS_DIR}}/raw/h2_torture_origin_banner.jsonl" \\
+  # 1. Start real h2_torture_origin bound directly to the SUT VPC interface IP with verified CA/leaf certs
+  nohup "${{H2_BIN}}" --bind "${{SUT_BIND_IP}}:${{SUT_PORT}}" \
+    --ca-pem "${{TLS_DIR}}/sut_ca.pem" \
+    --cert-pem "${{TLS_DIR}}/sut_cert.pem" \
+    --key-pem "${{TLS_DIR}}/sut_key.pem" \
+    --alpn "h2,http/1.1" --wire-mode auto \
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/h2_torture_origin_banner.jsonl" \
     2> "${{ARTIFACTS_DIR}}/raw/h2_torture_origin.err.log" &
   echo $! > "${{H2_PID_FILE}}"
 
-  # 2. Start real mcp_sdk/rust (athena-mcp-rust-fixture) with strict VPC OriginPolicy env vars
-  #    matching wt-cloud-suites/cloud_experiments/mcp_sdk/rust/src/main.rs:
-  #    ATHENA_MCP_BIND_HOST=<specific VPC IP> + ATHENA_MCP_ALLOWED_ORIGINS=http://<ip>:<port>
-  nohup env \\
-    ATHENA_MCP_BIND_HOST="${{SUT_BIND_IP}}" \\
-    ATHENA_MCP_ALLOWED_ORIGINS="http://${{SUT_BIND_IP}}:${{MCP_PORT}}" \\
-    ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY="512" \\
-    ATHENA_L03_AUTH_TOKEN="${{MCP_AUTH_TOKEN}}" \\
-    ATHENA_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}" \\
-    "${{MCP_BIN}}" http-persistent "${{MCP_PORT}}" \\
-    </dev/null > "${{ARTIFACTS_DIR}}/raw/mcp_rust_server.out.log" \\
+  # 2. Start real mcp_sdk/rust (athena-mcp-rust-fixture) on loopback behind SUT TLS terminator
+  nohup env \
+    ATHENA_MCP_BIND_HOST="127.0.0.1" \
+    ATHENA_MCP_ALLOWED_ORIGINS="https://${{SUT_BIND_IP}}:${{MCP_PORT}},http://${{SUT_BIND_IP}}:${{MCP_PORT}},http://127.0.0.1:${{MCP_INNER_PORT}}" \
+    ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY="512" \
+    ATHENA_MCP_MAX_INFLIGHT="64" \
+    ATHENA_L03_AUTH_TOKEN="${{MCP_AUTH_TOKEN}}" \
+    ATHENA_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}" \
+    "${{MCP_BIN}}" http-persistent "${{MCP_INNER_PORT}}" \
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/mcp_rust_server.out.log" \
     2> "${{ARTIFACTS_DIR}}/raw/mcp_rust_server.err.log" &
   echo $! > "${{MCP_PID_FILE}}"
+
+  # 3. Terminate TLS 1.3 cleanly on VPC IP:${{MCP_PORT}} forwarding to 127.0.0.1:${{MCP_INNER_PORT}}
+  nohup python3 -u - "${{SUT_BIND_IP}}" "${{MCP_PORT}}" "127.0.0.1" "${{MCP_INNER_PORT}}" "${{TLS_DIR}}/sut_cert.pem" "${{TLS_DIR}}/sut_key.pem" <<'__PY_TLS_PROXY__' </dev/null > "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.out.log" 2> "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.err.log" &
+import asyncio, ssl, sys
+
+bind_ip, ext_port, inner_ip, inner_port, cert_pem, key_pem = (
+    sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6]
+)
+
+async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+async def _handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
+    try:
+        ur, uw = await asyncio.open_connection(inner_ip, inner_port)
+    except Exception:
+        cw.close()
+        return
+    await asyncio.gather(_pipe(cr, uw), _pipe(ur, cw), return_exceptions=True)
+
+async def _main() -> None:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
+    srv = await asyncio.start_server(_handle, bind_ip, ext_port, ssl=ctx, reuse_address=True)
+    async with srv:
+        await srv.serve_forever()
+
+asyncio.run(_main())
+__PY_TLS_PROXY__
+  echo $! > "${{MCP_TLS_PID_FILE}}"
 
   H2_READY=0
   MCP_READY=0
   for _i in $(seq 1 45); do
-    if [[ "${{H2_READY}}" -eq 0 ]] && python3 -c "import socket; s=socket.create_connection(('${{SUT_BIND_IP}}', int('${{SUT_PORT}}')), 1); s.close()" 2>/dev/null; then
+    if [[ "${{H2_READY}}" -eq 0 ]] && python3 -c "import socket,ssl; ctx=ssl.create_default_context(cafile='${{TLS_DIR}}/sut_ca.pem'); s=socket.create_connection(('${{SUT_BIND_IP}}', int('${{SUT_PORT}}')), 1); ts=ctx.wrap_socket(s, server_hostname='origin.athena.test'); ts.close()" 2>/dev/null; then
       H2_READY=1
     fi
-    if [[ "${{MCP_READY}}" -eq 0 ]] && python3 -c "import socket; s=socket.create_connection(('${{SUT_BIND_IP}}', int('${{MCP_PORT}}')), 1); s.close()" 2>/dev/null; then
+    if [[ "${{MCP_READY}}" -eq 0 ]] && python3 -c "import socket,ssl; ctx=ssl.create_default_context(cafile='${{TLS_DIR}}/sut_ca.pem'); s=socket.create_connection(('${{SUT_BIND_IP}}', int('${{MCP_PORT}}')), 1); ts=ctx.wrap_socket(s, server_hostname='${{SUT_BIND_IP}}'); ts.close()" 2>/dev/null; then
       MCP_READY=1
     fi
     if [[ "${{H2_READY}}" -eq 1 && "${{MCP_READY}}" -eq 1 ]]; then
-      echo "[${{WAVE_ID}}] SUT daemons ready: h2=${{SUT_BIND_IP}}:${{SUT_PORT}} (pid=$(cat "${{H2_PID_FILE}}")) mcp=${{SUT_BIND_IP}}:${{MCP_PORT}} (pid=$(cat "${{MCP_PID_FILE}}"))" >> "${{ARTIFACTS_DIR}}/raw/sut_lifecycle.log"
+      echo "[${{WAVE_ID}}] SUT TLS daemons ready: h2=https://${{SUT_BIND_IP}}:${{SUT_PORT}} (pid=$(cat "${{H2_PID_FILE}}")) mcp=https://${{SUT_BIND_IP}}:${{MCP_PORT}} (proxy_pid=$(cat "${{MCP_TLS_PID_FILE}}"), gw_pid=$(cat "${{MCP_PID_FILE}}"))" >> "${{ARTIFACTS_DIR}}/raw/sut_lifecycle.log"
       return 0
     fi
     sleep 1
   done
-  echo "[${{WAVE_ID}}] FATAL: SUT daemons failed readiness (h2=${{H2_READY}}, mcp=${{MCP_READY}})" >&2
+  echo "[${{WAVE_ID}}] FATAL: SUT daemons failed TLS readiness (h2=${{H2_READY}}, mcp=${{MCP_READY}})" >&2
+  _stop_pid_file "${{MCP_TLS_PID_FILE}}"
   _stop_pid_file "${{MCP_PID_FILE}}"
   _stop_pid_file "${{H2_PID_FILE}}"
   return 1
@@ -1960,8 +2134,10 @@ _stop_pid_file() {{
 }}
 
 stop_sut_daemon() {{
+  _stop_pid_file "${{MCP_TLS_PID_FILE}}"
   _stop_pid_file "${{MCP_PID_FILE}}"
   _stop_pid_file "${{H2_PID_FILE}}"
+  rm -f "${{TOKEN_FILE}}" "${{TLS_DIR}}/sut_ca.key" "${{TLS_DIR}}/sut_key.pem"
   NIC="$(detect_primary_nic || true)"
   if [[ -n "${{NIC}}" ]]; then
     ip -s -j link show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_stats_after.json" || true
@@ -1987,7 +2163,7 @@ esac
 
 
 def render_two_vm_loadgen_script(wave_id: str, sut_arch: str, run_id: str) -> str:
-    """Render Load-Gen script with dynamic NIC detection, SUT-filtered `tc prio`, `tso/gso off`, `burst >= 256kb`."""
+    """Render Load-Gen script with dynamic NIC detection, SUT-filtered `tc prio`, TLS CA verification, and CSPRNG auth."""
     return (
         _common_lssd_mount_prelude()
         + f"""
@@ -1996,6 +2172,15 @@ WAVE_ID={shlex.quote(wave_id)}
 SUT_INTERNAL_IP="${{SUT_INTERNAL_IP:?SUT_INTERNAL_IP must be injected by orchestrator}}"
 SUT_PORT="${{SUT_PORT:-18080}}"
 MCP_PORT="${{MCP_PORT:-18081}}"
+SUT_CA_PEM_PATH="${{SUT_CA_PEM_PATH:-/var/tmp/athena_sut_ca.pem}}"
+TOKEN_FILE="/var/tmp/.athena_l03_token"
+
+if [[ -z "${{ATHENA_L03_AUTH_TOKEN:-}}" && -f "${{TOKEN_FILE}}" ]]; then
+  chmod 0600 "${{TOKEN_FILE}}"
+  ATHENA_L03_AUTH_TOKEN="$(tr -d '\\r\\n' < "${{TOKEN_FILE}}")"
+fi
+MCP_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:?FATAL: ATHENA_L03_AUTH_TOKEN must be set (fail-closed)}}"
+[[ -s "${{SUT_CA_PEM_PATH}}" ]] || {{ echo "FATAL: missing or empty SUT_CA_PEM_PATH ${{SUT_CA_PEM_PATH}}" >&2; exit 1; }}
 
 sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends iproute2 ethtool iputils-ping python3 python3-pyarrow
@@ -2011,20 +2196,21 @@ cleanup_network_emulation() {{
   sudo ethtool -K "${{NIC}}" tso on gso on 2>/dev/null || true
   sudo ip netns del athena_he_client 2>/dev/null || true
   sudo ip netns del athena_he_server 2>/dev/null || true
+  rm -f "${{TOKEN_FILE}}"
 }}
 trap cleanup_network_emulation EXIT
 
-# Fail-closed readiness check for BOTH SUT h2_torture_origin and mcp_sdk/rust ports
+# Fail-closed TLS readiness check for BOTH SUT h2_torture_origin and TLS-fronted mcp_sdk/rust
 SUT_REACHABLE=0
 for _i in $(seq 1 45); do
-  if python3 -c "import socket; s1=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{SUT_PORT}}')), 2); s1.close(); s2=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{MCP_PORT}}')), 2); s2.close()" 2>/dev/null; then
+  if python3 -c "import socket,ssl; ctx=ssl.create_default_context(cafile='${{SUT_CA_PEM_PATH}}'); s1=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{SUT_PORT}}')), 2); t1=ctx.wrap_socket(s1, server_hostname='origin.athena.test'); t1.close(); s2=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{MCP_PORT}}')), 2); t2=ctx.wrap_socket(s2, server_hostname='${{SUT_INTERNAL_IP}}'); t2.close()" 2>/dev/null; then
     SUT_REACHABLE=1
     break
   fi
   sleep 1
 done
 [[ "${{SUT_REACHABLE}}" -eq 1 ]] || {{
-  echo "FATAL: SUT ${{SUT_INTERNAL_IP}}:${{SUT_PORT}} / :${{MCP_PORT}} unreachable from Load-Gen" >&2
+  echo "FATAL: SUT TLS ${{SUT_INTERNAL_IP}}:${{SUT_PORT}} / :${{MCP_PORT}} unreachable or CA mismatch from Load-Gen" >&2
   exit 1
 }}
 
@@ -2066,6 +2252,7 @@ cat > "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_loadgen_plan.json" <<EOF
   "sut_internal_ip": "${{SUT_INTERNAL_IP}}",
   "sut_port": ${{SUT_PORT}},
   "mcp_port": ${{MCP_PORT}},
+  "tls_verified": true,
   "nic": "${{NIC}}",
   "tc_filter_scope": "sut_dst_only_prio_band_1_3",
   "tso_gso_disabled": true,
@@ -2101,15 +2288,16 @@ for entry in "${{WAN_PROFILES[@]}}"; do
   sudo tc filter add dev "${{NIC}}" protocol ip parent 1:0 prio 1 u32 match ip dst "${{SUT_INTERNAL_IP}}/32" flowid 1:3
   tc -s qdisc show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/qdisc_${{prof_name}}.txt"
   tc -s filter show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/filter_${{prof_name}}.txt"
-  echo "[${{WAVE_ID}}] profile=${{prof_name}} target=${{SUT_INTERNAL_IP}}:${{SUT_PORT}} mcp=${{SUT_INTERNAL_IP}}:${{MCP_PORT}} nic=${{NIC}}" >> "${{ARTIFACTS_DIR}}/raw/loadgen_steps.log"
+  echo "[${{WAVE_ID}}] profile=${{prof_name}} target=https://${{SUT_INTERNAL_IP}}:${{SUT_PORT}} mcp=https://${{SUT_INTERNAL_IP}}:${{MCP_PORT}}/mcp nic=${{NIC}}" >> "${{ARTIFACTS_DIR}}/raw/loadgen_steps.log"
 
-  PYTHONPATH="${{REPO_DIR}}" \\
-  ATHENA_L03_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:-athena-plane3-${{RUN_ID}}-${{WAVE_ID}}}}" \\
-  SUT_URL="https://${{SUT_INTERNAL_IP}}:${{SUT_PORT}}" \\
-  SUT_MCP_URL="http://${{SUT_INTERNAL_IP}}:${{MCP_PORT}}/mcp" \\
-  WAN_PROFILE="${{prof_name}}" \\
-    python3 "${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" \\
-      --suite C2 --suite C7 \\
+  PYTHONPATH="${{REPO_DIR}}" \
+  ATHENA_L03_AUTH_TOKEN="${{MCP_AUTH_TOKEN}}" \
+  SUT_URL="https://${{SUT_INTERNAL_IP}}:${{SUT_PORT}}" \
+  SUT_CA_PEM_PATH="${{SUT_CA_PEM_PATH}}" \
+  SUT_MCP_URL="https://${{SUT_INTERNAL_IP}}:${{MCP_PORT}}/mcp" \
+  WAN_PROFILE="${{prof_name}}" \
+    python3 "${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" \
+      --suite C2 --suite C7 --timeout-s 60 \
       --jsonl-out "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_${{prof_name}}_suites.jsonl"
 done
 
@@ -2317,10 +2505,15 @@ for idx, row in enumerate(rows):
             validated_cands[cid_norm] = _validate_optional_str(
                 raw_cand, field_name=f"candidates[{{raw_cid}}]", formula_id=fid_key
             )
+        missing_wide = [cid for cid in SIX_CONTENDERS if cid not in validated_cands]
+        if missing_wide:
+            raise SystemExit(
+                f"Wide-format row {{fid_key!r}} missing required contenders {{missing_wide}}"
+            )
         grouped_formulas[fid_key] = {{
             "formula_id": fid,
             "reference_latex": ref_latex,
-            "candidates": {{cid: validated_cands.get(cid, "") for cid in SIX_CONTENDERS}},
+            "candidates": {{cid: validated_cands[cid] for cid in SIX_CONTENDERS}},
         }}
     else:
         cid_raw = row.get("contender_id")
@@ -2352,25 +2545,23 @@ if len(grouped_formulas) < expected_n:
 
 selected_formulas = list(grouped_formulas.values())[:expected_n]
 
-if corpus_format == "long":
-    observed_cids = []
-    seen_cids = set()
-    for f_entry in selected_formulas:
-        for cid in f_entry["candidates"].keys():
-            if cid not in seen_cids:
-                seen_cids.add(cid)
-                observed_cids.append(cid)
-    ordered_cids = [c for c in SIX_CONTENDERS if c in seen_cids] + [
-        c for c in observed_cids if c not in SIX_CONTENDERS
-    ]
-    for f_entry in selected_formulas:
-        missing_cids = [c for c in ordered_cids if c not in f_entry["candidates"]]
-        if missing_cids:
-            raise SystemExit(
-                f"Long-format formula {{f_entry['formula_id']!r}} missing contenders {{missing_cids}}"
-            )
-else:
-    ordered_cids = list(SIX_CONTENDERS)
+observed_cids = []
+seen_cids = set()
+for f_entry in selected_formulas:
+    for cid in f_entry["candidates"].keys():
+        if cid not in seen_cids:
+            seen_cids.add(cid)
+            observed_cids.append(cid)
+missing_six = [c for c in SIX_CONTENDERS if c not in seen_cids]
+if missing_six or not set(SIX_CONTENDERS).issubset(seen_cids):
+    raise SystemExit(f"Corpus missing required contenders from SIX_CONTENDERS: {{missing_six}}")
+ordered_cids = list(SIX_CONTENDERS) + [c for c in observed_cids if c not in SIX_CONTENDERS]
+for f_entry in selected_formulas:
+    missing_cids = [c for c in ordered_cids if c not in f_entry["candidates"]]
+    if missing_cids:
+        raise SystemExit(
+            f"{{corpus_format}}-format formula {{f_entry['formula_id']!r}} missing contenders {{missing_cids}}"
+        )
 
 # Phase 1: Fail-closed 120/120 gold reference_latex self-check
 gold_results = []
@@ -2530,13 +2721,244 @@ if candidate_fatal != 0:
     raise SystemExit(f"Visual CDM candidate fail-closed invariant violated: fatal={{candidate_fatal}} (not_run={{candidate_not_run}}, non_finite={{candidate_non_finite}})")
 __PY_CDM__
 
+"""
+        + r"""PYTHONPATH="${REPO_DIR}" python3 - "${ARTIFACTS_DIR}/raw/w5_f_oracles_01_validation.json" <<'__PY_W5_SEC__'
+import json, os, shutil, socket, subprocess, sys, tempfile
+from pathlib import Path
+from cloud_experiments.oracles_v5 import MathThreeTierOracle
+
+out_path = Path(sys.argv[1])
+xel = shutil.which("xelatex") or shutil.which("pdflatex")
+ppm = shutil.which("pdftoppm")
+assert xel and ppm, f"Missing xelatex ({xel}) or pdftoppm ({ppm})"
+
+kpse_in = subprocess.run(["kpsewhich", "-var-value=openin_any"], capture_output=True, text=True, check=False)
+kpse_out = subprocess.run(["kpsewhich", "-var-value=openout_any"], capture_output=True, text=True, check=False)
+
+hostname_txt = Path("/etc/hostname").read_text(encoding="utf-8").strip() if Path("/etc/hostname").is_file() else socket.gethostname()
+probe_tex = (
+    "\\documentclass[preview,border=2pt]{standalone}\n"
+    "\\begin{document}\n"
+    "$\\displaystyle \\input{/etc/hostname}$\n"
+    "\\end{document}\n"
+)
+
+def _run_probe(extra_env: dict[str, str] | None) -> dict[str, object]:
+    with tempfile.TemporaryDirectory(prefix="athena_w5_sec_") as td:
+        td_p = Path(td)
+        (td_p / "probe.tex").write_text(probe_tex, encoding="utf-8")
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run(
+            [xel, "-no-shell-escape", "-interaction=nonstopmode", "probe.tex"],
+            cwd=str(td_p), env=env, capture_output=True, text=True, timeout=15.0, check=False,
+        )
+        pdf_p = td_p / "probe.pdf"
+        log_p = td_p / "probe.log"
+        log_txt = log_p.read_text(encoding="utf-8", errors="replace") if log_p.is_file() else ""
+        leaked = False
+        if pdf_p.is_file() and hostname_txt:
+            pt = shutil.which("pdftotext")
+            if pt:
+                txt_r = subprocess.run([pt, str(pdf_p), "-"], capture_output=True, text=True, check=False)
+                leaked = hostname_txt in txt_r.stdout
+        return {
+            "returncode": proc.returncode,
+            "pdf_created": pdf_p.is_file(),
+            "hostname_leaked_to_pdf": leaked,
+            "openin_restricted_in_log": ("openin_any" in log_txt or "Not writing" in log_txt or "forbidden" in log_txt.lower()),
+        }
+
+plain_res = _run_probe(None)
+hardened_res = _run_probe({"openin_any": "p", "openout_any": "p", "shell_escape": "f"})
+oracle_res = MathThreeTierOracle().evaluate_visual_cdm(r"\input{/etc/hostname}", "x + 1", xelatex_bin=xel, pdftoppm_bin=ppm)
+oracle_blocked = isinstance(oracle_res, dict) and oracle_res.get("status") == "UNSAFE_TEX_MACRO"
+
+report = {
+    "kpsewhich_openin_any": kpse_in.stdout.strip(),
+    "kpsewhich_openout_any": kpse_out.stdout.strip(),
+    "plain_xelatex_no_shell_escape": plain_res,
+    "hardened_xelatex_openin_p_openout_p": hardened_res,
+    "oracle_v5_unsafe_tex_check": oracle_res,
+    "oracle_blocked_input_hostname": oracle_blocked,
+}
+out_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+if hardened_res["hostname_leaked_to_pdf"] or not oracle_blocked:
+    raise SystemExit(f"W5 F-ORACLES-01 validation failed: {report}")
+__PY_W5_SEC__
+
 emit_sha256_manifest
 """
     )
 
 # ---------------------------------------------------------------------------
-# Default Wave Plan Factory (W1 - W5)
+# Default Wave Plan Factory (W1 - W6)
 # ---------------------------------------------------------------------------
+
+
+def render_w6_verification_script(run_id: str, soak_timeout_s: int = 1800) -> str:
+    """Render W6 c4-standard-16-lssd Linux hardware verification script (g19_11, mode_b_pool cpu.max, mode_a_mem smaps_rollup, C9 + cgroups v2 soak)."""
+    quoted_run = shlex.quote(run_id)
+    per_cell_s = compute_per_cell_soak_timeout_s(soak_timeout_s, 2)
+    return (
+        _common_lssd_mount_prelude()
+        + _debian13_rustup_bootstrap_snippet(install_bolt=False, toolchains=("1.99.1", "1.100.0"))
+        + f"""
+RUN_ID={quoted_run}
+WAVE_ID="W6"
+SOAK_TIMEOUT_S={int(soak_timeout_s)}
+PER_CELL_SOAK_TIMEOUT_S={int(per_cell_s)}
+REAL_BENCH_URL={shlex.quote(REAL_BENCH_URL)}
+
+mount_lssd
+bootstrap_debian13_rust_env
+sudo apt-get install -y --no-install-recommends python3-brotli python3-zstandard
+
+WORK_SRC="/mnt/lssd/athena"
+if [[ -d "${{REPO_DIR}}" && ! -d "${{WORK_SRC}}" ]]; then
+  mkdir -p "${{WORK_SRC}}"
+  cp -a "${{REPO_DIR}}/." "${{WORK_SRC}}/"
+fi
+[[ -f "${{WORK_SRC}}/Cargo.toml" ]] || {{ echo "FATAL: missing ${{WORK_SRC}}/Cargo.toml" >&2; exit 1; }}
+CLOUDBENCH_MANIFEST="${{WORK_SRC}}/cloud_experiments/athena_cloudbench/Cargo.toml"
+[[ -f "${{CLOUDBENCH_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{CLOUDBENCH_MANIFEST}}" >&2; exit 1; }}
+[[ -f "${{WORK_SRC}}/cloud_experiments/legal_acq_c9.py" ]] || {{ echo "FATAL: missing legal_acq_c9.py" >&2; exit 1; }}
+
+rm -rf /mnt/lssd/athena_lexbor_w6
+bash "${{WORK_SRC}}/cloud_experiments/lexbor/build_and_smoke.sh" /mnt/lssd/athena_lexbor_w6
+LEXBOR_LIB_DIR="/mnt/lssd/athena_lexbor_w6/install-none/lib"
+if [[ ! -f "${{LEXBOR_LIB_DIR}}/liblexbor_static.a" && -f "/mnt/lssd/athena_lexbor_w6/install-none/lib64/liblexbor_static.a" ]]; then
+  LEXBOR_LIB_DIR="/mnt/lssd/athena_lexbor_w6/install-none/lib64"
+fi
+export ATHENA_LEXBOR_LIB_DIR="${{LEXBOR_LIB_DIR}}"
+export ATHENA_LEXBOR_INCLUDE_DIR="/mnt/lssd/athena_lexbor_w6/install-none/include"
+export ATHENA_LEXBOR_ARCHIVE="/mnt/lssd/athena_lexbor_w6/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
+
+# 1. Verify g19_11 under Rust 1.100.0 with CARGO_TARGET_DIR=test_target_new
+RUSTUP_TOOLCHAIN="1.100.0" cargo fetch --locked --manifest-path "${{CLOUDBENCH_MANIFEST}}"
+CARGO_TARGET_DIR="/mnt/lssd/test_target_new" \
+RUSTUP_TOOLCHAIN="1.100.0" \
+  cargo test --manifest-path "${{CLOUDBENCH_MANIFEST}}" --locked --offline \
+    --test micro_defects_g19 g19_11 \
+    > "${{ARTIFACTS_DIR}}/raw/w6_g19_11_rust_1_100.log" 2>&1
+
+# 2. Build mode_a_mem & mode_b_pool (engine feature) under pinned Rust 1.99.1
+export RUSTUP_TOOLCHAIN="1.99.1"
+W6_TARGET_DIR="/mnt/lssd/w6_target"
+cargo build --manifest-path "${{CLOUDBENCH_MANIFEST}}" --locked --release \
+  --features engine --bin mode_a_mem --bin mode_b_pool --target-dir "${{W6_TARGET_DIR}}"
+MODE_A_MEM_BIN="${{W6_TARGET_DIR}}/release/mode_a_mem"
+MODE_B_POOL_BIN="${{W6_TARGET_DIR}}/release/mode_b_pool"
+
+# 3. Verify mode_b_pool --budget-clock thread_cpu under kernel cgroups v2 cpu.max="50000 100000"
+sudo systemd-run --scope -p "CPUAccounting=yes" -p "CPUQuota=50%" \
+  bash -c 'cg="$(grep "^0::" /proc/self/cgroup | cut -d: -f3-)"; cat "/sys/fs/cgroup${{cg}}/cpu.max"' \
+  > "${{ARTIFACTS_DIR}}/raw/w6_cpumax_check.txt"
+grep -q "50000 100000" "${{ARTIFACTS_DIR}}/raw/w6_cpumax_check.txt"
+sudo systemd-run --scope -p "CPUAccounting=yes" -p "CPUQuota=50%" \
+  "${{MODE_B_POOL_BIN}}" --self-test --budget-clock thread_cpu \
+  > "${{ARTIFACTS_DIR}}/raw/w6_mode_b_thread_cpu_cpumax_50.json"
+
+python3 - "${{ARTIFACTS_DIR}}/raw/w6_mode_b_thread_cpu_cpumax_50.json" <<'__PY_W6_MB__'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert data.get("budget_clock") == "thread_cpu", f"Wrong budget_clock: {{data}}"
+assert int(data.get("quarantined_records", -1)) == 1, f"Expected 1 watchdog quarantine: {{data}}"
+assert int(data.get("soft_budget_exceeded_records", -1)) == 1, f"Expected 1 spike soft-budget quarantine (0 false): {{data}}"
+__PY_W6_MB__
+
+# 4. Verify --isolate-arms mode_a_mem pre-drop /proc/self/smaps_rollup across all 5 arms
+BENCH_HTML="/mnt/lssd/bench_corpus_w6.html"
+if [[ -f "${{WORK_SRC}}/fixtures/sample_article.html" ]]; then
+  cp "${{WORK_SRC}}/fixtures/sample_article.html" "${{BENCH_HTML}}"
+else
+  cat > "${{BENCH_HTML}}" <<'__W6_HTML__'
+<!doctype html><html lang="en"><body><main><article><h1>W6 Corpus</h1><p>Linux smaps_rollup parity check.</p></article></main></body></html>
+__W6_HTML__
+fi
+"${{MODE_A_MEM_BIN}}" --self-test --isolate-arms \
+  --url "${{REAL_BENCH_URL}}" --html-file "${{BENCH_HTML}}" \
+  > "${{ARTIFACTS_DIR}}/raw/w6_mode_a_mem_isolated_5arms.json"
+
+python3 - "${{ARTIFACTS_DIR}}/raw/w6_mode_a_mem_isolated_5arms.json" <<'__PY_W6_MAM__'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert data.get("isolate_arms") is True, f"isolate_arms must be True: {{data}}"
+assert data.get("arm_isolation") == "process_per_arm", f"arm_isolation mismatch: {{data}}"
+expected_arms = ("legacy_html5ever", "breakthrough_html5ever", "lexbor_pure_minimal", "lexbor_tree_minimal", "lexbor_pure_stage_ir")
+arms = data.get("arms", {{}})
+for k in expected_arms:
+    assert k in arms, f"Missing isolated arm {{k}}"
+    during_bytes = int(arms[k].get("os_during", {{}}).get("phys_footprint_bytes", 0))
+    assert during_bytes > 0, f"Expected >0 Linux smaps_rollup footprint on {{k}}: {{arms[k]}}"
+__PY_W6_MAM__
+
+# 5. Execute Suite C9 Legal Acquisition
+PYTHONPATH="${{WORK_SRC}}" python3 "${{WORK_SRC}}/cloud_experiments/legal_acq_c9.py" \
+  --seed 20261124 --out "${{ARTIFACTS_DIR}}/raw/w6_suite_c9.json"
+python3 - "${{ARTIFACTS_DIR}}/raw/w6_suite_c9.json" <<'__PY_W6_C9__'
+import json, sys
+from pathlib import Path
+rep = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert rep.get("all_passed") is True, f"Suite C9 failed: {{rep}}"
+assert int(rep.get("global_ssrf_egress_count", -1)) == 0
+assert int(rep.get("global_gated_host_packet_count", -1)) == 0
+__PY_W6_C9__
+
+# 6. Execute 128/256 MiB cgroups v2 soak with memory.events disambiguation
+for mem_mib in 128 256; do
+  SOAK_UNIT="athena-soak-w6-${{mem_mib}}-$$"
+  MEM_EVENTS_FILE="${{ARTIFACTS_DIR}}/raw/memory_events_w6_${{mem_mib}}m.txt"
+  rm -f "${{MEM_EVENTS_FILE}}"
+  cell_rc=0
+  sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope --unit="${{SOAK_UNIT}}" \
+    -p "CollectMode=inactive-or-failed" -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \
+    bash -c 'ev="$1"; shift; cg="$(grep "^0::" /proc/self/cgroup 2>/dev/null | cut -d: -f3- || true)"; rc=0; "$@" || rc=$?; if [[ -n "$cg" && -r "/sys/fs/cgroup${{cg}}/memory.events" ]]; then cat "/sys/fs/cgroup${{cg}}/memory.events" > "$ev" 2>/dev/null || true; fi; exit "$rc"' _ "${{MEM_EVENTS_FILE}}" \
+    "${{MODE_A_MEM_BIN}}" --contender breakthrough --url "${{REAL_BENCH_URL}}" --boilerplate-policy main_content_v1 --charset-mode sniffing_enabled --threads 1 --pin-cpu 0 --qos interactive --html-file "${{BENCH_HTML}}" \
+    > "${{ARTIFACTS_DIR}}/raw/soak_w6_${{mem_mib}}m.json" || cell_rc=$?
+  SYSTEMD_SCOPE_RESULT=""
+  if command -v systemctl >/dev/null 2>&1; then
+    SYSTEMD_SCOPE_RESULT="$(systemctl show --property=Result --value "${{SOAK_UNIT}}.scope" 2>/dev/null || true)"
+    if [[ -n "${{SYSTEMD_SCOPE_RESULT}}" ]]; then
+      sudo systemctl reset-failed "${{SOAK_UNIT}}.scope" 2>/dev/null || true
+    fi
+  fi
+  CGROUP_MEM_EVENTS="$(cat "${{MEM_EVENTS_FILE}}" 2>/dev/null || true)"
+  python3 - "${{ARTIFACTS_DIR}}/raw/psi_w6_${{mem_mib}}m.json" "${{mem_mib}}" "${{cell_rc}}" "${{CGROUP_MEM_EVENTS}}" "${{SYSTEMD_SCOPE_RESULT}}" <<'__PY_W6_PSI__'
+import json, sys
+from pathlib import Path
+rc = int(sys.argv[3])
+oom_kill_count = None
+for line in sys.argv[4].splitlines():
+    parts = line.strip().split()
+    if len(parts) >= 2 and parts[0] == "oom_kill":
+        oom_kill_count = int(parts[1])
+        break
+scope_result = sys.argv[5].strip()
+oom_killed = (rc == 134) or (rc == 137 and ((oom_kill_count is not None and oom_kill_count > 0) or scope_result == "oom-kill"))
+timed_out = (rc == 124) or (rc == 137 and not oom_killed)
+Path(sys.argv[1]).write_text(json.dumps({{
+    "memory_max_mib": int(sys.argv[2]),
+    "memory_swap_max": 0,
+    "exit_code": rc,
+    "oom_killed": oom_killed,
+    "timed_out": timed_out,
+    "cgroup_oom_kill_count": oom_kill_count,
+    "systemd_scope_result": scope_result or None,
+}}, indent=2), encoding="utf-8")
+__PY_W6_PSI__
+  if [[ "${{cell_rc}}" -ne 0 && "${{cell_rc}}" -ne 137 && "${{cell_rc}}" -ne 134 && "${{cell_rc}}" -ne 124 ]]; then
+    echo "FATAL: unexpected W6 soak failure mem=${{mem_mib}}MiB rc=${{cell_rc}}" >&2
+    exit "${{cell_rc}}"
+  fi
+done
+
+emit_sha256_manifest
+"""
+    )
 
 
 def _slug_run_id(run_id: str) -> str:
@@ -2551,9 +2973,10 @@ def build_default_wave_plans(
     run_id: str,
     *,
     zone: str = DEFAULT_ZONE,
+    c4a_zone: str = DEFAULT_C4A_ZONE,
     soak_timeout_s: int = 7200,
 ) -> dict[str, WavePlan]:
-    """Build all 5 quota-compliant sequential Plane-3 wave plans (W1-W5)."""
+    """Build all 6 quota-compliant sequential Plane-3 wave plans (W1-W6)."""
     slug = _slug_run_id(run_id)
     base_labels = (
         ("suite", "athena-v5"),
@@ -2616,7 +3039,7 @@ def build_default_wave_plans(
                 name=f"athena-w2-c4a-{slug}",
                 role="sut",
                 machine_type="c4a-standard-16-lssd",
-                zone=zone,
+                zone=c4a_zone,
                 boot_disk_gb=120,
                 image_family="debian-13-arm64",
                 performance_monitoring_unit="standard",
@@ -2647,7 +3070,7 @@ def build_default_wave_plans(
         title="2-VM VPC Separated Network/MCP/WAN/TLS/DNS/Happy-Eyeballs (x86_64 SUT)",
         description=(
             "n4-standard-16 Load-Gen <-> c4-standard-16-lssd SUT over dynamically detected VPC NIC "
-            "(32/32 vCPU, 200/500 GB HDB): real h2_torture_origin + mcp_sdk/rust VPC bind, "
+            "(32/32 vCPU, 200/500 GB HDB): real h2_torture_origin + TLS-fronted mcp_sdk/rust VPC bind, "
             "C2 200k-1M Hawkes/Poisson, C7 1..512 MCP, SUT-filtered tc prio + netem 1/60/180ms "
             "+ gemodel + tbf (burst>=256kb, tso/gso off), TLS 1.3 cold vs resumed, DNS saturation "
             "+ dual-stack netns Happy Eyeballs."
@@ -2703,7 +3126,7 @@ def build_default_wave_plans(
         title="2-VM VPC Separated Network/MCP/WAN/TLS/DNS/Happy-Eyeballs (ARM64 SUT)",
         description=(
             "n4-standard-16 Load-Gen <-> c4a-standard-16-lssd ARM64 SUT over dynamically detected VPC NIC "
-            "(32/32 vCPU, 200/500 GB HDB): real h2_torture_origin + mcp_sdk/rust VPC bind, "
+            "(32/32 vCPU, 200/500 GB HDB): real h2_torture_origin + TLS-fronted mcp_sdk/rust VPC bind, "
             "C2 200k-1M Hawkes/Poisson, C7 1..512 MCP, SUT-filtered tc prio + netem 1/60/180ms "
             "+ gemodel + tbf (burst>=256kb, tso/gso off), TLS 1.3 cold vs resumed, DNS saturation "
             "+ dual-stack netns Happy Eyeballs."
@@ -2727,7 +3150,7 @@ def build_default_wave_plans(
                 name=f"athena-w4-c4a-{slug}",
                 role="sut",
                 machine_type="c4a-standard-16-lssd",
-                zone=zone,
+                zone=c4a_zone,
                 boot_disk_gb=120,
                 image_family="debian-13-arm64",
                 performance_monitoring_unit="standard",
@@ -2760,8 +3183,7 @@ def build_default_wave_plans(
         description=(
             "n4-standard-16 running real texlive-xetex + lmodern + poppler-utils Visual CDM "
             "(200-DPI + per-token RGB Hungarian + affine RANSAC): fail-closed 120/120 gold "
-            "reference_latex self-check + honest 6-contender candidate evaluation (candidate "
-            "COMPILE_ERROR scores 0.0; 0% NOT_RUN and 0% non-finite)."
+            "reference_latex self-check + honest 6-contender candidate evaluation + F-ORACLES-01 validation."
         ),
         vms=(
             VmSpec(
@@ -2791,7 +3213,47 @@ def build_default_wave_plans(
         cdm_formula_count=120,
     )
 
-    plans = {"W1": w1, "W2": w2, "W3": w3, "W4": w4, "W5": w5}
+    w6_soak = min(soak_timeout_s, 1800)
+    w6 = WavePlan(
+        wave_id="W6",
+        title="x86_64 C4-16-LSSD Real Linux Hardening, cgroups v2 cpu.max/smaps_rollup & Suite C9 Gate",
+        description=(
+            "c4-standard-16-lssd running real Debian 13 verification of g19_11 under Rust 1.100.0 "
+            "(CARGO_TARGET_DIR=test_target_new), mode_b_pool --budget-clock thread_cpu under cgroups v2 "
+            "cpu.max=50000 100000, mode_a_mem --isolate-arms /proc/self/smaps_rollup across 5 arms, "
+            "Suite C9 Legal Acquisition, and 128/256 MiB cgroups v2 soak with memory.events disambiguation."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w6-c4-{slug}",
+                role="sut",
+                machine_type="c4-standard-16-lssd",
+                zone=zone,
+                boot_disk_gb=120,
+                image_family="debian-13",
+                performance_monitoring_unit="standard",
+                threads_per_core=1,
+                turbo_mode="ALL_CORE_MAX",
+                max_run_duration="3h",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*base_labels, ("wave", "w6"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "g19_11_rust_1_100_0_test_target_new",
+            "mode_b_pool_thread_cpu_cgroups_v2_cpumax_50000_100000",
+            "mode_a_mem_isolate_arms_smaps_rollup_5_arms",
+            "suite_c9_legal_acquisition_high_concurrency",
+            "cgroup_v2_soak_128_256_memory_events_disambiguation",
+        ),
+        estimated_hours=1.0,
+        remote_scripts={"sut": render_w6_verification_script(run_id, soak_timeout_s=w6_soak)},
+        expected_parquet_tables=(),
+        requires_two_vm_vpc=False,
+        soak_timeout_s=w6_soak,
+    )
+
+    plans = {"W1": w1, "W2": w2, "W3": w3, "W4": w4, "W5": w5, "W6": w6}
     for plan in plans.values():
         validate_wave_quotas(plan)
     return plans
@@ -2942,6 +3404,7 @@ class Plane3Orchestrator:
         project_id: str = AUTHORIZED_PROJECT_ID,
         region: str = AUTHORIZED_REGION,
         zone: str = DEFAULT_ZONE,
+        c4a_zone: str = DEFAULT_C4A_ZONE,
         quotas: QuotaLimits = VERIFIED_QUOTAS,
         runner: CommandRunner = default_command_runner,
         clock: Callable[[], float] = time.monotonic,
@@ -2953,6 +3416,7 @@ class Plane3Orchestrator:
         self.project_id = project_id
         self.region = region
         self.zone = zone
+        self.c4a_zone = c4a_zone
         self.quotas = quotas
         self.runner = runner
         self.clock = clock
@@ -3226,11 +3690,16 @@ class Plane3Orchestrator:
         *,
         max_attempts: int = 12,
         backoff_s: float = 5.0,
+        known_hosts_file: Path | str | None = None,
         recorded: list[list[str]] | None = None,
     ) -> None:
         """Poll IAP-tunneled SSH readiness on a freshly provisioned VM."""
         cmd = build_iap_ssh_command(
-            vm.name, "true", zone=vm.zone, project_id=self.project_id
+            vm.name,
+            "true",
+            zone=vm.zone,
+            project_id=self.project_id,
+            known_hosts_file=known_hosts_file,
         )
         last_err = ""
         for attempt in range(1, max_attempts + 1):
@@ -3275,11 +3744,17 @@ class Plane3Orchestrator:
         vm: VmSpec,
         repo_bundle_tarball: Path,
         *,
+        known_hosts_file: Path | str | None = None,
         recorded: list[list[str]] | None = None,
     ) -> None:
-        """Upload and extract a local repo tarball via IAP-SCP onto a --no-service-account VM."""
+        """Upload, SHA-256 verify on VM, and extract a local repo tarball via IAP-SCP (`--no-same-owner`)."""
         if not self.dry_run and not repo_bundle_tarball.is_file():
             raise SpecValidationError(f"Repo bundle tarball not found: {repo_bundle_tarball}")
+        bundle_sha256 = (
+            hashlib.sha256(repo_bundle_tarball.read_bytes()).hexdigest()
+            if (not self.dry_run and repo_bundle_tarball.is_file())
+            else ("0" * 64)
+        )
         scp_cmd = build_iap_scp_command(
             str(repo_bundle_tarball),
             f"{vm.name}:/tmp/athena_repo.tar.gz",
@@ -3287,14 +3762,19 @@ class Plane3Orchestrator:
             project_id=self.project_id,
             recurse=False,
             compress=False,
+            known_hosts_file=known_hosts_file,
         )
         self._exec(scp_cmd, timeout_s=300.0, recorded=recorded)
+        verify_line = shlex.quote(f"{bundle_sha256}  /tmp/athena_repo.tar.gz")
         unpack_cmd = build_iap_ssh_command(
             vm.name,
+            f"echo {verify_line} | sha256sum -c - && "
             "rm -rf /var/tmp/athena_repo && mkdir -p /var/tmp/athena_repo && "
-            "tar -xzf /tmp/athena_repo.tar.gz -C /var/tmp/athena_repo && rm -f /tmp/athena_repo.tar.gz",
+            "tar --no-same-owner -xzf /tmp/athena_repo.tar.gz -C /var/tmp/athena_repo && "
+            "rm -f /tmp/athena_repo.tar.gz",
             zone=vm.zone,
             project_id=self.project_id,
+            known_hosts_file=known_hosts_file,
         )
         self._exec(unpack_cmd, timeout_s=180.0, recorded=recorded)
 
@@ -3325,6 +3805,8 @@ class Plane3Orchestrator:
         wave: WavePlan,
         scripts_dir: Path,
         recorded: list[list[str]],
+        *,
+        known_hosts_file: Path | str | None = None,
     ) -> Path:
         script_text = wave.remote_scripts[vm.role]
         local_script = scripts_dir / f"{wave.wave_id}_{vm.role}.sh"
@@ -3336,6 +3818,7 @@ class Plane3Orchestrator:
             project_id=self.project_id,
             recurse=False,
             compress=False,
+            known_hosts_file=known_hosts_file,
         )
         self._exec(scp_push, timeout_s=180.0, recorded=recorded)
         return local_script
@@ -3372,10 +3855,16 @@ class Plane3Orchestrator:
         wave_local_dir = Path(local_work_root) / run_id / wave.wave_id
         scripts_dir = wave_local_dir / "scripts"
         pulled_dir = wave_local_dir / "artifacts"
+        quarantine_root = wave_local_dir / f".quarantine_{wave.wave_id}"
         bq_norm_dir = wave_local_dir / "bq_normalized"
+        per_run_kh = Path(local_work_root) / run_id / "iap_known_hosts"
+        per_run_kh.parent.mkdir(parents=True, exist_ok=True)
+        if not per_run_kh.exists():
+            per_run_kh.touch(mode=0o600)
         scripts_dir.mkdir(parents=True, exist_ok=True)
-        # Always wipe stale pulled_dir & sibling bq_norm_dir before pulling fresh artifacts
+        # Always wipe stale pulled_dir, quarantine_root & sibling bq_norm_dir before fresh artifacts
         _clean_directory_safely(pulled_dir)
+        _clean_directory_safely(quarantine_root)
         _clean_directory_safely(bq_norm_dir)
 
         pre_existing = self.list_active_instances(recorded=recorded)
@@ -3396,9 +3885,11 @@ class Plane3Orchestrator:
                 turbo_fallbacks[vm.name] = used_fallback
 
             for vm in created_vms:
-                self.wait_for_iap_ssh(vm, recorded=recorded)
+                self.wait_for_iap_ssh(vm, known_hosts_file=per_run_kh, recorded=recorded)
                 if repo_bundle_tarball is not None:
-                    self.stage_repo_bundle(vm, repo_bundle_tarball, recorded=recorded)
+                    self.stage_repo_bundle(
+                        vm, repo_bundle_tarball, known_hosts_file=per_run_kh, recorded=recorded
+                    )
 
             ordered_vms = sorted(
                 created_vms, key=lambda v: 0 if v.role in {"sut", "cdm"} else 1
@@ -3409,32 +3900,100 @@ class Plane3Orchestrator:
                 lg_vm = next(vm for vm in created_vms if vm.role == "loadgen")
                 sut_internal_ip = self.get_internal_ip(sut_vm, recorded=recorded)
 
-                sut_script = self._push_script(sut_vm, wave, scripts_dir, recorded)
-                lg_script = self._push_script(lg_vm, wave, scripts_dir, recorded)
+                sut_script = self._push_script(
+                    sut_vm, wave, scripts_dir, recorded, known_hosts_file=per_run_kh
+                )
+                lg_script = self._push_script(
+                    lg_vm, wave, scripts_dir, recorded, known_hosts_file=per_run_kh
+                )
 
-                # Phase 1: Start SUT daemons (h2_torture_origin + mcp_sdk/rust) & verify readiness
+                auth_token = secrets.token_hex(32)
+                token_local = scripts_dir / f".athena_l03_token_{wave.wave_id}"
+                token_local.write_text(auth_token + "\n", encoding="utf-8")
+                token_local.chmod(0o600)
+                try:
+                    for dest_vm in (sut_vm, lg_vm):
+                        self._exec(
+                            build_iap_scp_command(
+                                str(token_local),
+                                f"{dest_vm.name}:/var/tmp/.athena_l03_token",
+                                zone=dest_vm.zone,
+                                project_id=self.project_id,
+                                recurse=False,
+                                compress=False,
+                                known_hosts_file=per_run_kh,
+                            ),
+                            timeout_s=120.0,
+                            recorded=recorded,
+                        )
+                finally:
+                    token_local.unlink(missing_ok=True)
+
+                # Phase 1: Start SUT TLS daemons (h2_torture_origin + mcp_sdk/rust + TLS proxy)
                 sut_start_exec = (
                     f"chmod +x /tmp/{shlex.quote(sut_script.name)} && "
                     f"SUT_PHASE=start bash /tmp/{shlex.quote(sut_script.name)}"
                 )
                 self._exec(
                     build_iap_ssh_command(
-                        sut_vm.name, sut_start_exec, zone=sut_vm.zone, project_id=self.project_id
+                        sut_vm.name,
+                        sut_start_exec,
+                        zone=sut_vm.zone,
+                        project_id=self.project_id,
+                        known_hosts_file=per_run_kh,
                     ),
                     timeout_s=min(1200.0, exec_timeout),
                     recorded=recorded,
                 )
 
-                # Phase 2 & 3: Drive Load-Gen while SUT is live, ALWAYS stop SUT cleanly in finally
+                # Phase 2 & 3: Stage SUT CA PEM to Load-Gen, run Load-Gen over TLS, ALWAYS stop SUT in finally
                 try:
+                    local_sut_ca = wave_local_dir / "sut_ca.pem"
+                    self._exec(
+                        build_iap_scp_command(
+                            f"{sut_vm.name}:/var/tmp/athena_sut_tls/sut_ca.pem",
+                            str(local_sut_ca),
+                            zone=sut_vm.zone,
+                            project_id=self.project_id,
+                            recurse=False,
+                            compress=False,
+                            known_hosts_file=per_run_kh,
+                        ),
+                        timeout_s=120.0,
+                        recorded=recorded,
+                    )
+                    if not self.dry_run and local_sut_ca.is_file():
+                        ca_txt = local_sut_ca.read_text(encoding="utf-8", errors="replace")
+                        if "BEGIN CERTIFICATE" not in ca_txt:
+                            raise ManifestVerificationError(
+                                f"Invalid SUT CA certificate pulled from {sut_vm.name}: {local_sut_ca}"
+                            )
+                    self._exec(
+                        build_iap_scp_command(
+                            str(local_sut_ca),
+                            f"{lg_vm.name}:/var/tmp/athena_sut_ca.pem",
+                            zone=lg_vm.zone,
+                            project_id=self.project_id,
+                            recurse=False,
+                            compress=False,
+                            known_hosts_file=per_run_kh,
+                        ),
+                        timeout_s=120.0,
+                        recorded=recorded,
+                    )
                     lg_exec = (
                         f"chmod +x /tmp/{shlex.quote(lg_script.name)} && "
                         f"SUT_INTERNAL_IP={shlex.quote(sut_internal_ip)} "
+                        f"SUT_CA_PEM_PATH=/var/tmp/athena_sut_ca.pem "
                         f"bash /tmp/{shlex.quote(lg_script.name)}"
                     )
                     self._exec(
                         build_iap_ssh_command(
-                            lg_vm.name, lg_exec, zone=lg_vm.zone, project_id=self.project_id
+                            lg_vm.name,
+                            lg_exec,
+                            zone=lg_vm.zone,
+                            project_id=self.project_id,
+                            known_hosts_file=per_run_kh,
                         ),
                         timeout_s=exec_timeout,
                         recorded=recorded,
@@ -3443,7 +4002,11 @@ class Plane3Orchestrator:
                     sut_stop_exec = f"SUT_PHASE=stop bash /tmp/{shlex.quote(sut_script.name)}"
                     self._exec(
                         build_iap_ssh_command(
-                            sut_vm.name, sut_stop_exec, zone=sut_vm.zone, project_id=self.project_id
+                            sut_vm.name,
+                            sut_stop_exec,
+                            zone=sut_vm.zone,
+                            project_id=self.project_id,
+                            known_hosts_file=per_run_kh,
                         ),
                         timeout_s=300.0,
                         allow_fail=True,
@@ -3451,30 +4014,44 @@ class Plane3Orchestrator:
                     )
             else:
                 for vm in ordered_vms:
-                    local_script = self._push_script(vm, wave, scripts_dir, recorded)
+                    local_script = self._push_script(
+                        vm, wave, scripts_dir, recorded, known_hosts_file=per_run_kh
+                    )
                     remote_exec = (
                         f"chmod +x /tmp/{shlex.quote(local_script.name)} && "
                         f"bash /tmp/{shlex.quote(local_script.name)}"
                     )
                     ssh_cmd = build_iap_ssh_command(
-                        vm.name, remote_exec, zone=vm.zone, project_id=self.project_id
+                        vm.name,
+                        remote_exec,
+                        zone=vm.zone,
+                        project_id=self.project_id,
+                        known_hosts_file=per_run_kh,
                     )
                     self._exec(ssh_cmd, timeout_s=exec_timeout, recorded=recorded)
 
             for vm in ordered_vms:
                 vm_pull_dir = pulled_dir if len(ordered_vms) == 1 else (pulled_dir / vm.role)
-                _clean_directory_safely(vm_pull_dir)
+                vm_quarantine_dir = (
+                    quarantine_root if len(ordered_vms) == 1 else (quarantine_root / vm.role)
+                )
+                _clean_directory_safely(vm_quarantine_dir)
                 scp_pull = build_iap_scp_command(
                     f"{vm.name}:/var/tmp/athena_artifacts/*",
-                    str(vm_pull_dir),
+                    str(vm_quarantine_dir),
                     zone=vm.zone,
                     project_id=self.project_id,
                     recurse=True,
                     compress=True,
+                    known_hosts_file=per_run_kh,
                 )
                 self._exec(scp_pull, timeout_s=600.0, recorded=recorded)
                 if not self.dry_run:
-                    role_verified = verify_sha256_manifest(vm_pull_dir)
+                    role_verified = verify_sha256_manifest(vm_quarantine_dir)
+                    vm_pull_dir.parent.mkdir(parents=True, exist_ok=True)
+                    _clean_directory_safely(vm_pull_dir)
+                    vm_pull_dir.rmdir()
+                    vm_quarantine_dir.rename(vm_pull_dir)
                     prefix = "" if len(ordered_vms) == 1 else f"{vm.role}/"
                     for rel_path, digest_hex in role_verified.items():
                         verified_artifacts[f"{prefix}{rel_path}"] = digest_hex
@@ -3483,6 +4060,8 @@ class Plane3Orchestrator:
             error_msg = str(exc)
             raise
         finally:
+            if quarantine_root.exists() and not quarantine_root.is_symlink():
+                shutil.rmtree(quarantine_root, ignore_errors=True)
             if attempted_vms:
                 deleted_names = self._delete_vms_resilient(attempted_vms, recorded=recorded)
             try:
@@ -3634,7 +4213,7 @@ class Plane3Orchestrator:
         budget_cap_usd: float | None = None,
     ) -> dict[str, Any]:
         """Run selected Plane-3 waves strictly sequentially with consolidated cost & audit report."""
-        plans = build_default_wave_plans(run_id, zone=self.zone)
+        plans = build_default_wave_plans(run_id, zone=self.zone, c4a_zone=self.c4a_zone)
         unknown = [w for w in wave_ids if w not in plans]
         if unknown:
             raise SpecValidationError(f"Unknown wave IDs: {unknown}; valid={sorted(plans)}")
@@ -3722,6 +4301,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Athena-Bench v5 Plane-3 GCP Orchestrator")
     parser.add_argument("--run-id", default="plane3-v5-plan")
     parser.add_argument("--zone", default=DEFAULT_ZONE)
+    parser.add_argument("--c4a-zone", default=DEFAULT_C4A_ZONE)
     parser.add_argument("--waves", default="W1,W2,W3,W4,W5")
     parser.add_argument("--work-root", default="plane3_runs")
     parser.add_argument("--repo-bundle", default="", help="Optional .tar.gz repo bundle staged via IAP-SCP")
@@ -3739,7 +4319,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cap = _validate_budget_cap(args.budget_cap_usd)
     wave_ids = [w.strip().upper() for w in args.waves.split(",") if w.strip()]
     if args.print_plan_json:
-        plans = build_default_wave_plans(args.run_id, zone=args.zone)
+        plans = build_default_wave_plans(args.run_id, zone=args.zone, c4a_zone=args.c4a_zone)
         payload = {
             wid: {
                 "title": plans[wid].title,
@@ -3755,7 +4335,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
 
-    orch = Plane3Orchestrator(zone=args.zone, dry_run=args.dry_run, budget_cap_usd=cap)
+    orch = Plane3Orchestrator(zone=args.zone, c4a_zone=args.c4a_zone, dry_run=args.dry_run, budget_cap_usd=cap)
     bundle = Path(args.repo_bundle) if args.repo_bundle else None
     summary = orch.run_campaign(
         run_id=args.run_id,
