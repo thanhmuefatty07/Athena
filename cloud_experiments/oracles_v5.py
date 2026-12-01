@@ -73,7 +73,14 @@ class OrderedTreeNode:
     children: tuple["OrderedTreeNode", ...] = ()
 
     def size(self) -> int:
-        return 1 + sum(c.size() for c in self.children)
+        count = 0
+        stack: list[OrderedTreeNode] = [self]
+        while stack:
+            node = stack.pop()
+            count += 1
+            if node.children:
+                stack.extend(node.children)
+        return count
 
 
 def zhang_shasha_distance(
@@ -94,26 +101,30 @@ def zhang_shasha_distance(
         labels: list[str] = []
         lmost: list[int] = []
         keyroots_map: dict[int, int] = {}
-
-        def postorder(node: OrderedTreeNode) -> tuple[int, int]:
+        stack: list[tuple[OrderedTreeNode, bool]] = [(root, False)]
+        subtree_lmost: list[int] = []
+        while stack:
+            node, expanded = stack.pop()
             if not node.children:
                 idx = len(labels)
                 labels.append(node.label)
                 lmost.append(idx)
                 keyroots_map[idx] = idx
-                return idx, idx
-            child_first_lmost = -1
-            for k, ch in enumerate(node.children):
-                ch_idx, ch_lm = postorder(ch)
-                if k == 0:
-                    child_first_lmost = ch_lm
-            my_idx = len(labels)
-            labels.append(node.label)
-            lmost.append(child_first_lmost)
-            keyroots_map[child_first_lmost] = my_idx
-            return my_idx, child_first_lmost
-
-        postorder(root)
+                subtree_lmost.append(idx)
+            elif expanded:
+                n_ch = len(node.children)
+                start = len(subtree_lmost) - n_ch
+                child_first_lmost = subtree_lmost[start]
+                del subtree_lmost[start:]
+                my_idx = len(labels)
+                labels.append(node.label)
+                lmost.append(child_first_lmost)
+                keyroots_map[child_first_lmost] = my_idx
+                subtree_lmost.append(child_first_lmost)
+            else:
+                stack.append((node, True))
+                for ch in reversed(node.children):
+                    stack.append((ch, False))
         keyroots = sorted(keyroots_map.values())
         return labels, lmost, keyroots
 
@@ -1503,6 +1514,63 @@ for line in sys.stdin:
 """
 
 
+MAX_FORMULA_AST_DEPTH = 64
+MAX_FORMULA_AST_NODES = 4096
+
+_UNSAFE_TEX_MACRO_RE = re.compile(
+    r"\\(?:input|include|openin|openout|read|write|immediate|catcode|usepackage|documentclass|"
+    r"csname|input@path|verbatiminput|lstinputlisting|newwrite|newread|directlua|special|"
+    r"pdffilemoddate|pdffilesize|pdfmdfivesum|XeTeXpicfile|XeTeXpdffile)(?![A-Za-z@])"
+)
+_UNSAFE_TEX_AT_PREFIX_RE = re.compile(
+    r"\\(?:input|include|openin|openout|read|write|immediate|catcode|usepackage|documentclass|"
+    r"csname|newwrite|newread|directlua|special)@"
+)
+
+
+def find_unsafe_tex_macro(expr: str) -> str | None:
+    """Return matched dangerous TeX primitive control sequence if present, else None."""
+    normalized = expr.replace("\\\\", " ")
+    m = _UNSAFE_TEX_MACRO_RE.search(normalized)
+    if m is not None:
+        return m.group(0)
+    m_at = _UNSAFE_TEX_AT_PREFIX_RE.search(normalized)
+    if m_at is not None:
+        return m_at.group(0)
+    return None
+
+
+@dataclass(frozen=True)
+class RenderResult:
+    image: np.ndarray | None
+    status: str
+    reason: str = ""
+
+
+class _FormulaAstLimitError(ValueError):
+    """Internal sentinel raised when AST depth or node count exceeds bounded limits."""
+
+
+@dataclass
+class _AstBudget:
+    max_depth: int = MAX_FORMULA_AST_DEPTH
+    max_nodes: int = MAX_FORMULA_AST_NODES
+    nodes: int = 0
+
+    def check_depth(self, depth: int) -> None:
+        if depth > self.max_depth:
+            raise _FormulaAstLimitError("MAX_DEPTH_EXCEEDED")
+
+    def count_node(self) -> None:
+        self.nodes += 1
+        if self.nodes > self.max_nodes:
+            raise _FormulaAstLimitError("MAX_NODES_EXCEEDED")
+
+    def alloc_node(self, label: str, children: tuple[OrderedTreeNode, ...] = ()) -> OrderedTreeNode:
+        self.count_node()
+        return OrderedTreeNode(label, children)
+
+
 def _strip_outer_math_delims(tex: str) -> str:
     s = tex.strip()
     for open_d, close_d in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")):
@@ -1531,6 +1599,18 @@ def validate_latex_tier1_syntax(formula_text: str) -> tuple[bool, str]:
             ]
             if not math_els:
                 return False, "missing_math_root"
+            node_cnt = 0
+            stack_m: list[tuple[Any, int]] = [(math_els[0], 0)]
+            while stack_m:
+                cur_m, cur_d = stack_m.pop()
+                if cur_d > MAX_FORMULA_AST_DEPTH:
+                    return False, "ast_depth_limit_exceeded"
+                node_cnt += 1
+                if node_cnt > MAX_FORMULA_AST_NODES:
+                    return False, "ast_node_limit_exceeded"
+                for ch_m in cur_m:
+                    if isinstance(getattr(ch_m, "tag", None), str):
+                        stack_m.append((ch_m, cur_d + 1))
             if not any("".join(m.itertext()).strip() for m in math_els):
                 return False, "empty_mathml_content"
             return True, "ok_mathml"
@@ -1568,6 +1648,8 @@ def validate_latex_tier1_syntax(formula_text: str) -> tuple[bool, str]:
                     continue
                 if body[j] == "{":
                     depth += 1
+                    if depth > MAX_FORMULA_AST_DEPTH:
+                        return False, j
                 elif body[j] == "}":
                     depth -= 1
                 j += 1
@@ -1593,6 +1675,8 @@ def validate_latex_tier1_syntax(formula_text: str) -> tuple[bool, str]:
             cmd = body[i:j]
             if cmd == r"\left":
                 left_depth += 1
+                if left_depth > MAX_FORMULA_AST_DEPTH:
+                    return False, "ast_depth_limit_exceeded"
                 j = _skip_ws(j)
                 if j >= n:
                     return False, "dangling_left"
@@ -1615,6 +1699,8 @@ def validate_latex_tier1_syntax(formula_text: str) -> tuple[bool, str]:
                 if end_b < 0:
                     return False, "begin_unclosed_env"
                 env_stack.append(body[j + 1 : end_b].strip())
+                if len(env_stack) > MAX_FORMULA_AST_DEPTH:
+                    return False, "ast_depth_limit_exceeded"
                 i = end_b + 1
                 continue
             if cmd == r"\end":
@@ -1652,6 +1738,8 @@ def validate_latex_tier1_syntax(formula_text: str) -> tuple[bool, str]:
 
         if ch == "{":
             brace_depth += 1
+            if brace_depth > MAX_FORMULA_AST_DEPTH:
+                return False, "ast_depth_limit_exceeded"
         elif ch == "}":
             brace_depth -= 1
             if brace_depth < 0:
@@ -1673,15 +1761,25 @@ def validate_latex_tier1_syntax(formula_text: str) -> tuple[bool, str]:
         return False, f"unclosed_env:{env_stack[-1]}"
     return True, "ok"
 
-def _make_neg_ast(node: OrderedTreeNode) -> OrderedTreeNode:
-    if node.label == "NEG" and len(node.children) == 1:
-        return node.children[0]
-    if node.label == "ADD":
-        return _make_add_ast([_make_neg_ast(c) for c in node.children])
-    return OrderedTreeNode("NEG", (node,))
+def _make_neg_ast(node: OrderedTreeNode, budget: _AstBudget | None = None) -> OrderedTreeNode:
+    if node.label != "ADD":
+        if node.label == "NEG" and len(node.children) == 1:
+            return node.children[0]
+        return budget.alloc_node("NEG", (node,)) if budget is not None else OrderedTreeNode("NEG", (node,))
+    negated: list[OrderedTreeNode] = []
+    stack: list[OrderedTreeNode] = list(reversed(node.children))
+    while stack:
+        cur = stack.pop()
+        if cur.label == "ADD":
+            stack.extend(reversed(cur.children))
+        elif cur.label == "NEG" and len(cur.children) == 1:
+            negated.append(cur.children[0])
+        else:
+            negated.append(budget.alloc_node("NEG", (cur,)) if budget is not None else OrderedTreeNode("NEG", (cur,)))
+    return _make_add_ast(negated, budget=budget)
 
 
-def _make_add_ast(nodes: Sequence[OrderedTreeNode]) -> OrderedTreeNode:
+def _make_add_ast(nodes: Sequence[OrderedTreeNode], budget: _AstBudget | None = None) -> OrderedTreeNode:
     flat: list[OrderedTreeNode] = []
     for n in nodes:
         if n.label == "ADD":
@@ -1689,13 +1787,14 @@ def _make_add_ast(nodes: Sequence[OrderedTreeNode]) -> OrderedTreeNode:
         else:
             flat.append(n)
     if not flat:
-        return OrderedTreeNode("EMPTY")
+        return budget.alloc_node("EMPTY") if budget is not None else OrderedTreeNode("EMPTY")
     if len(flat) == 1:
         return flat[0]
-    return OrderedTreeNode("ADD", tuple(sorted(flat, key=_ast_sort_key)))
+    kids = tuple(sorted(flat, key=_ast_sort_key))
+    return budget.alloc_node("ADD", kids) if budget is not None else OrderedTreeNode("ADD", kids)
 
 
-def _make_mul_ast(nodes: Sequence[OrderedTreeNode]) -> OrderedTreeNode:
+def _make_mul_ast(nodes: Sequence[OrderedTreeNode], budget: _AstBudget | None = None) -> OrderedTreeNode:
     flat: list[OrderedTreeNode] = []
     for n in nodes:
         if n.label == "MUL":
@@ -1703,18 +1802,41 @@ def _make_mul_ast(nodes: Sequence[OrderedTreeNode]) -> OrderedTreeNode:
         else:
             flat.append(n)
     if not flat:
-        return OrderedTreeNode("EMPTY")
+        return budget.alloc_node("EMPTY") if budget is not None else OrderedTreeNode("EMPTY")
     if len(flat) == 1:
         return flat[0]
-    return OrderedTreeNode("MUL", tuple(sorted(flat, key=_ast_sort_key)))
+    kids = tuple(sorted(flat, key=_ast_sort_key))
+    return budget.alloc_node("MUL", kids) if budget is not None else OrderedTreeNode("MUL", kids)
 
 
 class _LatexAstParser:
-    """Deterministic recursive-descent LaTeX -> Canonical Operator-AST (`OrderedTreeNode`) parser."""
+    """Deterministic bounded-depth LaTeX -> Canonical Operator-AST (`OrderedTreeNode`) parser."""
 
-    def __init__(self, tex: str) -> None:
+    def __init__(
+        self,
+        tex: str,
+        *,
+        max_depth: int = MAX_FORMULA_AST_DEPTH,
+        max_nodes: int = MAX_FORMULA_AST_NODES,
+        _budget: _AstBudget | None = None,
+        _base_depth: int = 0,
+        _propagate_limit: bool = False,
+    ) -> None:
         self.tokens = self._tokenize(_strip_outer_math_delims(tex))
         self.pos = 0
+        self._budget = _budget if _budget is not None else _AstBudget(max_depth=max_depth, max_nodes=max_nodes)
+        self._depth = _base_depth
+        self._propagate_limit = _propagate_limit
+
+    def _node(self, label: str, children: tuple[OrderedTreeNode, ...] = ()) -> OrderedTreeNode:
+        return self._budget.alloc_node(label, children)
+
+    def _enter_nested(self) -> None:
+        self._depth += 1
+        self._budget.check_depth(self._depth)
+
+    def _exit_nested(self) -> None:
+        self._depth -= 1
 
     @staticmethod
     def _tokenize(s: str) -> list[str]:
@@ -1794,17 +1916,24 @@ class _LatexAstParser:
         return None
 
     def parse(self) -> OrderedTreeNode:
-        if not self.tokens:
-            return OrderedTreeNode("EMPTY")
-        lhs = self._parse_expr()
-        rel_ops = {"=": "EQ", "<": "LT", ">": "GT", r"\le": "LE", r"\leq": "LE", r"\ge": "GE", r"\geq": "GE", r"\neq": "NE", r"\approx": "APPROX"}
-        if self._peek() in rel_ops:
-            op_tok = self._pop() or "="
-            rhs = self._parse_expr()
-            return OrderedTreeNode(f"REL:{rel_ops[op_tok]}", (lhs, rhs))
-        return lhs
+        try:
+            self._budget.check_depth(self._depth)
+            if not self.tokens:
+                return self._node("EMPTY")
+            lhs = self._parse_expr()
+            rel_ops = {"=": "EQ", "<": "LT", ">": "GT", r"\le": "LE", r"\leq": "LE", r"\ge": "GE", r"\geq": "GE", r"\neq": "NE", r"\approx": "APPROX"}
+            if self._peek() in rel_ops:
+                op_tok = self._pop() or "="
+                rhs = self._parse_expr()
+                return self._node(f"REL:{rel_ops[op_tok]}", (lhs, rhs))
+            return lhs
+        except _FormulaAstLimitError as exc:
+            if self._propagate_limit:
+                raise
+            return OrderedTreeNode(f"PARSE_ERROR:{exc}")
 
     def _parse_expr(self) -> OrderedTreeNode:
+        self._budget.check_depth(self._depth)
         terms: list[OrderedTreeNode] = []
         sign = 1
         if self._peek() == "+":
@@ -1814,19 +1943,19 @@ class _LatexAstParser:
             sign = -1
         first = self._parse_term()
         if sign < 0:
-            first = _make_neg_ast(first)
+            first = _make_neg_ast(first, budget=self._budget)
         terms.append(first)
         while self._peek() in ("+", "-", r"\pm"):
             op = self._pop()
             rhs = self._parse_term()
             if op == "-":
-                terms.append(_make_neg_ast(rhs))
+                terms.append(_make_neg_ast(rhs, budget=self._budget))
             elif op == r"\pm":
                 lhs_cur = terms.pop()
-                terms.append(OrderedTreeNode("PM", (lhs_cur, rhs)))
+                terms.append(self._node("PM", (lhs_cur, rhs)))
             else:
                 terms.append(rhs)
-        return _make_add_ast(terms)
+        return _make_add_ast(terms, budget=self._budget)
 
     def _parse_term(self) -> OrderedTreeNode:
         factors: list[OrderedTreeNode] = [self._parse_power()]
@@ -1844,14 +1973,18 @@ class _LatexAstParser:
             elif pk in ("/", r"\div"):
                 self._pop()
                 den = self._parse_power()
-                factors = [OrderedTreeNode("DIV", (_make_mul_ast(factors), den))]
+                factors = [self._node("DIV", (_make_mul_ast(factors, budget=self._budget), den))]
             elif pk == r"\over":
                 self._pop()
-                den = self._parse_expr()
-                return OrderedTreeNode("DIV", (_make_mul_ast(factors), den))
+                self._enter_nested()
+                try:
+                    den = self._parse_expr()
+                finally:
+                    self._exit_nested()
+                return self._node("DIV", (_make_mul_ast(factors, budget=self._budget), den))
             else:
                 factors.append(self._parse_power())
-        return _make_mul_ast(factors)
+        return _make_mul_ast(factors, budget=self._budget)
 
     def _parse_power(self) -> OrderedTreeNode:
         base = self._parse_atom()
@@ -1859,107 +1992,160 @@ class _LatexAstParser:
         sup_node: OrderedTreeNode | None = None
         while self._peek() in ("^", "_"):
             op = self._pop()
-            arg = self._parse_atom()
+            self._enter_nested()
+            try:
+                arg = self._parse_atom()
+            finally:
+                self._exit_nested()
             if op == "_":
                 sub_node = arg
             else:
                 sup_node = arg
         if sub_node is not None:
-            base = OrderedTreeNode("SUBSCRIPT", (base, sub_node))
+            base = self._node("SUBSCRIPT", (base, sub_node))
         if sup_node is not None:
-            base = OrderedTreeNode("POW", (base, sup_node))
+            base = self._node("POW", (base, sup_node))
         return base
 
     def _parse_atom(self) -> OrderedTreeNode:
         tok = self._pop()
         if tok is None or tok == "ROW_SEP":
-            return OrderedTreeNode("EMPTY")
+            return self._node("EMPTY")
         if tok in ("{", "(", "["):
             close = {"{": "}", "(": ")", "[": "]"}[tok]
-            inner = self._parse_expr()
+            self._enter_nested()
+            try:
+                inner = self._parse_expr()
+            finally:
+                self._exit_nested()
             if self._peek() == close:
                 self._pop()
             return inner
         if tok in (r"\frac", r"\dfrac", r"\tfrac"):
-            return OrderedTreeNode("DIV", (self._parse_atom(), self._parse_atom()))
+            self._enter_nested()
+            try:
+                num = self._parse_atom()
+                den = self._parse_atom()
+            finally:
+                self._exit_nested()
+            return self._node("DIV", (num, den))
         if tok == r"\binom":
-            return OrderedTreeNode("BINOM", (self._parse_atom(), self._parse_atom()))
+            self._enter_nested()
+            try:
+                n_arg = self._parse_atom()
+                k_arg = self._parse_atom()
+            finally:
+                self._exit_nested()
+            return self._node("BINOM", (n_arg, k_arg))
         if tok == r"\sqrt":
-            if self._peek() == "[":
-                self._pop()
-                deg = self._parse_expr()
-                if self._peek() == "]":
+            self._enter_nested()
+            try:
+                if self._peek() == "[":
                     self._pop()
-                return OrderedTreeNode("ROOT", (self._parse_atom(), deg))
-            return OrderedTreeNode("SQRT", (self._parse_atom(),))
+                    deg = self._parse_expr()
+                    if self._peek() == "]":
+                        self._pop()
+                    rad = self._parse_atom()
+                    return self._node("ROOT", (rad, deg))
+                rad = self._parse_atom()
+                return self._node("SQRT", (rad,))
+            finally:
+                self._exit_nested()
         if tok == r"\begin":
-            pk0 = self._peek()
-            if pk0 is not None and pk0.startswith("ENVNAME:"):
-                env_name = (self._pop() or "ENVNAME:matrix").split(":", 1)[1]
-            else:
-                env_name = self._parse_atom().label
-            if env_name in ("array", "tabular") and self._peek() == "{":
-                self._parse_atom()
-            rows: list[OrderedTreeNode] = []
-            cur_cells: list[OrderedTreeNode] = []
-            expect_cell = True
-            saw_sep_in_row = False
-            while self._peek() is not None and self._peek() != r"\end":
-                pk = self._peek()
-                if pk == "&":
-                    self._pop()
-                    if expect_cell:
-                        cur_cells.append(OrderedTreeNode("EMPTY"))
-                    expect_cell = True
-                    saw_sep_in_row = True
-                    continue
-                if pk == "ROW_SEP":
-                    self._pop()
-                    if expect_cell and (cur_cells or saw_sep_in_row):
-                        cur_cells.append(OrderedTreeNode("EMPTY"))
-                    if cur_cells:
-                        rows.append(OrderedTreeNode("ROW", tuple(cur_cells)))
-                        cur_cells = []
-                    expect_cell = True
-                    saw_sep_in_row = False
-                    continue
-                cur_cells.append(self._parse_expr())
-                expect_cell = False
-            if expect_cell and saw_sep_in_row:
-                cur_cells.append(OrderedTreeNode("EMPTY"))
-            if cur_cells:
-                rows.append(OrderedTreeNode("ROW", tuple(cur_cells)))
-            if self._peek() == r"\end":
-                self._pop()
-                if self._peek() is not None and self._peek().startswith("ENVNAME:"):
-                    self._pop()
-                elif self._peek() == "{":
+            self._enter_nested()
+            try:
+                pk0 = self._peek()
+                if pk0 is not None and pk0.startswith("ENVNAME:"):
+                    env_name = (self._pop() or "ENVNAME:matrix").split(":", 1)[1]
+                else:
+                    env_name = self._parse_atom().label
+                if env_name in ("array", "tabular") and self._peek() == "{":
                     self._parse_atom()
-            return OrderedTreeNode(f"ENV:{env_name}", tuple(rows))
+                rows: list[OrderedTreeNode] = []
+                cur_cells: list[OrderedTreeNode] = []
+                expect_cell = True
+                saw_sep_in_row = False
+                while self._peek() is not None and self._peek() != r"\end":
+                    pk = self._peek()
+                    if pk == "&":
+                        self._pop()
+                        if expect_cell:
+                            cur_cells.append(self._node("EMPTY"))
+                        expect_cell = True
+                        saw_sep_in_row = True
+                        continue
+                    if pk == "ROW_SEP":
+                        self._pop()
+                        if expect_cell and (cur_cells or saw_sep_in_row):
+                            cur_cells.append(self._node("EMPTY"))
+                        if cur_cells:
+                            rows.append(self._node("ROW", tuple(cur_cells)))
+                            cur_cells = []
+                        expect_cell = True
+                        saw_sep_in_row = False
+                        continue
+                    cur_cells.append(self._parse_expr())
+                    expect_cell = False
+                if expect_cell and saw_sep_in_row:
+                    cur_cells.append(self._node("EMPTY"))
+                if cur_cells:
+                    rows.append(self._node("ROW", tuple(cur_cells)))
+                if self._peek() == r"\end":
+                    self._pop()
+                    if self._peek() is not None and self._peek().startswith("ENVNAME:"):
+                        self._pop()
+                    elif self._peek() == "{":
+                        self._parse_atom()
+                return self._node(f"ENV:{env_name}", tuple(rows))
+            finally:
+                self._exit_nested()
         if tok.startswith(("NUM:", "VAR:")):
-            return OrderedTreeNode(tok)
+            return self._node(tok)
         if tok.startswith("ENVNAME:"):
-            return OrderedTreeNode(tok.split(":", 1)[1])
+            return self._node(tok.split(":", 1)[1])
         if tok.startswith("\\"):
             if tok in {r"\sin", r"\cos", r"\tan", r"\log", r"\ln", r"\exp", r"\lim", r"\sum", r"\prod", r"\int", r"\max", r"\min"}:
-                lim_sub = lim_sup = None
-                while self._peek() in ("_", "^"):
-                    op = self._pop()
-                    a = self._parse_atom()
-                    if op == "_":
-                        lim_sub = a
-                    else:
-                        lim_sup = a
-                arg = self._parse_power()
-                return OrderedTreeNode(f"FN:{tok[1:]}", tuple(c for c in (lim_sub, lim_sup, arg) if c is not None))
-            return OrderedTreeNode(f"SYM:{tok[1:]}")
-        return OrderedTreeNode(f"TOK:{tok}")
+                self._enter_nested()
+                try:
+                    lim_sub = lim_sup = None
+                    while self._peek() in ("_", "^"):
+                        op = self._pop()
+                        a = self._parse_atom()
+                        if op == "_":
+                            lim_sub = a
+                        else:
+                            lim_sup = a
+                    arg = self._parse_power()
+                finally:
+                    self._exit_nested()
+                return self._node(f"FN:{tok[1:]}", tuple(c for c in (lim_sub, lim_sup, arg) if c is not None))
+            return self._node(f"SYM:{tok[1:]}")
+        return self._node(f"TOK:{tok}")
 
 
 def _ast_sort_key(node: OrderedTreeNode) -> str:
-    if not node.children:
-        return node.label
-    return f"{node.label}({','.join(_ast_sort_key(c) for c in node.children)})"
+    out: list[str] = []
+    stack: list[tuple[OrderedTreeNode | None, int]] = [(node, 0)]
+    while stack:
+        nd, kind = stack.pop()
+        if kind == 1:
+            out.append(",")
+        elif kind == 2:
+            out.append(")")
+        else:
+            assert nd is not None
+            if not nd.children:
+                out.append(nd.label)
+            else:
+                out.append(nd.label)
+                out.append("(")
+                stack.append((None, 2))
+                n_ch = len(nd.children)
+                for idx in range(n_ch - 1, -1, -1):
+                    stack.append((nd.children[idx], 0))
+                    if idx > 0:
+                        stack.append((None, 1))
+    return "".join(out)
 
 
 _FENCE_TO_MATRIX_ENV: dict[tuple[str, str], str] = {
@@ -1987,222 +2173,309 @@ _MML_OP_NORM_MAP: dict[str, str] = {
 }
 
 
-def mathml_element_to_canonical_ast(el: Any) -> OrderedTreeNode:
+def mathml_element_to_canonical_ast(
+    el: Any,
+    *,
+    _depth: int = 0,
+    _budget: _AstBudget | None = None,
+) -> OrderedTreeNode:
     """Convert Presentation or Content `<math>` element directly into Canonical Operator-AST."""
-    tag = el.tag.rsplit("}", 1)[-1].lower() if isinstance(getattr(el, "tag", None), str) else ""
-    children = [c for c in el if isinstance(getattr(c, "tag", None), str)]
+    is_top = _budget is None
+    budget = _AstBudget() if _budget is None else _budget
+    try:
+        budget.check_depth(_depth)
+        budget.count_node()
+        tag = el.tag.rsplit("}", 1)[-1].lower() if isinstance(getattr(el, "tag", None), str) else ""
+        children = [c for c in el if isinstance(getattr(c, "tag", None), str)]
 
-    if tag == "semantics" and children:
-        for ch in children:
-            ctag = ch.tag.rsplit("}", 1)[-1].lower()
-            if ctag == "annotation" and "tex" in (ch.get("encoding") or "").lower():
-                tex = "".join(ch.itertext()).strip()
-                if tex:
-                    return parse_formula_to_canonical_ast(tex)
-        return mathml_element_to_canonical_ast(children[0])
+        if tag == "semantics" and children:
+            for ch in children:
+                ctag = ch.tag.rsplit("}", 1)[-1].lower()
+                if ctag == "annotation" and "tex" in (ch.get("encoding") or "").lower():
+                    tex = "".join(ch.itertext()).strip()
+                    if tex:
+                        return _LatexAstParser(
+                            tex, _budget=budget, _base_depth=_depth, _propagate_limit=True
+                        ).parse()
+            return mathml_element_to_canonical_ast(children[0], _depth=_depth + 1, _budget=budget)
 
-    if tag in ("math", "mrow", "mstyle", "mpadded"):
-        return _mathml_row_to_ast(children)
-    if tag == "mtable":
-        m_rows: list[OrderedTreeNode] = []
-        for r_el in children:
-            r_tag = r_el.tag.rsplit("}", 1)[-1].lower()
-            if r_tag in ("mtr", "mlabeledtr"):
-                td_els = [c for c in r_el if isinstance(getattr(c, "tag", None), str)]
-                if r_tag == "mlabeledtr" and td_els:
-                    td_els = td_els[1:]
-                m_rows.append(OrderedTreeNode("ROW", tuple(mathml_element_to_canonical_ast(td) for td in td_els)))
-        return OrderedTreeNode("ENV:matrix", tuple(m_rows))
-    if tag == "mtr":
-        return OrderedTreeNode("ROW", tuple(mathml_element_to_canonical_ast(c) for c in children))
-    if tag == "mtd":
+        if tag in ("math", "mrow", "mstyle", "mpadded"):
+            return _mathml_row_to_ast(children, _depth=_depth + 1, _budget=budget)
+        if tag == "mtable":
+            m_rows: list[OrderedTreeNode] = []
+            for r_el in children:
+                r_tag = r_el.tag.rsplit("}", 1)[-1].lower()
+                if r_tag in ("mtr", "mlabeledtr"):
+                    td_els = [c for c in r_el if isinstance(getattr(c, "tag", None), str)]
+                    if r_tag == "mlabeledtr" and td_els:
+                        td_els = td_els[1:]
+                    m_rows.append(
+                        budget.alloc_node(
+                            "ROW",
+                            tuple(
+                                mathml_element_to_canonical_ast(td, _depth=_depth + 2, _budget=budget)
+                                for td in td_els
+                            ),
+                        )
+                    )
+            return budget.alloc_node("ENV:matrix", tuple(m_rows))
+        if tag == "mtr":
+            return budget.alloc_node(
+                "ROW",
+                tuple(mathml_element_to_canonical_ast(c, _depth=_depth + 1, _budget=budget) for c in children),
+            )
+        if tag == "mtd":
+            if children:
+                return _mathml_row_to_ast(children, _depth=_depth + 1, _budget=budget)
+            txt_td = "".join(el.itertext()).strip()
+            if not txt_td:
+                return budget.alloc_node("EMPTY")
+            return _LatexAstParser(txt_td, _budget=budget, _base_depth=_depth + 1, _propagate_limit=True).parse()
+        if tag == "mfenced":
+            open_d = ((el.get("open") if hasattr(el, "get") else None) or "(").strip()
+            close_d = ((el.get("close") if hasattr(el, "get") else None) or ")").strip()
+            if len(children) == 1 and children[0].tag.rsplit("}", 1)[-1].lower() == "mtable":
+                mat_ast = mathml_element_to_canonical_ast(children[0], _depth=_depth + 1, _budget=budget)
+                env_nm = _FENCE_TO_MATRIX_ENV.get((open_d, close_d), "matrix")
+                return budget.alloc_node(f"ENV:{env_nm}", mat_ast.children)
+            seps = ((el.get("separators") if hasattr(el, "get") else None) or ",")
+            inner_parts: list[str] = []
+            for idx_c, ch in enumerate(children):
+                if idx_c > 0 and seps:
+                    inner_parts.append(seps[min(idx_c - 1, len(seps) - 1)])
+                inner_parts.append(
+                    _ast_to_latex(mathml_element_to_canonical_ast(ch, _depth=_depth + 1, _budget=budget))
+                )
+            return _LatexAstParser(
+                f"{open_d} {' '.join(inner_parts)} {close_d}",
+                _budget=budget,
+                _base_depth=_depth + 1,
+                _propagate_limit=True,
+            ).parse()
+        if tag == "mfrac" and len(children) >= 2:
+            return budget.alloc_node(
+                "DIV",
+                (
+                    mathml_element_to_canonical_ast(children[0], _depth=_depth + 1, _budget=budget),
+                    mathml_element_to_canonical_ast(children[1], _depth=_depth + 1, _budget=budget),
+                ),
+            )
+        if tag == "msqrt":
+            return budget.alloc_node("SQRT", (_mathml_row_to_ast(children, _depth=_depth + 1, _budget=budget),))
+        if tag == "mroot" and len(children) >= 2:
+            return budget.alloc_node(
+                "ROOT",
+                (
+                    mathml_element_to_canonical_ast(children[0], _depth=_depth + 1, _budget=budget),
+                    mathml_element_to_canonical_ast(children[1], _depth=_depth + 1, _budget=budget),
+                ),
+            )
+        if tag in ("msup", "mover") and len(children) >= 2:
+            b_ast = mathml_element_to_canonical_ast(children[0], _depth=_depth + 1, _budget=budget)
+            s_ast = mathml_element_to_canonical_ast(children[1], _depth=_depth + 1, _budget=budget)
+            if b_ast.label in ("OP:∑", r"OP:\sum", "SYM:sum", "OP:∏", r"OP:\prod", "SYM:prod", "OP:∫", r"OP:\int", "SYM:int", "SYM:lim"):
+                op_tex = _MML_OP_NORM_MAP.get(b_ast.label.split(":", 1)[-1], "\\" + b_ast.label.split(":", 1)[-1].lstrip("\\"))
+                return budget.alloc_node(f"MML_LIMOP:{op_tex}", (budget.alloc_node("EMPTY"), s_ast))
+            return budget.alloc_node("POW", (b_ast, s_ast))
+        if tag in ("msub", "munder") and len(children) >= 2:
+            b_ast = mathml_element_to_canonical_ast(children[0], _depth=_depth + 1, _budget=budget)
+            sub_ast = mathml_element_to_canonical_ast(children[1], _depth=_depth + 1, _budget=budget)
+            if b_ast.label in ("OP:∑", r"OP:\sum", "SYM:sum", "OP:∏", r"OP:\prod", "SYM:prod", "OP:∫", r"OP:\int", "SYM:int", "SYM:lim"):
+                op_tex = _MML_OP_NORM_MAP.get(b_ast.label.split(":", 1)[-1], "\\" + b_ast.label.split(":", 1)[-1].lstrip("\\"))
+                return budget.alloc_node(f"MML_LIMOP:{op_tex}", (sub_ast, budget.alloc_node("EMPTY")))
+            return budget.alloc_node("SUBSCRIPT", (b_ast, sub_ast))
+        if tag in ("msubsup", "munderover") and len(children) >= 3:
+            b_ast = mathml_element_to_canonical_ast(children[0], _depth=_depth + 1, _budget=budget)
+            sub_ast = mathml_element_to_canonical_ast(children[1], _depth=_depth + 1, _budget=budget)
+            sup_ast = mathml_element_to_canonical_ast(children[2], _depth=_depth + 1, _budget=budget)
+            if b_ast.label in ("OP:∑", r"OP:\sum", "SYM:sum", "OP:∏", r"OP:\prod", "SYM:prod", "OP:∫", r"OP:\int", "SYM:int", "SYM:lim"):
+                op_tex = _MML_OP_NORM_MAP.get(b_ast.label.split(":", 1)[-1], "\\" + b_ast.label.split(":", 1)[-1].lstrip("\\"))
+                return budget.alloc_node(f"MML_LIMOP:{op_tex}", (sub_ast, sup_ast))
+            sub = budget.alloc_node("SUBSCRIPT", (b_ast, sub_ast))
+            return budget.alloc_node("POW", (sub, sup_ast))
+        if tag == "apply" and children:
+            op_tag = children[0].tag.rsplit("}", 1)[-1].lower()
+            args = tuple(mathml_element_to_canonical_ast(c, _depth=_depth + 1, _budget=budget) for c in children[1:])
+            if op_tag == "minus":
+                if len(args) == 1:
+                    return _make_neg_ast(args[0], budget=budget)
+                if len(args) >= 2:
+                    return _make_add_ast([args[0], *(_make_neg_ast(a, budget=budget) for a in args[1:])], budget=budget)
+            if op_tag == "plus":
+                return _make_add_ast(args, budget=budget)
+            if op_tag == "times":
+                return _make_mul_ast(args, budget=budget)
+            op_map = {"divide": "DIV", "power": "POW", "eq": "REL:EQ"}
+            return budget.alloc_node(op_map.get(op_tag, f"APPLY:{op_tag}"), args)
+        if tag in ("mi", "ci"):
+            txt = "".join(el.itertext()).strip()
+            if txt in _GREEK_CANON_MAP:
+                return budget.alloc_node(f"SYM:{_GREEK_CANON_MAP[txt][1:]}")
+            return budget.alloc_node(f"VAR:{txt}" if len(txt) == 1 else f"SYM:{txt}")
+        if tag in ("mn", "cn"):
+            return budget.alloc_node(f"NUM:{''.join(el.itertext()).strip()}")
+        if tag == "mo":
+            return budget.alloc_node(f"OP:{''.join(el.itertext()).strip()}")
         if children:
-            return _mathml_row_to_ast(children)
-        txt_td = "".join(el.itertext()).strip()
-        return _LatexAstParser(txt_td).parse() if txt_td else OrderedTreeNode("EMPTY")
-    if tag == "mfenced":
-        open_d = ((el.get("open") if hasattr(el, "get") else None) or "(").strip()
-        close_d = ((el.get("close") if hasattr(el, "get") else None) or ")").strip()
-        if len(children) == 1 and children[0].tag.rsplit("}", 1)[-1].lower() == "mtable":
-            mat_ast = mathml_element_to_canonical_ast(children[0])
-            env_nm = _FENCE_TO_MATRIX_ENV.get((open_d, close_d), "matrix")
-            return OrderedTreeNode(f"ENV:{env_nm}", mat_ast.children)
-        seps = ((el.get("separators") if hasattr(el, "get") else None) or ",")
-        inner_parts: list[str] = []
-        for idx_c, ch in enumerate(children):
-            if idx_c > 0 and seps:
-                inner_parts.append(seps[min(idx_c - 1, len(seps) - 1)])
-            inner_parts.append(_ast_to_latex(mathml_element_to_canonical_ast(ch)))
-        return _LatexAstParser(f"{open_d} {' '.join(inner_parts)} {close_d}").parse()
-    if tag == "mfrac" and len(children) >= 2:
-        return OrderedTreeNode("DIV", (mathml_element_to_canonical_ast(children[0]), mathml_element_to_canonical_ast(children[1])))
-    if tag == "msqrt":
-        return OrderedTreeNode("SQRT", (_mathml_row_to_ast(children),))
-    if tag == "mroot" and len(children) >= 2:
-        return OrderedTreeNode("ROOT", (mathml_element_to_canonical_ast(children[0]), mathml_element_to_canonical_ast(children[1])))
-    if tag in ("msup", "mover") and len(children) >= 2:
-        b_ast = mathml_element_to_canonical_ast(children[0])
-        s_ast = mathml_element_to_canonical_ast(children[1])
-        if b_ast.label in ("OP:∑", r"OP:\sum", "SYM:sum", "OP:∏", r"OP:\prod", "SYM:prod", "OP:∫", r"OP:\int", "SYM:int", "SYM:lim"):
-            op_tex = _MML_OP_NORM_MAP.get(b_ast.label.split(":", 1)[-1], "\\" + b_ast.label.split(":", 1)[-1].lstrip("\\"))
-            return OrderedTreeNode(f"MML_LIMOP:{op_tex}", (OrderedTreeNode("EMPTY"), s_ast))
-        return OrderedTreeNode("POW", (b_ast, s_ast))
-    if tag in ("msub", "munder") and len(children) >= 2:
-        b_ast = mathml_element_to_canonical_ast(children[0])
-        sub_ast = mathml_element_to_canonical_ast(children[1])
-        if b_ast.label in ("OP:∑", r"OP:\sum", "SYM:sum", "OP:∏", r"OP:\prod", "SYM:prod", "OP:∫", r"OP:\int", "SYM:int", "SYM:lim"):
-            op_tex = _MML_OP_NORM_MAP.get(b_ast.label.split(":", 1)[-1], "\\" + b_ast.label.split(":", 1)[-1].lstrip("\\"))
-            return OrderedTreeNode(f"MML_LIMOP:{op_tex}", (sub_ast, OrderedTreeNode("EMPTY")))
-        return OrderedTreeNode("SUBSCRIPT", (b_ast, sub_ast))
-    if tag in ("msubsup", "munderover") and len(children) >= 3:
-        b_ast = mathml_element_to_canonical_ast(children[0])
-        sub_ast = mathml_element_to_canonical_ast(children[1])
-        sup_ast = mathml_element_to_canonical_ast(children[2])
-        if b_ast.label in ("OP:∑", r"OP:\sum", "SYM:sum", "OP:∏", r"OP:\prod", "SYM:prod", "OP:∫", r"OP:\int", "SYM:int", "SYM:lim"):
-            op_tex = _MML_OP_NORM_MAP.get(b_ast.label.split(":", 1)[-1], "\\" + b_ast.label.split(":", 1)[-1].lstrip("\\"))
-            return OrderedTreeNode(f"MML_LIMOP:{op_tex}", (sub_ast, sup_ast))
-        sub = OrderedTreeNode("SUBSCRIPT", (b_ast, sub_ast))
-        return OrderedTreeNode("POW", (sub, sup_ast))
-    if tag == "apply" and children:
-        op_tag = children[0].tag.rsplit("}", 1)[-1].lower()
-        args = tuple(mathml_element_to_canonical_ast(c) for c in children[1:])
-        if op_tag == "minus":
-            if len(args) == 1:
-                return _make_neg_ast(args[0])
-            if len(args) >= 2:
-                return _make_add_ast([args[0], *(_make_neg_ast(a) for a in args[1:])])
-        if op_tag == "plus":
-            return _make_add_ast(args)
-        if op_tag == "times":
-            return _make_mul_ast(args)
-        op_map = {"divide": "DIV", "power": "POW", "eq": "REL:EQ"}
-        return OrderedTreeNode(op_map.get(op_tag, f"APPLY:{op_tag}"), args)
-    if tag in ("mi", "ci"):
-        txt = "".join(el.itertext()).strip()
-        if txt in _GREEK_CANON_MAP:
-            return OrderedTreeNode(f"SYM:{_GREEK_CANON_MAP[txt][1:]}")
-        return OrderedTreeNode(f"VAR:{txt}" if len(txt) == 1 else f"SYM:{txt}")
-    if tag in ("mn", "cn"):
-        return OrderedTreeNode(f"NUM:{''.join(el.itertext()).strip()}")
-    if tag == "mo":
-        return OrderedTreeNode(f"OP:{''.join(el.itertext()).strip()}")
-    if children:
-        return _mathml_row_to_ast(children)
-    txt_leaf = "".join(el.itertext()).strip()
-    return OrderedTreeNode(f"TOK:{txt_leaf}") if txt_leaf else OrderedTreeNode("EMPTY")
+            return _mathml_row_to_ast(children, _depth=_depth + 1, _budget=budget)
+        txt_leaf = "".join(el.itertext()).strip()
+        return budget.alloc_node(f"TOK:{txt_leaf}") if txt_leaf else budget.alloc_node("EMPTY")
+    except _FormulaAstLimitError as exc:
+        if not is_top:
+            raise
+        return OrderedTreeNode(f"PARSE_ERROR:{exc}")
 
 
-def _mathml_row_to_ast(children: Sequence[Any]) -> OrderedTreeNode:
-    if not children:
-        return OrderedTreeNode("EMPTY")
-    if len(children) == 1:
-        only = mathml_element_to_canonical_ast(children[0])
-        if not only.label.startswith("MML_LIMOP:"):
-            return only
-    # Reconstruct token string for infix operators & fenced <mtable> inside <mrow> so Presentation MathML & LaTeX unify!
-    tex_parts: list[str] = []
-    n_ch = len(children)
-    idx = 0
-    while idx < n_ch:
-        ch = children[idx]
-        ctag = ch.tag.rsplit("}", 1)[-1].lower()
-        txt = "".join(ch.itertext()).strip()
-        if (
-            idx + 2 < n_ch
-            and ctag == "mo"
-            and children[idx + 1].tag.rsplit("}", 1)[-1].lower() == "mtable"
-            and children[idx + 2].tag.rsplit("}", 1)[-1].lower() == "mo"
-        ):
-            close_txt = "".join(children[idx + 2].itertext()).strip()
-            env_nm = _FENCE_TO_MATRIX_ENV.get((txt, close_txt))
-            if env_nm is not None:
-                mat_ast = mathml_element_to_canonical_ast(children[idx + 1])
-                fenced_ast = OrderedTreeNode(f"ENV:{env_nm}", mat_ast.children)
-                tex_parts.append(_ast_to_latex(fenced_ast))
-                idx += 3
-                continue
-        if ctag in ("mi", "mn", "mo") and txt:
-            if ctag == "mi" and txt in _GREEK_CANON_MAP:
-                tex_parts.append(_GREEK_CANON_MAP[txt])
-            elif ctag == "mi" and txt in {"sin", "cos", "tan", "log", "ln", "exp", "lim", "max", "min"}:
-                tex_parts.append("\\" + txt)
+def _mathml_row_to_ast(
+    children: Sequence[Any],
+    *,
+    _depth: int = 0,
+    _budget: _AstBudget | None = None,
+) -> OrderedTreeNode:
+    is_top = _budget is None
+    budget = _AstBudget() if _budget is None else _budget
+    try:
+        budget.check_depth(_depth)
+        if not children:
+            return budget.alloc_node("EMPTY")
+        if len(children) == 1:
+            only = mathml_element_to_canonical_ast(children[0], _depth=_depth + 1, _budget=budget)
+            if not only.label.startswith("MML_LIMOP:"):
+                return only
+        tex_parts: list[str] = []
+        n_ch = len(children)
+        idx = 0
+        while idx < n_ch:
+            ch = children[idx]
+            ctag = ch.tag.rsplit("}", 1)[-1].lower()
+            txt = "".join(ch.itertext()).strip()
+            if (
+                idx + 2 < n_ch
+                and ctag == "mo"
+                and children[idx + 1].tag.rsplit("}", 1)[-1].lower() == "mtable"
+                and children[idx + 2].tag.rsplit("}", 1)[-1].lower() == "mo"
+            ):
+                close_txt = "".join(children[idx + 2].itertext()).strip()
+                env_nm = _FENCE_TO_MATRIX_ENV.get((txt, close_txt))
+                if env_nm is not None:
+                    mat_ast = mathml_element_to_canonical_ast(children[idx + 1], _depth=_depth + 1, _budget=budget)
+                    fenced_ast = budget.alloc_node(f"ENV:{env_nm}", mat_ast.children)
+                    tex_parts.append(_ast_to_latex(fenced_ast))
+                    idx += 3
+                    continue
+            if ctag in ("mi", "mn", "mo") and txt:
+                if ctag == "mi" and txt in _GREEK_CANON_MAP:
+                    tex_parts.append(_GREEK_CANON_MAP[txt])
+                elif ctag == "mi" and txt in {"sin", "cos", "tan", "log", "ln", "exp", "lim", "max", "min"}:
+                    tex_parts.append("\\" + txt)
+                else:
+                    tex_parts.append(_MML_OP_NORM_MAP.get(txt, txt))
             else:
-                tex_parts.append(_MML_OP_NORM_MAP.get(txt, txt))
-        else:
-            sub_ast = mathml_element_to_canonical_ast(ch)
-            tex_parts.append(_ast_to_latex(sub_ast))
-        idx += 1
-    return _LatexAstParser(" ".join(p for p in tex_parts if p)).parse()
+                sub_ast = mathml_element_to_canonical_ast(ch, _depth=_depth + 1, _budget=budget)
+                tex_parts.append(_ast_to_latex(sub_ast))
+            idx += 1
+        return _LatexAstParser(
+            " ".join(p for p in tex_parts if p),
+            _budget=budget,
+            _base_depth=_depth,
+            _propagate_limit=True,
+        ).parse()
+    except _FormulaAstLimitError as exc:
+        if not is_top:
+            raise
+        return OrderedTreeNode(f"PARSE_ERROR:{exc}")
 
 
 def _ast_to_latex(node: OrderedTreeNode) -> str:
-    lb = node.label
-    ch = node.children
-    if lb == "EMPTY":
-        return ""
-    if lb.startswith(("VAR:", "NUM:")):
-        return lb.split(":", 1)[1]
-    if lb.startswith(("OP:", "TOK:")):
-        raw_t = lb.split(":", 1)[1]
-        return _MML_OP_NORM_MAP.get(raw_t, raw_t)
-    if lb.startswith("SYM:"):
-        return "\\" + lb.split(":", 1)[1]
-    if lb.startswith("MML_LIMOP:") and len(ch) == 2:
-        op_cmd = lb.split(":", 1)[1]
-        sub_s = _ast_to_latex(ch[0]) if ch[0].label != "EMPTY" else ""
-        sup_s = _ast_to_latex(ch[1]) if ch[1].label != "EMPTY" else ""
-        out_op = op_cmd
-        if sub_s:
-            out_op += f"_{{{sub_s}}}"
-        if sup_s:
-            out_op += f"^{{{sup_s}}}"
-        return out_op
-    if lb.startswith("FN:"):
-        fn_name = lb.split(":", 1)[1]
-        if len(ch) == 1:
-            return rf"\{fn_name} {{{_ast_to_latex(ch[0])}}}"
-        if len(ch) == 2:
-            return rf"\{fn_name}_{{{_ast_to_latex(ch[0])}}} {{{_ast_to_latex(ch[1])}}}"
-        if len(ch) >= 3:
-            return rf"\{fn_name}_{{{_ast_to_latex(ch[0])}}}^{{{_ast_to_latex(ch[1])}}} {{{_ast_to_latex(ch[2])}}}"
-        return "\\" + fn_name
-    if lb == "DIV" and len(ch) == 2:
-        return rf"\frac{{{_ast_to_latex(ch[0])}}}{{{_ast_to_latex(ch[1])}}}"
-    if lb == "BINOM" and len(ch) == 2:
-        return rf"\binom{{{_ast_to_latex(ch[0])}}}{{{_ast_to_latex(ch[1])}}}"
-    if lb == "POW" and len(ch) == 2:
-        return rf"{{{_ast_to_latex(ch[0])}}}^{{{_ast_to_latex(ch[1])}}}"
-    if lb == "SUBSCRIPT" and len(ch) == 2:
-        return rf"{{{_ast_to_latex(ch[0])}}}_{{{_ast_to_latex(ch[1])}}}"
-    if lb == "SQRT" and len(ch) == 1:
-        return rf"\sqrt{{{_ast_to_latex(ch[0])}}}"
-    if lb == "ROOT" and len(ch) == 2:
-        return rf"\sqrt[{_ast_to_latex(ch[1])}]{{{_ast_to_latex(ch[0])}}}"
-    if lb == "SUB" and len(ch) == 2:
-        return f"({_ast_to_latex(ch[0])} - {_ast_to_latex(ch[1])})"
-    if lb == "PM":
-        if len(ch) == 2:
-            return rf"({_ast_to_latex(ch[0])} \pm {_ast_to_latex(ch[1])})"
-        if len(ch) == 1:
-            return rf"(\pm {_ast_to_latex(ch[0])})"
-    if lb == "NEG" and len(ch) == 1:
-        return f"(-{_ast_to_latex(ch[0])})"
-    if lb == "ADD":
-        return "(" + " + ".join(_ast_to_latex(c) for c in ch) + ")"
-    if lb == "MUL":
-        return "(" + r" \cdot ".join(_ast_to_latex(c) for c in ch) + ")"
-    if lb == "ROW":
-        return " & ".join(_ast_to_latex(c) for c in ch)
-    if lb.startswith("ENV:"):
-        env_name = lb.split(":", 1)[1]
-        row_strs = [" & ".join(_ast_to_latex(c) for c in r.children) for r in ch]
-        return rf"\begin{{{env_name}}} " + r" \\ ".join(row_strs) + rf" \end{{{env_name}}}"
-    if lb.startswith("REL:") and len(ch) == 2:
-        op = {"EQ": "=", "LT": "<", "GT": ">", "LE": r"\le", "GE": r"\ge", "NE": r"\neq"}.get(lb[4:], "=")
-        return f"{_ast_to_latex(ch[0])} {op} {_ast_to_latex(ch[1])}"
-    if ch:
-        return " ".join(_ast_to_latex(c) for c in ch)
-    return ""
+    stack: list[tuple[OrderedTreeNode, bool]] = [(node, False)]
+    vals: list[str] = []
+    while stack:
+        nd, expanded = stack.pop()
+        lb = nd.label
+        ch = nd.children
+        if not ch:
+            if lb == "EMPTY" or lb.startswith("PARSE_ERROR:"):
+                vals.append("")
+            elif lb.startswith(("VAR:", "NUM:")):
+                vals.append(lb.split(":", 1)[1])
+            elif lb.startswith(("OP:", "TOK:")):
+                raw_t = lb.split(":", 1)[1]
+                vals.append(_MML_OP_NORM_MAP.get(raw_t, raw_t))
+            elif lb.startswith("SYM:"):
+                vals.append("\\" + lb.split(":", 1)[1])
+            elif lb.startswith("FN:"):
+                vals.append("\\" + lb.split(":", 1)[1])
+            elif lb.startswith("ENV:"):
+                env_name = lb.split(":", 1)[1]
+                vals.append(rf"\begin{{{env_name}}}  \end{{{env_name}}}")
+            else:
+                vals.append("")
+            continue
+        if not expanded:
+            stack.append((nd, True))
+            for child in reversed(ch):
+                stack.append((child, False))
+            continue
+        n_ch = len(ch)
+        start = len(vals) - n_ch
+        ch_strs = vals[start:]
+        del vals[start:]
+        if lb.startswith("MML_LIMOP:") and n_ch == 2:
+            op_cmd = lb.split(":", 1)[1]
+            sub_s = ch_strs[0] if ch[0].label != "EMPTY" else ""
+            sup_s = ch_strs[1] if ch[1].label != "EMPTY" else ""
+            out_op = op_cmd
+            if sub_s:
+                out_op += f"_{{{sub_s}}}"
+            if sup_s:
+                out_op += f"^{{{sup_s}}}"
+            vals.append(out_op)
+        elif lb.startswith("FN:"):
+            fn_name = lb.split(":", 1)[1]
+            if n_ch == 1:
+                vals.append(rf"\{fn_name} {{{ch_strs[0]}}}")
+            elif n_ch == 2:
+                vals.append(rf"\{fn_name}_{{{ch_strs[0]}}} {{{ch_strs[1]}}}")
+            else:
+                vals.append(rf"\{fn_name}_{{{ch_strs[0]}}}^{{{ch_strs[1]}}} {{{ch_strs[2]}}}")
+        elif lb == "DIV" and n_ch == 2:
+            vals.append(rf"\frac{{{ch_strs[0]}}}{{{ch_strs[1]}}}")
+        elif lb == "BINOM" and n_ch == 2:
+            vals.append(rf"\binom{{{ch_strs[0]}}}{{{ch_strs[1]}}}")
+        elif lb == "POW" and n_ch == 2:
+            vals.append(rf"{{{ch_strs[0]}}}^{{{ch_strs[1]}}}")
+        elif lb == "SUBSCRIPT" and n_ch == 2:
+            vals.append(rf"{{{ch_strs[0]}}}_{{{ch_strs[1]}}}")
+        elif lb == "SQRT" and n_ch == 1:
+            vals.append(rf"\sqrt{{{ch_strs[0]}}}")
+        elif lb == "ROOT" and n_ch == 2:
+            vals.append(rf"\sqrt[{ch_strs[1]}]{{{ch_strs[0]}}}")
+        elif lb == "SUB" and n_ch == 2:
+            vals.append(f"({ch_strs[0]} - {ch_strs[1]})")
+        elif lb == "PM":
+            if n_ch == 2:
+                vals.append(rf"({ch_strs[0]} \pm {ch_strs[1]})")
+            elif n_ch == 1:
+                vals.append(rf"(\pm {ch_strs[0]})")
+            else:
+                vals.append("")
+        elif lb == "NEG" and n_ch == 1:
+            vals.append(f"(-{ch_strs[0]})")
+        elif lb == "ADD":
+            vals.append("(" + " + ".join(ch_strs) + ")")
+        elif lb == "MUL":
+            vals.append("(" + r" \cdot ".join(ch_strs) + ")")
+        elif lb == "ROW":
+            vals.append(" & ".join(ch_strs))
+        elif lb.startswith("ENV:"):
+            env_name = lb.split(":", 1)[1]
+            vals.append(rf"\begin{{{env_name}}} " + r" \\ ".join(ch_strs) + rf" \end{{{env_name}}}")
+        elif lb.startswith("REL:") and n_ch == 2:
+            op = {"EQ": "=", "LT": "<", "GT": ">", "LE": r"\le", "GE": r"\ge", "NE": r"\neq"}.get(lb[4:], "=")
+            vals.append(f"{ch_strs[0]} {op} {ch_strs[1]}")
+        else:
+            vals.append(" ".join(ch_strs))
+    return vals[0] if vals else ""
 
 
 def parse_formula_to_canonical_ast(formula_or_mathml: str) -> OrderedTreeNode:
@@ -2296,6 +2569,16 @@ class MathThreeTierOracle:
         ast_ref = parse_formula_to_canonical_ast(reference_formula)
         cand_key = _ast_sort_key(ast_cand)
         ref_key = _ast_sort_key(ast_ref)
+        if ast_cand.label.startswith("PARSE_ERROR:") or ast_ref.label.startswith("PARSE_ERROR:"):
+            err = ast_cand.label if ast_cand.label.startswith("PARSE_ERROR:") else ast_ref.label
+            return {
+                "tier2_ast_similarity": 0.0,
+                "exact_ast_match": False,
+                "status": "PARSE_ERROR",
+                "error": err,
+                "candidate_ast": cand_key,
+                "reference_ast": ref_key,
+            }
         sim = zhang_shasha_similarity(ast_cand, ast_ref)
         return {
             "tier2_ast_similarity": sim,
@@ -2341,8 +2624,18 @@ class MathThreeTierOracle:
         timeout_ms: float | None = None,
     ) -> dict[str, Any]:
         limit_sec = (timeout_ms if timeout_ms is not None else self.sympy_timeout_ms) / 1000.0
-        tex_a = _ast_to_latex(parse_formula_to_canonical_ast(candidate_formula)) if "<math" in candidate_formula else candidate_formula
-        tex_b = _ast_to_latex(parse_formula_to_canonical_ast(reference_formula)) if "<math" in reference_formula else reference_formula
+        ast_a = parse_formula_to_canonical_ast(candidate_formula)
+        ast_b = parse_formula_to_canonical_ast(reference_formula)
+        if ast_a.label.startswith("PARSE_ERROR:") or ast_b.label.startswith("PARSE_ERROR:"):
+            err = ast_a.label if ast_a.label.startswith("PARSE_ERROR:") else ast_b.label
+            return {
+                "tier3_equivalent": False,
+                "timed_out": False,
+                "status": "PARSE_ERROR",
+                "error": err,
+            }
+        tex_a = _ast_to_latex(ast_a) if "<math" in candidate_formula else candidate_formula
+        tex_b = _ast_to_latex(ast_b) if "<math" in reference_formula else reference_formula
 
         proc = self._ensure_worker()
         assert proc.stdin is not None and proc.stdout is not None
@@ -2384,6 +2677,14 @@ class MathThreeTierOracle:
         pdftoppm_bin: str | None = None,
     ) -> dict[str, Any]:
         """Honest visual glyph-bbox + 24x24 bitmap + affine-RANSAC `CDM` (`OmniDocBench` / `arXiv:2409.03643`)."""
+        for label, tex_in in (("candidate", candidate_latex), ("reference", reference_latex)):
+            unsafe = find_unsafe_tex_macro(_strip_outer_math_delims(tex_in))
+            if unsafe is not None:
+                return {
+                    "status": "UNSAFE_TEX_MACRO",
+                    "reason": f"UNSAFE_TEX_MACRO:{label}:{unsafe}",
+                    "cdm_f1": 0.0,
+                }
         xel = xelatex_bin if xelatex_bin is not None else (shutil.which("xelatex") or shutil.which("pdflatex"))
         ppm = pdftoppm_bin if pdftoppm_bin is not None else shutil.which("pdftoppm")
         if not xel or not ppm or not Path(xel).exists() or not Path(ppm).exists():
@@ -2395,11 +2696,15 @@ class MathThreeTierOracle:
 
         with tempfile.TemporaryDirectory(prefix="athena_cdm_") as tmpdir:
             tmp_path = Path(tmpdir)
-            img_a = self._render_formula_raster(candidate_latex, tmp_path / "cand", xel, ppm)
-            img_b = self._render_formula_raster(reference_latex, tmp_path / "ref", xel, ppm)
-            if img_a is None or img_b is None:
+            res_a = self._render_formula_raster_checked(candidate_latex, tmp_path / "cand", xel, ppm)
+            if res_a.status == "UNSAFE_TEX_MACRO":
+                return {"status": "UNSAFE_TEX_MACRO", "reason": res_a.reason, "cdm_f1": 0.0}
+            res_b = self._render_formula_raster_checked(reference_latex, tmp_path / "ref", xel, ppm)
+            if res_b.status == "UNSAFE_TEX_MACRO":
+                return {"status": "UNSAFE_TEX_MACRO", "reason": res_b.reason, "cdm_f1": 0.0}
+            if res_a.image is None or res_b.image is None:
                 return {"status": "COMPILE_ERROR", "reason": "xelatex_or_pdftoppm_failed", "cdm_f1": 0.0}
-            res = evaluate_visual_cdm_images(img_a, img_b)
+            res = evaluate_visual_cdm_images(res_a.image, res_b.image)
             return {
                 "status": "MEASURED",
                 "cdm_f1": res["cdm_f1"],
@@ -2451,34 +2756,51 @@ class MathThreeTierOracle:
         return "".join(out)
 
     @staticmethod
-    def _render_formula_raster(
+    def _render_formula_raster_checked(
         latex_str: str,
         work_dir: Path,
         xelatex_bin: str,
         pdftoppm_bin: str,
-    ) -> np.ndarray | None:
-        work_dir.mkdir(parents=True, exist_ok=True)
+    ) -> RenderResult:
         body = _strip_outer_math_delims(latex_str)
+        unsafe_body = find_unsafe_tex_macro(body)
+        if unsafe_body is not None:
+            return RenderResult(image=None, status="UNSAFE_TEX_MACRO", reason=f"UNSAFE_TEX_MACRO:{unsafe_body}")
+        comment_body = (
+            body.replace("\r", " ").replace("\n", " ").replace("\u2028", " ").replace("\u2029", " ")
+        )
         colored_body = MathThreeTierOracle._colorize_latex_tokens_for_cdm(body)
         candidates = [colored_body, body] if colored_body != body else [body]
+        for expr_body in candidates:
+            unsafe_expr = find_unsafe_tex_macro(expr_body)
+            if unsafe_expr is not None:
+                return RenderResult(image=None, status="UNSAFE_TEX_MACRO", reason=f"UNSAFE_TEX_MACRO:{unsafe_expr}")
+
+        work_dir.mkdir(parents=True, exist_ok=True)
+        tex_env = os.environ.copy()
+        tex_env["openin_any"] = "p"
+        tex_env["openout_any"] = "p"
+        tex_env["shell_escape"] = "f"
         try:
             pdf_file = work_dir / "formula.pdf"
             compiled = False
             for expr_body in candidates:
                 if pdf_file.exists():
                     pdf_file.unlink()
+                safe_expr_body = expr_body.replace("\r\n", "\n").replace("\r", " ")
                 tex_doc = (
-                    f"% cdm_raw_latex: {body}\n"
+                    f"% cdm_raw_latex: {comment_body}\n"
                     "\\documentclass[preview,border=2pt]{standalone}\n"
                     "\\usepackage{amsmath,amssymb,xcolor}\n"
                     "\\begin{document}\n"
-                    f"$\\displaystyle {expr_body}$\n"
+                    f"$\\displaystyle {safe_expr_body}$\n"
                     "\\end{document}\n"
                 )
                 (work_dir / "formula.tex").write_text(tex_doc, encoding="utf-8")
                 r1 = subprocess.run(
                     [xelatex_bin, "-no-shell-escape", "-interaction=nonstopmode", "formula.tex"],
                     cwd=str(work_dir),
+                    env=tex_env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=5.0,
@@ -2488,7 +2810,7 @@ class MathThreeTierOracle:
                     compiled = True
                     break
             if not compiled:
-                return None
+                return RenderResult(image=None, status="COMPILE_ERROR", reason="xelatex_failed")
             r2 = subprocess.run(
                 [pdftoppm_bin, "-ppm", "-r", "200", "-singlefile", "formula.pdf", "out"],
                 cwd=str(work_dir),
@@ -2498,23 +2820,40 @@ class MathThreeTierOracle:
                 check=False,
             )
             if r2.returncode != 0:
-                return None
+                return RenderResult(image=None, status="COMPILE_ERROR", reason="pdftoppm_failed")
             ppm_file = work_dir / "out.ppm"
             pgm_file = work_dir / "out.pgm"
+            img: np.ndarray | None = None
             if ppm_file.exists():
-                return _decode_pnm_to_rgb(ppm_file.read_bytes())
-            if pgm_file.exists():
-                return _decode_pnm_to_rgb(pgm_file.read_bytes())
-            return None
-        except Exception:
-            return None
+                img = _decode_pnm_to_rgb(ppm_file.read_bytes())
+            elif pgm_file.exists():
+                img = _decode_pnm_to_rgb(pgm_file.read_bytes())
+            if img is None:
+                return RenderResult(image=None, status="COMPILE_ERROR", reason="raster_decode_failed")
+            return RenderResult(image=img, status="OK", reason="")
+        except Exception as exc:
+            return RenderResult(image=None, status="COMPILE_ERROR", reason=str(exc))
+
+    @staticmethod
+    def _render_formula_raster(
+        latex_str: str,
+        work_dir: Path,
+        xelatex_bin: str,
+        pdftoppm_bin: str,
+    ) -> np.ndarray | None:
+        return MathThreeTierOracle._render_formula_raster_checked(
+            latex_str, work_dir, xelatex_bin, pdftoppm_bin
+        ).image
 
     def evaluate_pair(self, candidate_formula: str, reference_formula: str) -> dict[str, Any]:
         t1 = self.evaluate_tier1_syntax(candidate_formula)
         t2 = self.evaluate_tier2_canonical_ast(candidate_formula, reference_formula)
         t3 = self.evaluate_tier3_sympy_halton(candidate_formula, reference_formula)
         cdm = self.evaluate_visual_cdm(candidate_formula, reference_formula)
-        return {**t1, **t2, **t3, "visual_cdm": cdm}
+        out = {**t1, **t2, **t3, "visual_cdm": cdm}
+        if t2.get("status") == "PARSE_ERROR":
+            out["status"] = "PARSE_ERROR"
+        return out
 
 
 @dataclass(frozen=True)

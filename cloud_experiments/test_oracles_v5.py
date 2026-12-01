@@ -10,6 +10,7 @@ import socket
 import stat
 import tempfile
 import unittest
+import unittest.mock
 
 import numpy as np
 
@@ -1467,6 +1468,144 @@ class TestWorker2OraclesAndTrackBV5(unittest.TestCase):
         self.assertGreater(rss_pure["athena_core"], 1_000_000.0)
         self.assertGreater(rss_pure["resiliparse"], 5_000_000.0)
         self.assertLess(rss_pure["resiliparse"], 110_000_000.0, f"Python RSS contaminated by harness imports: {rss_pure}")
+
+
+    def test_21_f_oracles_01_tex_preamble_and_macro_hardening(self) -> None:
+        import cloud_experiments.oracles_v5 as ov5
+
+        oracle = ov5.MathThreeTierOracle(sympy_timeout_ms=250.0)
+        try:
+            # 1. False-positive resistance on legitimate standard math
+            for safe_tex in (
+                r"\mathbb{R} \rightarrow \infty",
+                r"\int_0^1 x \, dx + \frac{a}{b}",
+                r"\begin{matrix} a & b \\ input & output \end{matrix}",
+            ):
+                self.assertIsNone(ov5.find_unsafe_tex_macro(safe_tex), f"False positive on {safe_tex!r}")
+
+            # 2. Dangerous primitives blocked pre-compile without invoking subprocess.run
+            unsafe_payloads = (
+                r"\input{/etc/passwd}",
+                r"\include{secrets}",
+                r"\openin1=/etc/passwd",
+                r"\openout1=/tmp/pwn",
+                r"\immediate\write18{id}",
+                r"\catcode`\@=11",
+                r"\usepackage{shellesc}",
+                r"\documentclass{article}",
+                r"\csname write\endcsname",
+                r"\input@path",
+                r"\directlua{os.execute('id')}",
+                r"\XeTeXpicfile /etc/passwd",
+                r"\pdffilesize{/etc/passwd}",
+                "x^2\n\\input{/etc/passwd}",
+                "x^2\r\n\\openin1=/etc/shadow",
+            )
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                fake_xel = td_p / "xelatex"
+                fake_ppm = td_p / "pdftoppm"
+                fake_xel.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_ppm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                with unittest.mock.patch.object(ov5.subprocess, "run") as mock_run:
+                    for payload in unsafe_payloads:
+                        res = oracle.evaluate_visual_cdm(
+                            payload, "x^2", xelatex_bin=str(fake_xel), pdftoppm_bin=str(fake_ppm)
+                        )
+                        self.assertEqual(res["status"], "UNSAFE_TEX_MACRO", f"Payload not blocked: {payload!r}")
+                        self.assertEqual(res["cdm_f1"], 0.0)
+                        rr = ov5.MathThreeTierOracle._render_formula_raster_checked(
+                            payload, td_p / "r", str(fake_xel), str(fake_ppm)
+                        )
+                        self.assertEqual(rr.status, "UNSAFE_TEX_MACRO")
+                        self.assertIsNone(rr.image)
+                    mock_run.assert_not_called()
+
+            # 3. CR/LF stripped from % cdm_raw_latex comment line + restricted TeX env passed
+            with tempfile.TemporaryDirectory() as td2:
+                td2_p = Path(td2)
+                fake_xel = td2_p / "fake_xelatex.sh"
+                fake_ppm = td2_p / "fake_pdftoppm.sh"
+                fake_xel.write_text(
+                    "#!/bin/sh\n"
+                    "printf 'openin_any=%s openout_any=%s shell_escape=%s\\n' \"$openin_any\" \"$openout_any\" \"$shell_escape\" > env.txt\n"
+                    "cp formula.tex formula.pdf\n",
+                    encoding="utf-8",
+                )
+                fake_ppm.write_text(
+                    "#!/bin/sh\n"
+                    f"{os.sys.executable} -c 'import pathlib; img = bytearray([255]*400); img[5*20+5]=0; pathlib.Path(\"out.pgm\").write_bytes(b\"P5\\n20 20\\n255\\n\" + bytes(img))'\n",
+                    encoding="utf-8",
+                )
+                fake_xel.chmod(fake_xel.stat().st_mode | stat.S_IEXEC)
+                fake_ppm.chmod(fake_ppm.stat().st_mode | stat.S_IEXEC)
+
+                work_sub = td2_p / "render_sub"
+                img = ov5.MathThreeTierOracle._render_formula_raster(
+                    "x^2\r\n% injected_line\n+ 1", work_sub, str(fake_xel), str(fake_ppm)
+                )
+                self.assertIsNotNone(img)
+                tex_written = (work_sub / "formula.tex").read_text(encoding="utf-8")
+                tex_lines = tex_written.splitlines()
+                self.assertTrue(tex_lines[0].startswith("% cdm_raw_latex: "))
+                self.assertEqual(tex_lines[1], r"\documentclass[preview,border=2pt]{standalone}")
+                self.assertNotIn("\r", tex_lines[0])
+                env_seen = (work_sub / "env.txt").read_text(encoding="utf-8").strip()
+                self.assertEqual(env_seen, "openin_any=p openout_any=p shell_escape=f")
+        finally:
+            oracle.close()
+
+    def test_22_f_oracles_02_ast_depth_and_iterative_tree_hardening(self) -> None:
+        import cloud_experiments.oracles_v5 as ov5
+
+        self.assertEqual(ov5.MAX_FORMULA_AST_DEPTH, 64)
+        self.assertEqual(ov5.MAX_FORMULA_AST_NODES, 4096)
+
+        oracle = ov5.MathThreeTierOracle(sympy_timeout_ms=250.0)
+        try:
+            # 1. Depth-300 nested LaTeX braces -> bounded fail-closed, never RecursionError
+            deep_tex = ("{" * 300) + "x" + ("}" * 300)
+            ast_tex = ov5.parse_formula_to_canonical_ast(deep_tex)
+            self.assertTrue(ast_tex.label.startswith("PARSE_ERROR:"), ast_tex)
+            pair_tex = oracle.evaluate_pair(deep_tex, "x")
+            self.assertEqual(pair_tex["status"], "PARSE_ERROR")
+            self.assertFalse(pair_tex["tier1_valid"])
+            self.assertEqual(pair_tex["tier2_ast_similarity"], 0.0)
+            self.assertFalse(pair_tex["exact_ast_match"])
+            self.assertFalse(pair_tex["tier3_equivalent"])
+            # Identical over-deep pair must also fail closed (never match as 1.0)
+            pair_same_deep = oracle.evaluate_pair(deep_tex, deep_tex)
+            self.assertEqual(pair_same_deep["status"], "PARSE_ERROR")
+            self.assertEqual(pair_same_deep["tier2_ast_similarity"], 0.0)
+            self.assertFalse(pair_same_deep["exact_ast_match"])
+
+            # 2. Depth-600 nested <mrow> MathML -> bounded fail-closed, never RecursionError
+            deep_mml = "<math>" + ("<mrow>" * 600) + "<mi>x</mi>" + ("</mrow>" * 600) + "</math>"
+            ast_mml = ov5.parse_formula_to_canonical_ast(deep_mml)
+            self.assertTrue(ast_mml.label.startswith("PARSE_ERROR:"), ast_mml)
+            pair_mml = oracle.evaluate_pair(deep_mml, "x")
+            self.assertEqual(pair_mml["status"], "PARSE_ERROR")
+            self.assertFalse(pair_mml["tier1_valid"])
+            self.assertEqual(pair_mml["tier2_ast_similarity"], 0.0)
+
+            # 3. Node count guard (> 4096 nodes)
+            wide_tex = " + ".join(["x"] * 4500)
+            ast_wide = ov5.parse_formula_to_canonical_ast(wide_tex)
+            self.assertTrue(ast_wide.label.startswith("PARSE_ERROR:"), ast_wide)
+
+            # 4. Iterative OrderedTreeNode.size, _ast_sort_key, _ast_to_latex, zhang_shasha on 1000-deep tree
+            cur = ov5.OrderedTreeNode("VAR:x")
+            for _ in range(1000):
+                cur = ov5.OrderedTreeNode("SQRT", (cur,))
+            self.assertEqual(cur.size(), 1001)
+            key = ov5._ast_sort_key(cur)
+            self.assertTrue(key.startswith("SQRT("))
+            ltx = ov5._ast_to_latex(cur)
+            self.assertTrue(ltx.startswith(r"\sqrt{"))
+            self.assertEqual(ov5.zhang_shasha_distance(cur, cur), 0.0)
+            self.assertEqual(ov5.zhang_shasha_similarity(cur, cur), 1.0)
+        finally:
+            oracle.close()
 
 
 if __name__ == "__main__":
