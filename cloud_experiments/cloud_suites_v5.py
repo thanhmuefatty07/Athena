@@ -24,7 +24,8 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
+from urllib.parse import urlparse
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -173,7 +174,51 @@ def _close_proc_pipes(proc: subprocess.Popen[Any]) -> None:
                 pass
 
 
-def invoke_service_probe_v5(payload: dict[str, Any], *, timeout_s: float = 120.0) -> dict[str, Any]:
+def resolve_tls_verify(verify: bool | str | Path | None = None) -> bool | str:
+    """Default TLS `verify` target to `SUT_CA_PEM_PATH` when set in the environment."""
+    if verify is not None:
+        return str(verify) if isinstance(verify, Path) else verify
+    ca_env = os.environ.get("SUT_CA_PEM_PATH", "").strip()
+    return ca_env if ca_env else True
+
+
+def _build_sut_ssl_context(verify: bool | str | Path | None = None) -> ssl.SSLContext:
+    eff = resolve_tls_verify(verify)
+    if eff is False:
+        raise ValueError("Refusing to disable SUT TLS certificate verification (verify=False)")
+    if isinstance(eff, str):
+        ca_path = Path(eff)
+        if not ca_path.is_file():
+            raise FileNotFoundError(f"SUT CA PEM file not found: {ca_path}")
+        return ssl.create_default_context(cafile=str(ca_path))
+    return ssl.create_default_context()
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = host.strip().lower().strip("[]")
+    return norm in ("127.0.0.1", "localhost", "::1")
+
+
+def _parse_sut_origin_addr(sut_url: str) -> tuple[str, str, int]:
+    parsed = urlparse(sut_url.strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError(f"SUT_URL must be an https:// URL with a hostname, got {sut_url!r}")
+    port = parsed.port or 443
+    host = parsed.hostname
+    sock_addr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return sock_addr, host, port
+
+
+def invoke_service_probe_v5(
+    payload: dict[str, Any],
+    *,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    eff_timeout = float(
+        timeout_s if timeout_s is not None else os.environ.get("ATHENA_PROBE_TIMEOUT_S", "120.0")
+    )
+    if eff_timeout <= 0.0:
+        raise ValueError(f"timeout_s must be > 0, got {eff_timeout}")
     bin_path = ensure_service_probe_bin()
     payload = {"protocol": V5_PROTOCOL, **payload}
     with tempfile.TemporaryDirectory(prefix="athena-v5-sp-") as tmp:
@@ -183,7 +228,7 @@ def invoke_service_probe_v5(payload: dict[str, Any], *, timeout_s: float = 120.0
             [str(bin_path), str(inp)],
             capture_output=True,
             text=True,
-            timeout=timeout_s,
+            timeout=eff_timeout,
             check=False,
         )
     if res.returncode != 0:
@@ -423,16 +468,59 @@ def run_suite_c1() -> dict[str, Any]:
     return probe_out
 
 
-def run_suite_c2(*, arrivals_per_family: int = 100_000) -> dict[str, Any]:
+def run_suite_c2(
+    *,
+    arrivals_per_family: int = 100_000,
+    sut_url: str | None = None,
+    ca_pem_path: str | Path | None = None,
+    wan_profile: str | None = None,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    eff_sut_url = (sut_url if sut_url is not None else os.environ.get("SUT_URL", "")).strip() or None
+    eff_wan = (wan_profile if wan_profile is not None else os.environ.get("WAN_PROFILE", "")).strip() or None
+    if eff_sut_url is not None:
+        verify_cfg = resolve_tls_verify(ca_pem_path)
+        if not isinstance(verify_cfg, str) or not Path(verify_cfg).is_file():
+            raise ValueError(
+                f"Remote SUT_URL={eff_sut_url!r} requires valid SUT_CA_PEM_PATH / ca_pem_path, got {verify_cfg!r}"
+            )
+        origin_addr, _, _ = _parse_sut_origin_addr(eff_sut_url)
+        eff_timeout = float(
+            timeout_s if timeout_s is not None else os.environ.get("ATHENA_SUT_TIMEOUT_S", "600.0")
+        )
+        out = invoke_service_probe_v5(
+            {
+                "suite": "C2",
+                "origin_addr": origin_addr,
+                "ca_pem_path": verify_cfg,
+                "params": {"arrivals_per_family": arrivals_per_family},
+            },
+            timeout_s=eff_timeout,
+        )
+        out["remote_sut"] = True
+        out["sut_url"] = eff_sut_url
+        out["ca_pem_path"] = verify_cfg
+        out["wan_profile"] = eff_wan
+        out["tls_verified"] = True
+        out["timeout_s"] = eff_timeout
+        return out
+
+    eff_timeout = float(
+        timeout_s if timeout_s is not None else os.environ.get("ATHENA_PROBE_TIMEOUT_S", "120.0")
+    )
     with running_h2_torture_origin() as banner:
-        return invoke_service_probe_v5(
+        out = invoke_service_probe_v5(
             {
                 "suite": "C2",
                 "origin_addr": banner["listening_addr"],
                 "ca_pem_path": banner["ca_pem_path"],
                 "params": {"arrivals_per_family": arrivals_per_family},
-            }
+            },
+            timeout_s=eff_timeout,
         )
+    if eff_wan is not None:
+        out["wan_profile"] = eff_wan
+    return out
 
 
 def run_suite_c3() -> dict[str, Any]:
@@ -726,15 +814,23 @@ def run_suite_c6(
 
 
 @contextmanager
-def running_c7_engine_daemon(origin_addr: str, ca_pem_path: str) -> Iterator[str]:
+def running_c7_engine_daemon(
+    origin_addr: str,
+    ca_pem_path: str,
+    *,
+    auth_token: str | None = None,
+) -> Iterator[str]:
     sp_bin = ensure_service_probe_bin()
+    token = (auth_token or "").strip() or secrets.token_hex(32)
+    daemon_env = _cargo_env()
+    daemon_env["ATHENA_L03_AUTH_TOKEN"] = token
     proc = subprocess.Popen(
         [str(sp_bin), "--v5-c7-engine-daemon", "0", origin_addr, ca_pem_path],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=_cargo_env(),
+        env=daemon_env,
     )
     try:
         assert proc.stdout is not None
@@ -781,10 +877,12 @@ def _run_persistent_gateway_benchmark(
     concurrency_levels: tuple[int, ...],
 ) -> dict[str, Any]:
     tool_name = mcp_driver.CONTRACT["tool_name"]
-    token = secrets.token_urlsafe(32)
+    token = secrets.token_hex(32)
     gw_port = mcp_driver._reserve_port()
     with running_h2_torture_origin() as banner:
-        with running_c7_engine_daemon(banner["listening_addr"], banner["ca_pem_path"]) as daemon_addr:
+        with running_c7_engine_daemon(
+            banner["listening_addr"], banner["ca_pem_path"], auth_token=token
+        ) as daemon_addr:
             env = {
                 key: os.environ[key]
                 for key in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP")
@@ -1045,6 +1143,7 @@ def _run_persistent_gateway_benchmark(
                                 "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
                                 "Host": f"127.0.0.1:{gw_port}",
                                 "Origin": f"http://127.0.0.1:{gw_port}",
+                                "X-Athena-Tenant": f"tenant-{kidx:02d}",
                             },
                         )
                         ka_resp = ka_conn.getresponse()
@@ -1192,6 +1291,7 @@ def _run_persistent_gateway_benchmark(
                     f"Mcp-Method: tools/call\r\n"
                     f"Mcp-Name: {tool_name}\r\n"
                     f"MCP-Protocol-Version: {mcp_driver.PROTOCOL_VERSION}\r\n"
+                    f"X-Athena-Tenant: tenant-01\r\n"
                     f"Content-Length: {len(disc_payload)}\r\n"
                     f"\r\n"
                 ).encode("ascii") + disc_payload
@@ -1479,6 +1579,7 @@ def _run_persistent_gateway_benchmark(
                     f"Mcp-Method: tools/call\r\n"
                     f"Mcp-Name: {tool_name}\r\n"
                     f"MCP-Protocol-Version: {mcp_driver.PROTOCOL_VERSION}\r\n"
+                    f"X-Athena-Tenant: tenant-03\r\n"
                     f"Content-Length: {len(aae_rst_payload)}\r\n"
                     f"\r\n"
                 ).encode("ascii") + aae_rst_payload
@@ -1650,10 +1751,277 @@ def _run_persistent_gateway_benchmark(
                 _close_proc_pipes(gw_proc)
 
 
+def _remote_mcp_http_connection(
+    scheme: str, host: str, port: int, *, verify: bool | str | Path | None = None, timeout_s: float = 30.0,
+) -> http.client.HTTPConnection:
+    if scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=timeout_s, context=_build_sut_ssl_context(verify))
+    if scheme == "http" and _is_loopback_host(host):
+        return http.client.HTTPConnection(host, port, timeout=timeout_s)
+    raise ValueError(f"Refusing non-TLS remote SUT_MCP_URL scheme {scheme!r} for host {host!r}")
+
+
+def _remote_mcp_exchange(
+    mcp_url: str,
+    message: dict[str, Any] | None,
+    token: str,
+    *,
+    method: str = "POST",
+    path_override: str | None = None,
+    verify: bool | str | Path | None = None,
+    timeout_s: float = 30.0,
+    host_override: str | None = None,
+    origin_override: str | None = None,
+    header_version: str | None = mcp_driver.PROTOCOL_VERSION,
+    extra_headers: Mapping[str, str] | None = None,
+    auto_tenant_header: bool = True,
+) -> tuple[int, dict[str, Any] | None, bytes, int]:
+    parsed = urlparse(mcp_url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http") or not parsed.hostname:
+        raise ValueError(f"Invalid SUT_MCP_URL: {mcp_url!r}")
+    host, port = parsed.hostname, parsed.port or (443 if scheme == "https" else 80)
+    netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    base_path = parsed.path.rstrip("/") or "/mcp"
+    req_path = path_override if path_override is not None else base_path
+    origin_val = origin_override if origin_override is not None else f"{scheme}://{netloc}"
+    headers: dict[str, str] = {
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {token}",
+        "Host": host_override if host_override is not None else netloc,
+    }
+    if origin_val != "__OMIT__":
+        headers["Origin"] = origin_val
+    body_bytes: bytes | None = None
+    if message is not None:
+        body_bytes = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        if isinstance(message.get("method"), str):
+            headers["Mcp-Method"] = str(message["method"])
+        if header_version is not None:
+            headers["MCP-Protocol-Version"] = header_version
+        params = message.get("params")
+        if isinstance(params, dict) and isinstance(params.get("name"), str):
+            headers["Mcp-Name"] = str(params["name"])
+        if auto_tenant_header and message.get("method") == "tools/call" and isinstance(params, dict):
+            arguments = params.get("arguments")
+            if isinstance(arguments, dict):
+                tenant_id = arguments.get("tenant_id")
+                explicit = any(str(k).lower() == "x-athena-tenant" for k in (extra_headers or ()))
+                if not explicit and isinstance(tenant_id, str) and tenant_id.strip():
+                    headers["X-Athena-Tenant"] = tenant_id.strip()
+    if extra_headers is not None:
+        for k, v in extra_headers.items():
+            for existing in [ek for ek in headers if ek.lower() == str(k).lower()]:
+                del headers[existing]
+            headers[str(k)] = str(v)
+
+    t0_ns = time.perf_counter_ns()
+    conn = _remote_mcp_http_connection(scheme, host, port, verify=verify, timeout_s=timeout_s)
+    try:
+        conn.request(method, req_path, body=body_bytes, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read(262_144)
+        elapsed_ns = time.perf_counter_ns() - t0_ns
+        decoded: dict[str, Any] | None = None
+        if raw.strip():
+            ctype = (resp.getheader("content-type", "") or "").lower()
+            if "text/event-stream" in ctype:
+                decoded = mcp_driver._decode_sse_response(raw, (message or {}).get("id"))
+            else:
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                    if isinstance(obj, dict):
+                        decoded = obj
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    decoded = None
+        return resp.status, decoded, raw, elapsed_ns
+    finally:
+        conn.close()
+
+
+def _extract_mcp_result(status: int, dec: dict[str, Any] | None) -> tuple[bool, bool]:
+    if status != 200 or not isinstance(dec, dict):
+        return False, False
+    res_obj = dec.get("result", {})
+    is_err = bool(res_obj.get("isError"))
+    content = res_obj.get("content", [])
+    txt = str(content[0].get("text", "")) if (isinstance(content, list) and content and isinstance(content[0], dict)) else ""
+    if "CORE_PROBE_ADMISSION_SATURATED" in txt:
+        return False, True
+    if not is_err and '"type":' in txt:
+        return True, False
+    return False, False
+
+
+def _run_remote_mcp_gateway_suite(
+    mcp_url: str, *, token: str | None, verify: bool | str | Path | None,
+    wan_profile: str | None, concurrency_levels: tuple[int, ...], timeout_s: float,
+) -> dict[str, Any]:
+    if not token or not token.strip():
+        raise ValueError("ATHENA_L03_AUTH_TOKEN is required when SUT_MCP_URL is set")
+    if timeout_s <= 0.0:
+        raise ValueError(f"timeout_s must be > 0, got {timeout_s}")
+    eff_verify = resolve_tls_verify(verify)
+    parsed = urlparse(mcp_url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http") or not parsed.hostname:
+        raise ValueError(f"Invalid SUT_MCP_URL: {mcp_url!r}")
+    host, port = parsed.hostname, parsed.port or (443 if scheme == "https" else 80)
+    netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    base_path = parsed.path.rstrip("/") or "/mcp"
+    diag_path = f"{base_path}/diagnostics"
+    tool_name = mcp_driver.CONTRACT["tool_name"]
+
+    disc_msg = mcp_driver._request("server/discover", "c7r-disc-1", {})
+    st_unauth, _, _, _ = _remote_mcp_exchange(mcp_url, disc_msg, "invalid-token", verify=eff_verify, timeout_s=timeout_s)
+    st_origin_mcp, _, _, _ = _remote_mcp_exchange(mcp_url, disc_msg, token, verify=eff_verify, timeout_s=timeout_s, origin_override="https://attacker.invalid")
+    st_origin_diag, _, _, _ = _remote_mcp_exchange(mcp_url, None, token, method="GET", path_override=diag_path, verify=eff_verify, timeout_s=timeout_s, origin_override="https://attacker.invalid")
+    st_rebind_diag, _, _, _ = _remote_mcp_exchange(mcp_url, None, token, method="GET", path_override=diag_path, verify=eff_verify, timeout_s=timeout_s, host_override=f"evil-rebind.attacker.invalid:{port}", origin_override="__OMIT__")
+    st_legacy, _, _, _ = _remote_mcp_exchange(mcp_url, mcp_driver._legacy_initialize("c7r-leg-1"), token, verify=eff_verify, timeout_s=timeout_s, header_version="2025-11-25")
+    st_bogus_cancel, _, _, _ = _remote_mcp_exchange(mcp_url, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "x"}}, token, path_override=f"{base_path}/bogus", verify=eff_verify, timeout_s=timeout_s)
+    security_boundaries = {
+        "unauthorized_401": st_unauth == 401,
+        "bad_origin_mcp_403": st_origin_mcp == 403,
+        "bad_origin_diagnostics_403": st_origin_diag == 403,
+        "dns_rebind_host_diagnostics_403": st_rebind_diag == 403,
+        "legacy_protocol_400": st_legacy == 400,
+        "bogus_cancel_path_404": st_bogus_cancel == 404,
+    }
+
+    t_warm0 = time.perf_counter()
+    validated_tenants = 0
+    for tidx in range(32):
+        tenant_id = f"tenant-{tidx:02d}"
+        w_msg = mcp_driver._request("tools/call", f"c7r-warm-{tidx}", {"name": tool_name, "arguments": {"fixture_case": "short", "tenant_id": tenant_id}})
+        w_st, w_dec, _, _ = _remote_mcp_exchange(mcp_url, w_msg, token, verify=eff_verify, timeout_s=timeout_s)
+        ok_w, _ = _extract_mcp_result(w_st, w_dec)
+        if ok_w:
+            validated_tenants += 1
+    cold_warmup_ms = (time.perf_counter() - t_warm0) * 1000.0
+
+    keepalive_reused_ok = 0
+    ka_conn = _remote_mcp_http_connection(scheme, host, port, verify=eff_verify, timeout_s=timeout_s)
+    try:
+        for kidx in range(8):
+            tenant_id = f"tenant-{kidx:02d}"
+            ka_body = json.dumps(
+                mcp_driver._request("tools/call", f"c7r-ka-{kidx}", {"name": tool_name, "arguments": {"fixture_case": "short", "tenant_id": tenant_id}}),
+                separators=(",", ":"),
+            ).encode("utf-8")
+            ka_conn.request(
+                "POST", base_path, body=ka_body,
+                headers={
+                    "Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json", "Connection": "keep-alive",
+                    "Mcp-Method": "tools/call", "Mcp-Name": tool_name,
+                    "MCP-Protocol-Version": mcp_driver.PROTOCOL_VERSION,
+                    "Host": netloc, "Origin": f"{scheme}://{netloc}", "X-Athena-Tenant": tenant_id,
+                },
+            )
+            ka_resp = ka_conn.getresponse()
+            ka_raw = ka_resp.read(131_072)
+            if ka_resp.status == 200 and b'"type":' in ka_raw:
+                keepalive_reused_ok += 1
+    finally:
+        ka_conn.close()
+
+    def _one_remote_call(req_id: str, tenant_id: str, barrier: threading.Barrier | None = None) -> tuple[int, bool, bool, float]:
+        msg = mcp_driver._request("tools/call", req_id, {"name": tool_name, "arguments": {"fixture_case": "short", "tenant_id": tenant_id}})
+        if barrier is not None:
+            barrier.wait(timeout=max(15.0, timeout_s))
+        st, dec, _, elapsed_ns = _remote_mcp_exchange(mcp_url, msg, token, verify=eff_verify, timeout_s=timeout_s)
+        is_ok, is_sat = _extract_mcp_result(st, dec)
+        return st, is_ok, is_sat, elapsed_ns / 1_000_000.0
+
+    sweep_rows: list[dict[str, Any]] = []
+    for conc in concurrency_levels:
+        wave_t0 = [time.perf_counter()]
+        wave_barrier = threading.Barrier(conc, action=lambda: wave_t0.__setitem__(0, time.perf_counter()))
+        lats: list[float] = []
+        http_200 = admitted = saturated = errors = 0
+        with ThreadPoolExecutor(max_workers=min(conc, 512)) as pool:
+            futs = [pool.submit(_one_remote_call, f"c7r-{conc}-{i}", f"tenant-{i % 32:02d}", wave_barrier) for i in range(conc)]
+            for fut in as_completed(futs):
+                st, ok_flag, sat_flag, ms = fut.result()
+                lats.append(ms)
+                if st == 200:
+                    http_200 += 1
+                if ok_flag:
+                    admitted += 1
+                elif sat_flag:
+                    saturated += 1
+                else:
+                    errors += 1
+        wall_s = max(time.perf_counter() - wave_t0[0], 1e-6)
+        lats.sort()
+        sweep_rows.append({
+            "concurrency": conc, "http_200": http_200, "admitted_success": admitted,
+            "admission_saturated": saturated, "errors": errors,
+            "throughput_rps": conc / wall_s, "admitted_rps": admitted / wall_s,
+            "p50_ms": lats[len(lats) // 2],
+            "p95_ms": lats[min(len(lats) - 1, (len(lats) * 95) // 100)],
+            "p99_ms": lats[min(len(lats) - 1, (len(lats) * 99) // 100)],
+        })
+
+    cancel_id = "c7r-cancel-notif-1"
+    hold_msg = mcp_driver._request("tools/call", cancel_id, {"name": tool_name, "arguments": {"fixture_case": "short", "tenant_id": "tenant-00", "hold_ms": 1500}})
+    with ThreadPoolExecutor(max_workers=1) as cpool:
+        hold_fut = cpool.submit(_remote_mcp_exchange, mcp_url, hold_msg, token, verify=eff_verify, timeout_s=timeout_s)
+        deadline = time.perf_counter() + min(10.0, timeout_s)
+        while time.perf_counter() < deadline:
+            d_st, d_dec, _, _ = _remote_mcp_exchange(mcp_url, None, token, method="GET", path_override=diag_path, verify=eff_verify, timeout_s=timeout_s, origin_override="__OMIT__")
+            if d_st == 200 and isinstance(d_dec, dict) and int(d_dec.get("active_handlers", 0)) >= 1:
+                break
+            time.sleep(0.01)
+        t_c0 = time.perf_counter()
+        notif_st, _, _, _ = _remote_mcp_exchange(mcp_url, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": cancel_id, "reason": "remote_c7"}}, token, verify=eff_verify, timeout_s=timeout_s, extra_headers={"X-Athena-Tenant": "tenant-00"})
+        hold_st, hold_dec, _, _ = hold_fut.result(timeout=max(5.0, timeout_s))
+        notification_cancel_ms = (time.perf_counter() - t_c0) * 1000.0
+    hold_cancelled_cleanly = notif_st == 202 and hold_st == 200 and isinstance(hold_dec, dict) and "CORE_PROBE_CANCELLED" in json.dumps(hold_dec)
+
+    diag_st, final_diag, _, _ = _remote_mcp_exchange(mcp_url, None, token, method="GET", path_override=diag_path, verify=eff_verify, timeout_s=timeout_s, origin_override="__OMIT__")
+    if diag_st != 200 or not isinstance(final_diag, dict):
+        raise RuntimeError(f"Remote diagnostics GET {diag_path} failed: HTTP {diag_st}")
+
+    return {
+        "protocol": V5_PROTOCOL, "suite": "C7", "mode": "remote_vpc_tls_persistent_gateway",
+        "remote_sut": True, "sut_mcp_url": mcp_url,
+        "ca_pem_path": eff_verify if isinstance(eff_verify, str) else None,
+        "tls_verified": scheme == "https", "wan_profile": wan_profile, "timeout_s": timeout_s,
+        "aae_validated_tenants": validated_tenants, "cold_32_tenant_warmup_ms": cold_warmup_ms,
+        "keepalive_reused_rpcs": keepalive_reused_ok, "security_boundaries": security_boundaries,
+        "concurrency_sweep": sweep_rows,
+        "cancellation": {
+            "notification_cancel_ms": notification_cancel_ms,
+            "notification_cancelled_cleanly": hold_cancelled_cleanly,
+            "post_cancel_active_handlers": int(final_diag.get("active_handlers", -1)),
+        },
+        "diagnostics": final_diag,
+    }
+
+
 def run_suite_c7(
     *,
-    concurrency_levels: tuple[int, ...] = (1, 8, 32, 64, 128, 256),
+    concurrency_levels: tuple[int, ...] | None = None,
+    sut_mcp_url: str | None = None,
+    ca_pem_path: str | Path | None = None,
+    auth_token: str | None = None,
+    wan_profile: str | None = None,
+    timeout_s: float | None = None,
 ) -> dict[str, Any]:
+    eff_mcp_url = (sut_mcp_url if sut_mcp_url is not None else os.environ.get("SUT_MCP_URL", "")).strip() or None
+    if eff_mcp_url is not None:
+        eff_levels = concurrency_levels if concurrency_levels is not None else (1, 4, 16, 64, 128, 256, 512)
+        eff_token = (auth_token if auth_token is not None else os.environ.get("ATHENA_L03_AUTH_TOKEN", "")).strip() or None
+        eff_wan = (wan_profile if wan_profile is not None else os.environ.get("WAN_PROFILE", "")).strip() or None
+        eff_timeout = float(timeout_s if timeout_s is not None else os.environ.get("ATHENA_SUT_TIMEOUT_S", "30.0"))
+        return _run_remote_mcp_gateway_suite(
+            eff_mcp_url, token=eff_token, verify=ca_pem_path, wan_profile=eff_wan,
+            concurrency_levels=eff_levels, timeout_s=eff_timeout,
+        )
+    if concurrency_levels is None:
+        concurrency_levels = (1, 8, 32, 64, 128, 256)
     rust_bin = ensure_mcp_rust_bin()
     core_probe = ensure_core_probe_bin()
     token = secrets.token_urlsafe(32)
@@ -1888,15 +2256,25 @@ def run_all_suites_v5(
     suites: tuple[str, ...] = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8"),
     jsonl_out: Path | None = None,
     c6_steps: int = 1_000_000,
+    timeout_s: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     if c6_steps < 1:
         raise ValueError(f"c6_steps must be >= 1, got {c6_steps}")
+    if timeout_s is not None and timeout_s <= 0.0:
+        raise ValueError(f"timeout_s must be > 0, got {timeout_s}")
     results: dict[str, dict[str, Any]] = {}
     for sid in suites:
         runner = SUITE_RUNNERS.get(sid)
         if runner is None:
             raise ValueError(f"unknown suite ID: {sid}")
-        res = run_suite_c6(bandit_steps=c6_steps) if sid == "C6" else runner()
+        if sid == "C6":
+            res = run_suite_c6(bandit_steps=c6_steps)
+        elif sid == "C2":
+            res = run_suite_c2(timeout_s=timeout_s)
+        elif sid == "C7":
+            res = run_suite_c7(timeout_s=timeout_s)
+        else:
+            res = runner()
         results[sid] = res
         if jsonl_out is not None:
             jsonl_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1919,6 +2297,12 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=1_000_000,
         help="Bandit replay steps for Suite C6 (default: 1000000).",
+    )
+    parser.add_argument(
+        "--timeout-s",
+        type=float,
+        default=None,
+        help="Optional per-request / probe timeout in seconds (overrides SUT defaults).",
     )
     parser.add_argument("--internal-c4-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--internal-c5-netns-worker", action="store_true", help=argparse.SUPPRESS)
@@ -1969,7 +2353,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(c5_out, separators=(",", ":")))
         return 0
     selected = tuple(args.suite) if args.suite else tuple(SUITE_RUNNERS.keys())
-    results = run_all_suites_v5(suites=selected, jsonl_out=args.jsonl_out, c6_steps=args.c6_steps)
+    results = run_all_suites_v5(
+        suites=selected,
+        jsonl_out=args.jsonl_out,
+        c6_steps=args.c6_steps,
+        timeout_s=args.timeout_s,
+    )
     print(json.dumps({"protocol": V5_PROTOCOL, "suites": results}, indent=2))
     return 0
 

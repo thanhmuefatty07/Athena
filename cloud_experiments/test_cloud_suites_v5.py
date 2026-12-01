@@ -760,5 +760,177 @@ class CloudSuitesV5Tests(unittest.TestCase):
             shutil.rmtree(scratch, ignore_errors=True)
 
 
+    def test_remote_vpc_tls_auth_and_c7_token_propagation(self) -> None:
+        import asyncio
+        import os
+        import ssl
+        import subprocess
+        import threading
+        from cloud_experiments.mcp_sdk import driver as mcp_driver
+
+        with mock.patch.dict(os.environ, {"SUT_CA_PEM_PATH": "/tmp/fake-sut-ca.pem"}, clear=False):
+            self.assertEqual(v5.resolve_tls_verify(), "/tmp/fake-sut-ca.pem")
+            self.assertIs(v5.resolve_tls_verify(True), True)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUT_CA_PEM_PATH", None)
+            self.assertIs(v5.resolve_tls_verify(), True)
+        with self.assertRaises(ValueError):
+            v5._build_sut_ssl_context(False)
+
+        captured_envs: list[dict[str, str]] = []
+
+        class FakeDaemonProc:
+            def __init__(self) -> None:
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO('{"listening_addr":"127.0.0.1:45555"}\n')
+                self.stderr = io.StringIO("")
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+            def kill(self) -> None:
+                return None
+
+        def fake_popen(cmd, **kwargs):
+            captured_envs.append(dict(kwargs.get("env") or {}))
+            return FakeDaemonProc()
+
+        with mock.patch.object(v5, "ensure_service_probe_bin", return_value=Path("/fake/service_probe")),              mock.patch.object(v5.subprocess, "Popen", side_effect=fake_popen):
+            with v5.running_c7_engine_daemon("127.0.0.1:18080", "/tmp/ca.pem") as addr:
+                self.assertEqual(addr, "127.0.0.1:45555")
+            with v5.running_c7_engine_daemon("127.0.0.1:18080", "/tmp/ca.pem", auth_token="tok-xyz") as addr2:
+                self.assertEqual(addr2, "127.0.0.1:45555")
+        self.assertGreaterEqual(len(captured_envs[0].get("ATHENA_L03_AUTH_TOKEN", "")), 32)
+        self.assertEqual(captured_envs[1].get("ATHENA_L03_AUTH_TOKEN"), "tok-xyz")
+
+        with self.assertRaises(ValueError):
+            v5.run_suite_c2(arrivals_per_family=1, sut_url="https://10.72.0.5:18080", ca_pem_path="/nonexistent/ca.pem")
+        with v5.running_h2_torture_origin() as banner:
+            remote_c2 = v5.run_suite_c2(
+                arrivals_per_family=2,
+                sut_url=f"https://{banner['listening_addr']}",
+                ca_pem_path=banner["ca_pem_path"],
+                wan_profile="wan_60ms",
+                timeout_s=60.0,
+            )
+            self.assertTrue(remote_c2["remote_sut"])
+            self.assertTrue(remote_c2["tls_verified"])
+            self.assertEqual(remote_c2["wan_profile"], "wan_60ms")
+            self.assertEqual(remote_c2["timeout_s"], 60.0)
+            self.assertEqual(remote_c2["open_loop_200k"]["real_requests_executed"], 4)
+
+        with self.assertRaises(ValueError):
+            v5.run_suite_c7(sut_mcp_url="https://10.72.0.5:18081/mcp", ca_pem_path="/dev/null", auth_token="")
+        with self.assertRaises(ValueError):
+            v5._remote_mcp_http_connection("http", "10.72.0.5", 18081)
+
+        rust_bin = v5.ensure_mcp_rust_bin()
+        core_probe = v5.ensure_core_probe_bin()
+        tls_port = mcp_driver._reserve_port()
+        inner_port = mcp_driver._reserve_port()
+        remote_tok = "csprng-remote-c7-token-0123456789abcdef"
+
+        with tempfile.TemporaryDirectory(prefix="athena-c7-tls-") as td:
+            td_p = Path(td)
+            ca_key, ca_pem = td_p / "ca.key", td_p / "ca.pem"
+            srv_key, srv_csr, srv_cert = td_p / "srv.key", td_p / "srv.csr", td_p / "srv.crt"
+            ext_cfg = td_p / "ext.cnf"
+            ext_cfg.write_text(
+                "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key), "-out", str(ca_pem), "-days", "1", "-subj", "/CN=AthenaTestCA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"], check=True, capture_output=True)
+            subprocess.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", "/CN=127.0.0.1"], check=True, capture_output=True)
+            subprocess.run(["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_pem), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(srv_cert), "-days", "1", "-extfile", str(ext_cfg)], check=True, capture_output=True)
+
+            gw_env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP") if k in os.environ}
+            gw_env.update({
+                "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "RUST_LOG": "off",
+                "ATHENA_L03_AUTH_TOKEN": remote_tok,
+                "ATHENA_CORE_PROBE_BIN": str(core_probe),
+                "ATHENA_MCP_BIND_HOST": "127.0.0.1",
+                "ATHENA_MCP_ALLOWED_ORIGINS": f"https://127.0.0.1:{tls_port},http://127.0.0.1:{inner_port}",
+                "ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY": "64",
+            })
+            gw_proc = subprocess.Popen(
+                [str(rust_bin), "http-persistent", str(inner_port)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=gw_env, bufsize=0
+            )
+            sbuf = bytearray()
+            def _drain():
+                assert gw_proc.stderr is not None
+                while (ck := gw_proc.stderr.read(4096)):
+                    sbuf.extend(ck)
+            sth = threading.Thread(target=_drain, daemon=True)
+            sth.start()
+
+            proxy_ready = threading.Event()
+            proxy_stop = threading.Event()
+
+            def _run_proxy() -> None:
+                async def _main() -> None:
+                    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    sctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+                    async def _pipe(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+                        try:
+                            while (data := await r.read(16384)):
+                                w.write(data)
+                                await w.drain()
+                        except Exception:
+                            pass
+                        finally:
+                            try:
+                                w.close()
+                            except Exception:
+                                pass
+                    async def _handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
+                        try:
+                            ur, uw = await asyncio.open_connection("127.0.0.1", inner_port)
+                        except Exception:
+                            cw.close()
+                            return
+                        await asyncio.gather(_pipe(cr, uw), _pipe(ur, cw), return_exceptions=True)
+                    srv = await asyncio.start_server(_handle, "127.0.0.1", tls_port, ssl=sctx, reuse_address=True)
+                    proxy_ready.set()
+                    while not proxy_stop.is_set():
+                        await asyncio.sleep(0.02)
+                    srv.close()
+                    await srv.wait_closed()
+                asyncio.run(_main())
+
+            pth = threading.Thread(target=_run_proxy, daemon=True)
+            try:
+                mcp_driver._wait_for_http(gw_proc, inner_port, sbuf, sth)
+                pth.start()
+                self.assertTrue(proxy_ready.wait(timeout=5.0))
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "SUT_MCP_URL": f"https://127.0.0.1:{tls_port}/mcp",
+                        "SUT_CA_PEM_PATH": str(ca_pem),
+                        "ATHENA_L03_AUTH_TOKEN": remote_tok,
+                        "WAN_PROFILE": "wan_1ms",
+                    },
+                    clear=False,
+                ):
+                    rc7 = v5.run_suite_c7(concurrency_levels=(1, 8), timeout_s=15.0)
+                self.assertEqual(rc7["mode"], "remote_vpc_tls_persistent_gateway")
+                self.assertTrue(rc7["tls_verified"])
+                self.assertEqual(rc7["wan_profile"], "wan_1ms")
+                self.assertEqual(rc7["aae_validated_tenants"], 32)
+                self.assertEqual(rc7["keepalive_reused_rpcs"], 8)
+                self.assertTrue(all(rc7["security_boundaries"].values()), rc7["security_boundaries"])
+                self.assertTrue(rc7["cancellation"]["notification_cancelled_cleanly"])
+                for row in rc7["concurrency_sweep"]:
+                    self.assertEqual(row["admitted_success"], row["concurrency"])
+                    self.assertEqual(row["errors"], 0)
+            finally:
+                proxy_stop.set()
+                pth.join(timeout=2.0)
+                if gw_proc.poll() is None:
+                    gw_proc.terminate()
+                    gw_proc.wait(timeout=2.0)
+                sth.join(timeout=1.0)
+                v5._close_proc_pipes(gw_proc)
+
+
 if __name__ == "__main__":
     unittest.main()
