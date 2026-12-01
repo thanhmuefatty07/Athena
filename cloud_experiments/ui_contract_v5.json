@@ -585,6 +585,7 @@
             ],
             "type": "object"
           },
+          "minItems": 1,
           "type": "array"
         },
         "causal_shapley_v5": {

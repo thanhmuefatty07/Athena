@@ -62,6 +62,9 @@ MAX_REDIRECT_HOPS = 5  # RFC 9309 Section 2.3.1.2
 MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024  # 8 MiB decompression bomb guard
 LONG_RETRY_AFTER_THRESHOLD_S = 120.0
 MAX_ORIGIN_LRU_ENTRIES = 16_384
+MAX_ROBOTS_CACHE_ENTRIES = 1024
+ROBOTS_POSITIVE_TTL_MS = 3_600_000
+ROBOTS_NEGATIVE_TTL_MS = 60_000
 
 
 class Purpose(str, Enum):
@@ -951,21 +954,23 @@ _FORBIDDEN_HOSTNAMES = frozenset(
 
 
 def _canonicalize_ipv6_literal(raw_v6: str) -> str | None:
-    """Validate and canonicalize an IPv6 literal (with optional %zone) to RFC 5952 compressed form."""
+    """Validate and canonicalize an IPv6 literal to RFC 5952 compressed form, rejecting %zone suffixes."""
     if not raw_v6 or any(c in "[]\r\n\t \\" for c in raw_v6):
         return None
     try:
         raw_v6.encode("ascii")
     except UnicodeEncodeError:
         return None
-    addr_part, sep, zone = raw_v6.lower().partition("%")
-    if sep and (not zone or not all(c.isalnum() or c in "-._%" for c in zone)):
+    addr_part, sep, _zone = raw_v6.lower().partition("%")
+    if sep:
         return None
     try:
         ip_obj = ipaddress.IPv6Address(addr_part)
     except ValueError:
         return None
-    return f"{ip_obj.compressed}%{zone}" if sep else ip_obj.compressed
+    if getattr(ip_obj, "scope_id", None):
+        return None
+    return ip_obj.compressed
 
 
 def _canonicalize_host(raw_host: str) -> str | None:
@@ -3278,15 +3283,45 @@ _FORBIDDEN_CALLER_HEADERS = frozenset(
         "te",
         "upgrade",
         "proxy-authorization",
+        "accept-encoding",
+    }
+)
+
+_SAFE_DENIED_HEADER_ALLOWLIST = frozenset({"retry-after", "content-type"})
+
+_PRIVATE_CRED_HEADERS = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "x-auth-token",
+        "x-rsl-payment-token",
+        "signature",
+        "signature-input",
+    }
+)
+
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "x-auth-token",
+        "x-rsl-payment-token",
+        "signature",
+        "signature-input",
     }
 )
 
 
 def _validate_extra_headers(headers: Mapping[str, str] | None) -> tuple[bool, str, dict[str, str]]:
-    """Reject CRLF/NUL header injection and forbidden transport header overrides."""
+    """Reject CRLF/NUL header injection, case-duplicate keys, and forbidden transport header overrides."""
     if not headers:
         return True, "ok", {}
     clean: dict[str, str] = {}
+    seen_lower: set[str] = set()
     for k, v in headers.items():
         ks = str(k)
         vs = str(v)
@@ -3294,8 +3329,12 @@ def _validate_extra_headers(headers: Mapping[str, str] | None) -> tuple[bool, st
             return False, f"invalid_header_name:{ks!r}", {}
         if any(c in vs for c in "\r\n\x00") or any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in vs):
             return False, f"invalid_header_value:{ks}", {}
-        if ks.lower() in _FORBIDDEN_CALLER_HEADERS:
-            return False, f"forbidden_header_override:{ks.lower()}", {}
+        kl = ks.lower()
+        if kl in _FORBIDDEN_CALLER_HEADERS:
+            return False, f"forbidden_header_override:{kl}", {}
+        if kl in seen_lower:
+            return False, f"duplicate_header_name:{kl}", {}
+        seen_lower.add(kl)
         clean[ks] = vs
     return True, "ok", clean
 
@@ -3312,7 +3351,10 @@ class ZeroBypassAcquirer:
         ledger: RightsLedger | None = None,
         enable_web_bot_auth: bool = False,
         clock_ms: Callable[[], int] | None = None,
+        robots_cache_max_entries: int = MAX_ROBOTS_CACHE_ENTRIES,
     ) -> None:
+        if robots_cache_max_entries <= 0:
+            raise ValueError("robots_cache_max_entries must be positive")
         self.harness = harness
         self.ssrf_guard = SsrfGuard(harness.resolve_dns)
         self.budget = budget_governor or RslBudgetGovernor(max_budget_usd=0.05)
@@ -3322,7 +3364,8 @@ class ZeroBypassAcquirer:
         self.ledger = ledger or RightsLedger()
         self.enable_web_bot_auth = enable_web_bot_auth
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
-        self._robots_cache: dict[tuple[str, str, int], RobotsTxtPolicy] = {}
+        self._robots_cache_max_entries = int(robots_cache_max_entries)
+        self._robots_cache: OrderedDict[tuple[str, str, int], tuple[int, int, RobotsTxtPolicy]] = OrderedDict()
         self._robots_lock = threading.Lock()
         self.bypass_attempts = 0
 
@@ -3393,6 +3436,21 @@ class ZeroBypassAcquirer:
         finally:
             conn.close()
 
+    def _cache_robots_policy(
+        self,
+        cache_key: tuple[str, str, int],
+        policy: RobotsTxtPolicy,
+        ttl_ms: int,
+        now_ms: int | None = None,
+    ) -> RobotsTxtPolicy:
+        ts_ms = self._clock_ms() if now_ms is None else now_ms
+        with self._robots_lock:
+            self._robots_cache[cache_key] = (ts_ms, ttl_ms, policy)
+            self._robots_cache.move_to_end(cache_key)
+            while len(self._robots_cache) > self._robots_cache_max_entries:
+                self._robots_cache.popitem(last=False)
+        return policy
+
     def _fetch_robots_txt(
         self,
         origin_host: str,
@@ -3410,32 +3468,71 @@ class ZeroBypassAcquirer:
         if is_gated_platform_host(canon_host):
             return RobotsTxtPolicy.from_http_response(503, b"")
 
+        now_ms = self._clock_ms()
         with self._robots_lock:
-            cached = self._robots_cache.get(cache_key)
-            if cached is not None:
-                return cached
+            cached_entry = self._robots_cache.get(cache_key)
+            if cached_entry is not None:
+                fetched_at_ms, ttl_ms, cached_policy = cached_entry
+                if 0 <= (now_ms - fetched_at_ms) < ttl_ms:
+                    self._robots_cache.move_to_end(cache_key)
+                    return cached_policy
+                del self._robots_cache[cache_key]
 
         host_netloc = _format_authority(canon_host, sch, eff_port)
         current_url = f"{sch}://{host_netloc}/robots.txt"
         status, body = 503, b""
         for _hop in range(MAX_REDIRECT_HOPS + 1):
+            cur_host = ""
+            slot_acquired = False
+            req_t0 = time.perf_counter()
             try:
                 cur_parsed = urlparse(current_url)
-                cur_host = _canonicalize_host(cur_parsed.hostname or "")
+                cur_host = _canonicalize_host(cur_parsed.hostname or "") or ""
                 if not cur_host or is_gated_platform_host(cur_host):
                     status, body = 503, b""
                     break
                 if self.rate.check_pause_ms(cur_host, self._clock_ms()) > 0:
-                    # Do NOT send any packet to a paused origin on robots.txt redirect; fail closed transiently
+                    # Do NOT send any packet to a paused origin on robots.txt fetch/redirect; fail closed transiently
                     return RobotsTxtPolicy.from_http_response(503, b"")
+                slot_ok, _cwnd, wait_reason = self.rate.wait_for_slot(cur_host, self._clock_ms, max_wait_s=5.0)
+                if not slot_ok:
+                    if wait_reason == "paused":
+                        return RobotsTxtPolicy.from_http_response(503, b"")
+                    status, body = 503, b""
+                    break
+                slot_acquired = True
+                req_t0 = time.perf_counter()
                 status, hdrs, raw_body = self._raw_https_request(current_url, headers={})
             except Exception:
-                # Fail closed on ALL network, TLS, SSRF, HTTP, and header exceptions
+                if slot_acquired and cur_host:
+                    self.rate.record_outcome(
+                        cur_host,
+                        rtt_s=max(0.0005, time.perf_counter() - req_t0),
+                        congested=True,
+                        now_ms=self._clock_ms(),
+                        release_slot=True,
+                    )
+                # Fail closed on ALL network, TLS, SSRF, HTTP, and header exceptions with short negative TTL
                 policy = RobotsTxtPolicy.from_http_response(503, b"")
-                with self._robots_lock:
-                    self._robots_cache[cache_key] = policy
-                return policy
+                return self._cache_robots_policy(cache_key, policy, ROBOTS_NEGATIVE_TTL_MS)
+
             lower_h = {k.lower(): v for k, v in hdrs.items()}
+            congested = status in (429, 503)
+            ra_s = parse_retry_after_seconds(lower_h.get("retry-after")) if congested else None
+            done_ms = self._clock_ms()
+            self.rate.record_outcome(
+                cur_host,
+                rtt_s=max(0.0005, time.perf_counter() - req_t0),
+                congested=congested,
+                now_ms=done_ms,
+                release_slot=True,
+                retry_after_s=ra_s,
+            )
+            if congested and ra_s is not None and ra_s > LONG_RETRY_AFTER_THRESHOLD_S:
+                self.rate.pause_origin(cur_host, ra_s, done_ms)
+                return self._cache_robots_policy(
+                    cache_key, RobotsTxtPolicy.from_http_response(status, b""), ROBOTS_NEGATIVE_TTL_MS, now_ms=done_ms
+                )
             if status in (301, 302, 303, 307, 308) and "location" in lower_h:
                 loc_val = lower_h["location"]
                 if "\n" in loc_val or not loc_val.strip():
@@ -3451,9 +3548,9 @@ class ZeroBypassAcquirer:
             status, body = 503, b""
 
         policy = RobotsTxtPolicy.from_http_response(status, body)
-        with self._robots_lock:
-            self._robots_cache[cache_key] = policy
-        return policy
+        is_transient_err = status < 200 or status == 429 or status >= 500 or status in (301, 302, 303, 307, 308)
+        ttl_ms = ROBOTS_NEGATIVE_TTL_MS if is_transient_err else ROBOTS_POSITIVE_TTL_MS
+        return self._cache_robots_policy(cache_key, policy, ttl_ms)
 
     def fetch(
         self,
@@ -3540,8 +3637,9 @@ class ZeroBypassAcquirer:
         if clean_extra:
             probe_req_headers.update(clean_extra)
 
-        has_private_creds = any(
-            k.lower() in ("authorization", "cookie", "x-rsl-payment-token") for k in clean_extra
+        eff_sign_wba = self.enable_web_bot_auth if sign_web_bot_auth is None else sign_web_bot_auth
+        has_private_creds = bool(eff_sign_wba) or any(
+            k.lower() in _PRIVATE_CRED_HEADERS for k in clean_extra
         )
         cached_entry = (
             None
@@ -3573,8 +3671,6 @@ class ZeroBypassAcquirer:
                 from_cache=True,
                 reason="cache_hit_purpose_isolated",
             )
-
-        eff_sign_wba = self.enable_web_bot_auth if sign_web_bot_auth is None else sign_web_bot_auth
 
         def _do_network_fetch() -> AcquisitionResult:
             return self._network_fetch_inner(
@@ -3642,6 +3738,14 @@ class ZeroBypassAcquirer:
             latency_ms=elapsed_ms,
             bypass_attempted=False,
         )
+        del body
+        safe_headers = {
+            k: v for k, v in (headers or {}).items() if k.lower() in _SAFE_DENIED_HEADER_ALLOWLIST
+        }
+        safe_content_type = next(
+            (v for k, v in safe_headers.items() if k.lower() == "content-type"),
+            "",
+        )
         return AcquisitionResult(
             url=url,
             final_url=url,
@@ -3649,9 +3753,9 @@ class ZeroBypassAcquirer:
             purpose=purpose,
             status=status,
             http_status=http_status,
-            content_type=(headers or {}).get("Content-Type", ""),
-            body=body,
-            headers=dict(headers or {}),
+            content_type=safe_content_type,
+            body=b"",
+            headers=safe_headers,
             rights_state=RightsState.R0_DENIED_OR_PROHIBITED,
             observed_at_ms=now_ms,
             latency_ms=elapsed_ms,
@@ -3916,7 +4020,7 @@ class ZeroBypassAcquirer:
                         effective_extra = {
                             k: v
                             for k, v in effective_extra.items()
-                            if k.lower() not in ("authorization", "cookie", "proxy-authorization", "x-rsl-payment-token")
+                            if k.lower() not in _CROSS_ORIGIN_STRIP_HEADERS
                         }
                     current_url = next_url
                     redirect_hops += 1
@@ -4137,6 +4241,7 @@ class ZeroBypassAcquirer:
                         )
                     cost_usd += terms.price_usd
                     payment_headers = {"Authorization": f"RSL-Receipt {receipt_token}"}
+                    bypass_cache = True
                     continue
 
                 if http_status in (429, 503):
@@ -4622,38 +4727,68 @@ def run_c9_3_zero_bypass_retry_compression(harness: MultiOriginLoopbackHarness) 
     for codec in ("br", "zstd"):
         for code in (403, 404, 429, 503):
             acq_c = ZeroBypassAcquirer(harness)
+            u_c = f"https://br-zstd.c9.test/{codec}/{code}"
             res = acq_c.fetch(
-                f"https://br-zstd.c9.test/{codec}/{code}",
+                u_c,
                 purpose=Purpose.AI_INPUT,
                 task_id=f"c9_3_{codec}_{code}",
             )
             expected_body = f"diagnostic_error_body codec={codec} status={code}".encode("utf-8")
-            ok = res.http_status == code and res.body == expected_body
+            raw_st, raw_hdrs, raw_wire = acq_c._raw_https_request(u_c, headers={})
+            dec_wire, dec_ok = safe_decompress_body(
+                raw_wire,
+                {k.lower(): v for k, v in raw_hdrs.items()}.get("content-encoding"),
+            )
+            denied_stripped = (
+                res.http_status == code
+                and res.rights_state == RightsState.R0_DENIED_OR_PROHIBITED
+                and res.status != AcquisitionStatus.DECOMPRESS_BOMB_REJECTED
+                and res.body == b""
+                and set(k.lower() for k in res.headers).issubset(_SAFE_DENIED_HEADER_ALLOWLIST)
+            )
+            wire_exact = raw_st == code and dec_ok and dec_wire == expected_body
+            ok = denied_stripped and wire_exact
             codec_checks.append(
                 {
                     "codec": codec,
                     "expected_status": code,
                     "actual_status": res.http_status,
-                    "body_exact": res.body == expected_body,
+                    "body_exact": wire_exact,
+                    "denied_body_stripped": res.body == b"",
                     "ok": ok,
                 }
             )
 
     for codec in ("br", "zstd"):
         acq_ch = ZeroBypassAcquirer(harness)
+        u_ch = f"https://br-zstd.c9.test/chunked/{codec}/503"
         res_ch = acq_ch.fetch(
-            f"https://br-zstd.c9.test/chunked/{codec}/503",
+            u_ch,
             purpose=Purpose.AI_INPUT,
             task_id=f"c9_3_chunked_{codec}_503",
         )
         expected_ch = f"chunked_diagnostic_body codec={codec} status=503".encode("utf-8")
+        raw_st_ch, raw_hdrs_ch, raw_wire_ch = acq_ch._raw_https_request(u_ch, headers={})
+        dec_wire_ch, dec_ok_ch = safe_decompress_body(
+            raw_wire_ch,
+            {k.lower(): v for k, v in raw_hdrs_ch.items()}.get("content-encoding"),
+        )
+        denied_stripped_ch = (
+            res_ch.http_status == 503
+            and res_ch.rights_state == RightsState.R0_DENIED_OR_PROHIBITED
+            and res_ch.status != AcquisitionStatus.DECOMPRESS_BOMB_REJECTED
+            and res_ch.body == b""
+            and set(k.lower() for k in res_ch.headers).issubset(_SAFE_DENIED_HEADER_ALLOWLIST)
+        )
+        wire_exact_ch = raw_st_ch == 503 and dec_ok_ch and dec_wire_ch == expected_ch
         codec_checks.append(
             {
                 "codec": f"chunked_{codec}",
                 "expected_status": 503,
                 "actual_status": res_ch.http_status,
-                "body_exact": res_ch.body == expected_ch,
-                "ok": res_ch.http_status == 503 and res_ch.body == expected_ch,
+                "body_exact": wire_exact_ch,
+                "denied_body_stripped": res_ch.body == b"",
+                "ok": denied_stripped_ch and wire_exact_ch,
             }
         )
 
