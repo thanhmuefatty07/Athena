@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from contextlib import contextmanager
 import hashlib
 import http.client
@@ -606,11 +607,13 @@ def _decode_sse_response(body: bytes, request_id: Any,
 def _http_exchange(port: int, message: dict[str, Any], token: str, *, origin: str | None = None,
                    auth_token: str | None = None, header_version: str | None = PROTOCOL_VERSION,
                    raw_body: bytes | None = None,
-                   expected_progress_token: str | None = None) -> tuple[int, dict[str, Any] | None, bytes, int]:
+                   expected_progress_token: str | None = None,
+                   extra_headers: Mapping[str, str] | None = None,
+                   auto_tenant_header: bool = True) -> tuple[int, dict[str, Any] | None, bytes, int]:
     raw = _wire_bytes(message) if raw_body is None else raw_body
     if len(raw) > 131_072:
         raise DriverError("HTTP driver body exceeds its hard 128 KiB send bound")
-    headers = {
+    headers: dict[str, str] = {
         "Accept": "application/json, text/event-stream",
         "Authorization": f"Bearer {auth_token if auth_token is not None else token}",
         "Content-Type": "application/json",
@@ -623,6 +626,19 @@ def _http_exchange(port: int, message: dict[str, Any], token: str, *, origin: st
     params = message.get("params")
     if isinstance(params, dict) and isinstance(params.get("name"), str):
         headers["Mcp-Name"] = params["name"]
+    if auto_tenant_header and message.get("method") == "tools/call" and isinstance(params, dict):
+        arguments = params.get("arguments")
+        if isinstance(arguments, dict):
+            tenant_id = arguments.get("tenant_id")
+            explicit_tenant = any(str(k).lower() == "x-athena-tenant" for k in (extra_headers or ()))
+            if not explicit_tenant and isinstance(tenant_id, str) and tenant_id.strip():
+                headers["X-Athena-Tenant"] = tenant_id
+    if extra_headers is not None:
+        for key, value in extra_headers.items():
+            key_str = str(key)
+            for existing in [k for k in headers if k.lower() == key_str.lower()]:
+                del headers[existing]
+            headers[key_str] = str(value)
     started = time.perf_counter_ns()
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=RPC_TIMEOUT_SECONDS)
     try:

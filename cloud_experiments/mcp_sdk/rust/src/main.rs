@@ -45,7 +45,18 @@ use tokio::{
 };
 
 const DEFAULT_MAX_INFLIGHT_PROBES: usize = 2;
-const MAX_ALLOWED_INFLIGHT_PROBES: usize = 8;
+const DEFAULT_MAX_ALLOWED_INFLIGHT_PROBES: usize = 8;
+const HARD_MAX_ALLOWED_INFLIGHT_PROBES: usize = 512;
+const HTTP_HEADER_READ_TIMEOUT_MS: u64 = 1_200;
+const BACKEND_IO_TIMEOUT_MS: u64 = 1_500;
+
+fn max_allowed_inflight_probes() -> usize {
+    env::var("ATHENA_MCP_MAX_INFLIGHT")
+        .ok()
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_ALLOWED_INFLIGHT_PROBES)
+        .clamp(1, HARD_MAX_ALLOWED_INFLIGHT_PROBES)
+}
 
 struct InflightLimiter {
     active: AtomicUsize,
@@ -84,18 +95,21 @@ impl Drop for ProbePermit {
 
 fn parse_max_inflight_probes() -> Result<usize, Box<dyn Error>> {
     match env::var("ATHENA_MCP_MAX_INFLIGHT") {
-        Ok(raw) => {
-            let parsed = raw
-                .parse::<usize>()
-                .map_err(|_| "invalid ATHENA_MCP_MAX_INFLIGHT")?;
-            if !(1..=MAX_ALLOWED_INFLIGHT_PROBES).contains(&parsed) {
-                return Err("ATHENA_MCP_MAX_INFLIGHT out of range 1..=8".into());
-            }
-            Ok(parsed)
-        }
+        Ok(raw) => parse_max_inflight_value(&raw, max_allowed_inflight_probes()),
         Err(env::VarError::NotPresent) => Ok(DEFAULT_MAX_INFLIGHT_PROBES),
         Err(_) => Err("invalid ATHENA_MCP_MAX_INFLIGHT".into()),
     }
+}
+
+fn parse_max_inflight_value(raw: &str, max_allowed: usize) -> Result<usize, Box<dyn Error>> {
+    let parsed = raw
+        .parse::<usize>()
+        .map_err(|_| "invalid ATHENA_MCP_MAX_INFLIGHT")?;
+    let bounded = max_allowed.clamp(1, HARD_MAX_ALLOWED_INFLIGHT_PROBES);
+    if !(1..=bounded).contains(&parsed) {
+        return Err(format!("ATHENA_MCP_MAX_INFLIGHT out of range 1..={bounded}").into());
+    }
+    Ok(parsed)
 }
 
 #[derive(Clone)]
@@ -540,12 +554,82 @@ async fn require_modern_protocol(request: Request<Body>, next: Next) -> Response
     response
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() + 8) % 64 != 0 {
+        padded.push(0);
     }
-    left.iter()
-        .zip(right)
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0_u32; 64];
+        for (idx, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[idx] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, addend) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(addend);
+        }
+    }
+    let mut out = [0_u8; 32];
+    for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *dst = word.to_be_bytes();
+    }
+    out
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let left_digest = sha256_digest(left);
+    let right_digest = sha256_digest(right);
+    left_digest
+        .iter()
+        .zip(right_digest.iter())
         .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
         == 0
 }
@@ -621,11 +705,12 @@ impl CanonicalOrigin {
         format!("{}://{}:{}", self.scheme, self.host, self.port)
     }
 
-    fn bare_host(&self) -> String {
-        self.host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_owned()
+    fn host_port(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    fn is_default_scheme_port(&self) -> bool {
+        (self.scheme == "http" && self.port == 80) || (self.scheme == "https" && self.port == 443)
     }
 }
 
@@ -637,7 +722,21 @@ fn parse_strict_port(port_str: &str) -> Option<u16> {
     (port > 0).then_some(port)
 }
 
-fn canonicalize_authority_host(raw_authority: &str) -> Option<String> {
+struct CanonicalAuthority {
+    host: String,
+    port: Option<u16>,
+}
+
+impl CanonicalAuthority {
+    fn formatted(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}:{p}", self.host),
+            None => self.host.clone(),
+        }
+    }
+}
+
+fn canonicalize_authority_host(raw_authority: &str) -> Option<CanonicalAuthority> {
     if raw_authority.is_empty()
         || raw_authority.bytes().any(|b| {
             b.is_ascii_whitespace()
@@ -655,17 +754,19 @@ fn canonicalize_authority_host(raw_authority: &str) -> Option<String> {
         }
         let ipv6: std::net::Ipv6Addr = ipv6_str.parse().ok()?;
         let after = &rest[close_idx + 1..];
-        if !after.is_empty() {
-            parse_strict_port(after.strip_prefix(':')?)?;
-        }
-        Some(ipv6.to_string())
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(parse_strict_port(after.strip_prefix(':')?)?)
+        };
+        Some(CanonicalAuthority {
+            host: format!("[{ipv6}]"),
+            port,
+        })
     } else {
-        let host_part = match raw_authority.rsplit_once(':') {
-            Some((h, port_str)) => {
-                parse_strict_port(port_str)?;
-                h
-            }
-            None => raw_authority,
+        let (host_part, port) = match raw_authority.rsplit_once(':') {
+            Some((h, port_str)) => (h, Some(parse_strict_port(port_str)?)),
+            None => (raw_authority, None),
         };
         if host_part.is_empty()
             || host_part.contains(':')
@@ -675,10 +776,11 @@ fn canonicalize_authority_host(raw_authority: &str) -> Option<String> {
         {
             return None;
         }
-        match host_part.parse::<std::net::Ipv4Addr>() {
-            Ok(ipv4) => Some(ipv4.to_string()),
-            Err(_) => Some(host_part.to_ascii_lowercase()),
-        }
+        let host = match host_part.parse::<std::net::Ipv4Addr>() {
+            Ok(ipv4) => ipv4.to_string(),
+            Err(_) => host_part.to_ascii_lowercase(),
+        };
+        Some(CanonicalAuthority { host, port })
     }
 }
 
@@ -686,6 +788,7 @@ fn canonicalize_authority_host(raw_authority: &str) -> Option<String> {
 struct OriginPolicy {
     allowed: std::collections::HashSet<CanonicalOrigin>,
     allowed_hosts: std::collections::BTreeSet<String>,
+    default_port_bare_hosts: std::collections::BTreeSet<String>,
     allow_missing_origin: bool,
 }
 
@@ -697,6 +800,7 @@ impl OriginPolicy {
         require_origin: bool,
     ) -> Result<Self, String> {
         let mut allowed = std::collections::HashSet::new();
+        let mut default_port_bare_hosts = std::collections::BTreeSet::new();
         if let Some(csv) = configured_csv.map(str::trim).filter(|s| !s.is_empty()) {
             for item in csv.split(',') {
                 let trimmed = item.trim();
@@ -705,6 +809,9 @@ impl OriginPolicy {
                 }
                 let parsed = CanonicalOrigin::parse(trimmed)
                     .ok_or_else(|| format!("invalid configured origin: {trimmed}"))?;
+                if parsed.is_default_scheme_port() {
+                    default_port_bare_hosts.insert(parsed.host.clone());
+                }
                 allowed.insert(parsed);
             }
             if allowed.is_empty() {
@@ -738,20 +845,13 @@ impl OriginPolicy {
             }
         }
         let mut allowed_hosts = std::collections::BTreeSet::new();
-        if bind_ip.is_loopback() {
-            allowed_hosts.insert("127.0.0.1".to_owned());
-            allowed_hosts.insert("localhost".to_owned());
-            allowed_hosts.insert("::1".to_owned());
-            allowed_hosts.insert(bind_ip.to_string());
-        } else if !bind_ip.is_unspecified() {
-            allowed_hosts.insert(bind_ip.to_string());
-        }
         for orig in &allowed {
-            allowed_hosts.insert(orig.bare_host());
+            allowed_hosts.insert(orig.host_port());
         }
         Ok(Self {
             allowed,
             allowed_hosts,
+            default_port_bare_hosts,
             allow_missing_origin: !require_origin,
         })
     }
@@ -764,22 +864,35 @@ impl OriginPolicy {
         Self::for_bind_and_config(bind_ip, port, configured.as_deref(), require_origin)
     }
 
-    fn verify_host_header(&self, request: &Request<Body>) -> Result<(), StatusCode> {
-        let headers = request.headers();
-        let mut host_iter = headers.get_all(axum::http::header::HOST).iter();
-        let norm_host = if let Some(first_host) = host_iter.next() {
-            if host_iter.next().is_some() {
+    fn verify_host_header(&self, request: &mut Request<Body>) -> Result<(), StatusCode> {
+        let (has_host_header, canonical_host) = {
+            let headers = request.headers();
+            let mut host_iter = headers.get_all(axum::http::header::HOST).iter();
+            let authority = if let Some(first_host) = host_iter.next() {
+                if host_iter.next().is_some() {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                let raw_host = first_host.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+                canonicalize_authority_host(raw_host).ok_or(StatusCode::BAD_REQUEST)?
+            } else if let Some(auth) = request.uri().authority() {
+                canonicalize_authority_host(auth.as_str()).ok_or(StatusCode::BAD_REQUEST)?
+            } else {
+                return Err(StatusCode::BAD_REQUEST);
+            };
+            let host_allowed = match authority.port {
+                Some(_) => self.allowed_hosts.contains(&authority.formatted()),
+                None => self.default_port_bare_hosts.contains(&authority.host),
+            };
+            if !host_allowed {
                 return Err(StatusCode::FORBIDDEN);
             }
-            let raw_host = first_host.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-            canonicalize_authority_host(raw_host).ok_or(StatusCode::BAD_REQUEST)?
-        } else if let Some(auth) = request.uri().authority() {
-            canonicalize_authority_host(auth.as_str()).ok_or(StatusCode::BAD_REQUEST)?
-        } else {
-            return Err(StatusCode::BAD_REQUEST);
+            (
+                headers.contains_key(axum::http::header::HOST),
+                authority.formatted(),
+            )
         };
-        if !self.allowed_hosts.contains(&norm_host) {
-            return Err(StatusCode::FORBIDDEN);
+        if has_host_header && let Ok(hv) = HeaderValue::from_str(&canonical_host) {
+            request.headers_mut().insert(axum::http::header::HOST, hv);
         }
         Ok(())
     }
@@ -826,7 +939,11 @@ impl OriginPolicy {
     }
 
     fn rmcp_allowed_hosts(&self, _bind_ip: std::net::IpAddr) -> Vec<String> {
-        self.allowed_hosts.iter().cloned().collect()
+        let mut out: std::collections::BTreeSet<String> = self.allowed_hosts.clone();
+        for bare in &self.default_port_bare_hosts {
+            out.insert(bare.clone());
+        }
+        out.into_iter().collect()
     }
 }
 
@@ -837,6 +954,164 @@ fn resolve_bind_ip_from_env() -> Result<std::net::IpAddr, String> {
             .parse::<std::net::IpAddr>()
             .map_err(|e| format!("invalid ATHENA_MCP_BIND_HOST '{raw}': {e}")),
         _ => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+    }
+}
+
+struct HeaderTimeoutStream {
+    inner: tokio::net::TcpStream,
+    header_timeout: Duration,
+    header_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    crlf_state: u8,
+    response_written: bool,
+}
+
+impl HeaderTimeoutStream {
+    fn new(inner: tokio::net::TcpStream, header_timeout: Duration) -> Self {
+        let _ = inner.set_nodelay(true);
+        Self {
+            inner,
+            header_timeout,
+            header_deadline: Some(Box::pin(tokio::time::sleep(header_timeout))),
+            crlf_state: 0,
+            response_written: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for HeaderTimeoutStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let prev_len = buf.filled().len();
+        match std::pin::Pin::new(&mut self.inner).poll_read(cx, buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                let newly_read_len = buf.filled().len().saturating_sub(prev_len);
+                if newly_read_len > 0 {
+                    if self.response_written && self.crlf_state == 4 {
+                        self.response_written = false;
+                        self.crlf_state = 0;
+                        self.header_deadline =
+                            Some(Box::pin(tokio::time::sleep(self.header_timeout)));
+                    }
+                    let mut st = self.crlf_state;
+                    if st < 4 {
+                        for &b in &buf.filled()[prev_len..] {
+                            st = match (st, b) {
+                                (0, b'\r') => 1,
+                                (1, b'\r') => 1,
+                                (1, b'\n') => 2,
+                                (2, b'\r') => 3,
+                                (3, b'\r') => 1,
+                                (3, b'\n') => 4,
+                                _ => 0,
+                            };
+                            if st == 4 {
+                                break;
+                            }
+                        }
+                        self.crlf_state = st;
+                        if st == 4 {
+                            self.header_deadline = None;
+                        }
+                    }
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Pending => {
+                if let Some(deadline) = self.header_deadline.as_mut()
+                    && deadline.as_mut().poll(cx).is_ready()
+                {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "http header read timeout",
+                    )));
+                }
+                std::task::Poll::Pending
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for HeaderTimeoutStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            self.response_written = true;
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if matches!(res, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            self.response_written = true;
+        }
+        res
+    }
+}
+
+struct HeaderTimeoutListener {
+    inner: tokio::net::TcpListener,
+    header_timeout: Duration,
+}
+
+impl HeaderTimeoutListener {
+    fn new(inner: tokio::net::TcpListener, header_timeout: Duration) -> Self {
+        Self {
+            inner,
+            header_timeout,
+        }
+    }
+}
+
+impl axum::serve::Listener for HeaderTimeoutListener {
+    type Io = HeaderTimeoutStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    return (HeaderTimeoutStream::new(stream, self.header_timeout), addr);
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
     }
 }
 
@@ -879,8 +1154,10 @@ async fn run_http(port: u16, limiter: Arc<InflightLimiter>) -> Result<(), Box<dy
             enforce_origin_policy(pol, req, next)
         }))
         .layer(middleware::from_fn(authorize));
+    let bounded_listener =
+        HeaderTimeoutListener::new(listener, Duration::from_millis(HTTP_HEADER_READ_TIMEOUT_MS));
     eprintln!("MCP_READY {bound_port}");
-    axum::serve(listener, app).await?;
+    axum::serve(bounded_listener, app).await?;
     Ok(())
 }
 
@@ -895,6 +1172,7 @@ struct PersistentGatewayState {
     limiter: Arc<InflightLimiter>,
     origin_policy: OriginPolicy,
     engine_addr: Option<std::net::SocketAddr>,
+    engine_auth_token: Option<String>,
     conn_pool: std::sync::Mutex<Vec<tokio::net::TcpStream>>,
     warm_short: String,
     warm_long: String,
@@ -973,8 +1251,10 @@ impl Drop for ActiveCallGuard {
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let daemon_req_id = self.daemon_req_id.clone();
+                let tenant = self.tenant.clone();
+                let auth_token = self.state.engine_auth_token.clone();
                 handle.spawn(async move {
-                    send_engine_cancel(addr, &daemon_req_id).await;
+                    send_engine_cancel(addr, &daemon_req_id, &tenant, auth_token.as_deref()).await;
                 });
             }
         }
@@ -1000,21 +1280,30 @@ struct PersistentGatewayServer {
     state: Arc<PersistentGatewayState>,
 }
 
-async fn send_engine_cancel(addr: std::net::SocketAddr, req_id: &str) {
+async fn send_engine_cancel(
+    addr: std::net::SocketAddr,
+    req_id: &str,
+    tenant_id: &str,
+    auth_token: Option<&str>,
+) {
     if let Ok(Ok(mut stream)) = tokio::time::timeout(
-        Duration::from_millis(50),
+        Duration::from_millis(100),
         tokio::net::TcpStream::connect(addr),
     )
     .await
     {
         let _ = stream.set_nodelay(true);
-        let msg = serde_json::json!({
+        let mut msg = serde_json::json!({
             "op": "cancel",
             "request_id": req_id,
+            "tenant_id": tenant_id,
         });
+        if let Some(token) = auth_token.filter(|t| !t.is_empty()) {
+            msg["auth_token"] = serde_json::Value::String(token.to_owned());
+        }
         if let Ok(mut line) = serde_json::to_vec(&msg) {
             line.push(b'\n');
-            let _ = stream.write_all(&line).await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), stream.write_all(&line)).await;
         }
     }
 }
@@ -1040,7 +1329,7 @@ async fn query_persistent_backend(
         };
     };
 
-    let req_json = serde_json::json!({
+    let mut req_json = serde_json::json!({
         "op": "retrieve",
         "request_id": req_id,
         "tenant_id": tenant,
@@ -1049,17 +1338,28 @@ async fn query_persistent_backend(
         "hold_ms": hold_ms,
         "slow_origin_ms": slow_origin_ms,
     });
+    if let Some(token) = state.engine_auth_token.as_deref().filter(|t| !t.is_empty()) {
+        req_json["auth_token"] = serde_json::Value::String(token.to_owned());
+    }
     let mut req_bytes = serde_json::to_vec(&req_json)
         .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_ENCODE_FAILED", None))?;
     req_bytes.push(b'\n');
+
+    let io_timeout = Duration::from_millis(BACKEND_IO_TIMEOUT_MS);
+    let read_budget_ms = hold_ms
+        .saturating_add(slow_origin_ms)
+        .saturating_add(2_000)
+        .clamp(BACKEND_IO_TIMEOUT_MS, 15_000);
+    let read_timeout = Duration::from_millis(read_budget_ms);
 
     let pooled = state.conn_pool.lock().ok().and_then(|mut pool| pool.pop());
     let mut from_pool = pooled.is_some();
     let mut stream = match pooled {
         Some(s) => s,
         None => {
-            let s = tokio::net::TcpStream::connect(addr)
+            let s = tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(addr))
                 .await
+                .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_TIMEOUT", None))?
                 .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_CONNECT_FAILED", None))?;
             let _ = s.set_nodelay(true);
             s
@@ -1069,25 +1369,42 @@ async fn query_persistent_backend(
     let mut resp_buf = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     loop {
-        if stream.write_all(&req_bytes).await.is_err() {
-            if !from_pool {
-                return Err(McpError::internal_error(
-                    "PERSISTENT_ENGINE_WRITE_FAILED",
-                    None,
-                ));
+        match tokio::time::timeout(io_timeout, stream.write_all(&req_bytes)).await {
+            Err(_) => {
+                return Err(McpError::internal_error("PERSISTENT_ENGINE_TIMEOUT", None));
             }
-            from_pool = false;
-            stream = tokio::net::TcpStream::connect(addr).await.map_err(|_| {
-                McpError::internal_error("PERSISTENT_ENGINE_RECONNECT_FAILED", None)
-            })?;
-            let _ = stream.set_nodelay(true);
-            continue;
+            Ok(Err(_)) => {
+                if !from_pool {
+                    return Err(McpError::internal_error(
+                        "PERSISTENT_ENGINE_WRITE_FAILED",
+                        None,
+                    ));
+                }
+                from_pool = false;
+                stream = tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_TIMEOUT", None))?
+                    .map_err(|_| {
+                        McpError::internal_error("PERSISTENT_ENGINE_RECONNECT_FAILED", None)
+                    })?;
+                let _ = stream.set_nodelay(true);
+                continue;
+            }
+            Ok(Ok(())) => {}
         }
         resp_buf.clear();
+        let read_deadline = tokio::time::Instant::now() + read_timeout;
         let mut first_read = true;
         let mut need_reconnect = false;
         loop {
-            match stream.read(&mut chunk).await {
+            let read_res =
+                match tokio::time::timeout_at(read_deadline, stream.read(&mut chunk)).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(McpError::internal_error("PERSISTENT_ENGINE_TIMEOUT", None));
+                    }
+                };
+            match read_res {
                 Ok(0) if first_read && from_pool => {
                     need_reconnect = true;
                     break;
@@ -1123,9 +1440,12 @@ async fn query_persistent_backend(
         }
         if need_reconnect {
             from_pool = false;
-            stream = tokio::net::TcpStream::connect(addr).await.map_err(|_| {
-                McpError::internal_error("PERSISTENT_ENGINE_RECONNECT_FAILED", None)
-            })?;
+            stream = tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(addr))
+                .await
+                .map_err(|_| McpError::internal_error("PERSISTENT_ENGINE_TIMEOUT", None))?
+                .map_err(|_| {
+                    McpError::internal_error("PERSISTENT_ENGINE_RECONNECT_FAILED", None)
+                })?;
             let _ = stream.set_nodelay(true);
             continue;
         }
@@ -1176,16 +1496,41 @@ impl PersistentGatewayServer {
         self.state
             .total_admitted_rpcs
             .fetch_add(1, Ordering::Relaxed);
-        let header_tenant = context
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .and_then(|parts| parts.headers.get("x-athena-tenant"))
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let tenant = args
+        let header_tenant =
+            if let Some(parts) = context.extensions.get::<axum::http::request::Parts>() {
+                let mut iter = parts.headers.get_all("x-athena-tenant").iter();
+                if let Some(first) = iter.next() {
+                    if iter.next().is_some() {
+                        return Err(McpError::invalid_params("TENANT_MISMATCH", None));
+                    }
+                    let raw = first
+                        .to_str()
+                        .map_err(|_| McpError::invalid_params("TENANT_MISMATCH", None))?
+                        .trim();
+                    if raw.is_empty() {
+                        return Err(McpError::invalid_params("TENANT_MISMATCH", None));
+                    }
+                    Some(raw.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let args_tenant = args
             .tenant_id
-            .or(header_tenant)
-            .unwrap_or_else(|| "tenant-default".to_string());
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let tenant = match (header_tenant, args_tenant) {
+            (Some(ht), Some(at)) if ht != at => {
+                return Err(McpError::invalid_params("TENANT_MISMATCH", None));
+            }
+            (Some(ht), _) => ht,
+            (None, Some(at)) => at,
+            (None, None) => "tenant-default".to_string(),
+        };
         if let Ok(mut set) = self.state.distinct_tenants.lock() {
             set.insert(tenant.clone());
         }
@@ -1221,7 +1566,7 @@ impl PersistentGatewayServer {
                     guard.mark_completed();
                     self.state.cancelled_rpcs.fetch_add(1, Ordering::AcqRel);
                     if let Some(addr) = self.state.engine_addr {
-                        send_engine_cancel(addr, &daemon_req_id).await;
+                        send_engine_cancel(addr, &daemon_req_id, &tenant, self.state.engine_auth_token.as_deref()).await;
                     }
                     Err(McpError::internal_error("CORE_PROBE_CANCELLED", None))
                 }
@@ -1253,7 +1598,11 @@ impl ServerHandler for PersistentGatewayServer {
     }
 }
 
-async fn fetch_engine_stats(addr: std::net::SocketAddr) -> Option<serde_json::Value> {
+async fn fetch_engine_stats(
+    addr: std::net::SocketAddr,
+    tenant_id: &str,
+    auth_token: Option<&str>,
+) -> Option<serde_json::Value> {
     let mut stream = tokio::time::timeout(
         Duration::from_millis(250),
         tokio::net::TcpStream::connect(addr),
@@ -1262,7 +1611,19 @@ async fn fetch_engine_stats(addr: std::net::SocketAddr) -> Option<serde_json::Va
     .ok()?
     .ok()?;
     let _ = stream.set_nodelay(true);
-    stream.write_all(b"{\"op\":\"stats\"}\n").await.ok()?;
+    let mut stats_req = serde_json::json!({
+        "op": "stats",
+        "tenant_id": tenant_id,
+    });
+    if let Some(token) = auth_token.filter(|t| !t.is_empty()) {
+        stats_req["auth_token"] = serde_json::Value::String(token.to_owned());
+    }
+    let mut line = serde_json::to_vec(&stats_req).ok()?;
+    line.push(b'\n');
+    tokio::time::timeout(Duration::from_millis(250), stream.write_all(&line))
+        .await
+        .ok()?
+        .ok()?;
     let mut resp_buf = Vec::with_capacity(512);
     let mut chunk = [0_u8; 512];
     loop {
@@ -1301,8 +1662,18 @@ async fn persistent_gateway_middleware(
 
     if request.method() == axum::http::Method::GET && request.uri().path() == "/mcp/diagnostics" {
         let tenants = state.distinct_tenants.lock().map(|s| s.len()).unwrap_or(0);
+        let diag_tenant = request
+            .headers()
+            .get("x-athena-tenant")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tenant-default")
+            .to_owned();
         let engine_stats = match state.engine_addr {
-            Some(addr) => fetch_engine_stats(addr).await,
+            Some(addr) => {
+                fetch_engine_stats(addr, &diag_tenant, state.engine_auth_token.as_deref()).await
+            }
             None => None,
         };
         let body = serde_json::to_vec(&serde_json::json!({
@@ -1383,7 +1754,13 @@ async fn persistent_gateway_middleware(
                 if let Some(entry) = matched_entry {
                     entry.ct.cancel();
                     if let Some(addr) = state.engine_addr {
-                        send_engine_cancel(addr, &entry.daemon_req_id).await;
+                        send_engine_cancel(
+                            addr,
+                            &entry.daemon_req_id,
+                            &cancel_tenant,
+                            state.engine_auth_token.as_deref(),
+                        )
+                        .await;
                     }
                 }
             }
@@ -1476,6 +1853,9 @@ async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
         limiter: Arc::new(InflightLimiter::new(max_conc)),
         origin_policy,
         engine_addr,
+        engine_auth_token: env::var("ATHENA_L03_AUTH_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty()),
         conn_pool: std::sync::Mutex::new(Vec::with_capacity(64)),
         warm_short,
         warm_long,
@@ -1490,8 +1870,10 @@ async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
         cross_tenant_cancel_rejections: AtomicUsize::new(0),
     });
     let app = build_persistent_gateway_router(state, bind_ip).layer(middleware::from_fn(authorize));
+    let bounded_listener =
+        HeaderTimeoutListener::new(listener, Duration::from_millis(HTTP_HEADER_READ_TIMEOUT_MS));
     eprintln!("MCP_READY {bound_port}");
-    axum::serve(listener, app).await?;
+    axum::serve(bounded_listener, app).await?;
     Ok(())
 }
 
@@ -1542,6 +1924,7 @@ mod tests {
             limiter: Arc::new(InflightLimiter::new(8)),
             origin_policy: policy,
             engine_addr: None,
+            engine_auth_token: Some("test-engine-token".to_string()),
             conn_pool: std::sync::Mutex::new(Vec::new()),
             warm_short: "{\"type\":\"meta\",\"url\":\"https://origin.athena.test/short\"}\n"
                 .to_string(),
@@ -1784,7 +2167,9 @@ mod tests {
                 .allowed
                 .contains(&CanonicalOrigin::parse("http://127.0.0.2:19080").unwrap())
         );
-        assert!(alt_policy.allowed_hosts.contains("127.0.0.2"));
+        assert!(alt_policy.allowed_hosts.contains("127.0.0.2:19080"));
+        assert!(!alt_policy.allowed_hosts.contains("127.0.0.2"));
+        assert!(!alt_policy.allowed_hosts.contains("127.0.0.1"));
 
         assert!(
             OriginPolicy::for_bind_and_config(
@@ -1795,5 +2180,280 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn host_port_and_explicit_origin_isolation_enforced() {
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let listener_v6 = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let addr_v6 = listener_v6.local_addr().expect("addr");
+        let port = addr_v6.port();
+        let v6_policy = OriginPolicy::for_bind_and_config(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            port,
+            None,
+            false,
+        )
+        .expect("v6 policy");
+        assert!(v6_policy.allowed_hosts.contains(&format!("[::1]:{port}")));
+        assert!(!v6_policy.allowed_hosts.contains("::1"));
+        let app = build_persistent_gateway_router(test_state(v6_policy), loopback);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                HeaderTimeoutListener::new(listener_v6, Duration::from_millis(400)),
+                app,
+            )
+            .await;
+        });
+
+        let discover_body = r#"{"jsonrpc":"2.0","id":"h-1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"origin-test","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let v6_ok = format!(
+            "POST /mcp HTTP/1.1\r\nHost: [0:0:0:0:0:0:0:1]:{port}\r\nOrigin: http://[::1]:{port}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Method: server/discover\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{discover_body}",
+            discover_body.len()
+        );
+        assert_eq!(raw_http_status(addr_v6, &v6_ok).await, 200);
+        let wrong_port = port.wrapping_add(1).max(1025);
+        assert_eq!(
+            raw_http_status(addr_v6, &format!("GET /mcp/diagnostics HTTP/1.1\r\nHost: [::1]:{wrong_port}\r\nConnection: close\r\n\r\n")).await,
+            403
+        );
+        assert_eq!(
+            raw_http_status(
+                addr_v6,
+                "GET /mcp/diagnostics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            403
+        );
+        srv.abort();
+
+        let explicit =
+            OriginPolicy::for_bind_and_config(loopback, port, Some("http://10.24.0.8:9443"), true)
+                .expect("explicit");
+        assert!(explicit.allowed_hosts.contains("10.24.0.8:9443"));
+        assert!(
+            !explicit
+                .allowed_hosts
+                .contains(&format!("127.0.0.1:{port}"))
+        );
+        assert!(
+            !explicit
+                .allowed_hosts
+                .contains(&format!("localhost:{port}"))
+        );
+        assert!(!explicit.allowed_hosts.contains(&format!("[::1]:{port}")));
+    }
+
+    #[tokio::test]
+    async fn header_timeout_closes_slowloris_and_backend_timeouts_fail_fast() {
+        let tcp_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let addr = tcp_listener.local_addr().expect("addr");
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let policy =
+            OriginPolicy::for_bind_and_config(loopback, addr.port(), None, false).expect("policy");
+        let app = build_persistent_gateway_router(test_state(policy), loopback);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                HeaderTimeoutListener::new(tcp_listener, Duration::from_millis(200)),
+                app,
+            )
+            .await;
+        });
+
+        let mut slow_client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        slow_client
+            .write_all(b"GET /mcp/diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .expect("write");
+        let mut sink = [0_u8; 64];
+        let closed =
+            tokio::time::timeout(Duration::from_millis(1_000), slow_client.read(&mut sink))
+                .await
+                .expect("slowloris close before 1s");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        srv.abort();
+
+        let engine_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let engine_addr = engine_listener.local_addr().expect("addr");
+        let hang_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = engine_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(sock);
+            }
+        });
+        let st = Arc::new(PersistentGatewayState {
+            limiter: Arc::new(InflightLimiter::new(4)),
+            origin_policy: OriginPolicy::for_bind_and_config(loopback, 18080, None, false)
+                .expect("p"),
+            engine_addr: Some(engine_addr),
+            engine_auth_token: Some("tok-c7".to_string()),
+            conn_pool: std::sync::Mutex::new(Vec::new()),
+            warm_short: String::new(),
+            warm_long: String::new(),
+            inflight_cancellations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_call_seq: AtomicU64::new(0),
+            distinct_tenants: std::sync::Mutex::new(std::collections::HashSet::new()),
+            active_handlers: AtomicUsize::new(0),
+            peak_active_handlers: AtomicUsize::new(0),
+            total_admitted_rpcs: AtomicUsize::new(0),
+            cancelled_rpcs: AtomicUsize::new(0),
+            cancelled_notifications_received: AtomicUsize::new(0),
+            cross_tenant_cancel_rejections: AtomicUsize::new(0),
+        });
+        let err = query_persistent_backend(&st, "r-1", "t-1", "short", None, 0, 0)
+            .await
+            .expect_err("timeout");
+        assert_eq!(err.message.as_ref(), "PERSISTENT_ENGINE_TIMEOUT");
+        hang_task.abort();
+    }
+
+    #[tokio::test]
+    async fn c7_backend_frames_include_auth_and_tenant_and_reject_mismatch() {
+        let engine_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let engine_addr = engine_listener.local_addr().expect("addr");
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let server_task = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            for _ in 0..3 {
+                let (mut sock, _) = engine_listener.accept().await.expect("accept");
+                let (r, mut w) = sock.split();
+                let mut br = tokio::io::BufReader::new(r);
+                let mut line = String::new();
+                if br.read_line(&mut line).await.unwrap_or(0) > 0
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+                {
+                    rec_clone.lock().expect("lock").push(val.clone());
+                    match val.get("op").and_then(serde_json::Value::as_str) {
+                        Some("retrieve") => {
+                            let _ = w.write_all(b"{\"ok\":true,\"aae_jsonl\":\"{\\\"type\\\":\\\"meta\\\"}\\n\"}\n").await;
+                        }
+                        Some("stats") => {
+                            let _ = w.write_all(b"{\"ok\":true,\"active_requests\":0}\n").await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let gw_state = Arc::new(PersistentGatewayState {
+            limiter: Arc::new(InflightLimiter::new(4)),
+            origin_policy: OriginPolicy::for_bind_and_config(loopback, 18081, None, false)
+                .expect("p"),
+            engine_addr: Some(engine_addr),
+            engine_auth_token: Some("c7-secret-xyz".to_string()),
+            conn_pool: std::sync::Mutex::new(Vec::new()),
+            warm_short: String::new(),
+            warm_long: String::new(),
+            inflight_cancellations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_call_seq: AtomicU64::new(0),
+            distinct_tenants: std::sync::Mutex::new(std::collections::HashSet::new()),
+            active_handlers: AtomicUsize::new(0),
+            peak_active_handlers: AtomicUsize::new(0),
+            total_admitted_rpcs: AtomicUsize::new(0),
+            cancelled_rpcs: AtomicUsize::new(0),
+            cancelled_notifications_received: AtomicUsize::new(0),
+            cross_tenant_cancel_rejections: AtomicUsize::new(0),
+        });
+        assert!(
+            query_persistent_backend(&gw_state, "r-auth", "tenant-x", "short", None, 0, 0)
+                .await
+                .expect("retrieve")
+                .contains("meta")
+        );
+        assert_eq!(
+            fetch_engine_stats(engine_addr, "tenant-x", Some("c7-secret-xyz"))
+                .await
+                .expect("stats")
+                .get("ok")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        send_engine_cancel(engine_addr, "r-auth", "tenant-x", Some("c7-secret-xyz")).await;
+        server_task.await.expect("mock c7");
+        for frame in recorded.lock().expect("lock").iter() {
+            assert_eq!(
+                frame.get("auth_token").and_then(serde_json::Value::as_str),
+                Some("c7-secret-xyz")
+            );
+            assert_eq!(
+                frame.get("tenant_id").and_then(serde_json::Value::as_str),
+                Some("tenant-x")
+            );
+        }
+
+        let gw_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind gw");
+        let gw_addr = gw_listener.local_addr().expect("gw addr");
+        let gw_port = gw_addr.port();
+        let gw_policy =
+            OriginPolicy::for_bind_and_config(loopback, gw_port, None, false).expect("gw policy");
+        let gw_app = build_persistent_gateway_router(test_state(gw_policy), loopback);
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                HeaderTimeoutListener::new(gw_listener, Duration::from_millis(1200)),
+                gw_app,
+            )
+            .await;
+        });
+
+        let match_body = r#"{"jsonrpc":"2.0","id":"t-0","method":"tools/call","params":{"name":"athena_fixture","arguments":{"fixture_case":"short","tenant_id":"tenant-real"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"tenant-test","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let raw_match = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{gw_port}\r\nOrigin: http://127.0.0.1:{gw_port}\r\nX-Athena-Tenant: tenant-real\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Method: tools/call\r\nMcp-Name: athena_fixture\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{match_body}",
+            match_body.len()
+        );
+        let mut sm = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .expect("connect");
+        sm.write_all(raw_match.as_bytes()).await.expect("write");
+        let mut mresp = Vec::new();
+        let _ = sm.read_to_end(&mut mresp).await;
+        assert!(String::from_utf8_lossy(&mresp).contains("origin.athena.test/short"));
+
+        let mismatch_body = r#"{"jsonrpc":"2.0","id":"t-1","method":"tools/call","params":{"name":"athena_fixture","arguments":{"fixture_case":"short","tenant_id":"tenant-spoofed"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"tenant-test","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let raw_mismatch = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{gw_port}\r\nOrigin: http://127.0.0.1:{gw_port}\r\nX-Athena-Tenant: tenant-real\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Method: tools/call\r\nMcp-Name: athena_fixture\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mismatch_body}",
+            mismatch_body.len()
+        );
+        let mut s = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .expect("connect");
+        s.write_all(raw_mismatch.as_bytes()).await.expect("write");
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp).await;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.contains("TENANT_MISMATCH"), "got: {resp_str}");
+        gw_srv.abort();
+    }
+
+    #[test]
+    fn sha256_constant_time_and_inflight_range() {
+        assert!(constant_time_eq(b"short", b"short"));
+        assert!(!constant_time_eq(b"short", b"longer-secret"));
+        assert!(!constant_time_eq(b"", b"non-empty"));
+        assert_eq!(
+            sha256_digest(b"abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+        assert_eq!(parse_max_inflight_value("64", 64).expect("64"), 64);
+        assert_eq!(parse_max_inflight_value("512", 512).expect("512"), 512);
+        assert!(parse_max_inflight_value("0", 512).is_err());
+        assert!(parse_max_inflight_value("513", 512).is_err());
+        assert!(parse_max_inflight_value("abc", 8).is_err());
     }
 }

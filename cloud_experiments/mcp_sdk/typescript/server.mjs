@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { pipeline } from 'node:stream/promises';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
@@ -51,8 +51,9 @@ function expectedToken() {
 }
 
 function sameSecret(actual, expected) {
-  const bytes = Buffer.from(actual ?? '');
-  return bytes.length === expected.length && timingSafeEqual(bytes, expected);
+  const actualDigest = createHash('sha256').update(Buffer.from(actual ?? '')).digest();
+  const expectedDigest = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(actualDigest, expectedDigest);
 }
 
 function coreProbeEnvironment() {
@@ -315,6 +316,16 @@ async function runHttp(port) {
   const server = createServer(async (incoming, outgoing) => {
     if (incoming.method !== 'POST' || incoming.url !== '/mcp') {
       writeError(outgoing, 404, 'NOT_FOUND');
+      return;
+    }
+    let hostHeaderCount = 0;
+    for (let idx = 0; idx + 1 < incoming.rawHeaders.length; idx += 2) {
+      if (String(incoming.rawHeaders[idx]).toLowerCase() === 'host') {
+        hostHeaderCount += 1;
+      }
+    }
+    if (hostHeaderCount > 1) {
+      writeError(outgoing, 400, 'DUPLICATE_HOST_HEADER');
       return;
     }
     if (incoming.headers.host !== `127.0.0.1:${port}`) {

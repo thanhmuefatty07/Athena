@@ -23,6 +23,8 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 const H2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameSequenceMode {
@@ -304,6 +306,36 @@ fn run_openssl(args: &[&str], cwd: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn create_private_temp_tls_dir(prefix: &str) -> io::Result<PathBuf> {
+    let rng = rustls::crypto::ring::default_provider().secure_random;
+    for _ in 0..8 {
+        let mut entropy = [0_u8; 16];
+        rng.fill(&mut entropy)
+            .map_err(|_| io::Error::other("csprng failure for temp tls dir"))?;
+        let mut suffix = String::with_capacity(32);
+        for b in entropy {
+            use std::fmt::Write as _;
+            let _ = write!(suffix, "{b:02x}");
+        }
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{suffix}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique private temp tls directory",
+    ))
+}
+
 fn ensure_tls_bundle(cfg: &OriginConfig) -> io::Result<TlsBundle> {
     if let (Some(cert), Some(key)) = (&cfg.cert_pem, &cfg.key_pem) {
         let ca = cfg.ca_pem.clone().unwrap_or_else(|| cert.clone());
@@ -314,15 +346,7 @@ fn ensure_tls_bundle(cfg: &OriginConfig) -> io::Result<TlsBundle> {
         let first_der = certs
             .first()
             .ok_or_else(|| io::Error::other("no certificate in cert-pem"))?;
-        let dir = std::env::temp_dir().join(format!(
-            "athena_origin_ext_tls_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir)?;
+        let dir = create_private_temp_tls_dir("athena_origin_ext_tls")?;
         let peer_der_path = dir.join("peer.der");
         std::fs::write(&peer_der_path, first_der.as_ref())?;
         return Ok(TlsBundle {
@@ -334,18 +358,7 @@ fn ensure_tls_bundle(cfg: &OriginConfig) -> io::Result<TlsBundle> {
         });
     }
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "athena_origin_tls_{}_{}_{}",
-        std::process::id(),
-        seq,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir)?;
+    let dir = create_private_temp_tls_dir("athena_origin_tls")?;
     run_openssl(
         &[
             "req",
@@ -1006,17 +1019,34 @@ enum RoutePlan {
     },
 }
 
+fn read_confined_fixture(base_dir: &Path, file_name: &str) -> Option<Vec<u8>> {
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+        || file_name.contains('\0')
+    {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(base_dir).ok()?;
+    let candidate = canon_dir.join(file_name);
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let canon_cand = std::fs::canonicalize(&candidate).ok()?;
+    if !canon_cand.starts_with(&canon_dir) {
+        return None;
+    }
+    std::fs::read(&canon_cand).ok()
+}
+
 fn load_fixture_or_default(name: Option<&str>) -> Bytes {
     if let Some(file_name) = name
-        && !file_name.contains('/')
-        && !file_name.contains('\\')
-        && !file_name.contains("..")
         && let Ok(dir) = std::env::var("ATHENA_ORIGIN_FIXTURE_DIR")
+        && let Some(raw) = read_confined_fixture(Path::new(&dir), file_name)
     {
-        let candidate = PathBuf::from(dir).join(file_name);
-        if let Ok(raw) = std::fs::read(candidate) {
-            return Bytes::from(raw);
-        }
+        return Bytes::from(raw);
     }
     let mut html = Vec::with_capacity(32_768);
     html.extend_from_slice(b"<!doctype html><html><body><main><article>");
@@ -1912,26 +1942,37 @@ async fn handle_raw_h2_frames(
 }
 
 async fn handle_http1_conn(
+    tls: tokio_rustls::server::TlsStream<TcpStream>,
+    metrics: Arc<OriginMetrics>,
+) {
+    handle_http1_conn_with_timeout(tls, metrics, HTTP1_HEADER_READ_TIMEOUT).await;
+}
+
+async fn handle_http1_conn_with_timeout(
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
     metrics: Arc<OriginMetrics>,
+    header_timeout: Duration,
 ) {
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
     loop {
         buf.clear();
-        let header_end = loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break Some(pos + 4);
+        let header_end = tokio::time::timeout(header_timeout, async {
+            loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Some(pos + 4);
+                }
+                if buf.len() > 65_536 {
+                    return None;
+                }
+                match tls.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
             }
-            if buf.len() > 65_536 {
-                return;
-            }
-            match tls.read(&mut tmp).await {
-                Ok(0) | Err(_) => break None,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            }
-        };
-        let Some(end) = header_end else {
+        })
+        .await;
+        let Ok(Some(end)) = header_end else {
             return;
         };
         let head_str = String::from_utf8_lossy(&buf[..end]);
@@ -2135,7 +2176,8 @@ async fn serve_connection(
     metrics: Arc<OriginMetrics>,
 ) {
     let _ = tcp.set_nodelay(true);
-    let Ok(tls) = acceptor.accept(tcp).await else {
+    let Ok(Ok(tls)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
+    else {
         return;
     };
     metrics.tls_handshakes.fetch_add(1, Ordering::Relaxed);
@@ -2504,5 +2546,96 @@ mod tests {
         assert_eq!(snap.stale_200_count, 1);
         assert_eq!(snap.url_counts.get("/etag_rotate/item1"), Some(&2));
         srv_task.abort();
+    }
+
+    #[test]
+    fn confined_fixture_rejects_symlinks_and_tls_dir_is_private() {
+        let dir = create_private_temp_tls_dir("athena_h2_fixture_test").expect("private dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dir).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let outside =
+            std::env::temp_dir().join(format!("athena_outside_{}.txt", std::process::id()));
+        std::fs::write(&outside, b"TOP_SECRET_OUTSIDE").expect("write outside");
+        std::fs::write(dir.join("safe.bin"), b"SAFE_FIXTURE").expect("write safe");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("leak_link")).expect("symlink");
+
+        assert_eq!(
+            read_confined_fixture(&dir, "safe.bin").as_deref(),
+            Some(b"SAFE_FIXTURE".as_slice())
+        );
+        #[cfg(unix)]
+        assert!(read_confined_fixture(&dir, "leak_link").is_none());
+        assert!(read_confined_fixture(&dir, "../outside").is_none());
+        assert!(read_confined_fixture(&dir, "").is_none());
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_and_http1_header_timeouts_close_slowloris() {
+        let cfg = OriginConfig {
+            bind: "127.0.0.1:0".to_string(),
+            ca_pem: None,
+            cert_pem: None,
+            key_pem: None,
+            alpn: vec!["http/1.1".to_string()],
+            frame_mode: FrameSequenceMode::Auto,
+            frame_count: 1,
+            continuation_count: 0,
+            shutdown_on_stdin_eof: false,
+        };
+        let bundle = ensure_tls_bundle(&cfg).expect("bundle");
+        let (acceptor, _) =
+            load_tls_acceptor(&bundle.cert_pem_path, &bundle.key_pem_path, &cfg.alpn)
+                .expect("acceptor");
+
+        // 1. Silent TCP client stalls TLS handshake -> bounded timeout expires
+        let listener_tls = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr_tls = listener_tls.local_addr().expect("addr");
+        let _idle_client = TcpStream::connect(addr_tls).await.expect("connect");
+        let (srv_tcp, _) = listener_tls.accept().await.expect("accept");
+        let tls_res =
+            tokio::time::timeout(Duration::from_millis(120), acceptor.accept(srv_tcp)).await;
+        assert!(tls_res.is_err(), "idle socket must time out TLS handshake");
+
+        // 2. TLS-connected HTTP/1 slowloris sends incomplete headers -> connection closes cleanly
+        let ca_pem = std::fs::read(&bundle.ca_pem_path).expect("ca");
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&ca_pem) {
+            roots.add(cert.expect("cert")).expect("add");
+        }
+        let client_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+        let listener_h1 = TcpListener::bind("127.0.0.1:0").await.expect("bind h1");
+        let addr_h1 = listener_h1.local_addr().expect("addr h1");
+        let metrics = Arc::new(OriginMetrics::default());
+        let acc_clone = acceptor.clone();
+        let met_clone = Arc::clone(&metrics);
+        let srv_h1 = tokio::spawn(async move {
+            let (sock, _) = listener_h1.accept().await.expect("accept h1");
+            if let Ok(tls) = acc_clone.accept(sock).await {
+                handle_http1_conn_with_timeout(tls, met_clone, Duration::from_millis(150)).await;
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr_h1).await.expect("connect h1");
+        let sni = ServerName::try_from("origin.athena.test").expect("sni");
+        let mut client_tls = connector.connect(sni, client_tcp).await.expect("tls h1");
+        client_tls
+            .write_all(b"GET /segment/0 HTTP/1.1\r\nHost: origin.athena.test\r\n")
+            .await
+            .expect("partial h1 write");
+        let _ = tokio::time::timeout(Duration::from_millis(1_000), srv_h1)
+            .await
+            .expect("slowloris HTTP/1 handler must exit cleanly");
     }
 }
