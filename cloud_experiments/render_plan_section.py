@@ -81,9 +81,30 @@ def _natural_diag_sort_key(diag_id: str) -> tuple[int, int, str]:
     return (1, int(m.group(1)) if m else 999, diag_id)
 
 
+def _resolve_contained_results_file(results_dir: Path, raw_rel: str, *, violation_code: str) -> Path:
+    resolved_base = Path(results_dir).resolve()
+    rel_str = str(raw_rel or "").strip()
+    if not rel_str or "\x00" in rel_str:
+        raise ValueError(f"{violation_code}: empty or malformed relative path {raw_rel!r}")
+    rel_path = Path(rel_str)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"{violation_code}: unsafe path traversal or absolute path rejected: {raw_rel!r}")
+    cur = resolved_base
+    for part in rel_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"{violation_code}: symlink component rejected in results path: {raw_rel!r}")
+    resolved_target = cur.resolve()
+    if not resolved_target.is_relative_to(resolved_base):
+        raise ValueError(f"{violation_code}: resolved path {resolved_target} escapes {resolved_base}")
+    return resolved_target
+
+
 def load_verified_runner_state(results_dir: Path, manifest: Mapping[str, Any]) -> dict[str, Any]:
     state_rel = str(manifest.get("runner_state_path") or "runner_state_v5.json")
-    state_path = Path(results_dir) / state_rel
+    state_path = _resolve_contained_results_file(
+        results_dir, state_rel, violation_code="UNSAFE_RUNNER_STATE_PATH"
+    )
     if not state_path.is_file():
         raise FileNotFoundError(f"Missing sidecar runner_state_v5.json: {state_path}")
     exp_sha = manifest.get("runner_state_sha256")
@@ -93,7 +114,10 @@ def load_verified_runner_state(results_dir: Path, manifest: Mapping[str, Any]) -
             raise RuntimeError(
                 f"runner_state_v5.json SHA256 drift: manifest={exp_sha} vs disk={disk_sha}"
             )
-    return json.loads(state_path.read_text(encoding="utf-8"))
+    try:
+        return json.loads(state_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"CORRUPT_RUNNER_STATE_JSON: invalid JSON in {state_path}: {exc}") from exc
 
 
 def build_research_decision_payload(
@@ -1559,7 +1583,10 @@ def compile_ledger(
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing run manifest: {manifest_path}")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"CORRUPT_MANIFEST_JSON: invalid JSON in {manifest_path}: {exc}") from exc
     runner_state = load_verified_runner_state(results_dir, manifest)
     target_run_id = run_id or str(manifest["run_id"])
 
@@ -1599,7 +1626,11 @@ def compile_ledger(
         )
 
     decision_out_path = results_dir / "research-decision.json"
-    state_path = results_dir / str(manifest.get("runner_state_path") or "runner_state_v5.json")
+    state_path = _resolve_contained_results_file(
+        results_dir,
+        str(manifest.get("runner_state_path") or "runner_state_v5.json"),
+        violation_code="UNSAFE_RUNNER_STATE_PATH",
+    )
     if write:
         decision_out_path.write_text(
             json.dumps(decision_payload, indent=2, sort_keys=True) + "\n",

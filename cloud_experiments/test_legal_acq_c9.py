@@ -1949,6 +1949,405 @@ class Step2Anc4ClosureTests(unittest.TestCase):
         self.assertEqual(folded_low["content-signal"], "search=yes, ai-input=yes, ai-train=no")
         self.assertEqual(folded_low["x-robots-tag"], "nofollow")
 
+    def test_f_legal_01_denied_strips_body_and_sensitive_headers(self) -> None:
+        with c9.MultiOriginLoopbackHarness() as harness:
+            def _secret_denied(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                if path == "/pay402":
+                    return c9.MockResponse(
+                        402,
+                        {
+                            "Content-Type": "text/html; charset=utf-8",
+                            "Retry-After": "15",
+                            "Set-Cookie": "pay_session=topsecret; HttpOnly",
+                            "X-Secret-Upstream": "internal-node-7",
+                            "X-RSL-Version": "1.0",
+                            "X-RSL-Price-USD": "0.02",
+                            "X-RSL-License-URI": "https://paywall.c9.test/license",
+                            "X-RSL-Usage": "ai_input",
+                        },
+                        b"PROPRIETARY_402_BODY_SHOULD_NOT_LEAK",
+                    )
+                if path == "/deny403":
+                    return c9.MockResponse(
+                        403,
+                        {
+                            "Content-Type": "text/plain",
+                            "Retry-After": "20",
+                            "CF-Mitigated": "challenge",
+                            "Set-Cookie": "cf_clearance=secret_cookie",
+                            "X-Internal-Secret": "leak-403",
+                        },
+                        b"PROPRIETARY_403_CHALLENGE_HTML",
+                    )
+                return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"ok")
+
+            harness.register_origin("paywall.c9.test", _secret_denied)
+            ledger = c9.RightsLedger()
+            acq = c9.ZeroBypassAcquirer(
+                harness,
+                ledger=ledger,
+                budget_governor=c9.RslBudgetGovernor(max_budget_usd=0.005),
+            )
+
+            r402 = acq.fetch("https://paywall.c9.test/pay402", purpose=c9.Purpose.AI_INPUT, task_id="fl01_402")
+            self.assertEqual(r402.status, c9.AcquisitionStatus.BUDGET_EXCEEDED_402)
+            self.assertEqual(r402.rights_state, c9.RightsState.R0_DENIED_OR_PROHIBITED)
+            self.assertEqual(r402.body, b"")
+            self.assertEqual(r402.content_type, "text/html; charset=utf-8")
+            self.assertEqual(
+                {k.lower(): v for k, v in r402.headers.items()},
+                {"content-type": "text/html; charset=utf-8", "retry-after": "15"},
+            )
+            self.assertEqual(ledger.entries[-1].stored_bytes, 0)
+
+            r403 = acq.fetch("https://paywall.c9.test/deny403", purpose=c9.Purpose.AI_INPUT, task_id="fl01_403")
+            self.assertEqual(r403.status, c9.AcquisitionStatus.CHALLENGE_WALL)
+            self.assertEqual(r403.rights_state, c9.RightsState.R0_DENIED_OR_PROHIBITED)
+            self.assertEqual(r403.body, b"")
+            self.assertEqual(r403.content_type, "text/plain")
+            self.assertEqual(
+                {k.lower(): v for k, v in r403.headers.items()},
+                {"content-type": "text/plain", "retry-after": "20"},
+            )
+            self.assertEqual(ledger.entries[-1].stored_bytes, 0)
+
+    def test_f_legal_02_private_creds_wba_402_cache_bypass_and_cross_origin_strip(self) -> None:
+        with c9.MultiOriginLoopbackHarness() as harness:
+            secret_calls = [0]
+
+            def _cred_origin(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                secret_calls[0] += 1
+                low = {k.lower(): v for k, v in headers.items()}
+                if path == "/keyed":
+                    if "x-api-key" in low or "x-auth-token" in low:
+                        return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"PRIVATE_CRED_BODY")
+                    return c9.MockResponse(403, {"Content-Type": "text/plain"}, b"UNAUTH_DENIED")
+                if path == "/wba":
+                    if "signature" in low and "signature-input" in low:
+                        return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"WBA_PRIVATE_BODY")
+                    return c9.MockResponse(403, {"Content-Type": "text/plain"}, b"WBA_REQUIRED")
+                if path == "/paid402":
+                    if low.get("authorization", "").startswith("RSL-Receipt "):
+                        return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"PAID_RSL_CONTENT")
+                    return c9.MockResponse(
+                        402,
+                        {
+                            "Content-Type": "text/plain",
+                            "X-RSL-Version": "1.0",
+                            "X-RSL-Price-USD": "0.01",
+                            "X-RSL-License-URI": "https://cred-iso.c9.test/license",
+                            "X-RSL-Usage": "ai_input",
+                        },
+                        b"pay",
+                    )
+                return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"ok")
+
+            harness.register_origin("cred-iso.c9.test", _cred_origin)
+            acq = c9.ZeroBypassAcquirer(harness, budget_governor=c9.RslBudgetGovernor(0.05))
+
+            # Verify proxy-authorization is covered in private credential headers and forbidden caller headers
+            self.assertIn("proxy-authorization", c9._PRIVATE_CRED_HEADERS)
+            self.assertIn("proxy-authorization", c9._FORBIDDEN_CALLER_HEADERS)
+            # 1. X-API-Key / X-Auth-Token bypass cache cleanly and never leak to unauthenticated fetch
+            r_api = acq.fetch(
+                "https://cred-iso.c9.test/keyed",
+                purpose=c9.Purpose.AI_INPUT,
+                extra_headers={"X-API-Key": "k-secret"},
+            )
+            self.assertEqual(r_api.status, c9.AcquisitionStatus.OK)
+            self.assertEqual(r_api.body, b"PRIVATE_CRED_BODY")
+            self.assertIsNone(
+                acq.cache.get("https://cred-iso.c9.test/keyed", c9.Purpose.AI_INPUT, "html")
+            )
+            r_unauth_api = acq.fetch("https://cred-iso.c9.test/keyed", purpose=c9.Purpose.AI_INPUT)
+            self.assertFalse(r_unauth_api.from_cache)
+            self.assertEqual(r_unauth_api.http_status, 403)
+            self.assertEqual(r_unauth_api.body, b"")
+
+            r_tok = acq.fetch(
+                "https://cred-iso.c9.test/keyed",
+                purpose=c9.Purpose.AI_INPUT,
+                extra_headers={"X-Auth-Token": "tok-secret"},
+            )
+            self.assertEqual(r_tok.status, c9.AcquisitionStatus.OK)
+            self.assertIsNone(
+                acq.cache.get("https://cred-iso.c9.test/keyed", c9.Purpose.AI_INPUT, "html")
+            )
+
+            # 2. sign_web_bot_auth=True bypasses shared cache cleanly
+            r_wba = acq.fetch(
+                "https://cred-iso.c9.test/wba",
+                purpose=c9.Purpose.AI_INPUT,
+                sign_web_bot_auth=True,
+            )
+            self.assertEqual(r_wba.status, c9.AcquisitionStatus.OK)
+            self.assertEqual(r_wba.body, b"WBA_PRIVATE_BODY")
+            self.assertIsNone(
+                acq.cache.get("https://cred-iso.c9.test/wba", c9.Purpose.AI_INPUT, "html")
+            )
+            r_unauth_wba = acq.fetch(
+                "https://cred-iso.c9.test/wba",
+                purpose=c9.Purpose.AI_INPUT,
+                sign_web_bot_auth=False,
+            )
+            self.assertFalse(r_unauth_wba.from_cache)
+            self.assertEqual(r_unauth_wba.http_status, 403)
+
+            # 3. Post-402 RSL-Receipt fetch MUST NOT write to shared cache
+            r_paid = acq.fetch("https://cred-iso.c9.test/paid402", purpose=c9.Purpose.AI_INPUT)
+            self.assertEqual(r_paid.status, c9.AcquisitionStatus.OK)
+            self.assertEqual(r_paid.body, b"PAID_RSL_CONTENT")
+            self.assertIsNone(
+                acq.cache.get("https://cred-iso.c9.test/paid402", c9.Purpose.AI_INPUT, "html")
+            )
+            # Exhaust budget so second caller cannot re-pay; proves it cannot steal cached 402 response
+            acq.budget = c9.RslBudgetGovernor(0.0)
+            r_paid2 = acq.fetch("https://cred-iso.c9.test/paid402", purpose=c9.Purpose.AI_INPUT)
+            self.assertFalse(r_paid2.from_cache)
+            self.assertEqual(r_paid2.status, c9.AcquisitionStatus.BUDGET_EXCEEDED_402)
+            self.assertEqual(r_paid2.body, b"")
+
+            # 4. Cross-origin redirect strips x-api-key, x-auth-token, x-rsl-payment-token, signature, signature-input
+            captured_dst: dict[str, str] = {}
+
+            def _redir_src(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                return c9.MockResponse(302, {"Location": "https://strip-dst.c9.test/final"}, b"")
+
+            def _redir_dst(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                captured_dst.update({k.lower(): v for k, v in headers.items()})
+                return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"dst_ok")
+
+            harness.register_origin("strip-src.c9.test", _redir_src)
+            harness.register_origin("strip-dst.c9.test", _redir_dst)
+            r_xorig = acq.fetch(
+                "https://strip-src.c9.test/go",
+                purpose=c9.Purpose.AI_INPUT,
+                extra_headers={
+                    "Authorization": "Bearer auth-secret",
+                    "Cookie": "sid=secret",
+                    "X-API-Key": "api-secret",
+                    "X-Auth-Token": "token-secret",
+                    "X-RSL-Payment-Token": "pay-secret",
+                    "Signature": "sig1=:AAAA:",
+                    "Signature-Input": 'sig1=("@authority");created=1',
+                    "X-Safe-Header": "preserve-me",
+                },
+            )
+            self.assertEqual(r_xorig.status, c9.AcquisitionStatus.OK)
+            for forbidden_k in (
+                "authorization",
+                "cookie",
+                "proxy-authorization",
+                "x-api-key",
+                "x-auth-token",
+                "x-rsl-payment-token",
+                "signature",
+                "signature-input",
+            ):
+                self.assertNotIn(forbidden_k, captured_dst)
+            self.assertEqual(captured_dst.get("x-safe-header"), "preserve-me")
+
+    def test_f_legal_03_robots_lru_ttl_and_rate_limit_gating(self) -> None:
+        from collections import OrderedDict
+
+        with c9.MultiOriginLoopbackHarness() as harness:
+            fake_ms = [1_760_000_000_000]
+            robots_503_hits = [0]
+            robots_503_recover = [False]
+            robots_200_hits = [0]
+            robots_404_hits = [0]
+
+            def _r503(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    robots_503_hits[0] += 1
+                    if robots_503_recover[0]:
+                        return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                    return c9.MockResponse(503, {"Content-Type": "text/plain"}, b"unavailable")
+                return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"ok")
+
+            def _r200(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    robots_200_hits[0] += 1
+                    return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n")
+                return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"ok")
+
+            def _r404(method: str, path: str, headers: dict) -> c9.MockResponse:
+                if path == "/robots.txt":
+                    robots_404_hits[0] += 1
+                    return c9.MockResponse(404, {"Content-Type": "text/plain"}, b"not found")
+                return c9.MockResponse(200, {"Content-Type": "text/plain"}, b"ok")
+
+            harness.register_origin("robots-503.c9.test", _r503)
+            harness.register_origin("robots-200.c9.test", _r200)
+            harness.register_origin("robots-404.c9.test", _r404)
+
+            acq = c9.ZeroBypassAcquirer(harness, clock_ms=lambda: fake_ms[0])
+            self.assertIsInstance(acq._robots_cache, OrderedDict)
+            self.assertEqual(acq._robots_cache_max_entries, 1024)
+
+            # 1. Negative TTL = 60,000 ms for 5xx/error policies
+            pol_503 = acq._fetch_robots_txt("robots-503.c9.test")
+            self.assertTrue(pol_503.fail_closed_disallow_all)
+            self.assertEqual(robots_503_hits[0], 1)
+            fake_ms[0] += 59_999
+            _ = acq._fetch_robots_txt("robots-503.c9.test")
+            self.assertEqual(robots_503_hits[0], 1)
+            robots_503_recover[0] = True
+            fake_ms[0] += 1  # now delta == 60,000 ms -> expired
+            pol_rec = acq._fetch_robots_txt("robots-503.c9.test")
+            self.assertFalse(pol_rec.fail_closed_disallow_all)
+            self.assertTrue(pol_rec.is_allowed("/ok"))
+            self.assertEqual(robots_503_hits[0], 2)
+
+            # 2. Positive TTL = 3,600,000 ms for 2xx and 404 policies
+            pol_200 = acq._fetch_robots_txt("robots-200.c9.test")
+            pol_404 = acq._fetch_robots_txt("robots-404.c9.test")
+            self.assertTrue(pol_200.is_allowed("/doc"))
+            self.assertTrue(pol_404.allow_all)
+            self.assertEqual(robots_200_hits[0], 1)
+            self.assertEqual(robots_404_hits[0], 1)
+            fake_ms[0] += 3_599_999
+            _ = acq._fetch_robots_txt("robots-200.c9.test")
+            _ = acq._fetch_robots_txt("robots-404.c9.test")
+            self.assertEqual(robots_200_hits[0], 1)
+            self.assertEqual(robots_404_hits[0], 1)
+            fake_ms[0] += 1
+            _ = acq._fetch_robots_txt("robots-200.c9.test")
+            _ = acq._fetch_robots_txt("robots-404.c9.test")
+            self.assertEqual(robots_200_hits[0], 2)
+            self.assertEqual(robots_404_hits[0], 2)
+
+            # 3. Bounded LRU eviction preserves recently-used entries
+            lru_acq = c9.ZeroBypassAcquirer(harness, clock_ms=lambda: fake_ms[0], robots_cache_max_entries=3)
+            for idx in range(4):
+                host_i = f"lru-{idx}.c9.test"
+                harness.register_origin(
+                    host_i,
+                    lambda m, p, h: c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n"),
+                )
+            for idx in range(3):
+                lru_acq._fetch_robots_txt(f"lru-{idx}.c9.test")
+            # Touch lru-0 so lru-1 becomes the LRU victim
+            lru_acq._fetch_robots_txt("lru-0.c9.test")
+            lru_acq._fetch_robots_txt("lru-3.c9.test")
+            self.assertEqual(len(lru_acq._robots_cache), 3)
+            self.assertIn(("https", "lru-0.c9.test", 443), lru_acq._robots_cache)
+            self.assertNotIn(("https", "lru-1.c9.test", 443), lru_acq._robots_cache)
+            self.assertIn(("https", "lru-2.c9.test", 443), lru_acq._robots_cache)
+            self.assertIn(("https", "lru-3.c9.test", 443), lru_acq._robots_cache)
+
+            # 4. _fetch_robots_txt gates _raw_https_request through rate.wait_for_slot & rate.record_outcome
+            gated_acq = c9.ZeroBypassAcquirer(
+                harness,
+                rate_controller=c9.OriginRateController(min_cwnd=1.0, max_cwnd=1.0),
+                clock_ms=lambda: fake_ms[0],
+            )
+            harness.register_origin(
+                "rate-robots.c9.test",
+                lambda m, p, h: c9.MockResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n"),
+            )
+            call_log: list[str] = []
+            orig_wait = gated_acq.rate.wait_for_slot
+            orig_rec = gated_acq.rate.record_outcome
+
+            def _spy_wait(origin, now_ms_fn, *, max_wait_s=10.0):
+                call_log.append(f"wait:{origin}")
+                return orig_wait(origin, now_ms_fn, max_wait_s=max_wait_s)
+
+            def _spy_rec(origin, *, rtt_s, congested, now_ms, release_slot=True, retry_after_s=None):
+                call_log.append(f"rec:{origin}:{congested}:{release_slot}")
+                return orig_rec(
+                    origin,
+                    rtt_s=rtt_s,
+                    congested=congested,
+                    now_ms=now_ms,
+                    release_slot=release_slot,
+                    retry_after_s=retry_after_s,
+                )
+
+            gated_acq.rate.wait_for_slot = _spy_wait  # type: ignore[method-assign]
+            gated_acq.rate.record_outcome = _spy_rec  # type: ignore[method-assign]
+            # Hold the single cwnd=1 slot briefly in another thread to prove non-deadlocking slot wait
+            ok_s, _ = gated_acq.rate.acquire_slot("rate-robots.c9.test", fake_ms[0])
+            self.assertTrue(ok_s)
+            def _release_later() -> None:
+                time.sleep(0.06)
+                orig_rec("rate-robots.c9.test", rtt_s=0.05, congested=False, now_ms=fake_ms[0], release_slot=True)
+
+            t_rel = threading.Thread(target=_release_later)
+            t_rel.start()
+            pol_rate = gated_acq._fetch_robots_txt("rate-robots.c9.test")
+            t_rel.join(timeout=5.0)
+            self.assertTrue(pol_rate.is_allowed("/page"))
+            self.assertIn("wait:rate-robots.c9.test", call_log)
+            self.assertIn("rec:rate-robots.c9.test:False:True", call_log)
+            snap = gated_acq.rate.snapshot("rate-robots.c9.test")
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap.inflight, 0)
+
+    def test_f_legal_04_reject_ipv6_zone_ids(self) -> None:
+        self.assertIsNone(c9._canonicalize_ipv6_literal("fe80::1%eth0"))
+        self.assertIsNone(c9._canonicalize_ipv6_literal("2606:4700:4700::1111%eth0"))
+        self.assertIsNone(c9._canonicalize_ipv6_literal("2606:4700:4700::1111%25en0"))
+        self.assertIsNone(c9._canonicalize_ipv6_literal("fe80::1%"))
+        self.assertIsNone(c9._canonicalize_host("[2606:4700:4700::1111%eth0]"))
+        self.assertEqual(c9._canonicalize_ipv6_literal("2606:4700:4700:0:0:0:0:1111"), "2606:4700:4700::1111")
+
+        with c9.MultiOriginLoopbackHarness() as harness:
+            guard = c9.SsrfGuard(harness.resolve_dns)
+            acq = c9.ZeroBypassAcquirer(harness)
+            for zone_url in (
+                "https://[2606:4700:4700::1111%eth0]/doc",
+                "https://[2606:4700:4700::1111%25en0]/doc",
+                "https://[fe80::1%eth0]/doc",
+            ):
+                safe, _reason, _pin = guard.validate_url(zone_url)
+                self.assertFalse(safe)
+                res = acq.fetch(zone_url, purpose=c9.Purpose.AI_INPUT, task_id="fl04_zone")
+                self.assertEqual(res.status, c9.AcquisitionStatus.SSRF_BLOCKED)
+                self.assertEqual(res.rights_state, c9.RightsState.R0_DENIED_OR_PROHIBITED)
+                self.assertEqual(res.body, b"")
+            self.assertEqual(len(acq._robots_cache), 0)
+            self.assertEqual(acq.rate.size(), 0)
+
+    def test_f_legal_05_reject_accept_encoding_and_case_duplicate_headers(self) -> None:
+        self.assertIn("accept-encoding", c9._FORBIDDEN_CALLER_HEADERS)
+        ok_ae, rsn_ae, _ = c9._validate_extra_headers({"Accept-Encoding": "identity"})
+        self.assertFalse(ok_ae)
+        self.assertEqual(rsn_ae, "forbidden_header_override:accept-encoding")
+
+        ok_dup, rsn_dup, _ = c9._validate_extra_headers({"X-Custom": "1", "x-custom": "2"})
+        self.assertFalse(ok_dup)
+        self.assertEqual(rsn_dup, "duplicate_header_name:x-custom")
+
+        with c9.MultiOriginLoopbackHarness() as harness:
+            acq = c9.ZeroBypassAcquirer(harness)
+            r1 = acq.fetch(
+                "https://open.c9.test/doc",
+                purpose=c9.Purpose.AI_INPUT,
+                extra_headers={"Accept-Encoding": "br"},
+            )
+            self.assertEqual(r1.status, c9.AcquisitionStatus.SSRF_BLOCKED)
+            self.assertIn("forbidden_header_override:accept-encoding", r1.reason)
+            self.assertEqual(r1.body, b"")
+
+            r2 = acq.fetch(
+                "https://open.c9.test/doc",
+                purpose=c9.Purpose.AI_INPUT,
+                extra_headers={"X-Trace": "a", "X-TRACE": "b"},
+            )
+            self.assertEqual(r2.status, c9.AcquisitionStatus.SSRF_BLOCKED)
+            self.assertIn("duplicate_header_name:x-trace", r2.reason)
+            self.assertEqual(r2.body, b"")
+
 
 if __name__ == "__main__":
     unittest.main()

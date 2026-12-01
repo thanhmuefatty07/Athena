@@ -449,6 +449,27 @@ G19_STRUCTURAL_DEFS: tuple[dict[str, Any], ...] = (
 )
 
 
+MAX_SHARD_DECOMPRESSED_BYTES = 256 * 1024 * 1024
+
+
+def _read_gzip_bounded(path: Path, *, max_bytes: int = MAX_SHARD_DECOMPRESSED_BYTES) -> bytes:
+    """Decompress a gzip file in bounded 64 KiB chunks, failing closed on decompression bombs."""
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.open(path, "rb") as gzf:
+        while True:
+            chunk = gzf.read(65_536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise AntiFabricationError(
+                    f"Gzip payload {path} exceeds bounded limit {max_bytes} bytes (read > {total})"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -1016,11 +1037,12 @@ def ingest_track_b_shards(
             tid = str(meta.get("task_id") or "")
             psha = str(meta.get("payload_sha256") or "")
             pfile = ckpt_dir / f"{tid}.result.json.gz"
-            if not tid or not re.fullmatch(r"[0-9a-f]{64}", psha) or not pfile.is_file():
+            if not tid or not re.fullmatch(r"[0-9a-f]{64}", psha) or pfile.is_symlink() or not pfile.is_file():
                 raise AntiFabricationError(f"Invalid Track-B oracle checkpoint metadata in {meta_file}")
-            with gzip.open(pfile, "rb") as pf:
-                if sha256_bytes(pf.read()) != psha:
-                    raise AntiFabricationError(f"Track-B oracle checkpoint SHA256 mismatch on {pfile}")
+            if not pfile.resolve().is_relative_to(ckpt_dir.resolve()):
+                raise AntiFabricationError(f"Unsafe Track-B oracle checkpoint path escape: {pfile}")
+            if sha256_bytes(_read_gzip_bounded(pfile)) != psha:
+                raise AntiFabricationError(f"Track-B oracle checkpoint SHA256 mismatch on {pfile}")
             continue
         if m_schema != "athena-track-b-shard-v5/1":
             raise AntiFabricationError(
@@ -1032,10 +1054,11 @@ def ingest_track_b_shards(
             raise AntiFabricationError(f"Malformed shard_id or rows_sha256 in {meta_file}")
 
         rows_file = ckpt_dir / f"{shard_id}.rows.jsonl.gz"
-        if not rows_file.is_file():
-            raise AntiFabricationError(f"Missing Track-B shard payload {rows_file}")
-        with gzip.open(rows_file, "rb") as gzf:
-            uncompressed = gzf.read()
+        if rows_file.is_symlink() or not rows_file.is_file():
+            raise AntiFabricationError(f"Missing or symlinked Track-B shard payload {rows_file}")
+        if not rows_file.resolve().is_relative_to(ckpt_dir.resolve()):
+            raise AntiFabricationError(f"Unsafe Track-B shard payload path escape: {rows_file}")
+        uncompressed = _read_gzip_bounded(rows_file)
         actual_sha = sha256_bytes(uncompressed)
         if actual_sha != rows_sha:
             raise AntiFabricationError(
@@ -2725,57 +2748,49 @@ def _measure_clean_html_isolated_memory(
     return out
 
 
-def ensure_c6_psu_vector_probe_bin() -> Path:
-    home = Path.home()
-    cs_root = home / "worktrees" / "wt-cloud-suites"
-    if not (cs_root / "cloud_experiments" / "service_probe.rs").is_file():
-        cs_root = _REPO_ROOT
-    sp_src = cs_root / "cloud_experiments" / "service_probe.rs"
-    if not sp_src.is_file():
-        raise FileNotFoundError(f"Missing v5 service_probe.rs source at {sp_src}")
-
-    src_text = sp_src.read_text(encoding="utf-8")
-    needle = 'entry.insert("cusum_detection_lag_steps".into(), json!(cusum_lag));'
-    injected_block = (
-        'entry.insert("cusum_detection_lag_steps".into(), json!(cusum_lag));\n'
-        '            entry.insert("raw_origin_psu_costs".into(), json!(&raw_origin_psu_costs));\n'
-        '            entry.insert("raw_origin_psu_usable".into(), json!(&origin_usable));\n'
-        '            entry.insert("raw_origin_psu_visits".into(), json!(&origin_visits));'
-    )
-    patched_src = src_text if "raw_origin_psu_usable" in src_text else src_text.replace(needle, injected_block, 1)
-    if "raw_origin_psu_usable" not in patched_src:
-        raise RuntimeError("Failed to instrument raw_origin_psu_costs/usable/visits in service_probe.rs copy")
-
-    ws = (home / "athena_data" / "v5_c6_psu_probe_ws").resolve()
-    ws.mkdir(parents=True, exist_ok=True)
-    built_bin = ws / "target" / "release" / "c6_psu_probe"
-    lock_file = ws / ".build.lock"
-    with lock_file.open("w", encoding="utf-8") as lfh:
-        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-        ws_bin_rs = ws / "src" / "bin" / "c6_psu_probe.rs"
-        patched_bytes = patched_src.encode("utf-8")
-        if built_bin.is_file() and os.access(built_bin, os.X_OK) and ws_bin_rs.is_file() and ws_bin_rs.read_bytes() == patched_bytes:
-            return built_bin.resolve()
-        for rel in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
-            s_rel = cs_root / rel
-            if s_rel.is_file():
-                shutil.copy2(s_rel, ws / rel)
-        if (ws / "src").exists():
-            shutil.rmtree(ws / "src")
-        shutil.copytree(cs_root / "src", ws / "src")
-        (ws / "cloud_experiments").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(cs_root / "cloud_experiments" / "core_probe.rs", ws / "cloud_experiments" / "core_probe.rs")
-        ws_bin_rs.parent.mkdir(parents=True, exist_ok=True)
-        ws_bin_rs.write_bytes(patched_bytes)
+def ensure_c6_psu_vector_probe_bin(
+    *,
+    repo_root: Path = _REPO_ROOT,
+    binary_overrides: Mapping[str, str | Path] | None = None,
+) -> Path:
+    """Resolve (or build in workspace) the release `service_probe` binary without source patching (Contract #1)."""
+    if binary_overrides and "c6_psu_probe" in binary_overrides:
+        ov_path = find_rust_binary("c6_psu_probe", repo_root=repo_root, binary_overrides=binary_overrides)
+        if not is_valid_release_binary_path(ov_path):
+            raise AntiFabricationError(
+                f"Benchmark binary 'c6_psu_probe' requires --release build path; non-release override rejected: {ov_path}"
+            )
+        return ov_path
+    try:
+        return find_rust_binary("service_probe", repo_root=repo_root, binary_overrides=binary_overrides)
+    except FileNotFoundError:
+        ws_root = Path(repo_root).resolve()
+        if not (ws_root / "cloud_experiments" / "service_probe.rs").is_file():
+            ws_root = _REPO_ROOT
         env = os.environ.copy()
-        for extra in ("/opt/homebrew/bin", str(home / ".cargo" / "bin")):
+        for extra in ("/opt/homebrew/bin", str(Path.home() / ".cargo" / "bin")):
             if Path(extra).is_dir() and extra not in env.get("PATH", "").split(":"):
                 env["PATH"] = f"{extra}:{env.get('PATH', '')}"
         env.pop("CARGO_TARGET_DIR", None)
         env["CARGO_BUILD_JOBS"] = env.get("CARGO_BUILD_JOBS", "3")
-        subprocess.run(["cargo", "build", "--release", "--locked", "--offline", "--features", "research-probes", "--manifest-path", str(ws / "Cargo.toml"), "--bin", "c6_psu_probe"], env=env, check=True)
-        built_bin.chmod(0o755)
-    return built_bin.resolve()
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--locked",
+                "--offline",
+                "--features",
+                "research-probes",
+                "--manifest-path",
+                str(ws_root / "Cargo.toml"),
+                "--bin",
+                "service_probe",
+            ],
+            env=env,
+            check=True,
+        )
+        return find_rust_binary("service_probe", repo_root=ws_root, binary_overrides=binary_overrides)
 
 
 def fit_bandit_policy_dev_only(
@@ -4875,7 +4890,7 @@ class AthenaCloudBenchRunner:
         waf_psus_sorted = sorted({o["psu_id"] for o in waf_origins})
         assign_group_splits(waf_psus_sorted)
 
-        c6_vec_bin = ensure_c6_psu_vector_probe_bin()
+        c6_vec_bin = ensure_c6_psu_vector_probe_bin(repo_root=self.repo_root, binary_overrides=self.binary_overrides)
         state["binary_provenance"]["c6_psu_probe"] = {
             "path": str(c6_vec_bin),
             "sha256": sha256_file(c6_vec_bin),
@@ -4983,6 +4998,11 @@ class AthenaCloudBenchRunner:
                 psu_split_map[psu_c6] = "locked_confirm"
                 for pol_k in c6_policy_keys:
                     pol_obj = rep_c6_locked["bandit_replay"][pol_k]
+                    for req_vec_k in ("raw_origin_psu_visits", "raw_origin_psu_usable", "raw_origin_psu_costs"):
+                        if req_vec_k not in pol_obj:
+                            raise AntiFabricationError(
+                                f"Contract #1 mismatch: service_probe binary {c6_vec_bin} does not natively emit '{req_vec_k}' for '{pol_k}'"
+                            )
                     vis_i = int(pol_obj["raw_origin_psu_visits"][orig_i])
                     us_i = int(pol_obj["raw_origin_psu_usable"][orig_i])
                     cost_i = float(pol_obj["raw_origin_psu_costs"][orig_i])
@@ -5516,7 +5536,7 @@ class AthenaCloudBenchRunner:
             (6.0, 450.0), (34.0, 450.0), (20.0, 150.0), (20.0, 750.0),
             (20.0, 450.0),
         ]
-        c6_rsm_vec_bin = ensure_c6_psu_vector_probe_bin()
+        c6_rsm_vec_bin = ensure_c6_psu_vector_probe_bin(repo_root=self.repo_root, binary_overrides=self.binary_overrides)
         rsm6_crn_seed = int(waf_dev_docs[0].get("dev_c6_seed") or (((int(self.seed) ^ 0xDE70_C600) & 0x7FFF_FFFF_FFFF_FFFF) or 7))
         with tempfile.TemporaryDirectory(prefix="athena_s6_rsm6_") as tmp_rsm6:
             r6_corpus_jsonl = Path(tmp_rsm6) / "rsm6_c6_corpus.jsonl"
@@ -5549,6 +5569,11 @@ class AthenaCloudBenchRunner:
                     check=True,
                 )
                 eb_r6 = json.loads(cp_r6.stdout)["bandit_replay"]["athena_origin_contextual_eb_v1"]
+                for req_vec_k in ("raw_origin_psu_visits", "raw_origin_psu_usable"):
+                    if req_vec_k not in eb_r6:
+                        raise AntiFabricationError(
+                            f"Contract #1 mismatch: service_probe binary {c6_rsm_vec_bin} does not natively emit '{req_vec_k}' for athena_origin_contextual_eb_v1"
+                        )
                 vis_arr = eb_r6["raw_origin_psu_visits"]
                 us_arr = eb_r6["raw_origin_psu_usable"]
                 pt_rows: list[dict[str, Any]] = []

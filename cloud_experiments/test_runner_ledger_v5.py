@@ -31,7 +31,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import inspect
 import unittest
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -71,10 +73,22 @@ from cloud_experiments.athena_cloudbench_runner import (
     ingest_track_b_shards,
     preflight_gcp_admission,
     _core_probe_result_to_stage_ir,
+    _read_gzip_bounded,
     _score_page_formulas_1to1,
+    collect_and_verify_corpus_provenance,
+    compute_lag1_autocorr,
+    detect_host_arch,
+    ensure_c6_psu_vector_probe_bin,
+    export_sqlite_to_zstd_parquet,
+    find_canonical_schema_sql,
+    init_telemetry_db,
     load_v5_modules,
     sha256_file,
+    utc_now_iso,
     validate_no_cross_isa_pooling,
+    ERRATA_STRUCTURAL_DEFS,
+    G19_STRUCTURAL_DEFS,
+    SUITE_C1_C8_STRUCTURAL_DEFS,
 )
 from cloud_experiments.render_plan_section import (
     UI_CONTRACT_PATH,
@@ -84,6 +98,7 @@ from cloud_experiments.render_plan_section import (
     compute_ui_bundle_digest,
     export_ui_bundle,
     load_ui_contract,
+    load_verified_runner_state,
     main as render_cli_main,
     refresh_sha256sums,
     validate_ui_bundle_against_contract,
@@ -1983,6 +1998,495 @@ class TestRunnerLedgerV5(unittest.TestCase):
             tampered_ui["bundle_digest_sha256"] = compute_ui_bundle_digest(tampered_ui)
             with self.assertRaises(UiContractValidationError):
                 validate_ui_bundle_against_contract(tampered_ui)
+
+    def test_22_f_ledger_and_c6_contract1_hardening_on_live_sandbox(self) -> None:
+        c6_bin = ensure_c6_psu_vector_probe_bin(repo_root=self.clean_repo)
+        self.assertEqual(c6_bin.name, "service_probe")
+        self.assertNotIn("v5_c6_psu_probe_ws", str(c6_bin))
+        self.assertEqual(
+            self.clean_manifest["binary_provenance"]["c6_psu_probe"],
+            self.clean_manifest["binary_provenance"]["service_probe"],
+        )
+        repo_ec, out_ec = self._clone_clean_sandbox()
+        conn_ec = sqlite3.connect(str(out_ec / "telemetry_v5.sqlite"))
+        with conn_ec:
+            conn_ec.execute("DELETE FROM cart_failure_rules_v5")
+        conn_ec.close()
+        _refresh_manifest_digests(out_ec)
+        refresh_sha256sums(repo_ec)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_ec:
+            verify_discovery_ledger(results_dir=out_ec, repo_root=repo_ec, strict=True)
+        self.assertTrue(any("CART_RULES_EMPTY" in v for v in ctx_ec.exception.violations))
+
+
+def _build_minimal_verified_ledger(base_dir: Path) -> tuple[Path, Path]:
+    """Construct a complete canonical, strictly valid v5 ledger fixture without C6 raw PSU vectors."""
+    repo = base_dir / "fixture_repo"
+    TestRunnerLedgerV5._populate_repo_skeleton(repo)
+    out_dir = repo / "results" / "athena-cloudbench-v5"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pq_dir = out_dir / "parquet"
+    pq_dir.mkdir(parents=True, exist_ok=True)
+
+    run_id = "athena-v5-mac-smoke-20261124"
+    recorded_at = utc_now_iso()
+    plane, host_arch, seed = "mac", detect_host_arch(), 20261124
+    data_dir = Path.home() / "athena_data"
+
+    corpus_prov = collect_and_verify_corpus_provenance(data_dir, repo)
+    bin_prov: dict[str, dict[str, str]] = {}
+    for bname in sorted(REQUIRED_BINARIES):
+        bp = find_rust_binary(bname, repo_root=_REPO_ROOT)
+        bin_prov[bname] = {"path": str(bp), "sha256": sha256_file(bp), "blake3": blake3_file(bp)}
+    bin_prov["c6_psu_probe"] = dict(bin_prov["service_probe"])
+
+    wcxb_meta_obj = json.loads((data_dir / "wcxb" / "v1.0" / "metadata.json").read_text(encoding="utf-8"))
+    psl_resolver = OfflinePsuResolver(psl_path=Path(corpus_prov["public_suffix_list"]["path"]), repo_root=repo)
+    dev_wcxb_pairs: list[tuple[str, str]] = []
+    test_wcxb_pairs: list[tuple[str, str]] = []
+    all_dev_psus: set[str] = set()
+    all_test_rows: list[tuple[str, str]] = []
+    for fid, finfo in sorted((wcxb_meta_obj.get("files") or {}).items()):
+        if not isinstance(finfo, dict):
+            continue
+        fsp, fdom = str(finfo.get("split") or ""), str(finfo.get("domain") or "").strip()
+        furl = str(finfo.get("url") or (f"https://{fdom}/" if fdom else "")).strip()
+        if not furl:
+            continue
+        psu_w = psl_resolver.resolve_psu("wcxb", furl, str(fid))
+        if fsp == "dev":
+            all_dev_psus.add(psu_w)
+            if len(dev_wcxb_pairs) < 2 and psu_w not in {p for _, p in dev_wcxb_pairs}:
+                dev_wcxb_pairs.append((str(fid), psu_w))
+        elif fsp == "test":
+            all_test_rows.append((str(fid), psu_w))
+    for fid, psu_w in all_test_rows:
+        if len(test_wcxb_pairs) < 2 and psu_w not in all_dev_psus and psu_w not in {p for _, p in test_wcxb_pairs}:
+            test_wcxb_pairs.append((fid, psu_w))
+    assert len(dev_wcxb_pairs) == 2 and len(test_wcxb_pairs) == 2
+
+    tb_ckpt_dir = out_dir / "track_b_shards" / "checkpoints"
+    tb_ckpt_dir.mkdir(parents=True, exist_ok=True)
+    all_wcxb_psus = all_dev_psus | {p for _, p in all_test_rows}
+    tb_psus = [cand for cand in ("rfc-editor.org", "unicode.org", "sqlite.org", "kernel.org") if cand not in all_wcxb_psus][:2]
+    assert len(tb_psus) == 2
+    tb_rows = [
+        {"doc_id": "tb_fix_000", "psu_id": tb_psus[0], "non_empty": True, "char_len": 1200},
+        {"doc_id": "tb_fix_001", "psu_id": tb_psus[1], "non_empty": True, "char_len": 1400},
+    ]
+    tb_raw = "".join(json.dumps(r, sort_keys=True) + "\n" for r in tb_rows).encode("utf-8")
+    tb_sha = hashlib.sha256(tb_raw).hexdigest()
+    tb_gz = tb_ckpt_dir / "shard_fix_0001.rows.jsonl.gz"
+    tb_gz.write_bytes(gzip.compress(tb_raw))
+    (tb_ckpt_dir / "shard_fix_0001.meta.json").write_text(
+        json.dumps({"schema": "athena-track-b-shard-v5/1", "shard_id": "shard_fix_0001", "dataset": "cc_warc", "contender": "athena_breakthrough", "row_count": 2, "rows_sha256": tb_sha}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    track_b_ingestion = {
+        "schema": "athena-track-b-ingestion-v5/1", "checkpoints_dir": str(tb_ckpt_dir.resolve()),
+        "shards_ingested": 1, "rows_ingested": 2, "contenders": ["athena_breakthrough"], "datasets": ["cc_warc"],
+        "shard_digests": [{"shard_id": "shard_fix_0001", "dataset": "cc_warc", "contender": "athena_breakthrough", "row_count": 2, "rows_sha256": tb_sha, "rows_file": str(tb_gz.resolve())}],
+    }
+
+    db_path = out_dir / "telemetry_v5.sqlite"
+    schema_sql_p = find_canonical_schema_sql(repo)
+    conn = init_telemetry_db(db_path, schema_sql_p)
+    try:
+        cfg_json = json.dumps({"scale": "smoke", "p_cores": 8, "b_draws": CONFIRMATION_B_DRAWS, "binary_provenance": bin_prov, "corpus_provenance": corpus_prov, "track_b_shards_ingested": 1, "track_b_rows_ingested": 2}, sort_keys=True)
+        conn.execute("INSERT INTO runs_v5 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (run_id, recorded_at, plane, host_arch, "ba54e156", "TrackAB", "multi_mode", "dev_discovery+locked_confirm", seed, cfg_json))
+        obs_tuples: list[tuple[object, ...]] = []
+        def _add_o(cid: str, corp: str, sp: str, did: str, psu: str, sf: str, mid: str, num: float) -> None:
+            obs_tuples.append((run_id, recorded_at, plane, cid, corp, sp, did, psu, sf, mid, num, 1.0, num, 100, 500, "OK"))
+
+        _add_o("track_b:athena_breakthrough", "cc_warc", "locked_confirm", "tb_tb_fix_000", tb_psus[0], "Latin", "track_b_cc_warc_non_empty", 1.0)
+        _add_o("track_b:athena_breakthrough", "cc_warc", "locked_confirm", "tb_tb_fix_001", tb_psus[1], "Latin", "track_b_cc_warc_non_empty", 1.0)
+        for idx_d, (fid, psu_w) in enumerate(dev_wcxb_pairs):
+            _add_o("athena_legacy", "wcxb", "dev_discovery", f"wcxb_dev_{fid}", psu_w, "Latin", "wcxb_dev_uax29_f1", 0.72 + 0.03 * idx_d)
+            _add_o("athena_breakthrough", "wcxb", "dev_discovery", f"wcxb_dev_{fid}", psu_w, "Latin", "wcxb_dev_uax29_f1", 0.81 + 0.04 * idx_d)
+        for idx_t, (fid, psu_w) in enumerate(test_wcxb_pairs):
+            _add_o("athena_legacy", "wcxb", "locked_confirm", f"wcxb_test_{fid}", psu_w, "Latin", "wcxb_test_uax29_f1", 0.70 + 0.03 * idx_t)
+            _add_o("athena_breakthrough", "wcxb", "locked_confirm", f"wcxb_test_{fid}", psu_w, "Latin", "wcxb_test_uax29_f1", 0.80 + 0.04 * idx_t)
+            _add_o("athena_legacy", "wcxb_unseen", "locked_confirm", f"wcxb_unseen_{fid}", psu_w, "Latin", "wcxb_unseen_domain_uax29_f1", 0.68 + 0.03 * idx_t)
+            _add_o("athena_breakthrough", "wcxb_unseen", "locked_confirm", f"wcxb_unseen_{fid}", psu_w, "Latin", "wcxb_unseen_domain_uax29_f1", 0.79 + 0.04 * idx_t)
+        for sp_m, pfx in (("dev_discovery", "md"), ("locked_confirm", "ml")):
+            for idx_m in range(2):
+                psu_m = f"{pfx}_psu_{idx_m}.edu"
+                for cid_m, v1, v2 in (("athena_legacy", 0.85 - 0.05 * idx_m, 0.70 - 0.04 * idx_m), ("athena_breakthrough", 0.90 + 0.03 * idx_m, 0.88 + 0.02 * idx_m)):
+                    _add_o(cid_m, "wikimedia_math_d2", sp_m, f"{pfx}_math_{idx_m}", psu_m, "Latin", "math_tier1_annotation_copy", v1)
+                    _add_o(cid_m, "wikimedia_math_d2", sp_m, f"{pfx}_math_{idx_m}", psu_m, "Latin", "math_d2_mathml_recursive", v2)
+        for sp_u, pfx in (("dev_discovery", "ud"), ("locked_confirm", "ul")):
+            for s_idx, sf in enumerate(CANONICAL_12_SCRIPTS):
+                for j_idx in range(2):
+                    psu_u, did_u = f"uni_{pfx}_{s_idx:02d}_{j_idx}.org", f"uni_{pfx}_{s_idx:02d}_{j_idx}"
+                    _add_o("athena_legacy", "uniscript12", sp_u, did_u, psu_u, sf, "uniscript12_macro_mean_retrieval_ndcg_at_10", 0.60 + 0.01 * s_idx + 0.02 * j_idx)
+                    _add_o("athena_breakthrough", "uniscript12", sp_u, did_u, psu_u, sf, "uniscript12_macro_mean_retrieval_ndcg_at_10", 0.75 + 0.01 * s_idx + 0.03 * j_idx)
+                    _add_o("athena_legacy", "uniscript12_minimax", sp_u, did_u, psu_u, sf, "uniscript12_worst_group_minimax_recall_at_5", 0.55 + 0.01 * s_idx + 0.02 * j_idx)
+                    _add_o("athena_breakthrough", "uniscript12_minimax", sp_u, did_u, psu_u, sf, "uniscript12_worst_group_minimax_recall_at_5", 0.72 + 0.01 * s_idx + 0.02 * j_idx)
+
+        not_run_mids = {"math_holdout_canonical_ast_similarity", "linux_cgroup_v2_256mib_faf", "suite_c2_200k_open_loop_p99_9_latency", "suite_c2_singleflight_follower_survival_rate"}
+        already_mids = {"wcxb_test_uax29_f1", "wcxb_unseen_domain_uax29_f1", "uniscript12_macro_mean_retrieval_ndcg_at_10", "uniscript12_worst_group_minimax_recall_at_5"}
+        for spec in PRE_REGISTERED_M24_SPECS:
+            if spec.metric_id in not_run_mids or spec.metric_id in already_mids:
+                continue
+            bc = "static_round_robin" if spec.corpus == "waf_crawldiag" else "athena_legacy"
+            cc = "athena_origin_contextual_eb_v1" if spec.corpus == "waf_crawldiag" else "athena_breakthrough"
+            splits_k = ("locked_confirm",) if spec.metric_id == "mode_a_mem_combined_rust_c_peak_heap_bytes" else ("dev_discovery", "locked_confirm")
+            for sp_k in splits_k:
+                for gi in range(2):
+                    psu_g, did_g = f"psu_{spec.corpus}_{sp_k}_{gi}.net", f"doc_{spec.metric_id}_{sp_k}_{gi}"
+                    b_val, c_val = 0.51 + 0.03 * gi + 0.005 * spec.metric_index, 0.67 + 0.04 * gi + 0.005 * spec.metric_index
+                    if spec.metric_id == "mode_a_mem_combined_rust_c_peak_heap_bytes":
+                        b_val, c_val = 1_200_000.0 + 15_000.0 * gi, 950_000.0 + 12_000.0 * gi
+                    elif spec.metric_id in ("mode_a_cpu_us_per_kib_p50", "mode_a_cpu_us_per_kib_p99"):
+                        b_val, c_val = 45.0 + 3.0 * gi + 2.0 * (spec.metric_index % 3), 28.0 + 2.5 * gi + 1.5 * (spec.metric_index % 3)
+                    _add_o(bc, spec.corpus, sp_k, did_g, psu_g, "Latin", spec.metric_id, b_val)
+                    _add_o(cc, spec.corpus, sp_k, did_g, psu_g, "Latin", spec.metric_id, c_val)
+        conn.executemany("INSERT INTO page_observations_v5 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", obs_tuples)
+
+        mb_tuples: list[tuple[object, ...]] = []
+        r_lag1_by_metric: dict[str, float] = {}
+        for mode_s, mid_m, orders in (
+            ("mode_a", "mode_a_cpu_us_per_kib_p50", ("AB", "BA")),
+            ("mode_a", "mode_a_cpu_us_per_kib_p99", ("AB", "BA")),
+            ("mode_a_mem", "mode_a_mem_combined_rust_c_peak_heap_bytes", ("FIXED_SEQ", "FIXED_SEQ")),
+            ("mode_b", "mode_b_streaming_ipc_wall_us", ("AB", "BA")),
+        ):
+            deltas: list[float] = []
+            for idx_b in range(66):
+                is_w, ord_s = (1 if idx_b < 2 else 0), orders[idx_b % 2]
+                b_v, c_v = 40.0 + ((idx_b % 4) - 1.5) * 0.8, 30.0 + (((idx_b + 1) % 3) - 1.0) * 0.9
+                reg = c_v - b_v
+                if not is_w:
+                    deltas.append(reg)
+                mb_tuples.append((run_id, recorded_at, plane, mode_s, "cohort_main", idx_b, ord_s, is_w, "athena_legacy", "athena_breakthrough", mid_m, b_v, c_v, reg))
+            r_lag1_by_metric[mid_m] = float(compute_lag1_autocorr(deltas))
+        conn.executemany("INSERT INTO macroblock_timings_v5 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", mb_tuples)
+
+        conf_tuples: list[tuple[object, ...]] = []
+        uni_leg_mean = sum(float(r[12]) for r in obs_tuples if r[3] == "athena_legacy" and r[4] == "uniscript12" and r[5] == "locked_confirm" and r[9] == "uniscript12_macro_mean_retrieval_ndcg_at_10") / 24.0
+        uni_bt_mean = sum(float(r[12]) for r in obs_tuples if r[3] == "athena_breakthrough" and r[4] == "uniscript12" and r[5] == "locked_confirm" and r[9] == "uniscript12_macro_mean_retrieval_ndcg_at_10") / 24.0
+        not_run_bm = {
+            "math_holdout_canonical_ast_similarity": "NOT_RUN:XELATEX_UNAVAILABLE_ON_HOST",
+            "linux_cgroup_v2_256mib_faf": "NOT_RUN:LINUX_CGROUPS_V2_UNAVAILABLE",
+            "suite_c2_200k_open_loop_p99_9_latency": "NOT_RUN:SINGLE_ENGINE_MIRROR_DIAGNOSTIC_NO_DISTINCT_LEGACY_ARM",
+            "suite_c2_singleflight_follower_survival_rate": "NOT_RUN:SINGLE_ENGINE_MIRROR_DIAGNOSTIC_NO_DISTINCT_LEGACY_ARM",
+        }
+        for spec in PRE_REGISTERED_M24_SPECS:
+            mid = spec.metric_id
+            bc = "static_round_robin" if spec.corpus == "waf_crawldiag" else "athena_legacy"
+            cc = "athena_origin_contextual_eb_v1" if spec.corpus == "waf_crawldiag" else "athena_breakthrough"
+            if mid in not_run_bm:
+                conf_tuples.append((run_id, recorded_at, plane, bc, cc, spec.metric_index, mid, spec.orientation_sign, 0, 0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, CONFIRMATION_B_DRAWS, not_run_bm[mid], None, "NOT_RUN"))
+                continue
+            b_vals = [float(r[12]) for r in obs_tuples if r[3] == bc and r[5] == "locked_confirm" and r[9] == mid]
+            c_vals = [float(r[12]) for r in obs_tuples if r[3] == cc and r[5] == "locked_confirm" and r[9] == mid]
+            psus_m = {str(r[7]) for r in obs_tuples if r[3] == bc and r[5] == "locked_confirm" and r[9] == mid}
+            b_est = uni_leg_mean if mid == "uniscript12_macro_mean_retrieval_ndcg_at_10" else (sum(b_vals) / len(b_vals))
+            c_est = uni_bt_mean if mid == "uniscript12_macro_mean_retrieval_ndcg_at_10" else (sum(c_vals) / len(c_vals))
+            reg_d = spec.orientation_sign * (c_est - b_est)
+            conf_tuples.append((run_id, recorded_at, plane, bc, cc, spec.metric_index, mid, spec.orientation_sign, len(b_vals), len(psus_m), 0.05, 1.05, float(len(psus_m)), b_est, c_est, reg_d, reg_d - 0.1, reg_d + 0.1, 0.001, 0.01, 0.01, CONFIRMATION_B_DRAWS, "exact_t_bonferroni", r_lag1_by_metric.get(mid), "PASS_PERFORMANCE" if reg_d <= 0.0 else "HOLD"))
+        conn.executemany("INSERT INTO confirmation_family_v5 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", conf_tuples)
+
+        conn.execute("INSERT INTO causal_shapley_v5 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (run_id, recorded_at, "wcxb_dev_uax29_f1", "heading_hierarchy", "structure", 0.05, 0.05, 0.04, 0.06, "{}", 1e-9))
+        for idx_r, (sid, m_r) in enumerate([("RSM_1", "wcxb_dev_uax29_f1"), ("RSM_2", "wmb_full_untruncated_rouge_l_f1"), ("RSM_3", "autuc_o200k_64_4096"), ("RSM_4", "uniscript12_macro_mean_retrieval_ndcg_at_10"), ("RSM_5", "mode_a_cpu_us_per_kib_p99"), ("RSM_6", "multi_vendor_waf_usable_yield")]):
+            conn.execute("INSERT INTO rsm_surfaces_v5 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (run_id, recorded_at, sid, "dev_discovery", m_r, json.dumps(["f1", "f2"]), 0.5 + 0.05 * idx_r, json.dumps({"f1": 0.02}), json.dumps({"f1^2": -0.01}), 0.80 + 0.02 * idx_r, json.dumps({"f1": 1.0, "f2": 2.0}), 0.70 + 0.03 * idx_r))
+        conn.execute("INSERT INTO cart_failure_rules_v5 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (run_id, recorded_at, "dev_discovery", "wcxb_dev_uax29_f1", 0, 1, "html_bytes > 1024", 12, 0.04, 0.01, 0.002))
+
+        for p_t in [
+            ("athena_legacy", 0.25, 0.25, 0.0, 45.0, 1_200_000.0, 0.50, 0.0, 1, "", 0, 0.5),
+            ("athena_breakthrough", 0.15, 0.15, 0.05, 28.0, 950_000.0, 0.30, 0.0, 1, "", 1, 0.1),
+            ("clean_html_baseline", 0.22, 0.22, 0.01, 35.0, 800_000.0, 0.40, 0.0, 1, "", 0, 0.3),
+            ("clean_html_unpruned", 0.28, 0.28, -0.01, 38.0, 820_000.0, 0.45, 0.01, 0, "recall_floor", 0, 0.6),
+        ]:
+            conn.execute("INSERT INTO pareto_6d_v5 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (run_id, recorded_at, *p_t))
+        conn.commit()
+        parquet_exports = export_sqlite_to_zstd_parquet(conn, pq_dir, schema_sql_p)
+    finally:
+        conn.close()
+
+    hw_reports = {
+        "mode_a_cpu": {"r_lag1_blocks": r_lag1_by_metric["mode_a_cpu_us_per_kib_p50"], "r_lag1_blocks_p99": r_lag1_by_metric["mode_a_cpu_us_per_kib_p99"], "binary_report": {"macroblocks_per_invocation": 64, "arm_b": {"name": "breakthrough", "us_per_kib_p99": 28.0}}, "dev_binary_report": {"split": "dev_discovery", "dev_psu_id": dev_wcxb_pairs[0][1], "report": {"arm_b": {"us_per_kib_p99": 27.5}}}},
+        "mode_a_mem": {"r_lag1": r_lag1_by_metric["mode_a_mem_combined_rust_c_peak_heap_bytes"], "legacy_p50_bytes": 1_200_000.0, "lexbor_stage_ir_p50_bytes": 1_100_000.0, "lexbor_pure_minimal_p50_bytes": 1_050_000.0, "breakthrough_html5ever_p50_bytes": 950_000.0, "c_lexbor_p50_bytes": 1_000_000.0, "arm_breakthrough_vals_post": [950_000.0 + 12_000.0 * gi for gi in range(2)], "lexbor_pure_stage_ir_vals_post": [1_100_000.0 + 10_000.0 * gi for gi in range(2)]},
+        "mode_b_pool": {"r_lag1": r_lag1_by_metric["mode_b_streaming_ipc_wall_us"]},
+        "clean_html_cpu": {"clean_html_baseline": 35.0, "clean_html_unpruned": 38.0},
+        "clean_html_mem": {"clean_html_baseline": {"peak_heap_bytes": 800_000.0, "peak_rss_bytes": 4_000_000.0}, "clean_html_unpruned": {"peak_heap_bytes": 820_000.0, "peak_rss_bytes": 4_100_000.0}},
+    }
+    state = {
+        "run_id": run_id, "recorded_at": recorded_at, "plane": plane, "host_arch": host_arch, "scale": "smoke",
+        "binary_provenance": bin_prov, "corpus_provenance": corpus_prov, "track_b_ingestion": track_b_ingestion,
+        "hardware_reports": hw_reports,
+        "errata_ledger": [{**e, "measured_val": 0.0, "status": "CONFIRMED", "epistemic_tag": "[MEASURE]"} for e in ERRATA_STRUCTURAL_DEFS],
+        "suite_diagnostics": [{**s, "measured_val": 0.0, "status": "PASS", "epistemic_tag": "[MEASURE]"} for s in SUITE_C1_C8_STRUCTURAL_DEFS] + [{**g, "measured_val": 1.0, "status": "REPRODUCED", "epistemic_tag": "[MEASURE]"} for g in G19_STRUCTURAL_DEFS],
+        "suite_scalars": {"c6_num_origins": 500, "c6_paired_psu_count": 500}, "c2_paired_provenance": [],
+        "bandit_dev_fit": {"status": "NOT_RUN", "split": "dev_discovery", "locked_confirm_overlap": 0},
+        "page_cache": {"wcxb_dev_refs": []}, "shard_checkpoints": {}, "cross_isa_digests": {"plane": plane, "host_arch": host_arch},
+    }
+    state_path = out_dir / "runner_state_v5.json"
+    state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest = {
+        "schema_version": "athena-cloudbench-v5/1", "run_id": run_id, "recorded_at": recorded_at, "plane": plane, "host_arch": host_arch,
+        "scale": "smoke", "p_cores": 8, "seed": seed, "b_draws": CONFIRMATION_B_DRAWS, "status": "COMPLETED",
+        "executed_shards": [], "skipped_resumed_shards": [], "sqlite_path": "telemetry_v5.sqlite",
+        "sqlite_sha256": sha256_file(db_path), "sqlite_blake3": blake3_file(db_path),
+        "runner_state_path": "runner_state_v5.json", "runner_state_sha256": sha256_file(state_path), "runner_state_blake3": blake3_file(state_path),
+        "parquet_exports": parquet_exports, "shard_summaries": {},
+        "planes_status": {"mac": {"status": "EXECUTED", "host_arch": host_arch, "reason": f"Real hardware execution completed on {host_arch}"}, "gha": {"status": "NOT_RUN", "host_arch": "UNEXECUTED", "reason": "Plane gha not executed"}, "gcp": {"status": "NOT_RUN", "host_arch": "UNEXECUTED", "reason": "Plane gcp not executed"}},
+        "src_file_count": 14, "bench_v2_file_count": 5, "binary_provenance": bin_prov, "corpus_provenance": corpus_prov,
+        "track_b_ingestion": track_b_ingestion, "canonical_tables": list(CANONICAL_8_TABLES),
+        "m24_metric_ids": [s.metric_id for s in PRE_REGISTERED_M24_SPECS], "canonical_12_scripts": list(CANONICAL_12_SCRIPTS),
+    }
+    (out_dir / "manifest_v5.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    compile_ledger(results_dir=out_dir, repo_root=repo, write=True, ui_bundle_out=True)
+    return repo, out_dir
+
+
+class TestLedgerHardeningF01To03AndContract1(unittest.TestCase):
+    """Standalone regression tests for Contract #1 and F-LEDGER-01..03 fail-closed hardening."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.base_dir = Path(cls._tmp.name).resolve()
+        cls.clean_repo, cls.clean_out = _build_minimal_verified_ledger(cls.base_dir)
+        rep = verify_discovery_ledger(results_dir=cls.clean_out, repo_root=cls.clean_repo, strict=True)
+        if not rep["passed"]:
+            raise AssertionError(f"Minimal verified ledger failed baseline strict audit: {rep['violations']}")
+
+    def _clone(self) -> tuple[Path, Path]:
+        td = Path(tempfile.mkdtemp(dir=self.base_dir)).resolve()
+        repo = td / "repo"
+        shutil.copytree(self.clean_repo, repo)
+        out = repo / "results" / "athena-cloudbench-v5"
+        old_s, new_s = str(self.clean_out), str(out)
+        mf_p, st_p = out / "manifest_v5.json", out / "runner_state_v5.json"
+        mf_p.write_text(mf_p.read_text(encoding="utf-8").replace(old_s, new_s), encoding="utf-8")
+        st_p.write_text(st_p.read_text(encoding="utf-8").replace(old_s, new_s), encoding="utf-8")
+        _refresh_manifest_digests(out)
+        compile_ledger(results_dir=out, repo_root=repo, write=True, ui_bundle_out=True)
+        return repo, out
+
+    def test_contract1_c6_bin_retires_temp_crate_and_bounds_track_b_gzip(self) -> None:
+        src = inspect.getsource(ensure_c6_psu_vector_probe_bin)
+        self.assertNotIn("v5_c6_psu_probe_ws", src)
+        self.assertNotIn("c6_psu_probe.rs", src)
+
+        resolved_bin = ensure_c6_psu_vector_probe_bin(repo_root=self.clean_repo)
+        self.assertEqual(resolved_bin.name, "service_probe")
+        self.assertTrue(is_valid_release_binary_path(resolved_bin))
+
+        with tempfile.TemporaryDirectory(dir=self.base_dir) as td_ov:
+            dbg_bin = Path(td_ov) / "target" / "debug" / "c6_psu_probe"
+            dbg_bin.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(resolved_bin, dbg_bin)
+            dbg_bin.chmod(0o755)
+            with self.assertRaises(AntiFabricationError):
+                ensure_c6_psu_vector_probe_bin(repo_root=self.clean_repo, binary_overrides={"c6_psu_probe": dbg_bin})
+
+            gz_over = Path(td_ov) / "over.gz"
+            gz_over.write_bytes(gzip.compress(b"A" * 256))
+            self.assertEqual(_read_gzip_bounded(gz_over, max_bytes=256), b"A" * 256)
+            with self.assertRaises(AntiFabricationError):
+                _read_gzip_bounded(gz_over, max_bytes=64)
+
+            tb_sym = Path(td_ov) / "tb_sym"
+            shutil.copytree(self.clean_out / "track_b_shards", tb_sym)
+            rows_p = next((tb_sym / "checkpoints").glob("*.rows.jsonl.gz"))
+            outside_gz = Path(td_ov) / "outside.rows.jsonl.gz"
+            shutil.move(str(rows_p), str(outside_gz))
+            rows_p.symlink_to(outside_gz)
+            with self.assertRaises(AntiFabricationError):
+                ingest_track_b_shards(tb_sym, run_id="r-sym", plane="mac", recorded_at="2026-11-24T00:00:00Z")
+
+    def test_f_ledger_01_public_suffix_list_key_and_strict_psl_init_failure(self) -> None:
+        mf_obj = json.loads((self.clean_out / "manifest_v5.json").read_text(encoding="utf-8"))
+        self.assertIn("public_suffix_list", mf_obj["corpus_provenance"])
+        self.assertNotIn("psl", mf_obj["corpus_provenance"])
+
+        repo_f, out_f = self._clone()
+        with mock.patch("cloud_experiments.verify_discovery_ledger.OfflinePsuResolver", side_effect=RuntimeError("simulated PSL failure")):
+            with self.assertRaises(DiscoveryLedgerVerificationError) as ctx:
+                verify_discovery_ledger(results_dir=out_f, repo_root=repo_f, strict=True)
+        self.assertTrue(any("PSL_RESOLVER_INIT_FAILED" in v for v in ctx.exception.violations))
+
+    def test_f_ledger_02_path_containment_symlinks_bounded_stream_and_row_count(self) -> None:
+        for bad_state in ("../outside_state.json", "/tmp/outside_state.json"):
+            repo_s, out_s = self._clone()
+            mf_s = json.loads((out_s / "manifest_v5.json").read_text(encoding="utf-8"))
+            mf_s["runner_state_path"] = bad_state
+            (out_s / "manifest_v5.json").write_text(json.dumps(mf_s, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_s:
+                verify_discovery_ledger(results_dir=out_s, repo_root=repo_s, strict=True)
+            self.assertTrue(any("UNSAFE_RUNNER_STATE_PATH" in v for v in ctx_s.exception.violations))
+            with self.assertRaises(ValueError) as ctx_r:
+                load_verified_runner_state(out_s, mf_s)
+            self.assertIn("UNSAFE_RUNNER_STATE_PATH", str(ctx_r.exception))
+
+        repo_sym, out_sym = self._clone()
+        ext_state = repo_sym / "escaped_state.json"
+        shutil.copy2(out_sym / "runner_state_v5.json", ext_state)
+        (out_sym / "sym_state.json").symlink_to(ext_state)
+        mf_sym = json.loads((out_sym / "manifest_v5.json").read_text(encoding="utf-8"))
+        mf_sym["runner_state_path"] = "sym_state.json"
+        (out_sym / "manifest_v5.json").write_text(json.dumps(mf_sym, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_sym:
+            verify_discovery_ledger(results_dir=out_sym, repo_root=repo_sym, strict=True)
+        self.assertTrue(any("UNSAFE_RUNNER_STATE_PATH" in v for v in ctx_sym.exception.violations))
+        with self.assertRaises(ValueError):
+            load_verified_runner_state(out_sym, mf_sym)
+
+        repo_pq, out_pq = self._clone()
+        mf_pq = json.loads((out_pq / "manifest_v5.json").read_text(encoding="utf-8"))
+        mf_pq["parquet_exports"]["runs_v5"]["path"] = "../outside.parquet"
+        (out_pq / "manifest_v5.json").write_text(json.dumps(mf_pq, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_pq:
+            verify_discovery_ledger(results_dir=out_pq, repo_root=repo_pq, strict=True)
+        self.assertTrue(any("UNSAFE_PARQUET_PATH" in v for v in ctx_pq.exception.violations))
+
+        repo_tb, out_tb = self._clone()
+        outside_shard_dir = Path(tempfile.mkdtemp(dir=self.base_dir)).resolve()
+        outside_gz = outside_shard_dir / "shard_fix_0001.rows.jsonl.gz"
+        shutil.copy2(out_tb / "track_b_shards" / "checkpoints" / "shard_fix_0001.rows.jsonl.gz", outside_gz)
+        shutil.copy2(out_tb / "track_b_shards" / "checkpoints" / "shard_fix_0001.meta.json", outside_shard_dir / "shard_fix_0001.meta.json")
+        mf_tb = json.loads((out_tb / "manifest_v5.json").read_text(encoding="utf-8"))
+        st_tb = json.loads((out_tb / "runner_state_v5.json").read_text(encoding="utf-8"))
+        mf_tb["track_b_ingestion"]["shard_digests"][0]["rows_file"] = str(outside_gz)
+        st_tb["track_b_ingestion"]["shard_digests"][0]["rows_file"] = str(outside_gz)
+        (out_tb / "runner_state_v5.json").write_text(json.dumps(st_tb, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mf_tb["runner_state_sha256"] = sha256_file(out_tb / "runner_state_v5.json")
+        (out_tb / "manifest_v5.json").write_text(json.dumps(mf_tb, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo_tb)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_tb:
+            verify_discovery_ledger(results_dir=out_tb, repo_root=repo_tb, strict=True)
+        self.assertTrue(any("UNSAFE_TRACK_B_SHARD_PATH" in v for v in ctx_tb.exception.violations))
+
+        repo_tbs, out_tbs = self._clone()
+        ckpt_s = out_tbs / "track_b_shards" / "checkpoints" / "shard_fix_0001.rows.jsonl.gz"
+        ckpt_s.unlink()
+        ckpt_s.symlink_to(outside_gz)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_tbs:
+            verify_discovery_ledger(results_dir=out_tbs, repo_root=repo_tbs, strict=True)
+        self.assertTrue(any("UNSAFE_TRACK_B_SHARD_PATH" in v for v in ctx_tbs.exception.violations))
+
+        repo_sz, out_sz = self._clone()
+        with mock.patch("cloud_experiments.verify_discovery_ledger.MAX_SHARD_DECOMPRESSED_BYTES", 16):
+            with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_sz:
+                verify_discovery_ledger(results_dir=out_sz, repo_root=repo_sz, strict=True)
+        self.assertTrue(any("TRACK_B_SHARD_SIZE_EXCEEDED" in v for v in ctx_sz.exception.violations))
+
+        repo_rc, out_rc = self._clone()
+        mf_rc = json.loads((out_rc / "manifest_v5.json").read_text(encoding="utf-8"))
+        st_rc = json.loads((out_rc / "runner_state_v5.json").read_text(encoding="utf-8"))
+        mf_rc["track_b_ingestion"]["shard_digests"][0]["row_count"] = 5
+        st_rc["track_b_ingestion"]["shard_digests"][0]["row_count"] = 5
+        (out_rc / "runner_state_v5.json").write_text(json.dumps(st_rc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mf_rc["runner_state_sha256"] = sha256_file(out_rc / "runner_state_v5.json")
+        (out_rc / "manifest_v5.json").write_text(json.dumps(mf_rc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_rc:
+            verify_discovery_ledger(results_dir=out_rc, repo_root=repo_rc, strict=True)
+        self.assertTrue(any("SHARD_ROW_COUNT_MISMATCH" in v for v in ctx_rc.exception.violations))
+
+    def test_f_ledger_03_closes_all_strict_fail_open_gaps(self) -> None:
+        repo_pa, out_pa = self._clone()
+        with mock.patch.dict(sys.modules, {"pyarrow.parquet": None}):
+            with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_pa:
+                verify_discovery_ledger(results_dir=out_pa, repo_root=repo_pa, strict=True)
+        self.assertTrue(any("PYARROW_REQUIRED_IN_STRICT" in v for v in ctx_pa.exception.violations))
+
+        repo_hw, out_hw = self._clone()
+        st_hw = json.loads((out_hw / "runner_state_v5.json").read_text(encoding="utf-8"))
+        del st_hw["hardware_reports"]["clean_html_cpu"]
+        (out_hw / "runner_state_v5.json").write_text(json.dumps(st_hw, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _refresh_manifest_digests(out_hw)
+        refresh_sha256sums(repo_hw)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_hw:
+            verify_discovery_ledger(results_dir=out_hw, repo_root=repo_hw, strict=True)
+        self.assertTrue(any("HARDWARE_REPORTS_MISSING" in v for v in ctx_hw.exception.violations))
+
+        repo_c6, out_c6 = self._clone()
+        mf_c6 = json.loads((out_c6 / "manifest_v5.json").read_text(encoding="utf-8"))
+        st_c6 = json.loads((out_c6 / "runner_state_v5.json").read_text(encoding="utf-8"))
+        del mf_c6["binary_provenance"]["c6_psu_probe"]
+        del st_c6["binary_provenance"]["c6_psu_probe"]
+        (out_c6 / "runner_state_v5.json").write_text(json.dumps(st_c6, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mf_c6["runner_state_sha256"] = sha256_file(out_c6 / "runner_state_v5.json")
+        (out_c6 / "manifest_v5.json").write_text(json.dumps(mf_c6, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo_c6)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_c6:
+            verify_discovery_ledger(results_dir=out_c6, repo_root=repo_c6, strict=True)
+        self.assertTrue(any("BINARY_PROVENANCE_MISSING" in v and "c6_psu_probe" in v for v in ctx_c6.exception.violations))
+
+        repo_d10, out_d10 = self._clone()
+        st_d10 = json.loads((out_d10 / "runner_state_v5.json").read_text(encoding="utf-8"))
+        for row in st_d10["errata_ledger"]:
+            if row["item_id"] == "D10":
+                row["item_id"] = "D99"
+        (out_d10 / "runner_state_v5.json").write_text(json.dumps(st_d10, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _refresh_manifest_digests(out_d10)
+        refresh_sha256sums(repo_d10)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_d10:
+            verify_discovery_ledger(results_dir=out_d10, repo_root=repo_d10, strict=True)
+        self.assertTrue(any("ERRATA_D10_MISSING" in v for v in ctx_d10.exception.violations))
+        self.assertTrue(any("ERRATA_CANONICAL_ITEMS_MISSING" in v for v in ctx_d10.exception.violations))
+
+        repo_wm, out_wm = self._clone()
+        empty_wcxb = repo_wm / "empty_wcxb_metadata.json"
+        empty_wcxb.write_text('{"files": {}}\n', encoding="utf-8")
+        mf_wm = json.loads((out_wm / "manifest_v5.json").read_text(encoding="utf-8"))
+        st_wm = json.loads((out_wm / "runner_state_v5.json").read_text(encoding="utf-8"))
+        mf_wm["corpus_provenance"]["wcxb_metadata"]["path"] = str(empty_wcxb)
+        st_wm["corpus_provenance"]["wcxb_metadata"]["path"] = str(empty_wcxb)
+        (out_wm / "runner_state_v5.json").write_text(json.dumps(st_wm, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mf_wm["runner_state_sha256"] = sha256_file(out_wm / "runner_state_v5.json")
+        (out_wm / "manifest_v5.json").write_text(json.dumps(mf_wm, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        refresh_sha256sums(repo_wm)
+        with mock.patch("cloud_experiments.verify_discovery_ledger.verify_corpus_provenance_entry"):
+            with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_wm:
+                verify_discovery_ledger(results_dir=out_wm, repo_root=repo_wm, strict=True)
+        self.assertTrue(any("WCXB_METADATA_EMPTY" in v for v in ctx_wm.exception.violations))
+
+        repo_nr, out_nr = self._clone()
+        conn_nr = sqlite3.connect(str(out_nr / "telemetry_v5.sqlite"))
+        with conn_nr:
+            conn_nr.execute("UPDATE confirmation_family_v5 SET decision = 'NOT_RUN', n_obs = 0, n_clusters = 0, boundary_method = 'NOT_RUN:XELATEX_UNAVAILABLE_ON_HOST' WHERE metric_id = 'wcxb_test_uax29_f1'")
+            conn_nr.execute("UPDATE confirmation_family_v5 SET n_clusters = 1 WHERE metric_id = 'math_holdout_canonical_ast_similarity'")
+            conn_nr.execute("UPDATE confirmation_family_v5 SET decision = 'NOT_RUN', n_obs = 0, n_clusters = 0, boundary_method = 'NOT_RUN:FORGED', r_lag1 = 0.0 WHERE metric_id = 'mode_a_cpu_us_per_kib_p50'")
+        conn_nr.close()
+        _refresh_manifest_digests(out_nr)
+        refresh_sha256sums(repo_nr)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_nr:
+            verify_discovery_ledger(results_dir=out_nr, repo_root=repo_nr, strict=True)
+        viols_nr = ctx_nr.exception.violations
+        self.assertTrue(any("CONFIRM_NOT_RUN_UNJUSTIFIED" in v and "wcxb_test_uax29_f1" in v for v in viols_nr))
+        self.assertTrue(any("G1_COLLAPSE_CONFIRM" in v and "math_holdout_canonical_ast_similarity" in v for v in viols_nr))
+        self.assertTrue(any("CONFIRM_RLAG1_DRIFT" in v and "mode_a_cpu_us_per_kib_p50" in v for v in viols_nr))
+
+        repo_cr, out_cr = self._clone()
+        conn_cr = sqlite3.connect(str(out_cr / "telemetry_v5.sqlite"))
+        with conn_cr:
+            conn_cr.execute("DELETE FROM cart_failure_rules_v5")
+            conn_cr.execute("DELETE FROM rsm_surfaces_v5 WHERE surface_id != 'RSM_1'")
+        conn_cr.close()
+        _refresh_manifest_digests(out_cr)
+        refresh_sha256sums(repo_cr)
+        with self.assertRaises(DiscoveryLedgerVerificationError) as ctx_cr:
+            verify_discovery_ledger(results_dir=out_cr, repo_root=repo_cr, strict=True)
+        self.assertTrue(any("CART_RULES_EMPTY" in v for v in ctx_cr.exception.violations))
+        self.assertTrue(any("RSM_SURFACES_MISSING" in v for v in ctx_cr.exception.violations))
+
+        ui_empty_cart = json.loads((self.clean_out / "ui_bundle_v5.json").read_text(encoding="utf-8"))
+        ui_empty_cart["tables"]["cart_failure_rules_v5"] = []
+        ui_empty_cart["bundle_digest_sha256"] = compute_ui_bundle_digest(ui_empty_cart)
+        with self.assertRaises(UiContractValidationError):
+            validate_ui_bundle_against_contract(ui_empty_cart)
+
+        for rel_json in ("manifest_v5.json", "runner_state_v5.json", "research-decision.json", "ui_bundle_v5.json"):
+            repo_j, out_j = self._clone()
+            (out_j / rel_json).write_text("{CORRUPT_JSON", encoding="utf-8")
+            with self.assertRaises(DiscoveryLedgerVerificationError):
+                verify_discovery_ledger(results_dir=out_j, repo_root=repo_j, strict=True)
+            rep_ns = verify_discovery_ledger(results_dir=out_j, repo_root=repo_j, strict=False)
+            self.assertFalse(rep_ns["passed"])
 
 
 if __name__ == "__main__":
