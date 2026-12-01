@@ -1769,6 +1769,7 @@ mod v5_suites {
 
     struct MirrorSourceCache {
         config: CacheConfig,
+        capacity_mu: Mutex<()>,
         shards: [Mutex<Vec<MirrorCachedEntry>>; MIRROR_SHARDS],
         hits: AtomicUsize,
         revalidated_304: AtomicUsize,
@@ -1781,6 +1782,7 @@ mod v5_suites {
         fn new(config: CacheConfig) -> Self {
             Self {
                 config,
+                capacity_mu: Mutex::new(()),
                 shards: std::array::from_fn(|_| Mutex::new(Vec::new())),
                 hits: AtomicUsize::new(0),
                 revalidated_304: AtomicUsize::new(0),
@@ -1871,42 +1873,46 @@ mod v5_suites {
             None
         }
 
-        fn evict_oldest_across_shards(&self) -> bool {
-            let mut oldest: Option<(
-                StdInstant,
-                std::sync::MutexGuard<'_, Vec<MirrorCachedEntry>>,
-            )> = None;
-            for shard in &self.shards {
-                if let Ok(guard) = shard.lock()
-                    && let Some(first) = guard.first()
-                    && oldest
-                        .as_ref()
-                        .is_none_or(|(best_time, _)| first.last_accessed < *best_time)
-                {
-                    oldest = Some((first.last_accessed, guard));
+        fn evict_oldest_across_shards_locked(&self) -> bool {
+            let mut best: Option<(usize, StdInstant)> = None;
+            for (idx, shard) in self.shards.iter().enumerate() {
+                if let Ok(guard) = shard.lock() {
+                    for entry in guard.iter() {
+                        if best.is_none_or(|(_, best_time)| entry.last_accessed < best_time) {
+                            best = Some((idx, entry.last_accessed));
+                        }
+                    }
                 }
             }
-            if let Some((_, mut guard)) = oldest {
-                let evicted = guard.remove(0);
+            if let Some((best_idx, _)) = best
+                && let Ok(mut guard) = self.shards[best_idx].lock()
+                && !guard.is_empty()
+            {
+                let pos = guard.iter().enumerate().min_by_key(|(_, e)| e.last_accessed).map(|(i, _)| i).unwrap_or(0);
+                let evicted = guard.remove(pos);
                 self.entries.fetch_sub(1, Ordering::Relaxed);
-                self.retained_bytes
-                    .fetch_sub(evicted.content.approx_bytes, Ordering::Relaxed);
+                self.retained_bytes.fetch_sub(evicted.content.approx_bytes, Ordering::Relaxed);
                 return true;
             }
             false
+        }
+
+        fn evict_oldest_across_shards(&self) -> bool {
+            let _cap_guard = lock_or_recover(&self.capacity_mu);
+            self.evict_oldest_across_shards_locked()
         }
 
         fn insert(&self, key: MirrorSourceKey, content: Arc<MirrorSourceContent>) {
             if !self.is_enabled() || content.approx_bytes > self.config.max_bytes {
                 return;
             }
+            let _cap_guard = lock_or_recover(&self.capacity_mu);
             let now = StdInstant::now();
             let shard_idx = Self::shard_index(&key);
             if let Ok(mut guard) = self.shards[shard_idx].lock()
                 && let Some(pos) = guard.iter().position(|e| e.key == key)
             {
-                let existing_fresh = !self.config.ttl.is_zero()
-                    && now.duration_since(guard[pos].cached_at) < self.config.ttl;
+                let existing_fresh = !self.config.ttl.is_zero() && now.duration_since(guard[pos].cached_at) < self.config.ttl;
                 if guard[pos].content.links_extracted
                     && !content.links_extracted
                     && (existing_fresh
@@ -1917,31 +1923,20 @@ mod v5_suites {
                 }
                 let removed = guard.remove(pos);
                 self.entries.fetch_sub(1, Ordering::Relaxed);
-                self.retained_bytes
-                    .fetch_sub(removed.content.approx_bytes, Ordering::Relaxed);
+                self.retained_bytes.fetch_sub(removed.content.approx_bytes, Ordering::Relaxed);
             }
             while self.entries.load(Ordering::Relaxed) > 0
                 && (self.entries.load(Ordering::Relaxed) >= self.config.max_entries
-                    || self
-                        .retained_bytes
-                        .load(Ordering::Relaxed)
-                        .saturating_add(content.approx_bytes)
-                        > self.config.max_bytes)
+                    || self.retained_bytes.load(Ordering::Relaxed).saturating_add(content.approx_bytes) > self.config.max_bytes)
             {
-                if !self.evict_oldest_across_shards() {
+                if !self.evict_oldest_across_shards_locked() {
                     break;
                 }
             }
             if let Ok(mut guard) = self.shards[shard_idx].lock() {
                 self.entries.fetch_add(1, Ordering::Relaxed);
-                self.retained_bytes
-                    .fetch_add(content.approx_bytes, Ordering::Relaxed);
-                guard.push(MirrorCachedEntry {
-                    key,
-                    content,
-                    cached_at: now,
-                    last_accessed: now,
-                });
+                self.retained_bytes.fetch_add(content.approx_bytes, Ordering::Relaxed);
+                guard.push(MirrorCachedEntry { key, content, cached_at: now, last_accessed: now });
             }
         }
 
@@ -2128,7 +2123,9 @@ mod v5_suites {
                             observed_at_ms: 1_700_000_000_000,
                             approx_bytes,
                         });
-                        cache.insert(source_key, Arc::clone(&content));
+                        if (200..300).contains(&status) {
+                            cache.insert(source_key, Arc::clone(&content));
+                        }
                         let mut fresh = (*content).cached_hit();
                         fresh.bytes_downloaded = bytes_downloaded;
                         Ok(fresh)
@@ -5852,6 +5849,9 @@ mod v5_suites {
                 json!(cost_per_1k_usable),
             );
             entry.insert("cusum_detection_lag_steps".into(), json!(cusum_lag));
+            entry.insert("raw_origin_psu_costs".into(), json!(&raw_origin_psu_costs));
+            entry.insert("raw_origin_psu_usable".into(), json!(&origin_usable));
+            entry.insert("raw_origin_psu_visits".into(), json!(&origin_visits));
             entry.insert(
                 "psu_origin_cost_per_1k_usd".into(),
                 json!({
@@ -6541,11 +6541,28 @@ mod v5_suites {
         Ok(())
     }
 
+    const C7_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+    const C7_PARTIAL_READ_TIMEOUT: Duration = Duration::from_secs(2);
+    const C7_PEER_EOF_WATCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn verify_c7_auth_token(expected: Option<&str>, supplied: Option<&str>) -> bool {
+        let Some(exp) = expected.filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        blake3::hash(supplied.unwrap_or("").as_bytes()) == blake3::hash(exp.as_bytes())
+    }
+
     async fn wait_tcp_eof(stream: &tokio::net::TcpStream, pending_buf: &mut Vec<u8>) {
+        wait_tcp_eof_with_timeout(stream, pending_buf, C7_PEER_EOF_WATCH_TIMEOUT).await;
+    }
+
+    async fn wait_tcp_eof_with_timeout(stream: &tokio::net::TcpStream, pending_buf: &mut Vec<u8>, timeout: Duration) {
         let mut scratch = [0u8; 512];
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if stream.readable().await.is_err() {
-                return;
+            match tokio::time::timeout_at(deadline, stream.readable()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return,
             }
             match stream.try_read(&mut scratch) {
                 Ok(0) => return,
@@ -6564,20 +6581,19 @@ mod v5_suites {
 
     #[derive(Default)]
     struct C7CancelRegistry {
-        inflight: HashMap<String, Arc<Notify>>,
-        pre_cancelled: std::collections::VecDeque<String>,
+        inflight: HashMap<(String, String), Arc<Notify>>,
+        pre_cancelled: std::collections::VecDeque<(String, String)>,
     }
 
     struct C7CancelSlotGuard {
         registry: Arc<Mutex<C7CancelRegistry>>,
-        req_id: String,
+        cancel_key: (String, String),
     }
 
     impl Drop for C7CancelSlotGuard {
         fn drop(&mut self) {
-            if !self.req_id.is_empty() {
-                let mut g = lock_or_recover(&self.registry);
-                g.inflight.remove(&self.req_id);
+            if !self.cancel_key.1.is_empty() {
+                lock_or_recover(&self.registry).inflight.remove(&self.cancel_key);
             }
         }
     }
@@ -6593,150 +6609,123 @@ mod v5_suites {
         engine: Arc<MirrorEngine>,
         policy_key: Arc<MirrorPolicyKey>,
         cancels: Arc<Mutex<C7CancelRegistry>>,
+        expected_auth_token: Arc<Option<String>>,
+    ) {
+        handle_c7_daemon_conn_with_timeouts(
+            stream, engine, policy_key, cancels, expected_auth_token, C7_IDLE_READ_TIMEOUT, C7_PARTIAL_READ_TIMEOUT,
+        ).await;
+    }
+
+    async fn handle_c7_daemon_conn_with_timeouts(
+        stream: tokio::net::TcpStream,
+        engine: Arc<MirrorEngine>,
+        policy_key: Arc<MirrorPolicyKey>,
+        cancels: Arc<Mutex<C7CancelRegistry>>,
+        expected_auth_token: Arc<Option<String>>,
+        idle_timeout: Duration,
+        partial_timeout: Duration,
     ) {
         let _ = stream.set_nodelay(true);
         let mut buf = Vec::with_capacity(1024);
         let mut chunk = [0u8; 2048];
         loop {
-            let nl_pos = buf.iter().position(|&b| b == b'\n');
-            let line_bytes: Vec<u8> = if let Some(pos) = nl_pos {
-                let mut rest = buf.split_off(pos + 1);
-                std::mem::swap(&mut buf, &mut rest);
-                rest.pop();
-                rest
-            } else {
-                if stream.readable().await.is_err() {
-                    return;
+            let mut partial_deadline: Option<tokio::time::Instant> =
+                (!buf.is_empty()).then(|| tokio::time::Instant::now() + partial_timeout);
+            let line_bytes: Vec<u8> = loop {
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let mut rest = buf.split_off(pos + 1);
+                    std::mem::swap(&mut buf, &mut rest);
+                    rest.pop();
+                    break rest;
+                }
+                let deadline = partial_deadline.unwrap_or_else(|| tokio::time::Instant::now() + idle_timeout);
+                match tokio::time::timeout_at(deadline, stream.readable()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => return,
                 }
                 match stream.try_read(&mut chunk) {
                     Ok(0) => return,
                     Ok(n) => {
-                        if buf.len() + n > 65_536 {
-                            return;
+                        if buf.len() + n > 65_536 { return; }
+                        if buf.is_empty() && n > 0 {
+                            partial_deadline = Some(tokio::time::Instant::now() + partial_timeout);
                         }
                         buf.extend_from_slice(&chunk[..n]);
-                        continue;
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                     Err(_) => return,
                 }
             };
-            let Ok(req) = serde_json::from_slice::<Value>(&line_bytes) else {
+            let Ok(req) = serde_json::from_slice::<Value>(&line_bytes) else { return; };
+            let supplied_auth = req.get("auth_token").and_then(Value::as_str);
+            if !verify_c7_auth_token(expected_auth_token.as_deref(), supplied_auth) {
+                let mut err_out = serde_json::to_vec(&json!({ "ok": false, "error": "UNAUTHORIZED" })).unwrap_or_default();
+                err_out.push(b'\n');
+                let _ = write_tcp_all(&stream, &err_out).await;
                 return;
-            };
+            }
             let op = req.get("op").and_then(Value::as_str).unwrap_or("");
-            let req_id = req
-                .get("request_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let req_id = req.get("request_id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let tenant = req.get("tenant_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("tenant-default").to_owned();
             if op == "stats" {
                 let st = engine.cache.stats();
                 let resp_val = json!({
-                    "ok": true,
-                    "origin_fetches": engine.origin_fetches.load(Ordering::SeqCst),
-                    "entries": st.entries,
-                    "hits": st.hits,
-                    "misses": st.misses,
-                    "revalidated_304": st.revalidated_304,
-                    "retained_bytes": st.retained_bytes,
+                    "ok": true, "origin_fetches": engine.origin_fetches.load(Ordering::SeqCst),
+                    "entries": st.entries, "hits": st.hits, "misses": st.misses,
+                    "revalidated_304": st.revalidated_304, "retained_bytes": st.retained_bytes,
                 });
                 let mut out = serde_json::to_vec(&resp_val).unwrap_or_default();
                 out.push(b'\n');
-                if write_tcp_all(&stream, &out).await.is_err() {
-                    return;
-                }
+                if write_tcp_all(&stream, &out).await.is_err() { return; }
                 continue;
             }
             if op == "cancel" {
                 if !req_id.is_empty() {
+                    let cancel_key = (tenant, req_id);
                     let mut guard = lock_or_recover(&cancels);
-                    if let Some(n) = guard.inflight.remove(&req_id) {
+                    if let Some(n) = guard.inflight.remove(&cancel_key) {
                         n.notify_one();
-                    } else if !guard.pre_cancelled.iter().any(|id| id == &req_id) {
-                        if guard.pre_cancelled.len() >= 256 {
-                            guard.pre_cancelled.pop_front();
-                        }
-                        guard.pre_cancelled.push_back(req_id);
+                    } else if !guard.pre_cancelled.iter().any(|k| k == &cancel_key) {
+                        if guard.pre_cancelled.len() >= 256 { guard.pre_cancelled.pop_front(); }
+                        guard.pre_cancelled.push_back(cancel_key);
                     }
                 }
                 continue;
             }
-            if op != "retrieve" {
-                return;
-            }
-            let tenant = req
-                .get("tenant_id")
-                .and_then(Value::as_str)
-                .unwrap_or("tenant-default")
-                .to_owned();
-            let fixture_case = req
-                .get("fixture_case")
-                .and_then(Value::as_str)
-                .unwrap_or("short");
-            let query = req
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("empirical retention ranking")
-                .to_owned();
+            if op != "retrieve" { return; }
+            let fixture_case = req.get("fixture_case").and_then(Value::as_str).unwrap_or("short");
+            let query = req.get("query").and_then(Value::as_str).unwrap_or("empirical retention ranking").to_owned();
             let hold_ms = req.get("hold_ms").and_then(Value::as_u64).unwrap_or(0);
-            let slow_origin_ms = req
-                .get("slow_origin_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .min(10_000);
-
+            let slow_origin_ms = req.get("slow_origin_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+            let cancel_key = (tenant.clone(), req_id.clone());
             let notify = Arc::new(Notify::new());
             let pre_cancelled_hit = {
                 let mut guard = lock_or_recover(&cancels);
-                if let Some(pos) = guard.pre_cancelled.iter().position(|id| id == &req_id) {
+                if let Some(pos) = guard.pre_cancelled.iter().position(|k| k == &cancel_key) {
                     guard.pre_cancelled.remove(pos);
                     true
                 } else {
-                    if !req_id.is_empty() {
-                        guard.inflight.insert(req_id.clone(), Arc::clone(&notify));
-                    }
+                    if !req_id.is_empty() { guard.inflight.insert(cancel_key.clone(), Arc::clone(&notify)); }
                     false
                 }
             };
-            let _slot_guard = C7CancelSlotGuard {
-                registry: Arc::clone(&cancels),
-                req_id: req_id.clone(),
-            };
-
+            let _slot_guard = C7CancelSlotGuard { registry: Arc::clone(&cancels), cancel_key };
             let url = if slow_origin_ms > 0 {
-                let slug_src = query
-                    .strip_prefix("c7-shared-slow:")
-                    .unwrap_or(req_id.as_str());
-                let safe_id: String = slug_src
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .take(64)
-                    .collect();
-                format!(
-                    "https://origin.athena.test/g17c/doc/c7_slow_{safe_id}?links=6&paragraphs=6&delay_ms={slow_origin_ms}"
-                )
+                let slug_src = query.strip_prefix("c7-shared-slow:").unwrap_or(req_id.as_str());
+                let safe_id: String = slug_src.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(64).collect();
+                format!("https://origin.athena.test/g17c/doc/c7_slow_{safe_id}?links=6&paragraphs=6&delay_ms={slow_origin_ms}")
             } else if fixture_case == "long" {
                 "https://origin.athena.test/g17c/doc/c7_long?links=16&paragraphs=24".to_owned()
             } else {
                 "https://origin.athena.test/g17c/doc/c7_short?links=6&paragraphs=6".to_owned()
             };
-            let skey = MirrorSourceKey {
-                url,
-                tenant_partition: tenant,
-                policy: Arc::clone(&policy_key),
-            };
-
+            let skey = MirrorSourceKey { url, tenant_partition: tenant, policy: Arc::clone(&policy_key) };
             let outcome = if pre_cancelled_hit {
                 C7RetrieveOutcome::CancelledRpc
             } else {
                 let retrieve_fut = async {
-                    if hold_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(hold_ms.min(10_000))).await;
-                    }
-                    engine
-                        .retrieve_aae(skey, &query, LinkMode::HighlightedOnly)
-                        .await
+                    if hold_ms > 0 { tokio::time::sleep(Duration::from_millis(hold_ms.min(10_000))).await; }
+                    engine.retrieve_aae(skey, &query, LinkMode::HighlightedOnly).await
                 };
                 tokio::select! {
                     res = retrieve_fut => C7RetrieveOutcome::Completed(res),
@@ -6745,63 +6734,29 @@ mod v5_suites {
                 }
             };
             drop(_slot_guard);
-
             let resp_val = match outcome {
-                C7RetrieveOutcome::Completed(Ok((aae, _))) => {
-                    json!({ "ok": true, "aae_jsonl": aae })
-                }
-                C7RetrieveOutcome::Completed(Err(err)) => {
-                    json!({ "ok": false, "error": err })
-                }
-                C7RetrieveOutcome::CancelledRpc => {
-                    json!({ "ok": false, "error": "CORE_PROBE_CANCELLED" })
-                }
+                C7RetrieveOutcome::Completed(Ok((aae, _))) => json!({ "ok": true, "aae_jsonl": aae }),
+                C7RetrieveOutcome::Completed(Err(err)) => json!({ "ok": false, "error": err }),
+                C7RetrieveOutcome::CancelledRpc => json!({ "ok": false, "error": "CORE_PROBE_CANCELLED" }),
                 C7RetrieveOutcome::CancelledPeerEof => return,
             };
             let mut out = serde_json::to_vec(&resp_val).unwrap_or_default();
             out.push(b'\n');
-            if write_tcp_all(&stream, &out).await.is_err() {
-                return;
-            }
+            if write_tcp_all(&stream, &out).await.is_err() { return; }
         }
     }
 
-    pub fn run_c7_persistent_engine_daemon(
-        port: u16,
-        origin_addr: &str,
-        ca_pem_path: &str,
-    ) -> Result<(), String> {
+    pub fn run_c7_persistent_engine_daemon(port: u16, origin_addr: &str, ca_pem_path: &str) -> Result<(), String> {
         let addr: SocketAddr = origin_addr.parse().map_err(|e| format!("addr: {e}"))?;
+        let expected_auth_token = Arc::new(std::env::var("ATHENA_L03_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
         let _ = athena_core_v2::network::initialize_tls_provider();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .max_blocking_threads(16)
-            .enable_all()
-            .build()
-            .map_err(|e| format!("c7 daemon runtime failed: {e}"))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).max_blocking_threads(16).enable_all().build().map_err(|e| format!("c7 daemon runtime failed: {e}"))?;
         runtime.block_on(async move {
-            let client = build_h2_origin_client(
-                addr,
-                ca_pem_path,
-                Duration::from_secs(5),
-                "origin.athena.test",
-            )?;
-            let engine = Arc::new(MirrorEngine::new(
-                client,
-                CacheConfig {
-                    max_entries: 256,
-                    max_bytes: 16 * 1024 * 1024,
-                    ttl: Duration::from_secs(300),
-                },
-            ));
-            let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
-                "origin.athena.test",
-            )));
-            let cancels: Arc<Mutex<C7CancelRegistry>> =
-                Arc::new(Mutex::new(C7CancelRegistry::default()));
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-                .await
-                .map_err(|e| format!("bind c7 daemon: {e}"))?;
+            let client = build_h2_origin_client(addr, ca_pem_path, Duration::from_secs(5), "origin.athena.test")?;
+            let engine = Arc::new(MirrorEngine::new(client, CacheConfig { max_entries: 256, max_bytes: 16 * 1024 * 1024, ttl: Duration::from_secs(300) }));
+            let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host("origin.athena.test")));
+            let cancels: Arc<Mutex<C7CancelRegistry>> = Arc::new(Mutex::new(C7CancelRegistry::default()));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| format!("bind c7 daemon: {e}"))?;
             let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
             println!("{}", json!({ "listening_addr": local_addr.to_string() }));
             use std::io::Write;
@@ -6811,11 +6766,7 @@ mod v5_suites {
             std::thread::spawn(move || {
                 use std::io::Read;
                 let mut sink = [0u8; 64];
-                while let Ok(n) = std::io::stdin().read(&mut sink) {
-                    if n == 0 {
-                        break;
-                    }
-                }
+                while let Ok(n) = std::io::stdin().read(&mut sink) { if n == 0 { break; } }
                 shutdown_stdin.notify_one();
             });
             loop {
@@ -6823,10 +6774,7 @@ mod v5_suites {
                     _ = shutdown.notified() => break,
                     acc = listener.accept() => {
                         let Ok((stream, _)) = acc else { continue; };
-                        let eng = Arc::clone(&engine);
-                        let pk = Arc::clone(&pkey);
-                        let cm = Arc::clone(&cancels);
-                        tokio::spawn(handle_c7_daemon_conn(stream, eng, pk, cm));
+                        tokio::spawn(handle_c7_daemon_conn(stream, Arc::clone(&engine), Arc::clone(&pkey), Arc::clone(&cancels), Arc::clone(&expected_auth_token)));
                     }
                 }
             }
@@ -6982,5 +6930,157 @@ mod tests {
             (28_000.0..=54_000.0).contains(&empirical_origin_hz),
             "unexpected initial rate {empirical_origin_hz} Hz vs stationary {lambda_hz} Hz"
         );
+    }
+
+    #[test]
+    fn mirror_source_cache_enforces_concurrent_capacity_bounds() {
+        use super::v5_suites::{CacheConfig, MirrorPolicyKey, MirrorSourceCache, MirrorSourceContent, MirrorSourceKey};
+        use athena_core_v2::network::FetchPolicy;
+        use athena_core_v2::projection::{ParseLimits, parse_html_with_limits};
+        use std::sync::{Arc, OnceLock, atomic::AtomicUsize};
+        use std::time::Duration;
+
+        let page = Arc::new(
+            parse_html_with_limits("<html><body><main><p>cache</p></main></body></html>", "https://origin.athena.test/p", ParseLimits::default()).expect("page"),
+        );
+        let cache = Arc::new(MirrorSourceCache::new(CacheConfig { max_entries: 12, max_bytes: 2_048, ttl: Duration::from_secs(60) }));
+        let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host("origin.athena.test")));
+
+        std::thread::scope(|scope| {
+            for tid in 0..8usize {
+                let cache_ref = Arc::clone(&cache);
+                let page_ref = Arc::clone(&page);
+                let pkey_ref = Arc::clone(&pkey);
+                scope.spawn(move || {
+                    for iter in 0..40usize {
+                        let key = MirrorSourceKey { url: format!("https://origin.athena.test/doc/{tid}/{iter}"), tenant_partition: format!("t-{tid}"), policy: Arc::clone(&pkey_ref) };
+                        let content = Arc::new(MirrorSourceContent {
+                            page: Arc::clone(&page_ref), prepared_rank: Arc::new(OnceLock::new()), query_evaluations: Arc::new(AtomicUsize::new(0)),
+                            etag: None, links_extracted: false, status: 200, bytes_downloaded: 128, observed_at_ms: 1_700_000_000_000, approx_bytes: 256,
+                        });
+                        cache_ref.insert(key, content);
+                        let stats = cache_ref.stats();
+                        assert!(stats.entries <= 12);
+                        assert!(stats.retained_bytes <= 2_048);
+                    }
+                });
+            }
+        });
+        assert!(cache.evict_oldest_across_shards());
+    }
+
+    #[test]
+    fn mirror_engine_skips_caching_non_2xx_origin_responses() {
+        use super::v5_suites::{CacheConfig, LinkMode, MirrorEngine, MirrorPolicyKey, MirrorSourceKey};
+        use athena_core_v2::network::FetchPolicy;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let call_num = Arc::new(AtomicUsize::new(0));
+            let call_clone = Arc::clone(&call_num);
+            let srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut sock, _) = listener.accept().await.expect("accept");
+                    let mut req_buf = [0_u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    let idx = call_clone.fetch_add(1, Ordering::SeqCst);
+                    let resp = if idx == 0 {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 27\r\nConnection: close\r\n\r\n<html><body>503</body></html>"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 26\r\nConnection: close\r\n\r\n<html><body>ok</body></html>"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build().expect("client");
+            let engine = MirrorEngine::new(client, CacheConfig { max_entries: 16, max_bytes: 1024 * 1024, ttl: Duration::from_secs(60) });
+            let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host("127.0.0.1")));
+            let skey = MirrorSourceKey { url: format!("http://127.0.0.1:{}/doc", addr.port()), tenant_partition: "t-a".to_string(), policy: pkey };
+            let _ = engine.retrieve_aae(skey.clone(), "ok", LinkMode::HighlightedOnly).await.expect("first fetch");
+            assert_eq!(engine.cache.stats().entries, 0, "503 must not be cached");
+            let _ = engine.retrieve_aae(skey, "ok", LinkMode::HighlightedOnly).await.expect("second fetch");
+            assert_eq!(engine.cache.stats().entries, 1, "200 must be cached");
+            assert_eq!(engine.origin_fetches.load(Ordering::SeqCst), 2);
+            srv.await.expect("srv");
+        });
+    }
+
+    #[test]
+    fn c7_daemon_enforces_auth_tenant_cancel_isolation_and_read_timeouts() {
+        use super::v5_suites::{
+            C7CancelRegistry, CacheConfig, MirrorEngine, MirrorPolicyKey,
+            handle_c7_daemon_conn_with_timeouts, verify_c7_auth_token, wait_tcp_eof_with_timeout,
+        };
+        use athena_core_v2::network::FetchPolicy;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+        assert!(verify_c7_auth_token(None, None));
+        assert!(verify_c7_auth_token(Some("abc"), Some("abc")));
+        assert!(!verify_c7_auth_token(Some("abc"), Some("abcd")));
+        assert!(!verify_c7_auth_token(Some("abc"), None));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+        rt.block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().expect("client");
+            let engine = Arc::new(MirrorEngine::new(client, CacheConfig { max_entries: 16, max_bytes: 1024 * 1024, ttl: Duration::from_secs(60) }));
+            let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host("127.0.0.1")));
+            let cancels = Arc::new(Mutex::new(C7CancelRegistry::default()));
+            let auth = Arc::new(Some("secret-c7".to_string()));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let acc_task = tokio::spawn({
+                let engine = Arc::clone(&engine);
+                let pkey = Arc::clone(&pkey);
+                let cancels = Arc::clone(&cancels);
+                let auth = Arc::clone(&auth);
+                async move {
+                    for _ in 0..4 {
+                        if let Ok((sock, _)) = listener.accept().await {
+                            tokio::spawn(handle_c7_daemon_conn_with_timeouts(
+                                sock, Arc::clone(&engine), Arc::clone(&pkey), Arc::clone(&cancels), Arc::clone(&auth),
+                                Duration::from_millis(500), Duration::from_millis(120),
+                            ));
+                        }
+                    }
+                }
+            });
+
+            let mut s1 = tokio::net::TcpStream::connect(addr).await.expect("c1");
+            s1.write_all(b"{\"op\":\"stats\",\"auth_token\":\"wrong\"}\n").await.expect("w1");
+            let mut line = String::new();
+            tokio::io::BufReader::new(s1).read_line(&mut line).await.expect("r1");
+            assert!(line.contains("UNAUTHORIZED"));
+
+            let mut s2 = tokio::net::TcpStream::connect(addr).await.expect("c2");
+            s2.write_all(b"{\"op\":\"stats\"").await.expect("w2");
+            let mut tmp = [0_u8; 32];
+            let closed = tokio::time::timeout(Duration::from_millis(800), s2.read(&mut tmp)).await.expect("partial timeout");
+            assert!(matches!(closed, Ok(0) | Err(_)));
+
+            let mut s3 = tokio::net::TcpStream::connect(addr).await.expect("c3");
+            s3.write_all(b"{\"op\":\"cancel\",\"request_id\":\"shared-r\",\"tenant_id\":\"tenant-a\",\"auth_token\":\"secret-c7\"}\n").await.expect("w3");
+            s3.write_all(b"{\"op\":\"cancel\",\"request_id\":\"shared-r\",\"tenant_id\":\"tenant-b\",\"auth_token\":\"secret-c7\"}\n").await.expect("w3b");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            s3.write_all(b"{\"op\":\"retrieve\",\"request_id\":\"shared-r\",\"tenant_id\":\"tenant-b\",\"auth_token\":\"secret-c7\"}\n").await.expect("w3r");
+            let mut line3 = String::new();
+            tokio::io::BufReader::new(s3).read_line(&mut line3).await.expect("r3");
+            assert!(line3.contains("CORE_PROBE_CANCELLED"));
+            assert!(cancels.lock().expect("lock").pre_cancelled.contains(&("tenant-a".to_string(), "shared-r".to_string())));
+
+            let l_eof = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("leof");
+            let _keep_open = tokio::net::TcpStream::connect(l_eof.local_addr().expect("a")).await.expect("connect eof");
+            let (srv_eof, _) = l_eof.accept().await.expect("accept eof");
+            let mut pbuf = Vec::new();
+            tokio::time::timeout(Duration::from_millis(500), wait_tcp_eof_with_timeout(&srv_eof, &mut pbuf, Duration::from_millis(80))).await.expect("eof timeout");
+            acc_task.abort();
+        });
     }
 }

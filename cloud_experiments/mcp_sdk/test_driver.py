@@ -328,8 +328,11 @@ class ConcurrencyControlTests(unittest.TestCase):
         }
         base_env["ATHENA_L03_AUTH_TOKEN"] = "test-token"
         base_env["ATHENA_CORE_PROBE_BIN"] = sys.executable
-        for sdk_cmd in ([str(rust_bin), "stdio"], [str(node_path), str(ts_server), "stdio"]):
-            for invalid in ("0", "9", "-1", "abc", ""):
+        for sdk_cmd, extra_invalid in (
+            ([str(rust_bin), "stdio"], ("513",)),
+            ([str(node_path), str(ts_server), "stdio"], ("9",)),
+        ):
+            for invalid in ("0", "-1", "abc", "", *extra_invalid):
                 env = {**base_env, "ATHENA_MCP_MAX_INFLIGHT": invalid}
                 completed = subprocess.run(
                     sdk_cmd,
@@ -789,6 +792,76 @@ class DriverCliContractTests(unittest.TestCase):
                 ])
             self.assertEqual(fail_code, 1)
             self.assertEqual(json.loads(fail_stdout.getvalue())["status"], "FAIL")
+
+
+class HttpExchangeHeaderTests(unittest.TestCase):
+    def _run_exchange(self, message, **kwargs):
+        captured = {}
+
+        class FakeResponse:
+            status = 200
+
+            def read(self, _limit):
+                return b'{"jsonrpc":"2.0","id":"1","result":{}}'
+
+            def getheader(self, name, default=""):
+                if name.lower() == "content-type":
+                    return "application/json"
+                return default
+
+        class FakeConn:
+            def __init__(self, host, port, timeout=None):
+                captured["target"] = (host, port, timeout)
+
+            def request(self, method, path, body=None, headers=None):
+                captured["method"] = method
+                captured["path"] = path
+                captured["body"] = body
+                captured["headers"] = dict(headers or {})
+
+            def getresponse(self):
+                return FakeResponse()
+
+            def close(self):
+                captured["closed"] = True
+
+        from unittest.mock import patch
+        with patch.object(driver.http.client, "HTTPConnection", FakeConn):
+            status, decoded, _, _ = driver._http_exchange(19001, message, "secret-token", **kwargs)
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(decoded)
+        self.assertTrue(captured.get("closed"))
+        return captured["headers"]
+
+    def test_auto_injects_x_athena_tenant_for_tools_call(self):
+        msg = driver._request(
+            "tools/call",
+            "req-1",
+            {"name": "athena_fixture", "arguments": {"fixture_case": "short", "tenant_id": "tenant-alpha"}},
+        )
+        headers = self._run_exchange(msg)
+        self.assertEqual(headers.get("X-Athena-Tenant"), "tenant-alpha")
+        self.assertEqual(headers.get("Host"), "127.0.0.1:19001")
+
+    def test_auto_tenant_header_can_be_disabled_or_explicitly_overridden(self):
+        msg = driver._request(
+            "tools/call",
+            "req-2",
+            {"name": "athena_fixture", "arguments": {"fixture_case": "short", "tenant_id": "tenant-alpha"}},
+        )
+        no_auto = self._run_exchange(msg, auto_tenant_header=False)
+        self.assertFalse(any(k.lower() == "x-athena-tenant" for k in no_auto))
+
+        overridden = self._run_exchange(
+            msg,
+            extra_headers={"x-athena-tenant": "tenant-mismatch", "X-Custom-Probe": "v1", "host": "127.0.0.1:19001"},
+        )
+        tenant_keys = [k for k in overridden if k.lower() == "x-athena-tenant"]
+        self.assertEqual(tenant_keys, ["x-athena-tenant"])
+        self.assertEqual(overridden["x-athena-tenant"], "tenant-mismatch")
+        self.assertEqual(overridden["X-Custom-Probe"], "v1")
+        host_keys = [k for k in overridden if k.lower() == "host"]
+        self.assertEqual(host_keys, ["host"])
 
 
 if __name__ == "__main__":

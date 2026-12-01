@@ -128,20 +128,11 @@ const TRANSCODE_OK: c_int = 0;
 const TRANSCODE_ERR_TOO_LARGE: c_int = 3;
 
 unsafe extern "C" {
-    fn athena_lexbor_parse(
-        html: *const u8,
-        html_len: usize,
-        callback: NodeCallback,
-        context: *mut c_void,
-        diagnostic_callback: Option<DiagnosticCallback>,
-        tree_errors: *mut usize,
-        tokenizer_errors: *mut usize,
-    ) -> c_int;
-
-    fn athena_lexbor_parse_with_profile(
+    fn athena_lexbor_parse_with_profile_bounded(
         html: *const u8,
         html_len: usize,
         attr_profile: u8,
+        max_nodes: usize,
         callback: NodeCallback,
         context: *mut c_void,
         diagnostic_callback: Option<DiagnosticCallback>,
@@ -650,9 +641,11 @@ fn parse_tree_internal(
     let mut tree_errors = 0usize;
     let mut tokenizer_errors = 0usize;
     let status = unsafe {
-        athena_lexbor_parse(
+        athena_lexbor_parse_with_profile_bounded(
             html.as_ptr(),
             html.len(),
+            LexborAttrProfile::Minimal as u8,
+            limits.max_parser_nodes,
             collect_node,
             ptr::addr_of_mut!(collector).cast(),
             capture_diagnostics.then_some(collect_diagnostic),
@@ -662,6 +655,9 @@ fn parse_tree_internal(
     };
     if let Some(error) = collector.error {
         return Err(error.into());
+    }
+    if status == -5 {
+        return Err("max DOM nodes exceeded".into());
     }
     if status != 0 {
         return Err(format!("Lexbor parse failed with status {status}"));
@@ -695,10 +691,11 @@ pub fn parse_tree_str_with_limits_and_profile(
     let mut tree_errors = 0usize;
     let mut tokenizer_errors = 0usize;
     let status = unsafe {
-        athena_lexbor_parse_with_profile(
+        athena_lexbor_parse_with_profile_bounded(
             utf8_str.as_ptr(),
             utf8_str.len(),
             profile as u8,
+            limits.max_parser_nodes,
             collect_node,
             ptr::addr_of_mut!(collector).cast(),
             None,
@@ -708,6 +705,11 @@ pub fn parse_tree_str_with_limits_and_profile(
     };
     if let Some(error) = collector.error {
         return Err(LexborError::ParseFailed(error.to_owned()));
+    }
+    if status == -5 {
+        return Err(LexborError::ParseFailed(
+            "max DOM nodes exceeded".to_owned(),
+        ));
     }
     if status != 0 {
         return Err(LexborError::ParseFailed(format!(
@@ -794,8 +796,6 @@ pub fn parse_and_project_pure_with_profile_and_charset(
     let utf8_str = decoded.as_ref();
     let effective_limits = ParseLimits {
         max_html_bytes: limits.max_html_bytes.max(utf8_str.len()),
-        max_text_bytes: limits.max_text_bytes.max(utf8_str.len()),
-        max_link_bytes: limits.max_link_bytes.max(utf8_str.len()),
         ..limits
     };
     parse_and_project_str_pure_with_profile(utf8_str, &base, effective_limits, profile)
@@ -1283,5 +1283,123 @@ mod tests {
                 .iter()
                 .any(|c| c.text.contains("Footer boilerplate"))
         );
+    }
+
+    #[test]
+    fn lexbor_adapter_001_enforces_strict_text_and_link_byte_budgets() {
+        let mut html_40k = String::from("<!doctype html><html><body><main><p>");
+        while html_40k.len() < 40 * 1024 {
+            html_40k.push_str("alpha beta gamma delta ");
+        }
+        html_40k.push_str("</p></main></body></html>");
+        let err_text = parse_and_project_pure(
+            html_40k.as_bytes(),
+            "https://example.org/",
+            ParseLimits {
+                max_text_bytes: 128,
+                ..ParseLimits::default()
+            },
+        )
+        .err()
+        .expect("strict max_text_bytes=128 must reject 40KB text");
+        assert!(
+            matches!(err_text, LexborError::ProjectionFailed(_)),
+            "{err_text:?}"
+        );
+
+        let mut links_40k = String::from("<!doctype html><html><body><main>");
+        for idx in 0..700 {
+            links_40k.push_str(&format!(
+                "<p><a href='https://example.org/p/{idx}'>Link label {idx}</a></p>"
+            ));
+        }
+        links_40k.push_str("</main></body></html>");
+        let err_link = parse_and_project_pure(
+            links_40k.as_bytes(),
+            "https://example.org/",
+            ParseLimits {
+                max_link_bytes: 64,
+                ..ParseLimits::default()
+            },
+        )
+        .err()
+        .expect("strict max_link_bytes=64 must reject 40KB links");
+        assert!(
+            matches!(err_link, LexborError::ProjectionFailed(_)),
+            "{err_link:?}"
+        );
+
+        let prefix =
+            b"<!doctype html><html><head><meta charset=\"windows-1252\"></head><body><main><p>";
+        let suffix = b"</p></main></body></html>";
+        let target_len = 4 * 1024 * 1024;
+        let mut win1252 = Vec::with_capacity(target_len);
+        win1252.extend_from_slice(prefix);
+        win1252.resize(target_len - suffix.len(), 0x80);
+        win1252.extend_from_slice(suffix);
+        assert_eq!(win1252.len(), target_len);
+        let err_w1252 = parse_and_project_pure(
+            &win1252,
+            "https://example.org/",
+            ParseLimits {
+                max_text_bytes: 128,
+                max_link_bytes: 64,
+                ..ParseLimits::default()
+            },
+        )
+        .err()
+        .expect("strict max_text_bytes=128 must reject 4 MiB windows-1252 0x80 payload");
+        assert!(
+            matches!(err_w1252, LexborError::ProjectionFailed(_)),
+            "{err_w1252:?}"
+        );
+    }
+
+    #[test]
+    fn lexbor_shim_001_aborts_chunked_parse_on_max_nodes_with_bounded_c_heap() {
+        let html = "<div>x</div>".repeat(50_000);
+        let reset = lexbor_shim_reset_and_enable_metering();
+        assert_eq!(reset.live_bytes, 0);
+
+        let err = parse_tree_str_with_limits_and_profile(
+            &html,
+            ParseLimits {
+                max_parser_nodes: 16,
+                ..ParseLimits::default()
+            },
+            LexborAttrProfile::Minimal,
+        )
+        .err()
+        .expect("50k divs with max_parser_nodes=16 must abort");
+        assert!(
+            matches!(err, LexborError::ParseFailed(ref m) if m == "max DOM nodes exceeded"),
+            "{err:?}"
+        );
+
+        let after = lexbor_shim_heap_counters();
+        assert_eq!(after.live_bytes, 0, "early abort must leak zero C bytes");
+        assert!(
+            after.peak_bytes < 2 * 1024 * 1024,
+            "peak C heap {} bytes must remain small vs 17 MiB",
+            after.peak_bytes
+        );
+    }
+
+    #[test]
+    fn lexbor_shim_003_distills_css_escapes_comments_position_and_filter() {
+        let html = br#"<main><div id="esc" style="\64isplay: \6e one">a</div><div id="cmt" style="display/*x*/:none; /*a*/vis/*b*/ibility/*c*/:/*d*/hidden">b</div><div id="pos" style="position:absolute;left:-9999px">c</div><div id="flt" style="filter:opacity(0)">d</div></main>"#;
+        let tree = parse_tree_with_profile(html, LexborAttrProfile::StageIr).expect("stage_ir");
+        let style_of = |id: &str| -> String {
+            tree.nodes
+                .iter()
+                .find(|n| n.attr("id") == Some(id))
+                .and_then(|n| n.attr("style"))
+                .unwrap_or("")
+                .to_owned()
+        };
+        assert_eq!(style_of("esc"), "display:none");
+        assert_eq!(style_of("cmt"), "display:none;visibility:hidden");
+        assert_eq!(style_of("pos"), "position:absolute;left:-9999px");
+        assert_eq!(style_of("flt"), "filter:opacity(0)");
     }
 }

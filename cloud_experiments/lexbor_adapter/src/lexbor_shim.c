@@ -337,7 +337,7 @@ static int athena_ascii_case_equal(
     return 1;
 }
 
-#define ATHENA_STAGE_IR_CSS_PROPS 16
+#define ATHENA_STAGE_IR_CSS_PROPS 18
 #define ATHENA_MAX_CSS_VAL_LEN 160
 
 static const char *const k_stage_ir_css_props[ATHENA_STAGE_IR_CSS_PROPS] = {
@@ -356,7 +356,9 @@ static const char *const k_stage_ir_css_props[ATHENA_STAGE_IR_CSS_PROPS] = {
     "display",
     "clip",
     "clip-path",
-    "transform"
+    "transform",
+    "position",
+    "filter"
 };
 
 static int athena_match_stage_ir_css_prop(const unsigned char *name, size_t len) {
@@ -416,6 +418,135 @@ static const unsigned char *athena_skip_balanced_parens(
     return p;
 }
 
+static int athena_hex_val(unsigned char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+}
+
+static size_t athena_decode_css_escape(
+    const unsigned char **cursor,
+    const unsigned char *end,
+    unsigned char *out,
+    size_t out_cap)
+{
+    const unsigned char *p = *cursor;
+    if (p >= end || *p != '\\') {
+        return 0;
+    }
+    p++;
+    if (p >= end) {
+        *cursor = p;
+        return 0;
+    }
+    if (athena_hex_val(*p) >= 0) {
+        uint32_t cp = 0;
+        int digits = 0;
+        while (p < end && digits < 6) {
+            int hv = athena_hex_val(*p);
+            if (hv < 0) break;
+            cp = (cp << 4) | (uint32_t) hv;
+            p++;
+            digits++;
+        }
+        if (p < end && athena_is_css_ws(*p)) {
+            if (*p == '\r' && (p + 1) < end && p[1] == '\n') {
+                p += 2;
+            } else {
+                p++;
+            }
+        }
+        *cursor = p;
+        if (cp == 0 || cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+            cp = 0xFFFDU;
+        }
+        if (cp < 0x80U) {
+            if (out_cap < 1U) return SIZE_MAX;
+            out[0] = athena_ascii_lower((unsigned char) cp);
+            return 1U;
+        }
+        if (cp < 0x800U) {
+            if (out_cap < 2U) return SIZE_MAX;
+            out[0] = (unsigned char) (0xC0U | (cp >> 6));
+            out[1] = (unsigned char) (0x80U | (cp & 0x3FU));
+            return 2U;
+        }
+        if (cp < 0x10000U) {
+            if (out_cap < 3U) return SIZE_MAX;
+            out[0] = (unsigned char) (0xE0U | (cp >> 12));
+            out[1] = (unsigned char) (0x80U | ((cp >> 6) & 0x3FU));
+            out[2] = (unsigned char) (0x80U | (cp & 0x3FU));
+            return 3U;
+        }
+        if (out_cap < 4U) return SIZE_MAX;
+        out[0] = (unsigned char) (0xF0U | (cp >> 18));
+        out[1] = (unsigned char) (0x80U | ((cp >> 12) & 0x3FU));
+        out[2] = (unsigned char) (0x80U | ((cp >> 6) & 0x3FU));
+        out[3] = (unsigned char) (0x80U | (cp & 0x3FU));
+        return 4U;
+    }
+    unsigned char ch = *p++;
+    *cursor = p;
+    if (ch == '\n' || ch == '\r' || ch == '\f') {
+        return 0;
+    }
+    if (out_cap < 1U) return SIZE_MAX;
+    out[0] = athena_ascii_lower(ch);
+    return 1U;
+}
+
+static size_t athena_normalize_css_prop_name(
+    const unsigned char *raw_start,
+    const unsigned char *raw_end,
+    unsigned char *out_buf,
+    size_t out_cap)
+{
+    const unsigned char *p = raw_start;
+    size_t len = 0;
+    while (p < raw_end) {
+        if ((raw_end - p) >= 2 && p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while ((raw_end - p) >= 2 && !(p[0] == '*' && p[1] == '/')) {
+                p++;
+            }
+            p = ((raw_end - p) >= 2) ? (p + 2) : raw_end;
+            continue;
+        }
+        if (athena_is_css_ws(*p)) {
+            p++;
+            if (len > 0) {
+                while (p < raw_end) {
+                    if (athena_is_css_ws(*p)) {
+                        p++;
+                    } else if ((raw_end - p) >= 2 && p[0] == '/' && p[1] == '*') {
+                        p += 2;
+                        while ((raw_end - p) >= 2 && !(p[0] == '*' && p[1] == '/')) p++;
+                        p = ((raw_end - p) >= 2) ? (p + 2) : raw_end;
+                    } else {
+                        return 0;
+                    }
+                }
+                break;
+            }
+            continue;
+        }
+        if (*p == '\\') {
+            unsigned char dec[4];
+            size_t dlen = athena_decode_css_escape(&p, raw_end, dec, sizeof(dec));
+            if (dlen == SIZE_MAX || len + dlen > out_cap) return 0;
+            if (dlen > 0) {
+                memcpy(out_buf + len, dec, dlen);
+                len += dlen;
+            }
+            continue;
+        }
+        if (len >= out_cap) return 0;
+        out_buf[len++] = athena_ascii_lower(*p++);
+    }
+    return len;
+}
+
 static size_t athena_normalize_css_decl_value(
     int prop_idx,
     const unsigned char *raw_start,
@@ -465,6 +596,18 @@ static size_t athena_normalize_css_decl_value(
             }
         }
 
+        if (quote == 0 && *p == '\\') {
+            unsigned char dec[4];
+            size_t dlen = athena_decode_css_escape(&p, raw_end, dec, sizeof(dec));
+            if (dlen == SIZE_MAX || clen + dlen > sizeof(cleaned)) {
+                return 0;
+            }
+            if (dlen > 0) {
+                memcpy(cleaned + clen, dec, dlen);
+                clen += dlen;
+            }
+            continue;
+        }
         unsigned char ch = *p++;
         if (quote != 0) {
             if (clen >= sizeof(cleaned)) {
@@ -645,26 +788,10 @@ static size_t athena_distill_style_tokens(
             continue;
         }
 
-        const unsigned char *p_start = decl_start;
-        const unsigned char *p_end = colon;
-        while (p_start < p_end) {
-            if (athena_is_css_ws(*p_start)) {
-                p_start++;
-            } else if ((p_end - p_start) >= 2 && p_start[0] == '/' && p_start[1] == '*') {
-                p_start += 2;
-                while ((p_end - p_start) >= 2 && !(p_start[0] == '*' && p_start[1] == '/')) {
-                    p_start++;
-                }
-                p_start = ((p_end - p_start) >= 2) ? (p_start + 2) : p_end;
-            } else {
-                break;
-            }
-        }
-        while (p_end > p_start && athena_is_css_ws(p_end[-1])) {
-            p_end--;
-        }
-
-        int prop_idx = athena_match_stage_ir_css_prop(p_start, (size_t) (p_end - p_start));
+        unsigned char norm_prop[64];
+        size_t norm_prop_len = athena_normalize_css_prop_name(
+            decl_start, colon, norm_prop, sizeof(norm_prop));
+        int prop_idx = athena_match_stage_ir_css_prop(norm_prop, norm_prop_len);
         if (prop_idx < 0) {
             continue;
         }
@@ -1318,10 +1445,37 @@ int athena_lexbor_transcode_whatwg_utf8(
     return ATHENA_TRANSCODE_OK;
 }
 
-int athena_lexbor_parse_with_profile(
+static size_t athena_count_dom_nodes_up_to(const lxb_dom_node_t *root, size_t stop_at) {
+    if (root == NULL || root->first_child == NULL || stop_at == 0U) {
+        return 0U;
+    }
+    size_t count = 0U;
+    const lxb_dom_node_t *cur = root->first_child;
+    while (cur != NULL && cur != root) {
+        count++;
+        if (count >= stop_at) {
+            return count;
+        }
+        if (cur->first_child != NULL) {
+            cur = cur->first_child;
+            continue;
+        }
+        while (cur != NULL && cur != root && cur->next == NULL) {
+            cur = cur->parent;
+        }
+        if (cur == NULL || cur == root) {
+            break;
+        }
+        cur = cur->next;
+    }
+    return count;
+}
+
+int athena_lexbor_parse_with_profile_bounded(
     const unsigned char *html,
     size_t html_len,
     uint8_t attr_profile,
+    size_t max_nodes,
     athena_lexbor_node_callback callback,
     void *context,
     athena_lexbor_diagnostic_callback diagnostic_callback,
@@ -1341,11 +1495,56 @@ int athena_lexbor_parse_with_profile(
         return -1;
     }
 
-    lxb_status_t status = lxb_html_document_parse(
-        document, (const lxb_char_t *) html, html_len);
+    lxb_status_t status = lxb_html_document_parse_chunk_begin(document);
     if (status != LXB_STATUS_OK) {
         lxb_html_document_destroy(document);
         return (int) status;
+    }
+
+    size_t base_live = athena_lxb_current_live_bytes();
+    size_t next_check_live = base_live;
+    const size_t chunk_step = (max_nodes > 0U && max_nodes <= 64U) ? 256U : ((max_nodes > 0U && max_nodes <= 256U) ? 1024U : 4096U);
+    size_t offset = 0U;
+    while (offset < html_len) {
+        size_t take = html_len - offset;
+        if (take > chunk_step) {
+            take = chunk_step;
+        }
+        status = lxb_html_document_parse_chunk(
+            document, (const lxb_char_t *) (html + offset), take);
+        if (status != LXB_STATUS_OK) {
+            lxb_html_document_destroy(document);
+            return (int) status;
+        }
+        offset += take;
+        if (max_nodes > 0U) {
+            size_t cur_live = athena_lxb_current_live_bytes();
+            if (max_nodes <= 2048U || cur_live >= next_check_live) {
+                size_t observed = athena_count_dom_nodes_up_to(
+                    &document->dom_document.node, max_nodes);
+                if (observed >= max_nodes) {
+                    lxb_html_document_destroy(document);
+                    return -5;
+                }
+                size_t rem = max_nodes - observed;
+                size_t min_delta = (rem > 16U) ? ((rem / 4U) * 64U) : 0U;
+                next_check_live = cur_live + min_delta;
+            }
+        }
+    }
+
+    status = lxb_html_document_parse_chunk_end(document);
+    if (status != LXB_STATUS_OK) {
+        lxb_html_document_destroy(document);
+        return (int) status;
+    }
+    if (max_nodes > 0U) {
+        size_t observed = athena_count_dom_nodes_up_to(
+            &document->dom_document.node, max_nodes);
+        if (observed >= max_nodes) {
+            lxb_html_document_destroy(document);
+            return -5;
+        }
     }
 
     lxb_html_parser_t *parser =
@@ -1384,6 +1583,28 @@ int athena_lexbor_parse_with_profile(
     lxb_dom_node_simple_walk(&document->dom_document.node, athena_walk_node, &walk);
     lxb_html_document_destroy(document);
     return walk.stopped ? -3 : 0;
+}
+
+int athena_lexbor_parse_with_profile(
+    const unsigned char *html,
+    size_t html_len,
+    uint8_t attr_profile,
+    athena_lexbor_node_callback callback,
+    void *context,
+    athena_lexbor_diagnostic_callback diagnostic_callback,
+    size_t *tree_errors,
+    size_t *tokenizer_errors)
+{
+    return athena_lexbor_parse_with_profile_bounded(
+        html,
+        html_len,
+        attr_profile,
+        0U,
+        callback,
+        context,
+        diagnostic_callback,
+        tree_errors,
+        tokenizer_errors);
 }
 
 int athena_lexbor_parse(
