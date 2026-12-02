@@ -2459,6 +2459,41 @@ class Plane3FOrch01AndW6Tests(unittest.TestCase):
             self.assertIn("ulimit -n 65536", sut_s)
             self.assertIn('ATHENA_MCP_HEADER_TIMEOUT_MS="15000"', sut_s)
             self.assertIn("write_eof", sut_s)
+        w6_s = plans["W6"].remote_scripts["sut"]
+        self.assertIn("AthenaCloudBenchModeBPoolSelfTest/2", w6_s)
+        self.assertIn("stream1_accounting", w6_s)
+        self.assertIn("stream2_accounting", w6_s)
+        self.assertIn('s1.get("hard_watchdog_timeouts"', w6_s)
+        self.assertIn('s2.get("soft_budget_exceeded_records"', w6_s)
+        import json as _json, re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
+        m_w6 = _re.search(
+            r"<<'__PY_W6_MB__'\n(.*?)\n__PY_W6_MB__",
+            w6_s,
+            flags=_re.DOTALL,
+        )
+        self.assertIsNotNone(m_w6)
+        w6_py = m_w6.group(1)
+        compile(w6_py, "<__PY_W6_MB__>", "exec")
+        fixture = {
+            "schema": "AthenaCloudBenchModeBPoolSelfTest/2",
+            "status": "PASS",
+            "stream1_accounting": {
+                "budget_clock": "thread_cpu",
+                "hard_watchdog_timeouts": 1,
+                "quarantined_records": 1,
+            },
+            "stream2_accounting": {
+                "budget_clock": "thread_cpu",
+                "quarantined_records": 1,
+                "soft_budget_exceeded_records": 1,
+            },
+            "records": [{"budget_clock": "thread_cpu"}],
+        }
+        with _tf.TemporaryDirectory() as td:
+            fp = Path(td) / "w6_mb.json"
+            fp.write_text(_json.dumps(fixture), encoding="utf-8")
+            res = _sp.run([_sys.executable, "-B", "-", str(fp)], input=w6_py, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
             lg_s = plans[wid].remote_scripts["loadgen"]
             self.assertIn("ulimit -n 65536", lg_s)
         for wid, plan in plans.items():

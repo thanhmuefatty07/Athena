@@ -2933,9 +2933,18 @@ python3 - "${{ARTIFACTS_DIR}}/raw/w6_mode_b_thread_cpu_cpumax_50.json" <<'__PY_W
 import json, sys
 from pathlib import Path
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-assert data.get("budget_clock") == "thread_cpu", f"Wrong budget_clock: {{data}}"
-assert int(data.get("quarantined_records", -1)) == 1, f"Expected 1 watchdog quarantine: {{data}}"
-assert int(data.get("soft_budget_exceeded_records", -1)) == 1, f"Expected 1 spike soft-budget quarantine (0 false): {{data}}"
+assert data.get("schema") == "AthenaCloudBenchModeBPoolSelfTest/2", f"Wrong schema: {{data}}"
+assert data.get("status") == "PASS", f"Self-test status != PASS: {{data}}"
+s1 = data.get("stream1_accounting", {{}})
+s2 = data.get("stream2_accounting", {{}})
+recs = data.get("records", [])
+assert s1.get("budget_clock") == "thread_cpu", f"Wrong s1 budget_clock: {{s1}}"
+assert s2.get("budget_clock") == "thread_cpu", f"Wrong s2 budget_clock: {{s2}}"
+assert recs and all(r.get("budget_clock") == "thread_cpu" for r in recs), f"Wrong record budget_clock: {{recs}}"
+assert int(s1.get("hard_watchdog_timeouts", -1)) == 1, f"Expected 1 hard watchdog timeout in stream1: {{s1}}"
+assert int(s1.get("quarantined_records", -1)) == 1, f"Expected 1 quarantined record in stream1: {{s1}}"
+assert int(s2.get("quarantined_records", -1)) == 1, f"Expected 1 quarantined record in stream2: {{s2}}"
+assert int(s2.get("soft_budget_exceeded_records", -1)) == 1, f"Expected 1 soft-budget record in stream2: {{s2}}"
 __PY_W6_MB__
 
 # 4. Verify --isolate-arms mode_a_mem pre-drop /proc/self/smaps_rollup across all 5 arms
