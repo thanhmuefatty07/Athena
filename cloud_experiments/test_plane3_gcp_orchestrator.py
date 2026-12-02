@@ -2452,6 +2452,22 @@ class Plane3FOrch01AndW6Tests(unittest.TestCase):
             sut_s = plans[wid].remote_scripts["sut"]
             self.assertIn("mktemp -d /tmp/athena_rustup_init.XXXXXX", sut_s)
             self.assertIn('_rustup_bin="${_rustup_dir}/rustup-init"', sut_s)
+        for wid in ("W3", "W4"):
+            sut_s = plans[wid].remote_scripts["sut"]
+            self.assertIn('cat > "${TLS_DIR}/mcp_tls_proxy.py" <<\'__PY_TLS_PROXY__\'', sut_s)
+            self.assertIn("backlog=1024", sut_s)
+            self.assertIn("ulimit -n 65536", sut_s)
+            lg_s = plans[wid].remote_scripts["loadgen"]
+            self.assertIn("ulimit -n 65536", lg_s)
+        for wid, plan in plans.items():
+            for role, script in plan.remote_scripts.items():
+                for line in script.splitlines():
+                    if "<<'" in line:
+                        self.assertNotIn(
+                            "</dev/null",
+                            line,
+                            f"{wid}:{role} heredoc stdin must not be overridden by </dev/null: {line}",
+                        )
 
 
 if __name__ == "__main__":

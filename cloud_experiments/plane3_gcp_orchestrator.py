@@ -2030,6 +2030,8 @@ EXTEOF
 }}
 EOF
 
+  ulimit -n 65536 2>/dev/null || true
+
   # 1. Start real h2_torture_origin bound directly to the SUT VPC interface IP with verified CA/leaf certs
   nohup "${{H2_BIN}}" --bind "${{SUT_BIND_IP}}:${{SUT_PORT}}" \
     --ca-pem "${{TLS_DIR}}/sut_ca.pem" \
@@ -2054,7 +2056,7 @@ EOF
   echo $! > "${{MCP_PID_FILE}}"
 
   # 3. Terminate TLS 1.3 cleanly on VPC IP:${{MCP_PORT}} forwarding to 127.0.0.1:${{MCP_INNER_PORT}}
-  nohup python3 -u - "${{SUT_BIND_IP}}" "${{MCP_PORT}}" "127.0.0.1" "${{MCP_INNER_PORT}}" "${{TLS_DIR}}/sut_cert.pem" "${{TLS_DIR}}/sut_key.pem" <<'__PY_TLS_PROXY__' </dev/null > "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.out.log" 2> "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.err.log" &
+  cat > "${{TLS_DIR}}/mcp_tls_proxy.py" <<'__PY_TLS_PROXY__'
 import asyncio, ssl, sys
 
 bind_ip, ext_port, inner_ip, inner_port, cert_pem, key_pem = (
@@ -2088,12 +2090,16 @@ async def _handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
 async def _main() -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
-    srv = await asyncio.start_server(_handle, bind_ip, ext_port, ssl=ctx, reuse_address=True)
+    srv = await asyncio.start_server(
+        _handle, bind_ip, ext_port, ssl=ctx, reuse_address=True, backlog=1024
+    )
     async with srv:
         await srv.serve_forever()
 
 asyncio.run(_main())
 __PY_TLS_PROXY__
+  chmod 0700 "${{TLS_DIR}}/mcp_tls_proxy.py"
+  nohup python3 -u "${{TLS_DIR}}/mcp_tls_proxy.py" "${{SUT_BIND_IP}}" "${{MCP_PORT}}" "127.0.0.1" "${{MCP_INNER_PORT}}" "${{TLS_DIR}}/sut_cert.pem" "${{TLS_DIR}}/sut_key.pem"     </dev/null > "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.out.log"     2> "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.err.log" &
   echo $! > "${{MCP_TLS_PID_FILE}}"
 
   H2_READY=0
@@ -2112,6 +2118,7 @@ __PY_TLS_PROXY__
     sleep 1
   done
   echo "[${{WAVE_ID}}] FATAL: SUT daemons failed TLS readiness (h2=${{H2_READY}}, mcp=${{MCP_READY}})" >&2
+  tail -n 25 "${{ARTIFACTS_DIR}}/raw/h2_torture_origin.err.log" "${{ARTIFACTS_DIR}}/raw/mcp_rust_server.err.log" "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.err.log" >&2 || true
   _stop_pid_file "${{MCP_TLS_PID_FILE}}"
   _stop_pid_file "${{MCP_PID_FILE}}"
   _stop_pid_file "${{H2_PID_FILE}}"
@@ -2282,6 +2289,8 @@ setup_happy_eyeballs_netns
   echo "FATAL: missing ${{REPO_DIR}}/cloud_experiments/cloud_suites_v5.py" >&2
   exit 1
 }}
+
+ulimit -n 65536 2>/dev/null || true
 
 for entry in "${{WAN_PROFILES[@]}}"; do
   IFS='|' read -r prof_name netem_args tbf_args <<< "${{entry}}"
