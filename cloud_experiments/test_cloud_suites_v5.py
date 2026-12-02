@@ -676,17 +676,7 @@ class CloudSuitesV5Tests(unittest.TestCase):
         self.assertIsNone(sim_cg["faf"])
         self.assertEqual(sim_net["status"], "SKIPPED_PLATFORM_UNSUPPORTED")
         self.assertEqual(sim_net["netem_mode"], "darwin_loopback_baseline")
-
     def test_edge_cases_tamper_and_unknown_suite(self) -> None:
-        with self.assertRaises(ValueError):
-            v5.run_all_suites_v5(suites=("C99",))
-        c2_zero = v5.run_suite_c2(arrivals_per_family=0)
-        self.assertEqual(c2_zero["open_loop_200k"]["total_arrivals_generated"], 0)
-        self.assertEqual(c2_zero["open_loop_200k"]["real_requests_executed"], 0)
-        self.assertGreaterEqual(c2_zero["open_loop_200k"]["max_inflight_concurrency"], 256)
-        c2_single = v5.run_suite_c2(arrivals_per_family=1)
-        self.assertEqual(c2_single["open_loop_200k"]["total_arrivals_generated"], 2)
-        self.assertEqual(c2_single["open_loop_200k"]["real_requests_executed"], 2)
         with tempfile.TemporaryDirectory() as td_c8:
             td_path = Path(td_c8)
             u256 = td_path / "u256.html"
@@ -720,6 +710,25 @@ class CloudSuitesV5Tests(unittest.TestCase):
             self.assertTrue(wd_m["pool_permits_conserved"])
             self.assertEqual(wd_m["pool_permits_after_join"], 4)
             self.assertLessEqual(wd_m["peak_simultaneous_poison_threads"], 8)
+        with tempfile.TemporaryDirectory(prefix="athena-tamper-") as tmp:
+            tdir = Path(tmp)
+            shutil.copytree(v5.POISON_PILLS_DIR, tdir, dirs_exist_ok=True)
+            (tdir / "minimized_non_main_linked_table_4096rows.html").write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                v5.verify_poison_pill_manifest(tdir)
+
+
+class CloudSuitesV5UnitTests(unittest.TestCase):
+    def test_edge_cases_unknown_suite_and_rejected_urls(self) -> None:
+        with self.assertRaises(ValueError):
+            v5.run_all_suites_v5(suites=("C99",))
+        c2_zero = v5.run_suite_c2(arrivals_per_family=0)
+        self.assertEqual(c2_zero["open_loop_200k"]["total_arrivals_generated"], 0)
+        self.assertEqual(c2_zero["open_loop_200k"]["real_requests_executed"], 0)
+        self.assertGreaterEqual(c2_zero["open_loop_200k"]["max_inflight_concurrency"], 256)
+        c2_single = v5.run_suite_c2(arrivals_per_family=1)
+        self.assertEqual(c2_single["open_loop_200k"]["total_arrivals_generated"], 2)
+        self.assertEqual(c2_single["open_loop_200k"]["real_requests_executed"], 2)
         with self.assertRaises(RuntimeError):
             v5.invoke_service_probe_v5({"suite": "UNKNOWN"})
         with v5.running_h2_torture_origin() as b_bad:
@@ -737,12 +746,6 @@ class CloudSuitesV5Tests(unittest.TestCase):
                             "params": {"real_engine_live_url": rejected_url},
                         }
                     )
-        with tempfile.TemporaryDirectory(prefix="athena-tamper-") as tmp:
-            tdir = Path(tmp)
-            shutil.copytree(v5.POISON_PILLS_DIR, tdir, dirs_exist_ok=True)
-            (tdir / "minimized_non_main_linked_table_4096rows.html").write_bytes(b"tampered")
-            with self.assertRaises(ValueError):
-                v5.verify_poison_pill_manifest(tdir)
 
     def test_service_lab_backward_compatibility(self) -> None:
         sp_bin = v5.ensure_service_probe_bin()

@@ -192,12 +192,6 @@ CLOUD_EXPERIMENT_BUNDLE_FILES = (
     "cloud_experiments/workloads.py",
 )
 
-# Staged cross-stream corpus created on sister branch s3/oracles-w5; bundled automatically whenever present.
-_PENDING_CROSS_STREAM_BUNDLE_FILES = frozenset({
-    "cloud_experiments/w5_math_120_corpus.jsonl",
-})
-
-
 def audit_decision_map(root, spec):
     """Check core/library inventory mapping without attesting execution or closure."""
     root = Path(root).resolve(strict=True)
@@ -483,7 +477,7 @@ def reviewed_cloud_experiment_sources(root):
                 raise ValueError("Unreviewed cloud experiment file: " + name)
             discovered.add(name)
 
-    missing = sorted((allowed - _PENDING_CROSS_STREAM_BUNDLE_FILES) - discovered)
+    missing = sorted(allowed - discovered)
     if missing:
         raise ValueError("Reviewed cloud experiment source is missing: " + missing[0])
     return sorted(discovered)

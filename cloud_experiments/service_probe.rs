@@ -1888,18 +1888,52 @@ mod v5_suites {
                 && let Ok(mut guard) = self.shards[best_idx].lock()
                 && !guard.is_empty()
             {
-                let pos = guard.iter().enumerate().min_by_key(|(_, e)| e.last_accessed).map(|(i, _)| i).unwrap_or(0);
+                let pos = guard
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_accessed)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
                 let evicted = guard.remove(pos);
                 self.entries.fetch_sub(1, Ordering::Relaxed);
-                self.retained_bytes.fetch_sub(evicted.content.approx_bytes, Ordering::Relaxed);
+                self.retained_bytes
+                    .fetch_sub(evicted.content.approx_bytes, Ordering::Relaxed);
                 return true;
             }
             false
         }
 
+        #[cfg(test)]
         fn evict_oldest_across_shards(&self) -> bool {
             let _cap_guard = lock_or_recover(&self.capacity_mu);
             self.evict_oldest_across_shards_locked()
+        }
+
+        fn evict_oldest_holding_guard_for_stall_probe(&self) -> bool {
+            // Models the frozen src/orchestrator.rs:342-360 scan that holds oldest shard's MutexGuard
+            // while traversing remaining shards.
+            let mut oldest: Option<(
+                StdInstant,
+                std::sync::MutexGuard<'_, Vec<MirrorCachedEntry>>,
+            )> = None;
+            for shard in &self.shards {
+                if let Ok(guard) = shard.lock()
+                    && let Some(first) = guard.first()
+                    && oldest
+                        .as_ref()
+                        .is_none_or(|(best_time, _)| first.last_accessed < *best_time)
+                {
+                    oldest = Some((first.last_accessed, guard));
+                }
+            }
+            if let Some((_, mut guard)) = oldest {
+                let evicted = guard.remove(0);
+                self.entries.fetch_sub(1, Ordering::Relaxed);
+                self.retained_bytes
+                    .fetch_sub(evicted.content.approx_bytes, Ordering::Relaxed);
+                return true;
+            }
+            false
         }
 
         fn insert(&self, key: MirrorSourceKey, content: Arc<MirrorSourceContent>) {
@@ -1912,7 +1946,8 @@ mod v5_suites {
             if let Ok(mut guard) = self.shards[shard_idx].lock()
                 && let Some(pos) = guard.iter().position(|e| e.key == key)
             {
-                let existing_fresh = !self.config.ttl.is_zero() && now.duration_since(guard[pos].cached_at) < self.config.ttl;
+                let existing_fresh = !self.config.ttl.is_zero()
+                    && now.duration_since(guard[pos].cached_at) < self.config.ttl;
                 if guard[pos].content.links_extracted
                     && !content.links_extracted
                     && (existing_fresh
@@ -1923,11 +1958,16 @@ mod v5_suites {
                 }
                 let removed = guard.remove(pos);
                 self.entries.fetch_sub(1, Ordering::Relaxed);
-                self.retained_bytes.fetch_sub(removed.content.approx_bytes, Ordering::Relaxed);
+                self.retained_bytes
+                    .fetch_sub(removed.content.approx_bytes, Ordering::Relaxed);
             }
             while self.entries.load(Ordering::Relaxed) > 0
                 && (self.entries.load(Ordering::Relaxed) >= self.config.max_entries
-                    || self.retained_bytes.load(Ordering::Relaxed).saturating_add(content.approx_bytes) > self.config.max_bytes)
+                    || self
+                        .retained_bytes
+                        .load(Ordering::Relaxed)
+                        .saturating_add(content.approx_bytes)
+                        > self.config.max_bytes)
             {
                 if !self.evict_oldest_across_shards_locked() {
                     break;
@@ -1935,8 +1975,14 @@ mod v5_suites {
             }
             if let Ok(mut guard) = self.shards[shard_idx].lock() {
                 self.entries.fetch_add(1, Ordering::Relaxed);
-                self.retained_bytes.fetch_add(content.approx_bytes, Ordering::Relaxed);
-                guard.push(MirrorCachedEntry { key, content, cached_at: now, last_accessed: now });
+                self.retained_bytes
+                    .fetch_add(content.approx_bytes, Ordering::Relaxed);
+                guard.push(MirrorCachedEntry {
+                    key,
+                    content,
+                    cached_at: now,
+                    last_accessed: now,
+                });
             }
         }
 
@@ -2656,7 +2702,8 @@ mod v5_suites {
         s15_locked_rx.recv().map_err(|e| e.to_string())?;
 
         let c_evict = Arc::clone(&stall_cache);
-        let t_evict = std::thread::spawn(move || c_evict.evict_oldest_across_shards());
+        let t_evict =
+            std::thread::spawn(move || c_evict.evict_oldest_holding_guard_for_stall_probe());
         std::thread::sleep(Duration::from_millis(4));
 
         let stalled_t0 = StdInstant::now();
@@ -6556,7 +6603,11 @@ mod v5_suites {
         wait_tcp_eof_with_timeout(stream, pending_buf, C7_PEER_EOF_WATCH_TIMEOUT).await;
     }
 
-    async fn wait_tcp_eof_with_timeout(stream: &tokio::net::TcpStream, pending_buf: &mut Vec<u8>, timeout: Duration) {
+    async fn wait_tcp_eof_with_timeout(
+        stream: &tokio::net::TcpStream,
+        pending_buf: &mut Vec<u8>,
+        timeout: Duration,
+    ) {
         let mut scratch = [0u8; 512];
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -6593,7 +6644,9 @@ mod v5_suites {
     impl Drop for C7CancelSlotGuard {
         fn drop(&mut self) {
             if !self.cancel_key.1.is_empty() {
-                lock_or_recover(&self.registry).inflight.remove(&self.cancel_key);
+                lock_or_recover(&self.registry)
+                    .inflight
+                    .remove(&self.cancel_key);
             }
         }
     }
@@ -6612,8 +6665,15 @@ mod v5_suites {
         expected_auth_token: Arc<Option<String>>,
     ) {
         handle_c7_daemon_conn_with_timeouts(
-            stream, engine, policy_key, cancels, expected_auth_token, C7_IDLE_READ_TIMEOUT, C7_PARTIAL_READ_TIMEOUT,
-        ).await;
+            stream,
+            engine,
+            policy_key,
+            cancels,
+            expected_auth_token,
+            C7_IDLE_READ_TIMEOUT,
+            C7_PARTIAL_READ_TIMEOUT,
+        )
+        .await;
     }
 
     async fn handle_c7_daemon_conn_with_timeouts(
@@ -6638,7 +6698,8 @@ mod v5_suites {
                     rest.pop();
                     break rest;
                 }
-                let deadline = partial_deadline.unwrap_or_else(|| tokio::time::Instant::now() + idle_timeout);
+                let deadline =
+                    partial_deadline.unwrap_or_else(|| tokio::time::Instant::now() + idle_timeout);
                 match tokio::time::timeout_at(deadline, stream.readable()).await {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) | Err(_) => return,
@@ -6646,7 +6707,9 @@ mod v5_suites {
                 match stream.try_read(&mut chunk) {
                     Ok(0) => return,
                     Ok(n) => {
-                        if buf.len() + n > 65_536 { return; }
+                        if buf.len() + n > 65_536 {
+                            return;
+                        }
                         if buf.is_empty() && n > 0 {
                             partial_deadline = Some(tokio::time::Instant::now() + partial_timeout);
                         }
@@ -6656,17 +6719,31 @@ mod v5_suites {
                     Err(_) => return,
                 }
             };
-            let Ok(req) = serde_json::from_slice::<Value>(&line_bytes) else { return; };
+            let Ok(req) = serde_json::from_slice::<Value>(&line_bytes) else {
+                return;
+            };
             let supplied_auth = req.get("auth_token").and_then(Value::as_str);
             if !verify_c7_auth_token(expected_auth_token.as_deref(), supplied_auth) {
-                let mut err_out = serde_json::to_vec(&json!({ "ok": false, "error": "UNAUTHORIZED" })).unwrap_or_default();
+                let mut err_out =
+                    serde_json::to_vec(&json!({ "ok": false, "error": "UNAUTHORIZED" }))
+                        .unwrap_or_default();
                 err_out.push(b'\n');
                 let _ = write_tcp_all(&stream, &err_out).await;
                 return;
             }
             let op = req.get("op").and_then(Value::as_str).unwrap_or("");
-            let req_id = req.get("request_id").and_then(Value::as_str).unwrap_or("").to_owned();
-            let tenant = req.get("tenant_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("tenant-default").to_owned();
+            let req_id = req
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let tenant = req
+                .get("tenant_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tenant-default")
+                .to_owned();
             if op == "stats" {
                 let st = engine.cache.stats();
                 let resp_val = json!({
@@ -6676,7 +6753,9 @@ mod v5_suites {
                 });
                 let mut out = serde_json::to_vec(&resp_val).unwrap_or_default();
                 out.push(b'\n');
-                if write_tcp_all(&stream, &out).await.is_err() { return; }
+                if write_tcp_all(&stream, &out).await.is_err() {
+                    return;
+                }
                 continue;
             }
             if op == "cancel" {
@@ -6686,17 +6765,32 @@ mod v5_suites {
                     if let Some(n) = guard.inflight.remove(&cancel_key) {
                         n.notify_one();
                     } else if !guard.pre_cancelled.iter().any(|k| k == &cancel_key) {
-                        if guard.pre_cancelled.len() >= 256 { guard.pre_cancelled.pop_front(); }
+                        if guard.pre_cancelled.len() >= 256 {
+                            guard.pre_cancelled.pop_front();
+                        }
                         guard.pre_cancelled.push_back(cancel_key);
                     }
                 }
                 continue;
             }
-            if op != "retrieve" { return; }
-            let fixture_case = req.get("fixture_case").and_then(Value::as_str).unwrap_or("short");
-            let query = req.get("query").and_then(Value::as_str).unwrap_or("empirical retention ranking").to_owned();
+            if op != "retrieve" {
+                return;
+            }
+            let fixture_case = req
+                .get("fixture_case")
+                .and_then(Value::as_str)
+                .unwrap_or("short");
+            let query = req
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("empirical retention ranking")
+                .to_owned();
             let hold_ms = req.get("hold_ms").and_then(Value::as_u64).unwrap_or(0);
-            let slow_origin_ms = req.get("slow_origin_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+            let slow_origin_ms = req
+                .get("slow_origin_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(10_000);
             let cancel_key = (tenant.clone(), req_id.clone());
             let notify = Arc::new(Notify::new());
             let pre_cancelled_hit = {
@@ -6705,27 +6799,50 @@ mod v5_suites {
                     guard.pre_cancelled.remove(pos);
                     true
                 } else {
-                    if !req_id.is_empty() { guard.inflight.insert(cancel_key.clone(), Arc::clone(&notify)); }
+                    if !req_id.is_empty() {
+                        guard
+                            .inflight
+                            .insert(cancel_key.clone(), Arc::clone(&notify));
+                    }
                     false
                 }
             };
-            let _slot_guard = C7CancelSlotGuard { registry: Arc::clone(&cancels), cancel_key };
+            let _slot_guard = C7CancelSlotGuard {
+                registry: Arc::clone(&cancels),
+                cancel_key,
+            };
             let url = if slow_origin_ms > 0 {
-                let slug_src = query.strip_prefix("c7-shared-slow:").unwrap_or(req_id.as_str());
-                let safe_id: String = slug_src.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(64).collect();
-                format!("https://origin.athena.test/g17c/doc/c7_slow_{safe_id}?links=6&paragraphs=6&delay_ms={slow_origin_ms}")
+                let slug_src = query
+                    .strip_prefix("c7-shared-slow:")
+                    .unwrap_or(req_id.as_str());
+                let safe_id: String = slug_src
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .take(64)
+                    .collect();
+                format!(
+                    "https://origin.athena.test/g17c/doc/c7_slow_{safe_id}?links=6&paragraphs=6&delay_ms={slow_origin_ms}"
+                )
             } else if fixture_case == "long" {
                 "https://origin.athena.test/g17c/doc/c7_long?links=16&paragraphs=24".to_owned()
             } else {
                 "https://origin.athena.test/g17c/doc/c7_short?links=6&paragraphs=6".to_owned()
             };
-            let skey = MirrorSourceKey { url, tenant_partition: tenant, policy: Arc::clone(&policy_key) };
+            let skey = MirrorSourceKey {
+                url,
+                tenant_partition: tenant,
+                policy: Arc::clone(&policy_key),
+            };
             let outcome = if pre_cancelled_hit {
                 C7RetrieveOutcome::CancelledRpc
             } else {
                 let retrieve_fut = async {
-                    if hold_ms > 0 { tokio::time::sleep(Duration::from_millis(hold_ms.min(10_000))).await; }
-                    engine.retrieve_aae(skey, &query, LinkMode::HighlightedOnly).await
+                    if hold_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(hold_ms.min(10_000))).await;
+                    }
+                    engine
+                        .retrieve_aae(skey, &query, LinkMode::HighlightedOnly)
+                        .await
                 };
                 tokio::select! {
                     res = retrieve_fut => C7RetrieveOutcome::Completed(res),
@@ -6735,22 +6852,41 @@ mod v5_suites {
             };
             drop(_slot_guard);
             let resp_val = match outcome {
-                C7RetrieveOutcome::Completed(Ok((aae, _))) => json!({ "ok": true, "aae_jsonl": aae }),
+                C7RetrieveOutcome::Completed(Ok((aae, _))) => {
+                    json!({ "ok": true, "aae_jsonl": aae })
+                }
                 C7RetrieveOutcome::Completed(Err(err)) => json!({ "ok": false, "error": err }),
-                C7RetrieveOutcome::CancelledRpc => json!({ "ok": false, "error": "CORE_PROBE_CANCELLED" }),
+                C7RetrieveOutcome::CancelledRpc => {
+                    json!({ "ok": false, "error": "CORE_PROBE_CANCELLED" })
+                }
                 C7RetrieveOutcome::CancelledPeerEof => return,
             };
             let mut out = serde_json::to_vec(&resp_val).unwrap_or_default();
             out.push(b'\n');
-            if write_tcp_all(&stream, &out).await.is_err() { return; }
+            if write_tcp_all(&stream, &out).await.is_err() {
+                return;
+            }
         }
     }
 
-    pub fn run_c7_persistent_engine_daemon(port: u16, origin_addr: &str, ca_pem_path: &str) -> Result<(), String> {
+    pub fn run_c7_persistent_engine_daemon(
+        port: u16,
+        origin_addr: &str,
+        ca_pem_path: &str,
+    ) -> Result<(), String> {
         let addr: SocketAddr = origin_addr.parse().map_err(|e| format!("addr: {e}"))?;
-        let expected_auth_token = Arc::new(std::env::var("ATHENA_L03_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
+        let expected_auth_token = Arc::new(
+            std::env::var("ATHENA_L03_AUTH_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        );
         let _ = athena_core_v2::network::initialize_tls_provider();
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).max_blocking_threads(16).enable_all().build().map_err(|e| format!("c7 daemon runtime failed: {e}"))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .max_blocking_threads(16)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("c7 daemon runtime failed: {e}"))?;
         runtime.block_on(async move {
             let client = build_h2_origin_client(addr, ca_pem_path, Duration::from_secs(5), "origin.athena.test")?;
             let engine = Arc::new(MirrorEngine::new(client, CacheConfig { max_entries: 256, max_bytes: 16 * 1024 * 1024, ttl: Duration::from_secs(300) }));
@@ -6808,177 +6944,212 @@ mod v5_suites {
             }
         })
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::v5_suites::{StreamingGzipBoundedDecoder, generate_hawkes_arrivals_with_burn_in};
-    use athena_core_v2::network::{ContentEncodingMode, FetchError, decode_content_encoding};
+    #[cfg(test)]
+    mod tests {
+        use super::{StreamingGzipBoundedDecoder, generate_hawkes_arrivals_with_burn_in};
+        use athena_core_v2::network::{ContentEncodingMode, FetchError, decode_content_encoding};
 
-    fn make_stored_gzip_member(payload: &[u8]) -> Vec<u8> {
-        assert!(payload.len() <= 65_535);
-        let mut out = Vec::with_capacity(10 + 5 + payload.len() + 8);
-        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
-        out.push(0x01);
-        let len = payload.len() as u16;
-        let nlen = !len;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&nlen.to_le_bytes());
-        out.extend_from_slice(payload);
-        let mut crc = 0xffff_ffffu32;
-        for &b in payload {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+        fn make_stored_gzip_member(payload: &[u8]) -> Vec<u8> {
+            assert!(payload.len() <= 65_535);
+            let mut out = Vec::with_capacity(10 + 5 + payload.len() + 8);
+            out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+            out.push(0x01);
+            let len = payload.len() as u16;
+            let nlen = !len;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(payload);
+            let mut crc = 0xffff_ffffu32;
+            for &b in payload {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+                }
             }
+            crc = !crc;
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out
         }
-        crc = !crc;
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out
-    }
 
-    #[test]
-    fn streaming_gzip_verifies_crc_isize_truncation_and_multi_member_large_chunks() {
-        let mut multi_wire = Vec::new();
-        let mut expected_plain = Vec::new();
-        for idx in 0..6usize {
-            let segment = vec![b'A' + (idx as u8); 50_000];
-            multi_wire.extend_from_slice(&make_stored_gzip_member(&segment));
-            expected_plain.extend_from_slice(&segment);
-        }
-        assert!(multi_wire.len() > 262_144);
-        let oracle =
-            decode_content_encoding(&multi_wire, ContentEncodingMode::Gzip, 512_000).unwrap();
-        assert_eq!(oracle.as_ref(), expected_plain.as_slice());
+        #[test]
+        fn streaming_gzip_verifies_crc_isize_truncation_and_multi_member_large_chunks() {
+            let mut multi_wire = Vec::new();
+            let mut expected_plain = Vec::new();
+            for idx in 0..6usize {
+                let segment = vec![b'A' + (idx as u8); 50_000];
+                multi_wire.extend_from_slice(&make_stored_gzip_member(&segment));
+                expected_plain.extend_from_slice(&segment);
+            }
+            assert!(multi_wire.len() > 262_144);
+            let oracle =
+                decode_content_encoding(&multi_wire, ContentEncodingMode::Gzip, 512_000).unwrap();
+            assert_eq!(oracle.as_ref(), expected_plain.as_slice());
 
-        let mut dec_full = StreamingGzipBoundedDecoder::new(512_000).unwrap();
-        dec_full.feed_chunk(&multi_wire).unwrap();
-        assert_eq!(
-            dec_full.finish().unwrap().as_ref(),
-            expected_plain.as_slice()
-        );
+            let mut dec_full = StreamingGzipBoundedDecoder::new(512_000).unwrap();
+            dec_full.feed_chunk(&multi_wire).unwrap();
+            assert_eq!(
+                dec_full.finish().unwrap().as_ref(),
+                expected_plain.as_slice()
+            );
 
-        let small_wire = make_stored_gzip_member(b"streaming-rfc1952-boundary-oracle");
-        let mut dec_prime = StreamingGzipBoundedDecoder::new(1024).unwrap();
-        for ch in small_wire.chunks(7) {
-            dec_prime.feed_chunk(ch).unwrap();
-        }
-        assert_eq!(
-            dec_prime.finish().unwrap().as_ref(),
-            b"streaming-rfc1952-boundary-oracle"
-        );
+            let small_wire = make_stored_gzip_member(b"streaming-rfc1952-boundary-oracle");
+            let mut dec_prime = StreamingGzipBoundedDecoder::new(1024).unwrap();
+            for ch in small_wire.chunks(7) {
+                dec_prime.feed_chunk(ch).unwrap();
+            }
+            assert_eq!(
+                dec_prime.finish().unwrap().as_ref(),
+                b"streaming-rfc1952-boundary-oracle"
+            );
 
-        let mut bad_crc = small_wire.clone();
-        let crc_idx = bad_crc.len() - 8;
-        bad_crc[crc_idx] ^= 0x5a;
-        let mut dec_bad_crc = StreamingGzipBoundedDecoder::new(1024).unwrap();
-        assert!(matches!(
-            dec_bad_crc.feed_chunk(&bad_crc),
-            Err(FetchError::UnsupportedContentEncoding)
-        ));
-
-        let mut bad_isize = small_wire.clone();
-        let isize_idx = bad_isize.len() - 4;
-        bad_isize[isize_idx] = bad_isize[isize_idx].wrapping_add(1);
-        let mut dec_bad_isize = StreamingGzipBoundedDecoder::new(1024).unwrap();
-        assert!(matches!(
-            dec_bad_isize.feed_chunk(&bad_isize),
-            Err(FetchError::UnsupportedContentEncoding)
-        ));
-
-        for cut in [5usize, small_wire.len() - 1, small_wire.len() - 9] {
-            let mut dec_trunc = StreamingGzipBoundedDecoder::new(1024).unwrap();
-            dec_trunc.feed_chunk(&small_wire[..cut]).unwrap();
+            let mut bad_crc = small_wire.clone();
+            let crc_idx = bad_crc.len() - 8;
+            bad_crc[crc_idx] ^= 0x5a;
+            let mut dec_bad_crc = StreamingGzipBoundedDecoder::new(1024).unwrap();
             assert!(matches!(
-                dec_trunc.finish(),
+                dec_bad_crc.feed_chunk(&bad_crc),
                 Err(FetchError::UnsupportedContentEncoding)
             ));
-        }
 
-        let mut dec_cap = StreamingGzipBoundedDecoder::new(65_536).unwrap();
-        let mut hit_too_large = false;
-        for ch in multi_wire.chunks(4096) {
-            if matches!(dec_cap.feed_chunk(ch), Err(FetchError::TooLarge)) {
-                hit_too_large = true;
-                break;
+            let mut bad_isize = small_wire.clone();
+            let isize_idx = bad_isize.len() - 4;
+            bad_isize[isize_idx] = bad_isize[isize_idx].wrapping_add(1);
+            let mut dec_bad_isize = StreamingGzipBoundedDecoder::new(1024).unwrap();
+            assert!(matches!(
+                dec_bad_isize.feed_chunk(&bad_isize),
+                Err(FetchError::UnsupportedContentEncoding)
+            ));
+
+            for cut in [5usize, small_wire.len() - 1, small_wire.len() - 9] {
+                let mut dec_trunc = StreamingGzipBoundedDecoder::new(1024).unwrap();
+                dec_trunc.feed_chunk(&small_wire[..cut]).unwrap();
+                assert!(matches!(
+                    dec_trunc.finish(),
+                    Err(FetchError::UnsupportedContentEncoding)
+                ));
             }
-        }
-        assert!(hit_too_large);
-        assert!(dec_cap.inflated_len() <= 65_536);
-    }
 
-    #[test]
-    fn hawkes_time_horizon_burn_in_eliminates_palm_origin_spike() {
-        let lambda_hz = 40_000.0;
-        let eta = 0.92;
-        let mu_hz = lambda_hz * (1.0 - eta);
-        let beta_hz = 8_000.0;
-        let alpha_hz = beta_hz * eta;
-        let window_s = 0.002;
-        let seeds = 64u64;
-        let mut total_early = 0usize;
-        for s in 0..seeds {
-            let (arr, burned) =
-                generate_hawkes_arrivals_with_burn_in(10_000 + s, 512, mu_hz, alpha_hz, beta_hz);
-            assert!(burned >= 4_096);
-            total_early += arr.iter().take_while(|&&t| t < 2_000_000).count();
-        }
-        let empirical_origin_hz = (total_early as f64) / ((seeds as f64) * window_s);
-        assert!(
-            (28_000.0..=54_000.0).contains(&empirical_origin_hz),
-            "unexpected initial rate {empirical_origin_hz} Hz vs stationary {lambda_hz} Hz"
-        );
-    }
-
-    #[test]
-    fn mirror_source_cache_enforces_concurrent_capacity_bounds() {
-        use super::v5_suites::{CacheConfig, MirrorPolicyKey, MirrorSourceCache, MirrorSourceContent, MirrorSourceKey};
-        use athena_core_v2::network::FetchPolicy;
-        use athena_core_v2::projection::{ParseLimits, parse_html_with_limits};
-        use std::sync::{Arc, OnceLock, atomic::AtomicUsize};
-        use std::time::Duration;
-
-        let page = Arc::new(
-            parse_html_with_limits("<html><body><main><p>cache</p></main></body></html>", "https://origin.athena.test/p", ParseLimits::default()).expect("page"),
-        );
-        let cache = Arc::new(MirrorSourceCache::new(CacheConfig { max_entries: 12, max_bytes: 2_048, ttl: Duration::from_secs(60) }));
-        let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host("origin.athena.test")));
-
-        std::thread::scope(|scope| {
-            for tid in 0..8usize {
-                let cache_ref = Arc::clone(&cache);
-                let page_ref = Arc::clone(&page);
-                let pkey_ref = Arc::clone(&pkey);
-                scope.spawn(move || {
-                    for iter in 0..40usize {
-                        let key = MirrorSourceKey { url: format!("https://origin.athena.test/doc/{tid}/{iter}"), tenant_partition: format!("t-{tid}"), policy: Arc::clone(&pkey_ref) };
-                        let content = Arc::new(MirrorSourceContent {
-                            page: Arc::clone(&page_ref), prepared_rank: Arc::new(OnceLock::new()), query_evaluations: Arc::new(AtomicUsize::new(0)),
-                            etag: None, links_extracted: false, status: 200, bytes_downloaded: 128, observed_at_ms: 1_700_000_000_000, approx_bytes: 256,
-                        });
-                        cache_ref.insert(key, content);
-                        let stats = cache_ref.stats();
-                        assert!(stats.entries <= 12);
-                        assert!(stats.retained_bytes <= 2_048);
-                    }
-                });
+            let mut dec_cap = StreamingGzipBoundedDecoder::new(65_536).unwrap();
+            let mut hit_too_large = false;
+            for ch in multi_wire.chunks(4096) {
+                if matches!(dec_cap.feed_chunk(ch), Err(FetchError::TooLarge)) {
+                    hit_too_large = true;
+                    break;
+                }
             }
-        });
-        assert!(cache.evict_oldest_across_shards());
-    }
+            assert!(hit_too_large);
+            assert!(dec_cap.inflated_len() <= 65_536);
+        }
 
-    #[test]
-    fn mirror_engine_skips_caching_non_2xx_origin_responses() {
-        use super::v5_suites::{CacheConfig, LinkMode, MirrorEngine, MirrorPolicyKey, MirrorSourceKey};
-        use athena_core_v2::network::FetchPolicy;
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-        use std::time::Duration;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        #[test]
+        fn hawkes_time_horizon_burn_in_eliminates_palm_origin_spike() {
+            let lambda_hz = 40_000.0;
+            let eta = 0.92;
+            let mu_hz = lambda_hz * (1.0 - eta);
+            let beta_hz = 8_000.0;
+            let alpha_hz = beta_hz * eta;
+            let window_s = 0.002;
+            let seeds = 64u64;
+            let mut total_early = 0usize;
+            for s in 0..seeds {
+                let (arr, burned) = generate_hawkes_arrivals_with_burn_in(
+                    10_000 + s,
+                    512,
+                    mu_hz,
+                    alpha_hz,
+                    beta_hz,
+                );
+                assert!(burned >= 4_096);
+                total_early += arr.iter().take_while(|&&t| t < 2_000_000).count();
+            }
+            let empirical_origin_hz = (total_early as f64) / ((seeds as f64) * window_s);
+            assert!(
+                (28_000.0..=54_000.0).contains(&empirical_origin_hz),
+                "unexpected initial rate {empirical_origin_hz} Hz vs stationary {lambda_hz} Hz"
+            );
+        }
 
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
-        rt.block_on(async {
+        #[test]
+        fn mirror_source_cache_enforces_concurrent_capacity_bounds() {
+            use super::{
+                CacheConfig, MirrorPolicyKey, MirrorSourceCache, MirrorSourceContent,
+                MirrorSourceKey,
+            };
+            use athena_core_v2::network::FetchPolicy;
+            use athena_core_v2::projection::{ParseLimits, parse_html_with_limits};
+            use std::sync::{Arc, OnceLock, atomic::AtomicUsize};
+            use std::time::Duration;
+
+            let page = Arc::new(
+                parse_html_with_limits(
+                    "<html><body><main><p>cache</p></main></body></html>",
+                    &url::Url::parse("https://origin.athena.test/p").expect("url"),
+                    ParseLimits::default(),
+                )
+                .expect("page"),
+            );
+            let cache = Arc::new(MirrorSourceCache::new(CacheConfig {
+                max_entries: 12,
+                max_bytes: 2_048,
+                ttl: Duration::from_secs(60),
+            }));
+            let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host(
+                "origin.athena.test",
+            )));
+
+            std::thread::scope(|scope| {
+                for tid in 0..8usize {
+                    let cache_ref = Arc::clone(&cache);
+                    let page_ref = Arc::clone(&page);
+                    let pkey_ref = Arc::clone(&pkey);
+                    scope.spawn(move || {
+                        for iter in 0..40usize {
+                            let key = MirrorSourceKey {
+                                url: format!("https://origin.athena.test/doc/{tid}/{iter}"),
+                                tenant_partition: format!("t-{tid}"),
+                                policy: Arc::clone(&pkey_ref),
+                            };
+                            let content = Arc::new(MirrorSourceContent {
+                                page: Arc::clone(&page_ref),
+                                prepared_rank: Arc::new(OnceLock::new()),
+                                query_evaluations: Arc::new(AtomicUsize::new(0)),
+                                etag: None,
+                                links_extracted: false,
+                                status: 200,
+                                bytes_downloaded: 128,
+                                observed_at_ms: 1_700_000_000_000,
+                                approx_bytes: 256,
+                            });
+                            cache_ref.insert(key, content);
+                            let stats = cache_ref.stats();
+                            assert!(stats.entries <= 12);
+                            assert!(stats.retained_bytes <= 2_048);
+                        }
+                    });
+                }
+            });
+            assert!(cache.evict_oldest_across_shards());
+        }
+
+        #[test]
+        fn mirror_engine_skips_caching_non_2xx_origin_responses() {
+            use super::{CacheConfig, LinkMode, MirrorEngine, MirrorPolicyKey, MirrorSourceKey};
+            use athena_core_v2::network::FetchPolicy;
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            };
+            use std::time::Duration;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            rt.block_on(async {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
             let addr = listener.local_addr().expect("addr");
             let call_num = Arc::new(AtomicUsize::new(0));
@@ -7009,26 +7180,30 @@ mod tests {
             assert_eq!(engine.origin_fetches.load(Ordering::SeqCst), 2);
             srv.await.expect("srv");
         });
-    }
+        }
 
-    #[test]
-    fn c7_daemon_enforces_auth_tenant_cancel_isolation_and_read_timeouts() {
-        use super::v5_suites::{
-            C7CancelRegistry, CacheConfig, MirrorEngine, MirrorPolicyKey,
-            handle_c7_daemon_conn_with_timeouts, verify_c7_auth_token, wait_tcp_eof_with_timeout,
-        };
-        use athena_core_v2::network::FetchPolicy;
-        use std::sync::{Arc, Mutex};
-        use std::time::Duration;
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        #[test]
+        fn c7_daemon_enforces_auth_tenant_cancel_isolation_and_read_timeouts() {
+            use super::{
+                C7CancelRegistry, CacheConfig, MirrorEngine, MirrorPolicyKey,
+                handle_c7_daemon_conn_with_timeouts, verify_c7_auth_token,
+                wait_tcp_eof_with_timeout,
+            };
+            use athena_core_v2::network::FetchPolicy;
+            use std::sync::{Arc, Mutex};
+            use std::time::Duration;
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
-        assert!(verify_c7_auth_token(None, None));
-        assert!(verify_c7_auth_token(Some("abc"), Some("abc")));
-        assert!(!verify_c7_auth_token(Some("abc"), Some("abcd")));
-        assert!(!verify_c7_auth_token(Some("abc"), None));
+            assert!(verify_c7_auth_token(None, None));
+            assert!(verify_c7_auth_token(Some("abc"), Some("abc")));
+            assert!(!verify_c7_auth_token(Some("abc"), Some("abcd")));
+            assert!(!verify_c7_auth_token(Some("abc"), None));
 
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
-        rt.block_on(async {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            rt.block_on(async {
             let client = reqwest::Client::builder().no_proxy().build().expect("client");
             let engine = Arc::new(MirrorEngine::new(client, CacheConfig { max_entries: 16, max_bytes: 1024 * 1024, ttl: Duration::from_secs(60) }));
             let pkey = Arc::new(MirrorPolicyKey::from(&FetchPolicy::for_host("127.0.0.1")));
@@ -7082,5 +7257,6 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(500), wait_tcp_eof_with_timeout(&srv_eof, &mut pbuf, Duration::from_millis(80))).await.expect("eof timeout");
             acc_task.abort();
         });
+        }
     }
 }
