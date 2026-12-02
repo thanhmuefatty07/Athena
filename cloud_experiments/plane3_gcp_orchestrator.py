@@ -1352,7 +1352,7 @@ resolve_bolt_rt_instr() {
   fi{bolt_install_block}
   export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
   if ! command -v rustup >/dev/null 2>&1; then
-    local _arch _rustup_target _rustup_sha256 _rustup_url _rustup_bin
+    local _arch _rustup_target _rustup_sha256 _rustup_url _rustup_dir _rustup_bin
     _arch="$(uname -m)"
     case "${{_arch}}" in
       x86_64|amd64)
@@ -1369,13 +1369,15 @@ resolve_bolt_rt_instr() {
         ;;
     esac
     _rustup_url="https://static.rust-lang.org/rustup/archive/1.29.1/${{_rustup_target}}/rustup-init"
-    _rustup_bin="$(mktemp /tmp/athena_rustup_init.XXXXXX)"
+    _rustup_dir="$(mktemp -d /tmp/athena_rustup_init.XXXXXX)"
+    chmod 0700 "${{_rustup_dir}}"
+    _rustup_bin="${{_rustup_dir}}/rustup-init"
     curl --proto '=https' --tlsv1.2 --fail -sSLo "${{_rustup_bin}}" "${{_rustup_url}}"
     test -s "${{_rustup_bin}}"
     echo "${{_rustup_sha256}}  ${{_rustup_bin}}" | sha256sum -c -
     chmod 0700 "${{_rustup_bin}}"
     "${{_rustup_bin}}" -y --no-modify-path --profile minimal --default-toolchain none
-    rm -f "${{_rustup_bin}}"
+    rm -rf "${{_rustup_dir}}"
     export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
   fi
   for _tc in {tc_list}; do

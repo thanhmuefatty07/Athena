@@ -2448,6 +2448,10 @@ class Plane3FOrch01AndW6Tests(unittest.TestCase):
             self.assertIn("bootstrap_debian13_rust_env", lg_s)
             self.assertIn("cargo fetch --locked", lg_s)
             self.assertIn("ensure_service_probe_bin", lg_s)
+        for wid in ("W1", "W2", "W3", "W4", "W6"):
+            sut_s = plans[wid].remote_scripts["sut"]
+            self.assertIn("mktemp -d /tmp/athena_rustup_init.XXXXXX", sut_s)
+            self.assertIn('_rustup_bin="${_rustup_dir}/rustup-init"', sut_s)
 
 
 if __name__ == "__main__":
