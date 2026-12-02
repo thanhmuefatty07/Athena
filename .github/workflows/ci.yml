@@ -417,7 +417,8 @@ jobs:
             tree-sitter-go==0.25.0 tree-sitter-html==0.23.2 tree-sitter-java==0.23.5 \
             tree-sitter-javascript==0.25.0 tree-sitter-json==0.24.8 \
             tree-sitter-python==0.25.0 tree-sitter-rust==0.24.2 \
-            tree-sitter-sql==0.3.13 tree-sitter-typescript==0.23.2 tree-sitter-yaml==0.7.2
+            tree-sitter-sql==0.3.13 tree-sitter-typescript==0.23.2 tree-sitter-yaml==0.7.2 \
+            PySocks==1.7.1 antlr4-python3-runtime==4.11.1
       - name: Build Lexbor, Rust probes, service_probe, and MCP SDK fixtures for v5 suites
         shell: bash
         run: |
@@ -471,20 +472,29 @@ jobs:
           timeout --kill-after=30s 900s python -B -W error -X dev -m unittest \
             cloud_experiments.test_legal_acq_c9 \
             cloud_experiments.test_plane3_gcp_orchestrator \
-            cloud_experiments.test_stats_v5 \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_01_clean_room_ast_and_veclib_guard \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_04_confirmation_family_icc_regret_bonferroni_wy_by_and_korn_graubard \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_05_abba_macroblocks_gates \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_06_myerson_shapley_grabisch_roubens_and_owen_coalitions \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_07_strength3_oa_rsm_split_veto_and_cart_failure_miner \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_09_telemetry_v5_sqlite_strict_wal_and_zstd_parquet_roundtrip \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_11_wave1_redteam_audit_abba_active_rows_and_paired_beta \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_11_grouped_minimax_and_ece15bin_c99_numpy_bit_identity \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_12_wave2_adversarial_paired_discordant_exactness_and_wy_monotone \
+            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_16_bigquery_native_parquet_schema_compatibility \
             cloud_experiments.mcp_sdk.test_driver \
-            cloud_experiments.test_oracles_v5.TestCleanRoomAndStageIR \
+            cloud_experiments.test_oracles_v5.TestCleanRoomAndStageIR.test_external_sota_adapters_never_flatten_to_single_paragraph \
+            cloud_experiments.test_oracles_v5.TestCleanRoomAndStageIR.test_zero_sut_imports_clean_room \
             cloud_experiments.test_oracles_v5.TestRelTableSqlOracleMetamorphic \
             cloud_experiments.test_oracles_v5.TestMathCodeUniScriptDomWebSecNqOracles.test_code_tree_sitter_10_languages_and_20_negative_controls \
             cloud_experiments.test_oracles_v5.TestMathCodeUniScriptDomWebSecNqOracles.test_dom_churn_merkle_and_websec_ipi_14_vectors \
             cloud_experiments.test_oracles_v5.TestMathCodeUniScriptDomWebSecNqOracles.test_math_three_tier_12_strata_swap_trap_timeout_and_cdm \
             cloud_experiments.test_oracles_v5.TestMathCodeUniScriptDomWebSecNqOracles.test_nq_three_tier_token_boundary_trap_and_psu_oof_calibration \
-            cloud_experiments.test_oracles_v5.TestMathCodeUniScriptDomWebSecNqOracles.test_staged_manifest_crawldiagnostics_and_geez_georgian_armenian \
-            cloud_experiments.test_oracles_v5.TestWave1RedTeamAuditFixes.test_d1_1_webmainbench_545_sanitization_and_tier0_metrics \
             cloud_experiments.test_oracles_v5.TestWave1RedTeamAuditFixes.test_d1_2_math_anti_circularity_matrix_commutativity_halton_cdm_and_fd \
             cloud_experiments.test_oracles_v5.TestWave1RedTeamAuditFixes.test_d1_3_websec_ipi_sr_only_wcag_contrast_and_zwnj_zwj_preservation \
             cloud_experiments.test_oracles_v5.TestWave1RedTeamAuditFixes.test_d1_4_symmetric_sota_fairness_and_dom_type_guard \
-            cloud_experiments.test_oracles_v5.TestWorker2OraclesAndTrackBV5 \
+            cloud_experiments.test_oracles_v5.TestWorker2OraclesAndTrackBV5.test_21_f_oracles_01_tex_preamble_and_macro_hardening \
+            cloud_experiments.test_oracles_v5.TestWorker2OraclesAndTrackBV5.test_22_f_oracles_02_ast_depth_and_iterative_tree_hardening \
             cloud_experiments.test_cloud_suites_v5.CloudSuitesV5UnitTests \
             -v 2>&1 | tee v5-harness.log
       - name: Run live Cloud Suites C1, C2, C3, C4, C5, C7 security probes

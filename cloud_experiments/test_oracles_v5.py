@@ -253,6 +253,28 @@ class TestRelTableSqlOracleMetamorphic(unittest.TestCase):
         self.assertEqual(matched["table_recall"], 1.0)
 
 
+    def test_xml_control_chars_fallback_parses_cleanly(self) -> None:
+        from cloud_experiments import stage_ir_v5
+        from cloud_experiments.athena_cloudbench_runner import safe_dom_to_stage_ir
+
+        messy_html = (
+            "<html><body><main>"
+            "<p>Lead\x00text\x0bsegment</p>"
+            "<table><thead><tr><th>ColA</th><th>ColB</th></tr></thead>"
+            "<tbody><tr><td>Val\x00A</td><td>Val\x0bB</td></tr></tbody></table>"
+            "</main></body></html>"
+        )
+        tbls = self.oracle.extract_tables_from_html(messy_html)
+        self.assertEqual(len(tbls), 1)
+        self.assertEqual(tbls[0].headers, [["ColA", "ColB"]])
+        self.assertEqual(len(tbls[0].grid_2d), 1)
+        rej = self.oracle.evaluate_layout_table_rejection(messy_html, tbls)
+        self.assertEqual(rej["layout_table_count"], 0)
+        ir = safe_dom_to_stage_ir(stage_ir_v5, messy_html, doc_id="ctrl-test")
+        rendered = ir.render_plain_text()
+        self.assertIn("Lead", rendered)
+        self.assertIn("segment", rendered)
+
 class TestMathCodeUniScriptDomWebSecNqOracles(unittest.TestCase):
     def test_math_three_tier_12_strata_swap_trap_timeout_and_cdm(self) -> None:
         oracle = MathThreeTierOracle(sympy_timeout_ms=250.0)

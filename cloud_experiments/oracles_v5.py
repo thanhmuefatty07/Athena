@@ -842,11 +842,19 @@ def _oracle_is_presentation_table(table_el: Any, meta: dict[str, Any]) -> bool:
     return False
 
 
+def _parse_html_for_table_oracle(html_str: str) -> Any:
+    """Parse HTML via lxml treebuilder with stdlib etree fallback for XML-illegal control bytes."""
+    try:
+        return html5lib.parse(html_str or "", treebuilder="lxml", namespaceHTMLElements=False)
+    except ValueError:
+        return html5lib.parse(html_str or "", namespaceHTMLElements=False)
+
+
 class RelTableSqlOracle:
     """Independent WHATWG §4.9.12 Table Oracle + Bipartite Anchor Matching + SQLite STRICT Q1..Q6."""
 
     def extract_tables_from_html(self, html_str: str, *, filter_presentation: bool = True) -> list[Table]:
-        doc = html5lib.parse(html_str or "", treebuilder="lxml", namespaceHTMLElements=False)
+        doc = _parse_html_for_table_oracle(html_str)
         tables: list[Table] = []
         for el in doc.iter():
             if _oracle_el_tag(el) == "table":
@@ -863,7 +871,7 @@ class RelTableSqlOracle:
         raw_html: str,
         candidate_tables: Sequence[Table],
     ) -> dict[str, Any]:
-        doc = html5lib.parse(raw_html or "", treebuilder="lxml", namespaceHTMLElements=False)
+        doc = _parse_html_for_table_oracle(raw_html)
         layout_tables: list[Table] = []
         for el in doc.iter():
             if _oracle_el_tag(el) == "table":

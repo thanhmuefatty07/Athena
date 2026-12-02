@@ -1658,7 +1658,11 @@ def safe_dom_to_stage_ir(
 ) -> Any:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        doc = html5lib.parse(html_str or "", treebuilder="lxml", namespaceHTMLElements=False)
+        try:
+            doc = html5lib.parse(html_str or "", treebuilder="lxml", namespaceHTMLElements=False)
+        except ValueError:
+            # Fall back when real scraped HTML contains NUL/C0 control bytes rejected by lxml.etree
+            doc = stage_ir_mod.parse_html5_document(html_str or "")
     root = doc.getroot() if hasattr(doc, "getroot") else doc
     ir = stage_ir_mod.dom_to_stage_ir(
         root,
