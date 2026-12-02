@@ -1556,6 +1556,7 @@ class TestWorker2OraclesAndTrackBV5(unittest.TestCase):
                 )
                 fake_ppm.write_text(
                     "#!/bin/sh\n"
+                    'for arg in "$@"; do if [ "$arg" = "-ppm" ]; then echo "Unknown option -ppm" >&2; exit 99; fi; done\n'
                     f"{os.sys.executable} -c 'import pathlib; img = bytearray([255]*400); img[5*20+5]=0; pathlib.Path(\"out.pgm\").write_bytes(b\"P5\\n20 20\\n255\\n\" + bytes(img))'\n",
                     encoding="utf-8",
                 )

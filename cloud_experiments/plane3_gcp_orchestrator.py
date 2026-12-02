@@ -2648,6 +2648,8 @@ if gold_non_ok != 0:
         ),
         encoding="utf-8",
     )
+    first_fail = next((g for g in gold_results if g.get("status") not in ACCEPTED_SUCCESS_STATUSES), None)
+    print(f"W5_FIRST_GOLD_FAILURE={{first_fail!r}}", file=sys.stderr)
     raise SystemExit(
         f"Visual CDM gold reference_latex self-check fail-closed invariant violated: non_ok={{gold_non_ok}} (not_run={{gold_not_run}}, compile_errors={{gold_compile_errors}}, invalid_metrics={{gold_invalid_metrics}})"
     )

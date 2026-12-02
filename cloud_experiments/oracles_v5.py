@@ -2711,7 +2711,12 @@ class MathThreeTierOracle:
             if res_b.status == "UNSAFE_TEX_MACRO":
                 return {"status": "UNSAFE_TEX_MACRO", "reason": res_b.reason, "cdm_f1": 0.0}
             if res_a.image is None or res_b.image is None:
-                return {"status": "COMPILE_ERROR", "reason": "xelatex_or_pdftoppm_failed", "cdm_f1": 0.0}
+                return {
+                    "status": "COMPILE_ERROR",
+                    "reason": "xelatex_or_pdftoppm_failed",
+                    "detail": f"cand={res_a.reason or res_a.status};ref={res_b.reason or res_b.status}",
+                    "cdm_f1": 0.0,
+                }
             res = evaluate_visual_cdm_images(res_a.image, res_b.image)
             return {
                 "status": "MEASURED",
@@ -2792,6 +2797,7 @@ class MathThreeTierOracle:
         try:
             pdf_file = work_dir / "formula.pdf"
             compiled = False
+            last_tex_err = ""
             for expr_body in candidates:
                 if pdf_file.exists():
                     pdf_file.unlink()
@@ -2809,26 +2815,31 @@ class MathThreeTierOracle:
                     [xelatex_bin, "-no-shell-escape", "-interaction=nonstopmode", "formula.tex"],
                     cwd=str(work_dir),
                     env=tex_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5.0,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=15.0,
                     check=False,
                 )
                 if r1.returncode == 0 and pdf_file.exists():
                     compiled = True
                     break
+                err_snip = (r1.stderr or r1.stdout or "").strip()[-240:]
+                last_tex_err = f"xelatex_failed:rc={r1.returncode}:{err_snip}"
             if not compiled:
-                return RenderResult(image=None, status="COMPILE_ERROR", reason="xelatex_failed")
+                return RenderResult(image=None, status="COMPILE_ERROR", reason=last_tex_err or "xelatex_failed")
             r2 = subprocess.run(
-                [pdftoppm_bin, "-ppm", "-r", "200", "-singlefile", "formula.pdf", "out"],
+                [pdftoppm_bin, "-r", "200", "-singlefile", "formula.pdf", "out"],
                 cwd=str(work_dir),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15.0,
                 check=False,
             )
             if r2.returncode != 0:
-                return RenderResult(image=None, status="COMPILE_ERROR", reason="pdftoppm_failed")
+                ppm_snip = (r2.stderr or r2.stdout or "").strip()[-240:]
+                return RenderResult(image=None, status="COMPILE_ERROR", reason=f"pdftoppm_failed:rc={r2.returncode}:{ppm_snip}")
             ppm_file = work_dir / "out.ppm"
             pgm_file = work_dir / "out.pgm"
             img: np.ndarray | None = None
