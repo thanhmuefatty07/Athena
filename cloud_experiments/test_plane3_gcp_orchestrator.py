@@ -2434,5 +2434,21 @@ class Plane3FOrch01AndW6Tests(unittest.TestCase):
             self.assertEqual(wave_ids, ["W6"])
 
 
+    def test_debian13_no_python3_pyarrow_and_loadgen_rust_bootstrap(self) -> None:
+        plans = p3.build_default_wave_plans("deb13-pkg-check")
+        for wid, plan in plans.items():
+            for role, script in plan.remote_scripts.items():
+                self.assertNotIn(
+                    "python3-pyarrow",
+                    script,
+                    f"{wid}:{role} must not reference non-existent Debian 13 apt package python3-pyarrow",
+                )
+        for wid in ("W3", "W4"):
+            lg_s = plans[wid].remote_scripts["loadgen"]
+            self.assertIn("bootstrap_debian13_rust_env", lg_s)
+            self.assertIn("cargo fetch --locked", lg_s)
+            self.assertIn("ensure_service_probe_bin", lg_s)
+
+
 if __name__ == "__main__":
     unittest.main()

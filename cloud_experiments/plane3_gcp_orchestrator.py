@@ -1346,7 +1346,7 @@ resolve_bolt_rt_instr() {
   sudo apt-get install -y --no-install-recommends \\
     build-essential pkg-config cmake clang lld llvm linux-perf \\
     iproute2 ethtool curl ca-certificates git openssl unzip \\
-    python3 python3-pyarrow libjemalloc2
+    python3 libjemalloc2
   if ! sudo apt-get install -y --no-install-recommends libmimalloc3 2>/dev/null; then
     sudo apt-get install -y --no-install-recommends libmimalloc2.0
   fi{bolt_install_block}
@@ -2166,6 +2166,7 @@ def render_two_vm_loadgen_script(wave_id: str, sut_arch: str, run_id: str) -> st
     """Render Load-Gen script with dynamic NIC detection, SUT-filtered `tc prio`, TLS CA verification, and CSPRNG auth."""
     return (
         _common_lssd_mount_prelude()
+        + _debian13_rustup_bootstrap_snippet(install_bolt=False, toolchains=("1.99.1",))
         + f"""
 RUN_ID={shlex.quote(run_id)}
 WAVE_ID={shlex.quote(wave_id)}
@@ -2182,8 +2183,11 @@ fi
 MCP_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:?FATAL: ATHENA_L03_AUTH_TOKEN must be set (fail-closed)}}"
 [[ -s "${{SUT_CA_PEM_PATH}}" ]] || {{ echo "FATAL: missing or empty SUT_CA_PEM_PATH ${{SUT_CA_PEM_PATH}}" >&2; exit 1; }}
 
-sudo apt-get update -qq
-sudo apt-get install -y --no-install-recommends iproute2 ethtool iputils-ping python3 python3-pyarrow
+bootstrap_debian13_rust_env
+sudo apt-get install -y --no-install-recommends iputils-ping
+export RUSTUP_TOOLCHAIN="1.99.1"
+cargo fetch --locked --manifest-path "${{REPO_DIR}}/Cargo.toml"
+PYTHONPATH="${{REPO_DIR}}" python3 -c "from cloud_experiments.cloud_suites_v5 import ensure_service_probe_bin; print(ensure_service_probe_bin())"
 
 NIC="$(ip -o route get "${{SUT_INTERNAL_IP}}" | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
 if [[ -z "${{NIC}}" ]]; then
@@ -2323,7 +2327,7 @@ sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends \\
   texlive-xetex texlive-latex-extra texlive-science lmodern poppler-utils \\
   python3-numpy python3-scipy python3-pil \\
-  python3-html5lib python3-regex python3-lxml python3-pyarrow
+  python3-html5lib python3-regex python3-lxml
 
 xelatex --version | head -n 2 > "${{ARTIFACTS_DIR}}/raw/xelatex_version.txt"
 pdftoppm -v 2>&1 | head -n 2 > "${{ARTIFACTS_DIR}}/raw/poppler_version.txt"
