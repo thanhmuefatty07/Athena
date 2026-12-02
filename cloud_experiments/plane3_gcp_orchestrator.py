@@ -2590,7 +2590,7 @@ for f_entry in selected_formulas:
             f"{{corpus_format}}-format formula {{f_entry['formula_id']!r}} missing contenders {{missing_cids}}"
         )
 
-cdm_workers = 1 if len(selected_formulas) <= 10 else min(8, os.cpu_count() or 4)
+cdm_workers = 1 if len(selected_formulas) <= 10 else min(4, os.cpu_count() or 4)
 
 def _eval_gold_one(f_entry):
     ref_latex = f_entry["reference_latex"]
@@ -2697,9 +2697,20 @@ cand_tasks = [
     for f_entry in selected_formulas
     for cid in ordered_cids
 ]
+print(
+    f"W5_PHASE1_DONE passed={{len(gold_results) - gold_non_ok}}/{{len(gold_results)}} workers={{cdm_workers}}",
+    file=sys.stderr,
+    flush=True,
+)
 if cdm_workers > 1:
     with ThreadPoolExecutor(max_workers=cdm_workers) as pool:
-        cand_pairs = list(pool.map(_eval_cand_one, cand_tasks))
+        cand_futs = [pool.submit(_eval_cand_one, t) for t in cand_tasks]
+        cand_pairs = []
+        total_cand = len(cand_futs)
+        for idx_c, fut in enumerate(cand_futs, 1):
+            cand_pairs.append(fut.result())
+            if idx_c % 100 == 0 or idx_c == total_cand:
+                print(f"W5_PHASE2_PROGRESS done={{idx_c}}/{{total_cand}}", file=sys.stderr, flush=True)
 else:
     cand_pairs = [_eval_cand_one(t) for t in cand_tasks]
 for f_entry, cid, res in cand_pairs:

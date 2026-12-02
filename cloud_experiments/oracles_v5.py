@@ -24,11 +24,12 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import unicodedata
 import urllib.parse
 
@@ -2496,6 +2497,46 @@ def parse_formula_to_canonical_ast(formula_or_mathml: str) -> OrderedTreeNode:
     return _LatexAstParser(s).parse()
 
 
+def _run_bounded_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None,
+    log_path: Path,
+    timeout_s: float,
+) -> tuple[int, str]:
+    with log_path.open("wb") as log_fh:
+        proc = subprocess.Popen(
+            list(cmd),
+            cwd=str(cwd),
+            env=dict(env) if env is not None else None,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            rc = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, AttributeError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            return -9, f"timeout>{timeout_s}s"
+    try:
+        snip = log_path.read_text(encoding="utf-8", errors="replace").strip()[-240:]
+    except OSError:
+        snip = ""
+    return int(rc), snip
+
+
 class MathThreeTierOracle:
     """3-Tier Deterministic Math Oracle across 12 HTML strata + 250ms SymPy/Halton + Honest Visual CDM."""
 
@@ -2754,7 +2795,7 @@ class MathThreeTierOracle:
                 elif j < n:
                     j += 1
                 cmd = body[i:j]
-                if cmd in (r"\frac", r"\sqrt", r"\left", r"\right", r"\begin", r"\end", r"\binom", r"\text", r"\mathrm", r"\mathbf"):
+                if cmd in (r"\frac", r"\sqrt", r"\left", r"\right", r"\begin", r"\end", r"\binom", r"\text", r"\mathrm", r"\mathbf", r"\\"):
                     out.append(cmd)
                 else:
                     r_c, g_c, b_c = _CDM_TOKEN_PALETTE[tok_idx % len(_CDM_TOKEN_PALETTE)]
@@ -2811,35 +2852,28 @@ class MathThreeTierOracle:
                     "\\end{document}\n"
                 )
                 (work_dir / "formula.tex").write_text(tex_doc, encoding="utf-8")
-                r1 = subprocess.run(
-                    [xelatex_bin, "-no-shell-escape", "-interaction=nonstopmode", "formula.tex"],
-                    cwd=str(work_dir),
+                r1_rc, err_snip = _run_bounded_subprocess(
+                    [xelatex_bin, "-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "formula.tex"],
+                    cwd=work_dir,
                     env=tex_env,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=15.0,
-                    check=False,
+                    log_path=work_dir / "xelatex.out",
+                    timeout_s=15.0,
                 )
-                if r1.returncode == 0 and pdf_file.exists():
+                if r1_rc == 0 and pdf_file.exists():
                     compiled = True
                     break
-                err_snip = (r1.stderr or r1.stdout or "").strip()[-240:]
-                last_tex_err = f"xelatex_failed:rc={r1.returncode}:{err_snip}"
+                last_tex_err = f"xelatex_failed:rc={r1_rc}:{err_snip}"
             if not compiled:
                 return RenderResult(image=None, status="COMPILE_ERROR", reason=last_tex_err or "xelatex_failed")
-            r2 = subprocess.run(
+            r2_rc, ppm_snip = _run_bounded_subprocess(
                 [pdftoppm_bin, "-r", "200", "-singlefile", "formula.pdf", "out"],
-                cwd=str(work_dir),
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=15.0,
-                check=False,
+                cwd=work_dir,
+                env=None,
+                log_path=work_dir / "pdftoppm.out",
+                timeout_s=15.0,
             )
-            if r2.returncode != 0:
-                ppm_snip = (r2.stderr or r2.stdout or "").strip()[-240:]
-                return RenderResult(image=None, status="COMPILE_ERROR", reason=f"pdftoppm_failed:rc={r2.returncode}:{ppm_snip}")
+            if r2_rc != 0:
+                return RenderResult(image=None, status="COMPILE_ERROR", reason=f"pdftoppm_failed:rc={r2_rc}:{ppm_snip}")
             ppm_file = work_dir / "out.ppm"
             pgm_file = work_dir / "out.pgm"
             img: np.ndarray | None = None

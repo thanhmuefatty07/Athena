@@ -1647,6 +1647,31 @@ class TestWorker2OraclesAndTrackBV5(unittest.TestCase):
         self.assertEqual(res["matched_tokens"], 3)
         self.assertEqual(res["cdm_f1"], 1.0)
 
+    def test_24_bounded_subprocess_kills_grandchild_no_pipe_hang(self) -> None:
+        import tempfile
+        import time
+        from pathlib import Path
+        import cloud_experiments.oracles_v5 as ov5
+
+        colored = ov5.MathThreeTierOracle._colorize_latex_tokens_for_cdm(r"\begin{matrix} a \\ b \end{matrix}")
+        self.assertIn(r"\\", colored)
+        self.assertNotIn(r"{\\}", colored)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            t0 = time.monotonic()
+            rc, snip = ov5._run_bounded_subprocess(
+                ["/bin/sh", "-c", "sleep 30 & wait"],
+                cwd=td_p,
+                env=None,
+                log_path=td_p / "hang.log",
+                timeout_s=0.4,
+            )
+            dt = time.monotonic() - t0
+            self.assertEqual(rc, -9)
+            self.assertIn("timeout", snip)
+            self.assertLess(dt, 3.0)
+
 
 if __name__ == "__main__":
     unittest.main()
