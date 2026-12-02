@@ -2378,7 +2378,8 @@ EOF
 }}
 
 PYTHONPATH="${{REPO_DIR}}" python3 - "${{ARTIFACTS_DIR}}/raw/w5_visual_cdm_results.json" "${{FORMULA_COUNT}}" "${{REPO_DIR}}/cloud_experiments/w5_math_120_corpus.jsonl" <<'__PY_CDM__'
-import json, math, numbers, shutil, sys
+from concurrent.futures import ThreadPoolExecutor
+import json, math, numbers, os, shutil, sys
 from pathlib import Path
 from cloud_experiments.oracles_v5 import MathThreeTierOracle
 
@@ -2589,18 +2590,26 @@ for f_entry in selected_formulas:
             f"{{corpus_format}}-format formula {{f_entry['formula_id']!r}} missing contenders {{missing_cids}}"
         )
 
+cdm_workers = 1 if len(selected_formulas) <= 10 else min(8, os.cpu_count() or 4)
+
+def _eval_gold_one(f_entry):
+    ref_latex = f_entry["reference_latex"]
+    if not ref_latex.strip():
+        return f_entry, {{"status": "COMPILE_ERROR", "reason": "empty_reference_latex", "cdm_f1": 0.0}}
+    return f_entry, oracle.evaluate_visual_cdm(ref_latex, ref_latex, xelatex_bin=xel, pdftoppm_bin=ppm)
+
 # Phase 1: Fail-closed 120/120 gold reference_latex self-check
 gold_results = []
 gold_not_run = 0
 gold_compile_errors = 0
 gold_invalid_metrics = 0
 gold_non_ok = 0
-for f_entry in selected_formulas:
-    ref_latex = f_entry["reference_latex"]
-    if not ref_latex.strip():
-        res = {{"status": "COMPILE_ERROR", "reason": "empty_reference_latex", "cdm_f1": 0.0}}
-    else:
-        res = oracle.evaluate_visual_cdm(ref_latex, ref_latex, xelatex_bin=xel, pdftoppm_bin=ppm)
+if cdm_workers > 1:
+    with ThreadPoolExecutor(max_workers=cdm_workers) as pool:
+        gold_pairs = list(pool.map(_eval_gold_one, selected_formulas))
+else:
+    gold_pairs = [_eval_gold_one(x) for x in selected_formulas]
+for f_entry, res in gold_pairs:
     status = res.get("status") if isinstance(res, dict) else "INVALID_RESULT"
     metrics_ok, cdm_val, clean_res = _validate_oracle_metrics(
         res, allow_none_all=(status in ("NOT_RUN", "COMPILE_ERROR"))
@@ -2648,7 +2657,16 @@ if gold_non_ok != 0:
         ),
         encoding="utf-8",
     )
-    first_fail = next((g for g in gold_results if g.get("status") not in ACCEPTED_SUCCESS_STATUSES), None)
+    first_fail = next(
+        (
+            g
+            for g in gold_results
+            if (g.get("status") not in ACCEPTED_SUCCESS_STATUSES)
+            or (not isinstance(g.get("cdm_f1"), (int, float)))
+            or (g.get("cdm_f1") < 0.99)
+        ),
+        None,
+    )
     print(f"W5_FIRST_GOLD_FAILURE={{first_fail!r}}", file=sys.stderr)
     raise SystemExit(
         f"Visual CDM gold reference_latex self-check fail-closed invariant violated: non_ok={{gold_non_ok}} (not_run={{gold_not_run}}, compile_errors={{gold_compile_errors}}, invalid_metrics={{gold_invalid_metrics}})"
@@ -2666,14 +2684,26 @@ per_contender_counts = {{
     for cid in ordered_cids
 }}
 
-for f_entry in selected_formulas:
-    ref_latex = f_entry["reference_latex"]
-    for cid in ordered_cids:
-        cand_latex = f_entry["candidates"][cid]
-        if not cand_latex.strip():
-            res = {{"status": "COMPILE_ERROR", "reason": "empty_candidate_latex", "cdm_f1": 0.0}}
-        else:
-            res = oracle.evaluate_visual_cdm(cand_latex, ref_latex, xelatex_bin=xel, pdftoppm_bin=ppm)
+def _eval_cand_one(task):
+    f_entry, cid, cand_latex = task
+    if not cand_latex.strip():
+        return f_entry, cid, {{"status": "COMPILE_ERROR", "reason": "empty_candidate_latex", "cdm_f1": 0.0}}
+    return f_entry, cid, oracle.evaluate_visual_cdm(
+        cand_latex, f_entry["reference_latex"], xelatex_bin=xel, pdftoppm_bin=ppm
+    )
+
+cand_tasks = [
+    (f_entry, cid, f_entry["candidates"][cid])
+    for f_entry in selected_formulas
+    for cid in ordered_cids
+]
+if cdm_workers > 1:
+    with ThreadPoolExecutor(max_workers=cdm_workers) as pool:
+        cand_pairs = list(pool.map(_eval_cand_one, cand_tasks))
+else:
+    cand_pairs = [_eval_cand_one(t) for t in cand_tasks]
+for f_entry, cid, res in cand_pairs:
+    if True:
         status = res.get("status") if isinstance(res, dict) else "INVALID_RESULT"
         if status == "NOT_RUN":
             candidate_not_run += 1

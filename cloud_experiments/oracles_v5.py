@@ -2947,9 +2947,17 @@ def _resample_mask_24x24(mask: np.ndarray, size: int = 24) -> np.ndarray:
     y_off = (side - mh) // 2
     x_off = (side - mw) // 2
     sq[y_off : y_off + mh, x_off : x_off + mw] = mask
-    ry = np.clip((np.linspace(0, side - 1e-6, size)).astype(np.int32), 0, side - 1)
-    rx = np.clip((np.linspace(0, side - 1e-6, size)).astype(np.int32), 0, side - 1)
-    return (sq[np.ix_(ry, rx)].astype(np.uint8)) * 255
+    if side <= size:
+        ry = np.clip((np.linspace(0, side - 1e-6, size)).astype(np.int32), 0, side - 1)
+        rx = np.clip((np.linspace(0, side - 1e-6, size)).astype(np.int32), 0, side - 1)
+        return (sq[np.ix_(ry, rx)].astype(np.uint8)) * 255
+    out = np.zeros((size, size), dtype=np.uint8)
+    ys, xs = np.nonzero(sq)
+    if ys.size > 0:
+        by = np.clip((ys * size) // side, 0, size - 1)
+        bx = np.clip((xs * size) // side, 0, size - 1)
+        out[by, bx] = 255
+    return out
 
 
 def bitmap_iou(bm_a: np.ndarray, bm_b: np.ndarray) -> float:

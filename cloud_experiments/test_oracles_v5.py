@@ -1630,6 +1630,23 @@ class TestWorker2OraclesAndTrackBV5(unittest.TestCase):
         finally:
             oracle.close()
 
+    def test_23_resample_mask_thin_stroke_max_binning(self) -> None:
+        import numpy as np
+        import cloud_experiments.oracles_v5 as ov5
+
+        bm = ov5._resample_mask_24x24(np.ones((2, 180), dtype=bool), 24)
+        self.assertGreater(int(np.sum(bm > 0)), 0)
+        self.assertEqual(ov5.bitmap_iou(bm, bm), 1.0)
+
+        img = np.full((80, 220, 3), 255, dtype=np.uint8)
+        img[40:42, 20:200] = (0, 0, 0)
+        img[15:35, 100:112] = (180, 35, 45)
+        img[48:68, 100:112] = (30, 105, 190)
+        res = ov5.evaluate_visual_cdm_images(img, img)
+        self.assertEqual(len(res["boxes_a"]), 3)
+        self.assertEqual(res["matched_tokens"], 3)
+        self.assertEqual(res["cdm_f1"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
