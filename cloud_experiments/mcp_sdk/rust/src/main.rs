@@ -48,7 +48,21 @@ const DEFAULT_MAX_INFLIGHT_PROBES: usize = 2;
 const DEFAULT_MAX_ALLOWED_INFLIGHT_PROBES: usize = 8;
 const HARD_MAX_ALLOWED_INFLIGHT_PROBES: usize = 512;
 const HTTP_HEADER_READ_TIMEOUT_MS: u64 = 1_200;
+const MIN_HEADER_READ_TIMEOUT_MS: u64 = 100;
+const MAX_HEADER_READ_TIMEOUT_MS: u64 = 300_000;
 const BACKEND_IO_TIMEOUT_MS: u64 = 1_500;
+
+fn parse_header_read_timeout_ms(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(HTTP_HEADER_READ_TIMEOUT_MS)
+        .clamp(MIN_HEADER_READ_TIMEOUT_MS, MAX_HEADER_READ_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+fn resolve_header_read_timeout() -> Duration {
+    parse_header_read_timeout_ms(env::var("ATHENA_MCP_HEADER_TIMEOUT_MS").ok().as_deref())
+}
 
 fn max_allowed_inflight_probes() -> usize {
     env::var("ATHENA_MCP_MAX_INFLIGHT")
@@ -1155,7 +1169,7 @@ async fn run_http(port: u16, limiter: Arc<InflightLimiter>) -> Result<(), Box<dy
         }))
         .layer(middleware::from_fn(authorize));
     let bounded_listener =
-        HeaderTimeoutListener::new(listener, Duration::from_millis(HTTP_HEADER_READ_TIMEOUT_MS));
+        HeaderTimeoutListener::new(listener, resolve_header_read_timeout());
     eprintln!("MCP_READY {bound_port}");
     axum::serve(bounded_listener, app).await?;
     Ok(())
@@ -1871,7 +1885,7 @@ async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
     });
     let app = build_persistent_gateway_router(state, bind_ip).layer(middleware::from_fn(authorize));
     let bounded_listener =
-        HeaderTimeoutListener::new(listener, Duration::from_millis(HTTP_HEADER_READ_TIMEOUT_MS));
+        HeaderTimeoutListener::new(listener, resolve_header_read_timeout());
     eprintln!("MCP_READY {bound_port}");
     axum::serve(bounded_listener, app).await?;
     Ok(())
@@ -2455,5 +2469,26 @@ mod tests {
         assert!(parse_max_inflight_value("0", 512).is_err());
         assert!(parse_max_inflight_value("513", 512).is_err());
         assert!(parse_max_inflight_value("abc", 8).is_err());
+    }
+
+    #[test]
+    fn parse_header_read_timeout_ms_defaults_and_clamps() {
+        assert_eq!(parse_header_read_timeout_ms(None), Duration::from_millis(1_200));
+        assert_eq!(
+            parse_header_read_timeout_ms(Some("15000")),
+            Duration::from_millis(15_000)
+        );
+        assert_eq!(
+            parse_header_read_timeout_ms(Some("10")),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            parse_header_read_timeout_ms(Some("999999")),
+            Duration::from_millis(300_000)
+        );
+        assert_eq!(
+            parse_header_read_timeout_ms(Some("bad")),
+            Duration::from_millis(1_200)
+        );
     }
 }

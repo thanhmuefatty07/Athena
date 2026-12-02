@@ -2048,6 +2048,7 @@ EOF
     ATHENA_MCP_ALLOWED_ORIGINS="https://${{SUT_BIND_IP}}:${{MCP_PORT}},http://${{SUT_BIND_IP}}:${{MCP_PORT}},http://127.0.0.1:${{MCP_INNER_PORT}}" \
     ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY="512" \
     ATHENA_MCP_MAX_INFLIGHT="64" \
+    ATHENA_MCP_HEADER_TIMEOUT_MS="15000" \
     ATHENA_L03_AUTH_TOKEN="${{MCP_AUTH_TOKEN}}" \
     ATHENA_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}" \
     "${{MCP_BIN}}" http-persistent "${{MCP_INNER_PORT}}" \
@@ -2075,7 +2076,10 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
         pass
     finally:
         try:
-            writer.close()
+            if writer.can_write_eof():
+                writer.write_eof()
+            else:
+                writer.close()
         except Exception:
             pass
 
@@ -2085,7 +2089,14 @@ async def _handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
     except Exception:
         cw.close()
         return
-    await asyncio.gather(_pipe(cr, uw), _pipe(ur, cw), return_exceptions=True)
+    try:
+        await asyncio.gather(_pipe(cr, uw), _pipe(ur, cw), return_exceptions=True)
+    finally:
+        for w in (uw, cw):
+            try:
+                w.close()
+            except Exception:
+                pass
 
 async def _main() -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

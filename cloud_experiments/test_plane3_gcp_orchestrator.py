@@ -2457,6 +2457,8 @@ class Plane3FOrch01AndW6Tests(unittest.TestCase):
             self.assertIn('cat > "${TLS_DIR}/mcp_tls_proxy.py" <<\'__PY_TLS_PROXY__\'', sut_s)
             self.assertIn("backlog=1024", sut_s)
             self.assertIn("ulimit -n 65536", sut_s)
+            self.assertIn('ATHENA_MCP_HEADER_TIMEOUT_MS="15000"', sut_s)
+            self.assertIn("write_eof", sut_s)
             lg_s = plans[wid].remote_scripts["loadgen"]
             self.assertIn("ulimit -n 65536", lg_s)
         for wid, plan in plans.items():

@@ -1930,7 +1930,11 @@ def _run_remote_mcp_gateway_suite(
         msg = mcp_driver._request("tools/call", req_id, {"name": tool_name, "arguments": {"fixture_case": "short", "tenant_id": tenant_id}})
         if barrier is not None:
             barrier.wait(timeout=max(15.0, timeout_s))
-        st, dec, _, elapsed_ns = _remote_mcp_exchange(mcp_url, msg, token, verify=eff_verify, timeout_s=timeout_s)
+        t0_call_ns = time.perf_counter_ns()
+        try:
+            st, dec, _, elapsed_ns = _remote_mcp_exchange(mcp_url, msg, token, verify=eff_verify, timeout_s=timeout_s)
+        except (OSError, http.client.HTTPException, TimeoutError):
+            return 0, False, False, (time.perf_counter_ns() - t0_call_ns) / 1_000_000.0
         is_ok, is_sat = _extract_mcp_result(st, dec)
         return st, is_ok, is_sat, elapsed_ns / 1_000_000.0
 
@@ -1965,7 +1969,8 @@ def _run_remote_mcp_gateway_suite(
         })
 
     cancel_id = "c7r-cancel-notif-1"
-    hold_msg = mcp_driver._request("tools/call", cancel_id, {"name": tool_name, "arguments": {"fixture_case": "short", "tenant_id": "tenant-00", "hold_ms": 1500}})
+    hold_ms = 3000 if (wan_profile and "180" in wan_profile) else 1500
+    hold_msg = mcp_driver._request("tools/call", cancel_id, {"name": tool_name, "arguments": {"fixture_case": "short", "tenant_id": "tenant-00", "hold_ms": hold_ms}})
     with ThreadPoolExecutor(max_workers=1) as cpool:
         hold_fut = cpool.submit(_remote_mcp_exchange, mcp_url, hold_msg, token, verify=eff_verify, timeout_s=timeout_s)
         deadline = time.perf_counter() + min(10.0, timeout_s)
