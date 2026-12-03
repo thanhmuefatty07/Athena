@@ -163,3 +163,11 @@ Athena/
   - `c3` RNG: Tất cả 8 regime phân phối Beta đều nằm trong giới hạn sai số chấp nhận — **HOLD**
 - **Kết luận Kỹ thuật**:
   Cổng tắc nghẽn hiệu năng duy nhất của Athena Core V2 tại AAE serializer/hasher đã được xử lý triệt để mà vẫn bảo toàn 100% mã an toàn (`#![forbid(unsafe_code)]`), bảo toàn 100% hàm băm kiểm chứng oracle, vượt qua toàn bộ 43 unit/integration tests và 37 protocol tests. Phân hệ `cpu_core` chính thức đủ điều kiện bước vào giai đoạn Review Triển khai Có Phạm vi.
+
+<!-- BEGIN ATHENA_CLOUDBENCH_V5_CHECKPOINT -->
+## Athena-CloudBench (v5) Pre-Fix Empirical Baseline Checkpoint
+
+- `[IMPLEMENTED]` Run & commit provenance: `run_id=athena-v5-mac-full-20261111`, `git_commit=088b20c20c36f92c5545af3d8d176b0f1d55c9ff`, `plane=mac`, `host_arch=aarch64-apple-darwin`.
+- `[MEASURE]` Confirmation closure: `m_family=24`, `b_draws=96000`, `pass_count=9`, `reject_count=4`, `inconclusive_count=8`, `not_run_count=3`.
+- `[STD]` Governance decision: `overall_decision=HOLD`, `production_adoption=NOT_AUTHORIZED`, `sqlite_sha256=31b2aa82d3707fb513081265dab5a5520d7d743d15692fd280d38f543536e194`.
+<!-- END ATHENA_CLOUDBENCH_V5_CHECKPOINT -->

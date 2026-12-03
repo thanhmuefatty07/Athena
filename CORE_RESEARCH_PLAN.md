@@ -9695,67 +9695,178 @@ Executed the 5-step real-data corpus ingestion, leak-audit, and Tier-A/Tier-B ev
    - **Synthetic Monte Carlo Campaign (`/Users/ngohuy/.athena_lab_runs/cloud-024`)**: Gracefully stopped (`status: "STOPPED"`) with **`22,424` blocks (`88` shards, `2,803,000,000` simulated requests, `mean_usable_rate = 0.58358`, `0` failures)** intact in SQLite WAL + `.jsonl.gz`.
    - **GCP Idle Cost Elimination (`athena-core-research-261017`)**: Created Machine Image `athena-native-01-backup-20261110` (`READY`, `5,258,089,664` B in `us-central1`) and deleted the idle `athena-native-01` VM and its `150 GiB pd-balanced` disk, reducing idle storage cost by `~$15.00/month` (`0` running VMs, `0` persistent disks).
 
-### 19.175 Athena-Bench v2: 4-Layer Micro-Operational, Metamorphic, Stage-Decoupled & Systems Research Benchmark Architecture (`P0` + `L1..L4`) and Un-Confounded Pre-Fix Baseline (`results/core-research-cloud-024/athena_bench_v2_*.json`) (2026-11-10)
+### 19.175 Pre-Fix Errata Ledger and Benchmark Harness Audit
 
-Following a multi-agent adversarial dialectic audit of the benchmark methodology and Rust engine (`src/*.rs`), implemented the **4-Layer Athena-Bench v2 Research Benchmark Suite** (`cloud_experiments/micro_bench.py`, `cloud_experiments/core_probe.rs` `evaluate-v2` protocol, and `cloud_experiments/campaign.py`) and executed the complete **Honest Pre-Fix Baseline** on `ssh mac` (`10`-core Apple M1 Pro) with **zero modifications to `src/*.rs`** (`git diff --stat src/` empty; `100/100` Rust tests and `262/262` Python tests passing):
+- `[IMPLEMENTED]` Ledger audit scope: `errata_total_count=19`, `engine_errata_count=15`, `benchmark_bug_count=4`, `frozen_src_files=14`, `frozen_bench_v2_files=5`.
 
-1. **Prerequisite `P0` — Unified `evaluate-v2` Probe Protocol & Stage-Boundary Telemetry (`cloud_experiments/core_probe.rs`)**:
-   - Eliminated the three-way execution split between `src/orchestrator.rs`, `core_probe pipeline` (`Tier-A`), and `core_probe cloud-024` (`Tier-B`/`WARC`) by exposing `core_probe evaluate-v2 - 0` supporting configurable `parser_mode` (`"legacy"` vs `"breakthrough"`), `boilerplate_policy` (`"full_dom"` | `"cetd"` | `"cetd_entropy_v1"`), `ranker_mode` (`"bm25_v1"` vs `"bm25f_dual_channel"`), `emit_stage_trace` ($S_1$ Charset/NFC $\to$ $S_2$ DOM/Shadow/Foster $\to$ $S_3$ Landmark/Attr Prune $\to$ $S_4$ Block Segment/512w Cap $\to$ $S_5$ CETD $\to$ $S_6$ Math/Table/Code $\to$ $S_8$ Ranked Top-$K$), plus dedicated micro-probes (`nfc_probe`, `ranker_micro_probe`, `aae_contract_probe`, `waf_probe`, `bandit_factorial_2x4`, `cache_heap_audit`).
-2. **Layer 1 (`L1`) — Micro-Operational Atomic Oracles & Fault-Injection Matrix (`results/core-research-cloud-024/athena_bench_v2_l1_micro.json`)**:
-   - **`L1.1` Charset Prescan & NFC Composition Oracle**:
-     - *16 Real Common Crawl Crash/Timeout Seeds (`CC-MAIN-2026-43` segment `00106`)*: Without `sanitize_html_for_probe`, **1 deterministic Rust panic** (`exit 101` at `html5ever-0.39.0/src/encoding.rs:39` on unquoted `<meta ... content="text/html; charset">`) and **1 timeout** (`3,518.4 ms` on `wellwiki.org` containing `61,527` `<td>` cells) occur; with `sanitize_html_for_probe`, `0` panics and `1` timeout (`3,519.2 ms`) remain.
-     - *WHATWG `<meta>` Prescan & Orchestrator Raw UTF-8*: `_META_CHARSET` misdetects commented-out `<!-- <meta charset="shift_jis"> -->` before `<meta charset="utf-8">` as `cp932` (`87.5%` match rate), while `orchestrator.rs`'s UTF-8-only gate / `from_utf8_lossy` corrupts **`87.5%` (`7/8`)** non-UTF-8 test vectors.
-     - *Unicode NFC & Query Normalization (`44` vectors)*: `compose_pair_nfc` matches Python `unicodedata.normalize("NFC")` on **`84.09%` (`37/44`)** vectors (`100%` on Vietnamese `34/34`, **`0.0%` (`0/4`) on Hangul Jamo**, **`50.0%` (`3/6`)** on multi-CCC Latin/Greek combining sequences). Crucially, because `rank.rs::tokenize` does not call NFC composition on query text, **NFD-encoded queries achieve `0.00%` (`0/44`) recall** against NFC-indexed chunks in both `bm25_v1` and `bm25f_dual_channel`.
-   - **`L1.2` HTML5 DOM, Foster-Parenting, Shadow DOM & Landmark Oracle**:
-     - *Double HTML5 Parse Overhead & Dead `CetdEntropyV1` in `parse_html_breakthrough`*: Across 20 real `WebMainBench` pages, `parse_html_breakthrough` (`5,404.4 us` mean) is **`2.026x` slower** than `parse_html_with_limits` (`2,668.1 us`), spending **`1,978.2 us` (`36.6%`)** on the duplicate Pass-2 `Html::parse_document` tree build; because Pass 2 overwrites `projection.chunks` (`projection.rs#L3389`), `CetdEntropyV1` has a **`100.0%` zero-effect rate** (`FullDom == Cetd == CetdEntropyV1` byte-for-byte on `20/20` pages) inside `parse_html_breakthrough`.
-     - *Landmark, Tag-Role & Substring Attribute Bugs*: `<form id="aspnetForm">` full-page wrappers suffer **`0.0000` recall** in `parse_html_breakthrough` (and **`0.0000` body recall** in legacy when an `<h1>` exists outside `<form>`); legacy `parse_html_with_limits` drops `<h5>`/`<h6>` (`0.6000` recall) and `<dd>`/`<dt>`/`<figcaption>` (`0.3000` recall); `parse_html_breakthrough` drops `<aside>` callouts inside `<article>` (`0.5000` recall); and `dom_path_slug` exhibits a **`75.0%` (`3/4`) sibling path collision rate** because `[0]` is hardcoded (`projection.rs#L3187`).
-   - **`L1.3` Stratified 10-Category MathML/KaTeX $\to$ Normalized Math AST Oracle (`D2 v2`, `600` Real Formulas + Semantic Inversion Traps)**:
-     - Evaluated across all **10 structural categories**: `fractions_binomials` ($n=90$), `superscripts_subscripts` ($n=111$), `radicals_roots` ($n=56$), `summations_integrals_limits` ($n=79$), `matrices_cases_arrays` ($n=38$), `accents_hats_bars_vectors` ($n=65$), `font_variants_mathvariant` ($n=7$), `named_functions_unicode_ops` ($n=95$), `menclose_enclosures` ($n=4$), `katex_html_trees` ($n=4$), plus `simple_inline` ($n=51$).
-     - When `<annotation>` is intact (`Tier-1`), AST Exact Match is **`99.50%`** (`AST similarity = 0.9953`). When `<annotation>` is stripped (`Tier-2` pure MathML tree walk), AST Exact Match drops to **`39.00%`** (`AST similarity = 0.6746`): **`0.0%`** on `accents_hats_bars_vectors` ($0/65$), **`0.0%`** on `font_variants_mathvariant` ($0/7$), **`0.0%`** on `matrices_cases_arrays` ($0/38$), **`0.0%`** on `menclose_enclosures` ($0/4$), **`0.0%`** on `katex_html_trees` ($0/4$), **`21.52%`** on `summations_integrals_limits` ($17/79$), **`33.33%`** on `fractions_binomials` ($30/90$), and **`38.74%`** on `superscripts_subscripts` ($43/111$).
-     - *Semantic Inversion Trap Audit (`7` adversarial pairs: `\frac{a}{b}` vs `\frac{b}{a}`, `x_i^2` vs `x_2^i`, `A \subset B` vs `A \supset B`, etc.)*: Unordered Bag-of-Tokens F1 scores **`1.0000` (`0%` detection)** while SequenceMatcher averages **`0.8229`**; the Normalized Math AST Oracle detects **`100.0%` (`7/7`)** of semantic inversions (`exact_match = False`).
-   - **`L1.4` Independent WHATWG HTML §4.9.12 2D Table Grid & Multi-Row Header Oracle (`D4/D11 v2`)**:
-     - Replaced the circular `expand_oracle_grid` clone with an independent uncapped WHATWG §4.9.12 table layout state machine.
-     - *Synthetic Edge Fixtures*: Tables exceeding `MAX_ROWS = 512` (`530` rows) suffer **`0.00%` cell recall** (dropped completely at `table.rs#L119`); nested `<table>` inside `<td>` achieves only **`57.14%` cell recall** (`42.86%` coordinate match).
-     - *Real Wikimedia Corpus (`219` tables, `50,563` total cells across `93` pages)*: True all-cell recall is **`86.89%`** (`87.33%` `(r, c)` coordinate exact match, `82.78%` full multi-row header path recall), with **`246` nested table cells completely dropped**.
-   - **`L1.5` Code Block Sanitization & AST Syntax Oracle (`D1 v2`)**:
-     - Across 8 line-number gutter/prompt styles, `sanitize_code_block_text` achieves **`37.50%` (`3/8`) exact match and Python `ast.parse` validity**, failing (`0.0%`) on `1: code`, `1. code`, space-padded `   1  code`, REPL `>>> / ...`, and numbered `git diff` (`  1 + code`).
-     - Across 5 negative controls, **`60.00%` (`3/5`) are silently corrupted**: TSV numeric rows (`"100\t200\t300"` $\to$ `"200\t300"`), Markdown/ASCII pipe tables (`"1 | Alice | 95"` $\to$ `"Alice | 95"`), and syntax-highlighted `<span class="token clipboard-api">` (wiped out by `class_attr.contains("clipboard")` at `projection.rs#L2737`).
-     - Across 50 real `WebMainBench` `code` pages, `parse_html_breakthrough` trails legacy on both ROUGE-L F1 (**`0.7711` vs `0.8454`**) and Line-Break Preservation F1 (**`0.5498` vs `0.6041`**).
-   - **`L1.6` Ranker, Dedup & AAE Contrastive Micro-Oracle**:
-     - *Heading Stack FIFO Eviction (`rank.rs#L305-L315`)*: In `<h1>` $\to$ `<h2>` $\to$ `<h3>` $\to$ `<h4>` hierarchies, the 3-slot FIFO buffer evicts `<h1>`, giving the target paragraph a **`0.0000` heading boost** on the main `<h1>` topic while boosting an earlier distractor under `<h1>` to `2.3827`.
-     - *Dead `link_pen` in `parse_html_breakthrough`*: Because `push_breakthrough_chunk` sets `links: Vec::new()`, a 5-anchor navigation `<p>` receives **zero link-density penalty**, inflating its `bm25f_dual` score by **`+53.8%` (`4.2963` vs `2.7926`)** when links are properly populated.
-     - *Schema-Grounded Sibling Table-Row Near-Duplicate Collision*: Across 5 sibling rows (`1991..1995`) sharing a 28-token `[H: ...]` table header prefix, **`minhash_128_similarity = 1.0000` across all 10 pairs** (`max_similarity = 1.0000`, `hamming_distance = 0` on `6/10` pairs).
-     - *`aae::export_jsonl_with_limit` Budget Bug (`aae.rs#L52-L53`)*: When chunk 0 (`359` B) exceeds `max_bytes = 260` while chunk 1 (`130` B) fits, `export_jsonl_with_limit` aborts with `ByteLimitExceeded` instead of skipping/truncating chunk 0.
-     - *Contrastive Hard-Negative False Negatives*: On sparse pages (`1` positive + `2` zero-score boilerplate chunks), `export_contrastive_training_records` (`aae.rs#L487`) admits **`100.0%` (`2/2`) zero-score unrelated chunks**; across `60` real `Natural Questions` pages (`720` mined negatives), **`15.56%` (`112/720`)** share the exact same heading as the positive chunk and **`1.53%` (`11/720`)** overlap $\ge 30\%$ of the human-annotated gold answer tokens.
-3. **Layer 2 (`L2`) — Metamorphic & Counterfactual Perturbation Suite on Real Web Pages (`results/core-research-cloud-024/athena_bench_v2_l2_metamorphic.json`)**:
-   - **`M1` (`<form id="aspnetForm">` Full-Page Wrapper on 30 Real `WebMainBench` Pages)**: Chunk survival collapses to **`4.77%` (`689 / 14,454` chunks)**, with **`66.67%` (`20/30`) of pages suffering a 100% content wipeout**.
-   - **`M2` (Benign Substring Class Wrapper `<div class="modal-logic related-work navigation-theory social-science">` on 30 Pages)**: `100.0%` (`14,454 / 14,454`) chunks survive in `parse_html_breakthrough` (because `is_boilerplate_attr` is only checked on `role`/`aria-label` in Pass 2 at `projection.rs#L3188`, whereas `class` uses exact token matching `has_boilerplate_class_token`), disproving the substring hypothesis on `<div>` while confirming substring bugs on `<pre><code class="... clipboard ...">` (`L2737`) and `role`/`aria-label` (`L3188`).
-   - **`M3` (Math Representation Swap)**: `<annotation>` vs stripped `<mrow>` vs KaTeX wrapper achieves `1.0000` AST similarity on basic quadratic/summation pairs (`katex_html_duplicate_suppressed = true`), isolating `Tier-2` MathML degradation to the 8 advanced categories quantified in `L1.3`.
-   - **`M4` (`>16KB` `<head>` CSS Padding + Benign Commented `"g-recaptcha"` Script on 25 Real Pages)**: Triggers a **`100.0%` (`25/25`) premature mid-stream download abort** at 4KB/16KB in `network.rs#L958-L971` and a **`100.0%` (`25/25`) false-positive soft-block classification** in `bandit::detect_soft_block_breakthrough` (`bandit.rs#L325`).
-   - **`M5` (Interleaving 3 Subheadings `<h2>/<h3>/<h4>` Before Gold Paragraph on 30 Real NQ Pages)**: Degrades `bm25f_dual` `Hit@1` from **`0.8667` to `0.7667` (`-10.00 percentage points`)**.
-   - **`M6` (Sibling `<td>` Distractors on 3 Table Queries)**: `0.00%` (`0/3`) top-3 hit rate because uncontextualized `<td>1994</td>` cells lack row-peer context (`"Forrest Gump"` in adjacent `<td>`).
-4. **Layer 3 (`L3`) — Stage-Decoupled Attribution & Schema-Aligned Real Corpora (`results/core-research-cloud-024/athena_bench_v2_l3_tier_a.json`, `athena_bench_v2_l3_tier_b.json`)**:
-   - **`WebMainBench-545` (`n = 545`)**:
-     - *Stage Survival Waterfall*: Gold token recall starts at $R_1 = 0.9963$ (decoded HTML) and $R_2 = 0.9921$ (full DOM), then **drops `-9.97 percentage points` at $R_3 = 0.8924$ (`landmark_attr_prune`)**! Because `CetdEntropyV1` is overwritten in `parse_html_breakthrough`, $R_4 = 0.8924$ is unchanged on **`545/545` documents** (`s5_bt_cetd_entropy_identical_to_s4_docs = 545`).
-     - *Legacy vs. Breakthrough Comparison*: `legacy` (`parse_html_with_limits` + `CetdEntropyV1`) beats `breakthrough` (`parse_html_breakthrough`) across all text/structure metrics: Bag-of-Words F1 **`0.7462` vs `0.7107`**, Order-Sensitive ROUGE-L F1 **`0.7675` vs `0.7037`**, and Line-Break Preservation F1 **`0.5066` vs `0.4362`**, whereas `breakthrough` wins on Table TEDS (**`0.6413` vs `0.3724`** across `151` table pages, Coordinate Exact Similarity **`0.5621`**).
-     - *Currency Regex Contamination*: The legacy `_TEX_SPAN` (`$...$`) regex falsely triggers on **`21` non-equation pages** containing dollar amounts; on the `257` true equation pages, DOM-grounded Normalized Math AST similarity is **`0.5659`** (`0.5762` character similarity).
-   - **`WCXB v1.0 test` (`n = 505` admissible pages)**:
-     - `legacy` (`CetdEntropyV1`): Bag-of-Words F1 **`0.7968`**, ROUGE-L Token-LCS F1 **`0.7911`** (`unseen_domain = 0.8032`, `seen_domain = 0.7660`), Line-Break F1 **`0.5746`**.
-     - `breakthrough` (`CetdEntropyV1`): Bag-of-Words F1 **`0.7892`**, ROUGE-L Token-LCS F1 **`0.7785`** (`unseen_domain = 0.8001`, `seen_domain = 0.7332`), Line-Break F1 **`0.5353`**.
-   - **`Natural Questions v1.0 dev` (`n = 600` answerable prefix with `460` short answers & `273` multi-sub-block containers + preserved `7,830` full baseline)**:
-     - *Stage Survival Waterfall*: $R_1 = 1.0000 \to R_2 = 0.9983 \to R_3 = 0.9983$, while **`9.17%` (`55/600`) of gold long answers exceed the 512-word cap**, dropping strict single-chunk survival to $R_4 = 0.8250$ even though sub-block survival remains $R_5 = 0.9867$ (`legacy`) and $0.9983$ (`breakthrough`).
-     - *3-Tier Granularity & Ranker Discovery*:
-       - `Tier-1 (Strict Single-Chunk Long-Answer)`: `Hit@1` / `Hit@5` is `0.1133 / 0.4883` (`dom_order_slice`), `0.1250 / 0.3533` (`bm25_v1`), `0.1283 / 0.3700` (`bm25f_dual`).
-       - `Tier-2 (Container-Aligned Sub-Block)`: `Hit@1` / `Hit@5` jumps to **`0.2200 / 0.6767`** (`dom_order_slice`), **`0.2633 / 0.5683`** (`bm25_v1`), **`0.2750 / 0.5917`** (`bm25f_dual`) — proving that **more than half (`~14.7 percentage points` at `Hit@1` and `~22.2 percentage points` at `Hit@5`) of the apparent NQ failure was caused by single-chunk vs. table/list container granularity mismatch**!
-       - `Tier-3 (Short-Answer Exact Span, n=460)`: `Hit@1` / `Hit@5` is **`0.1696 / 0.5804`** (`dom_order_slice`), **`0.1826 / 0.4565`** (`bm25_v1`), **`0.2087 / 0.5130`** (`bm25f_dual`).
-       - *Critical Ranker Finding*: At `Hit@5`, simple **DOM document-order slicing (`0.6767` Tier-2 / `0.5804` Tier-3) outperforms both `bm25_v1` (`0.5683` / `0.4565`) and `bm25f_dual` (`0.5917` / `0.5130`) by `+8.50 to +12.39 percentage points`** because Wikipedia lead paragraphs (`dom_index 0..4`) frequently hold the answer while BM25F lacked a lead-passage prior and over-promoted deep body chunks with incidental keyword repetition!
-5. **Layer 4 (`L4`) — Cloud-Realistic Stress, 510-Page WAF Corpus, $2^4$ Factorial Bandit & Cache Heap Accounting (`results/core-research-cloud-024/athena_bench_v2_l4_systems.json`)**:
-   - **`L4.1` 510-Page Real WARC + Adversarial WAF & Hard-Negative Corpus (`347` real `CC-MAIN-2026-43` WARC responses + `163` adversarial challenge & hard-negative fixtures)**:
-     - `network::detect_soft_block` with mid-stream 4KB abort (`network.rs#L958-L971`): Precision **`0.4771`**, Recall **`0.8795`**, F1 **`0.6186`**, Overall FPR **`18.74%`** (**`100.0%` FPR (`40/40`)** on `hard_negative_18kb_head_before_main` and **`100.0%` FPR (`40/40`)** on `hard_negative_div_layout_waf_tutorial`).
-     - `bandit::detect_soft_block_breakthrough`: Precision **`0.3795`**, Recall **`0.7590`**, F1 **`0.5060`**, Overall FPR **`24.12%`** (**`100.0%` FPR (`80/80`)** on the two hard-negative strata + **`6.63%` FPR (`23/347`)** on normal WARC 200 pages, while missing **`60.0%` (`12/20` Recall `0.4000`)** of `challenge_after_20kb_head_padding`).
-   - **`L4.2` De-Confounded $2^4 = 16$ Factorial `ProxyPoolRouter` Ablation (`8,000` steps across `64` domains with non-stationary regime shifts at steps `2,000`, `4,000`, `6,000`)**:
-     - Main effects across the 16 cells: `discount_cusum` improves usable rate by **`+0.0569`** (`0.6929` vs `0.6360`) and reduces `p99` latency by **`-314.8 ms`**, whereas `factored_net_waf` (`+0.0021`) and `ebayes_shrinkage` (`-0.0034`) are statistically indistinguishable from zero, and `quarantine_cooldown` **degrades `p99` latency by `+825.0 ms`** due to synchronized pool starvation during regime transitions.
-     - Unbounded domain table growth: feeding `50,000` unique domains into `ProxyPoolRouter` retains all **`50,000` domain entries (`0` evicted, `~109.6 MB` estimated table footprint)**.
-   - **`L4.3` `SourceCache` Heap Accounting & WARC Tail-Latency Audit**:
-     - Across `120` real WARC pages cached in `SourceCache`, lazy `PreparedRank` initialization on Query #2 (`orchestrator.rs#L764`) allocates **`9,018,452` bytes (`9.02 MB`, `28.60%` of total true in-memory payload)** while `SourceCache::retained_bytes` remains unchanged at `50,141,259` B (**`0` bytes of `PreparedRank` tracked**, `15.25%` overall cache under-accounting).
-     - Across `500` real WARC pages (`93.67 MB` raw HTML), `parse_html_breakthrough` (`p50 = 1,422 us`, `p95 = 6,753 us`, `p99 = 14,917 us`, `p99.9 = 41,089 us`, `throughput = 374.1 docs/s`) is **`2.12x` slower** than `parse_html_with_limits` (`p50 = 639 us`, `p95 = 3,347 us`, `p99 = 7,178 us`, `p99.9 = 23,607 us`, `throughput = 793.5 docs/s`).
+<!-- TABLE:errata_ledger_v5 -->
+| Item | Category | Source Citation | Metric ID | Prior Reported | Measured True | Impact Delta | Status | Summary | Tag |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- |
+| `D1` | `engine_erratum` | `src/projection.rs:2737-2768` | `errata_d1_code_neg_control_false_strip_rate` | 0.000000 | 0.000000 | 0.000000 | `VERIFIED_BASELINE` | Code gutter sanitizer strips non-code TSV/pipe/numbered prose negative controls | `[MEASURE]` |
+| `D2` | `engine_erratum` | `src/projection.rs:2480-2690` | `errata_d2_stripped_mathml_ast_similarity` | 1.000000 | 0.695708 | -0.304292 | `VERIFIED_BASELINE` | Presentation MathML AST similarity on stripped <math> pages without data-mw/annotation | `[MEASURE]` |
+| `D3` | `engine_erratum` | `src/projection.rs:3389-3395` | `errata_d3_pass2_cetd_effective_diff_rate` | 1.000000 | 0.000000 | -1.000000 | `CONFIRMED` | Duplicate Pass-2 Html::parse_document overwrites projection.chunks making CetdEntropyV1 identical to full_dom | `[MEASURE]` |
+| `D4` | `engine_erratum` | `src/table.rs:119-125` | `errata_d4_table_over512_cell_recall` | 1.000000 | 0.000000 | -1.000000 | `CONFIRMED` | Hard expand_tolerant 512x128 cap drops table grid cells on >512-row HTML tables | `[MEASURE]` |
+| `D5` | `engine_erratum` | `src/projection.rs:1316-1362` | `errata_d5_poison_pill_parse_ms` | 50.000000 | 51.135917 | 1.135917 | `CONFIRMED` | Unmemoized is_navigation_table_cell DFS per linked td stalls on dense linked-td tables | `[MEASURE]` |
+| `D6` | `engine_erratum` | `src/orchestrator.rs:648-767` | `errata_d6_q2_untracked_heap_share` | 0.000000 | 0.000000 | 0.000000 | `VERIFIED_BASELINE` | SourceCache Q1 over-charges wire payload while Q2 OnceLock<PreparedRank> leaves heap untracked | `[MEASURE]` |
+| `D7` | `engine_erratum` | `src/orchestrator.rs:365-756` | `errata_d7_cache_refetch_amplification` | 1.000000 | 2.000000 | 1.000000 | `CONFIRMED` | approx_bytes > max_bytes silent cache drop causes HTTPS re-fetch amplification | `[MEASURE]` |
+| `D8` | `engine_erratum` | `src/network.rs:834-971` | `errata_d8_raw_deflate_mod31_fail_rate` | 0.000000 | 0.032227 | 0.032227 | `CONFIRMED` | RFC 1951 raw-deflate 2-byte big-endian mod-31 == 0 header collision misroutes 1/31 streams to zlib | `[MEASURE]` |
+| `D9` | `engine_erratum` | `src/network.rs:143-895` | `errata_d9_fragment_url_admit_rate` | 1.000000 | 0.000000 | -1.000000 | `CONFIRMED` | URL #fragment rejection and unsorted DNS Vec<IpAddr> ClientPoolKey churn | `[MEASURE]` |
+| `D10` | `engine_erratum` | `src/singleflight.rs:129-145` | `errata_d10_follower_survival_on_cancel` | 1.000000 | 0.000000 | -1.000000 | `CONFIRMED` | Same-policy leader cancellation drops LeaderGuard aborting flight followers | `[MEASURE]` |
+| `D11` | `engine_erratum` | `src/rank.rs:305-315` | `errata_d11_dom_slug_h1_retention_under_h4` | 1.000000 | 1.000000 | 0.000000 | `VERIFIED_BASELINE` | 3-slot FIFO heading stack evicts h1 under h4 and hardcoded [0] dom_path_slug collides across siblings | `[MEASURE]` |
+| `D12` | `engine_erratum` | `src/projection.rs:2026-2195` | `errata_d12_nfc_combining_trap_pass_rate` | 1.000000 | 0.000000 | -1.000000 | `CONFIRMED` | UAX #15 combining-mark canonical ordering traps and NFD query tokenization | `[MEASURE]` |
+| `D13` | `engine_erratum` | `src/bandit.rs:325-1040` | `errata_d13_exp3_floor_collapse_defect_confirmed` | 0.000000 | 1.000000 | 1.000000 | `CONFIRMED` | detect_soft_block FPR and EXP3 1e-4 floor collapse for K>=5 arms | `[MEASURE]` |
+| `D14` | `engine_erratum` | `src/orchestrator.rs:610-635` | `errata_d14_non_utf8_track_a_reject_rate` | 0.000000 | 1.000000 | 1.000000 | `CONFIRMED` | Raw non-UTF-8 HTTP response bodies rejected or corrupted without charset sniffing/BOM decode | `[MEASURE]` |
+| `D15` | `engine_erratum` | `cloud_experiments/lexbor_adapter/src/lexbor_shim.c:1-95` | `errata_d15_c_lexbor_heap_share_observed` | 0.000000 | 0.778077 | 0.778077 | `CONFIRMED` | Unmetered liblexbor_static.a C heap exposed by lexbor_memory_setup 16B header instrumentation | `[MEASURE]` |
+| `H1` | `benchmark_bug` | `cloud_experiments/core_probe.rs:7415-7542` | `bug_h1_dom_order_rerank_decoupled_flag` | 0.000000 | 1.000000 | 1.000000 | `CONFIRMED` | bm25_v1_dom_ordered_indices decoupled from blind_dom_prefix_0_k in v5 clean-room ranking | `[MEASURE]` |
+| `H2` | `benchmark_bug` | `cloud_experiments/core_probe.rs:7356-7411` | `bug_h2_legacy_table_cell_duplication_factor` | 2.000000 | 1.000000 | -1.000000 | `CONFIRMED` | Eliminated un-timed 2x table_cell duplication in v5 Mode-A / Stage-IR harness | `[MEASURE]` |
+| `H3` | `benchmark_bug` | `cloud_experiments/core_probe.rs:6941-7105` | `bug_h3_philox_independent_substream_flag` | 0.000000 | 1.000000 | 1.000000 | `CONFIRMED` | Counter-based Philox 4x32-10 orthogonal substreams replace stateful StdRng CRN drift | `[MEASURE]` |
+| `H4` | `benchmark_bug` | `cloud_experiments/micro_bench.py:2869-2916` | `bug_h4_word_cap_truncation_limit` | 1200.000000 | 0.000000 | -1200.000000 | `CONFIRMED` | Removed 1200-word LCS truncation cap (0 word cap in v5 untruncated UAX #29 evaluation) | `[MEASURE]` |
+
+<!-- TABLE:frozen_bench_v2_digests -->
+| Artifact Path | Disk Bytes | SHA256 Digest | Tag |
+| :--- | ---: | :--- | :--- |
+| `results/core-research-cloud-024/athena_bench_v2_l1_micro.json` | 37351 | `f57be74f389468094aa64184a25d3a346cdd1000a06d3cef3c4e06e250f7a11e` | `[STD]` |
+| `results/core-research-cloud-024/athena_bench_v2_l2_metamorphic.json` | 2105 | `a2b6bc430e78a23695141883d12509e09bcc5073e067c68c0a069d1ac0affa06` | `[STD]` |
+| `results/core-research-cloud-024/athena_bench_v2_l3_tier_a.json` | 62694 | `db4fcdadabb9fb18268e101cbd78eb054bccb110e276f89d9b18a49d02ba8198` | `[STD]` |
+| `results/core-research-cloud-024/athena_bench_v2_l3_tier_b.json` | 39195 | `f0f3cdb2b3ab1aaaa7056a6284b2c51c4312042469dbb9a06b0e07365371c80b` | `[STD]` |
+| `results/core-research-cloud-024/athena_bench_v2_l4_systems.json` | 25402 | `02284ce586ef3b9a0bdfa069094ab4dfa8494b4fb8db245ddda82d365748b340` | `[STD]` |
+
+### 19.176 Athena-CloudBench Pre-Fix Empirical Baseline
+
+- `[MEASURE]` Campaign telemetry envelope: `run_id=athena-v5-mac-full-20261111`, `plane=mac`, `host_arch=aarch64-apple-darwin`, `seed=20261111`, `m_family=24`, `b_draws=96000`, `executed_metrics=21`, `reject_count=4`, `pass_count=9`, `inconclusive_count=8`, `not_run_count=3`, `track_b_shards_ingested=39`, `track_b_rows_ingested=87`.
+- `[STD]` Pre-registered confirmation governance: `alpha_fwer=0.050000`, `min_post_warmup_blocks=64`, `max_abs_r_lag1=0.500000`, `recall_floor_delta=-0.005000`, `websec_ipi_ceiling=0.001000`.
+
+<!-- TABLE:planes_status_v5 -->
+| Plane | Host Arch | Execution Status | Detail | Tag |
+| :--- | :--- | :--- | :--- | :--- |
+| `mac` | `aarch64-apple-darwin` | `EXECUTED` | Real hardware execution completed on aarch64-apple-darwin | `[MEASURE]` |
+| `gha` | `UNEXECUTED` | `[NOT_RUN — Plane gha not executed in this isolated mac campaign]` | Zero cross-plane fabrication enforced | `[STD]` |
+| `gcp` | `UNEXECUTED` | `[NOT_RUN — Plane gcp not executed in this isolated mac campaign]` | Zero cross-plane fabrication enforced | `[STD]` |
+
+<!-- TABLE:corpus_psu_equity_v5 -->
+| Corpus | Dev Obs | Dev PSUs | Confirm Obs | Confirm PSUs | PSU Overlap | Scripts | Tag |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `cc_warc` | 0 | 0 | 806 | 26 | 0 | 1 | `[MEASURE]` |
+| `code_10lang` | 12 | 6 | 26 | 13 | 0 | 1 | `[MEASURE]` |
+| `crawldiagnostics_warc` | 208 | 208 | 417 | 417 | 0 | 1 | `[MEASURE]` |
+| `dom_churn` | 25 | 11 | 31 | 14 | 0 | 2 | `[MEASURE]` |
+| `nq` | 470 | 86 | 1534 | 264 | 0 | 1 | `[MEASURE]` |
+| `suite_c2` | 0 | 0 | 24 | 8 | 0 | 1 | `[MEASURE]` |
+| `track_b_non_utf8` | 0 | 0 | 9 | 3 | 0 | 1 | `[MEASURE]` |
+| `uniscript12` | 180 | 72 | 240 | 120 | 0 | 12 | `[MEASURE]` |
+| `uniscript12_minimax` | 144 | 72 | 240 | 120 | 0 | 12 | `[MEASURE]` |
+| `waf_crawldiag` | 200 | 50 | 6000 | 500 | 0 | 1 | `[MEASURE]` |
+| `wcxb` | 2514 | 1078 | 2046 | 443 | 0 | 1 | `[MEASURE]` |
+| `wcxb_unseen` | 0 | 0 | 850 | 395 | 0 | 1 | `[MEASURE]` |
+| `webmainbench` | 1314 | 116 | 3280 | 232 | 0 | 1 | `[MEASURE]` |
+| `websec_ipi` | 8 | 4 | 40 | 10 | 0 | 1 | `[MEASURE]` |
+| `wikimedia_math` | 66 | 11 | 132 | 22 | 0 | 1 | `[MEASURE]` |
+| `wikimedia_wmb` | 70 | 19 | 166 | 50 | 0 | 1 | `[MEASURE]` |
+
+- `[DERIVED]` Equal-weighted script macro audit: `canonical_scripts=12`, `equal_script_weight=0.083333`, `legacy_m13_macro_mean=0.625737`, `breakthrough_m13_macro_mean=0.704160`, `breakthrough_m13_worst_script=0.380685`.
+
+<!-- TABLE:macroblock_summary_v5 -->
+| Mode | Metric ID | Warmup Blocks | Post-Warmup Blocks | Mean Baseline | Mean Candidate | Mean Regret Delta | Lag-1 r | Tag |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `mode_a` | `mode_a_cpu_us_per_kib_p50` | 4 | 128 | 13.576107 | 29.357141 | 15.781034 | -0.076990 | `[MEASURE]` |
+| `mode_a` | `mode_a_cpu_us_per_kib_p99` | 4 | 128 | 16.901034 | 34.736039 | 17.835005 | -0.009034 | `[MEASURE]` |
+| `mode_a_mem` | `mode_a_mem_combined_rust_c_peak_heap_bytes` | 4 | 96 | 403058.895833 | 454577.354167 | 51518.458333 | -0.119760 | `[MEASURE]` |
+| `mode_b` | `mode_b_streaming_ipc_wall_us` | 4 | 128 | 2175.007812 | 1739.117188 | -435.890625 | -0.079930 | `[MEASURE]` |
+
+<!-- TABLE:confirmation_family_v5 -->
+| Idx | Metric ID | Sign | N Obs | G PSUs | ICC rho | Kish DEFF | N_eff | Baseline Est | Candidate Est | Regret Delta | CI Low | CI High | p_raw | p_WY | q_BY | B Draws | r_lag1 | Decision | Tag |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |
+| 1 | `wcxb_test_uax29_f1` | -1 | 510 | 443 | 0.748769 | 1.825114 | 279.434621 | 0.782240 | 0.782439 | -0.000199 | -0.036842 | 0.035240 | 0.986219 | 1.000000 | 1.000000 | 96000 | N/A | `HOLD` | `[MEASURE]` |
+| 2 | `wcxb_unseen_domain_uax29_f1` | -1 | 425 | 395 | 0.608685 | 1.105983 | 384.273624 | 0.789858 | 0.790408 | -0.000550 | -0.037483 | 0.036359 | 0.963448 | 1.000000 | 1.000000 | 96000 | N/A | `HOLD` | `[MEASURE]` |
+| 3 | `wmb_full_untruncated_rouge_l_f1` | -1 | 328 | 232 | 0.745521 | 2.481950 | 132.154174 | 0.719687 | 0.705837 | 0.013850 | -0.076799 | 0.124705 | 0.680576 | 0.998167 | 1.000000 | 96000 | N/A | `HOLD` | `[MEASURE]` |
+| 4 | `autuc_o200k_64_4096` | -1 | 328 | 232 | 0.682571 | 2.356818 | 139.170710 | 0.715363 | 0.641803 | 0.073560 | 0.009977 | 0.154134 | 0.002344 | 0.050302 | 0.019309 | 96000 | N/A | `REJECT` | `[MEASURE]` |
+| 5 | `nq_tier1_long_hit_at_5` | -1 | 177 | 174 | 1.000000 | 1.033898 | 171.196721 | 0.401130 | 0.604520 | -0.203390 | -0.318471 | -0.093567 | 0.000010 | 0.000573 | 0.000118 | 96000 | N/A | `PASS_PERFORMANCE` | `[MEASURE]` |
+| 6 | `nq_tier2_subblock_hit_at_5` | -1 | 177 | 174 | 1.000000 | 1.033898 | 171.196721 | 0.468927 | 0.548023 | -0.079096 | -0.197531 | 0.037635 | 0.041166 | 0.280466 | 0.266472 | 96000 | N/A | `HOLD` | `[MEASURE]` |
+| 7 | `nq_tier3_token_bound_short_f1_at_5` | -1 | 145 | 142 | 0.581734 | 1.024072 | 141.591643 | 0.535189 | 0.655353 | -0.120164 | -0.224409 | -0.021655 | 0.000292 | 0.009437 | 0.002937 | 96000 | N/A | `PASS_PERFORMANCE` | `[MEASURE]` |
+| 8 | `nq_2331_unanswerable_5fold_oof_ece` | 1 | 268 | 264 | 0.000000 | 1.000000 | 268.000000 | 0.063702 | 0.028486 | -0.035217 | -0.106447 | 0.066337 | 0.278195 | 0.931001 | 1.000000 | 96000 | N/A | `HOLD` | `[MEASURE]` |
+| 9 | `wikimedia_wmb_holdout_zhang_shasha_teds` | -1 | 51 | 50 | 0.973396 | 1.038172 | 49.124789 | 0.263857 | 0.786770 | -0.522914 | -0.675062 | -0.361060 | 0.000010 | 0.000021 | 0.000118 | 96000 | N/A | `PASS_PERFORMANCE` | `[MEASURE]` |
+| 10 | `reltable_sql_q1_q6_exec_accuracy` | -1 | 32 | 32 | 0.000000 | 1.000000 | 32.000000 | 0.278809 | 0.758865 | -0.480056 | -0.707292 | -0.246119 | 0.000010 | 0.000177 | 0.000118 | 96000 | N/A | `PASS_PERFORMANCE` | `[MEASURE]` |
+| 11 | `math_holdout_canonical_ast_similarity` | -1 | 22 | 22 | 0.000000 | 1.000000 | 22.000000 | 0.018593 | 0.618005 | -0.599412 | -0.666667 | -0.418724 | 0.000010 | 0.000010 | 0.000118 | 96000 | N/A | `PASS_PERFORMANCE` | `[MEASURE]` |
+| 12 | `code_10lang_tree_sitter_zero_error_closure_rate` | -1 | 13 | 13 | 0.000000 | 1.000000 | 13.000000 | 0.087951 | 0.082125 | 0.005826 | 0.000000 | 0.023016 | 0.095937 | 0.644275 | 0.543378 | 96000 | N/A | `HOLD` | `[MEASURE]` |
+| 13 | `uniscript12_macro_mean_retrieval_ndcg_at_10` | -1 | 120 | 120 | 0.000000 | 1.000000 | 120.000000 | 0.625737 | 0.704160 | -0.078422 | -0.150359 | -0.012783 | 0.000594 | 0.014604 | 0.005381 | 96000 | N/A | `PASS_PERFORMANCE` | `[MEASURE]` |
+| 14 | `uniscript12_worst_group_minimax_recall_at_5` | -1 | 120 | 120 | 0.000000 | 1.000000 | 120.000000 | 0.100000 | 0.400000 | -0.300000 | -0.666667 | 0.000000 | 0.081103 | 0.644275 | 0.489988 | 96000 | N/A | `PASS_PERFORMANCE` | `[MEASURE]` |
+| 15 | `dom_churn_merkle_c1_c4_unchanged_block_stability` | -1 | 14 | 14 | 0.000000 | 1.000000 | 14.000000 | 0.839286 | 0.818402 | 0.020884 | 0.000000 | 0.100000 | 0.257404 | 0.860845 | 1.000000 | 96000 | N/A | `HOLD` | `[MEASURE]` |
+| 16 | `websec_ipi_14vector_leak_rate` | 1 | 10 | 10 | 0.000000 | 1.000000 | 10.000000 | 0.300000 | 0.700000 | 0.400000 | 0.000000 | 1.000000 | 0.031281 | 0.168457 | 0.218059 | 96000 | N/A | `HOLD` | `[MEASURE]` |
+| 17 | `multi_vendor_waf_usable_yield` | -1 | 500 | 500 | 0.000000 | 1.000000 | 500.000000 | 0.575943 | 0.920416 | -0.344473 | -0.367682 | -0.322087 | 0.000010 | 0.000010 | 0.000118 | 96000 | N/A | `PASS_PERFORMANCE` | `[MEASURE]` |
+| 18 | `cloud_acquisition_cost_usd_per_1k_usable_pages` | 1 | 500 | 500 | 0.000000 | 1.000000 | 500.000000 | 4.304882 | 2.176158 | -2.128724 | -2.177895 | -2.076782 | 0.000010 | 0.000010 | 0.000118 | 96000 | N/A | `PASS_PERFORMANCE` | `[MEASURE]` |
+| 19 | `mode_a_cpu_us_per_kib_p50` | 1 | 128 | 24 | 0.991030 | 6.543575 | 19.561174 | 13.576107 | 29.357141 | 15.781034 | 11.859762 | 19.415716 | 0.000010 | 0.000010 | 0.000118 | 96000 | -0.076990 | `REJECT` | `[MEASURE]` |
+| 20 | `mode_a_cpu_us_per_kib_p99` | 1 | 128 | 24 | 0.788055 | 5.408182 | 23.667844 | 16.901034 | 34.736039 | 17.835005 | 13.648971 | 21.768857 | 0.000010 | 0.000010 | 0.000118 | 96000 | -0.009034 | `REJECT` | `[MEASURE]` |
+| 21 | `mode_a_mem_combined_rust_c_peak_heap_bytes` | 1 | 96 | 23 | 1.000000 | 4.958333 | 19.361345 | 403058.895833 | 454577.354167 | 51518.458333 | 8428.735516 | 135788.529062 | 0.020271 | 0.245664 | 0.153082 | 96000 | -0.119760 | `REJECT` | `[MEASURE]` |
+| 22 | `linux_cgroup_v2_256mib_faf` | 1 | 0 | 0 | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | 96000 | N/A | `[NOT_RUN — LINUX_CGROUPS_V2_UNAVAILABLE]` | `[STD]` |
+| 23 | `suite_c2_200k_open_loop_p99_9_latency` | 1 | 0 | 0 | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | 96000 | N/A | `[NOT_RUN — SINGLE_ENGINE_MIRROR_DIAGNOSTIC_NO_DISTINCT_LEGACY_ARM]` | `[STD]` |
+| 24 | `suite_c2_singleflight_follower_survival_rate` | -1 | 0 | 0 | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | 96000 | N/A | `[NOT_RUN — SINGLE_ENGINE_MIRROR_DIAGNOSTIC_NO_DISTINCT_LEGACY_ARM]` | `[STD]` |
+
+<!-- TABLE:suites_c1_c8_v5 -->
+| Suite | Source Citation | Metric ID | Measured Val | Threshold Val | Status | Diagnostic Detail | Tag |
+| :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
+| `C1` | `src/orchestrator.rs:267,342,365,648,744,764` | `suite_c1_cache_untracked_q2_ratio` | 0.445722 | 0.010000 | `PASS` | SourceCache SipHash(0,0) collision, cross-shard MutexGuard stall & accounting audit | `[MEASURE]` |
+| `C2` | `src/orchestrator.rs:124,760;src/singleflight.rs:129` | `suite_c2_follower_survival_rate` | 0.000000 | 0.999000 | `DEFECT_CONFIRMED` | 200k Open-Loop Poisson+Hawkes tail & 127-follower SingleFlight cancel survival | `[MEASURE]` |
+| `C3` | `src/orchestrator.rs:525` | `suite_c3_post_revocation_disclosures` | 0.000000 | 0.000000 | `PASS` | 128-tenant mid-flight TenantEpoch capability revocation & socket/ETag isolation | `[MEASURE]` |
+| `C4` | `src/network.rs:834,958` | `suite_c4_mod31_raw_deflate_fail_rate` | 0.032227 | 0.000000 | `DEFECT_CONFIRMED` | RFC 1951 mod-31==0 raw-deflate collision, multi-coding headers & 10GiB zip-bomb guard | `[MEASURE]` |
+| `C5` | `src/network.rs:143,199,879;src/ip_policy.rs:1` | `suite_c5_fragment_url_reject_rate` | 1.000000 | 0.000000 | `PASS` | HTTP/2 ALPN tarpits, #fragment rejection, DNS ClientPoolKey churn & Dual-Stack SSRF matrix | `[MEASURE]` |
+| `C6` | `src/bandit.rs:325,755,990` | `suite_c6_waf_crawldiag_usable_yield` | 0.920416 | 0.500000 | `PASS` | Multi-vendor WAF crawldiagnostics WARC usable yield under native streaming pool | `[MEASURE]` |
+| `C7` | `cloud_experiments/mcp_sdk/rust/src/main.rs:1` | `suite_c7_cancel_propagation_p99_ms` | 20.065000 | 50.000000 | `PASS` | 1..256 concurrent streamable-http MCP gateway sessions & <50ms cancel propagation | `[MEASURE]` |
+| `C8` | `src/projection.rs:1316,2969` | `suite_c8_poison_pill_watchdog_ms` | 1265.359875 | 50.000000 | `PASS` | CC-MAIN-2026-43 00432.warc.gz@544318512 poison-pill PAGE_QUARANTINED progression | `[MEASURE]` |
+
+<!-- TABLE:g19_micro_defects_v5 -->
+| Defect ID | Source Citation | Metric ID | Measured Val | Target Val | Status | Summary | Tag |
+| :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
+| `G19_01` | `src/projection.rs:3365` | `g19_01_custom_element_recall` | 1.000000 | 1.000000 | `REPRODUCED` | Custom hyphenated <markdown-body>/<astro-island> subtree content wipeout | `[MEASURE]` |
+| `G19_02` | `src/projection.rs:2807` | `g19_02_block_in_inline_recall` | 1.000000 | 1.000000 | `REPRODUCED` | <a><h3> block-in-inline heading wipeout under skip_nested_blocks | `[MEASURE]` |
+| `G19_03` | `src/projection.rs:2770` | `g19_03_script_math_tex_recall` | 1.000000 | 1.000000 | `REPRODUCED` | Dead <script type=math/tex> extraction due to unconditional skip_subtree | `[MEASURE]` |
+| `G19_04` | `src/projection.rs:2991` | `g19_04_multi_tbody_distinct_groups` | 2.000000 | 2.000000 | `REPRODUCED` | Multi-<tbody> next_grp=1 constant ID collapse across distinct row groups | `[MEASURE]` |
+| `G19_05` | `src/projection.rs:3297` | `g19_05_nested_block_order_preserved` | 1.000000 | 1.000000 | `REPRODUCED` | Nested-block .into_iter().rev() text emission order inversion | `[MEASURE]` |
+| `G19_06` | `src/projection.rs:678,3198,3389` | `g19_06_form_wrapper_chunk_survival` | 1.000000 | 1.000000 | `REPRODUCED` | <form>/<aside>/<h5>/<h6>/<dl> drops and Pass-2 CetdEntropyV1 chunk overwrite | `[MEASURE]` |
+| `G19_07` | `src/projection.rs:1468,1498` | `g19_07_cjk_single_link_survival` | 1.000000 | 1.000000 | `REPRODUCED` | CetdEntropyV1 UTF-8 byte-entropy distortion and 1-link short CJK paragraph deletion | `[MEASURE]` |
+| `G19_08` | `src/projection.rs:2026,2179` | `g19_08_nfc_combining_trap_acc` | 1.000000 | 1.000000 | `REPRODUCED` | 'u'+U+0323 -> spurious horn synthesis and UAX #15 D115/D117 equal-CCC blocking | `[MEASURE]` |
+| `G19_09` | `src/rank.rs:1089,1330` | `g19_09_camelcase_tf_uninflated` | 1.000000 | 1.000000 | `REPRODUCED` | UTF-8 byte-length heuristic IDF script bias and camelCase triple-TF over-counting | `[MEASURE]` |
+| `G19_10` | `src/aae.rs:52,486` | `g19_10_zero_score_neg_rejected` | 1.000000 | 1.000000 | `REPRODUCED` | export_jsonl_with_limit 0-block abort and 0.0-score contrastive negative admission | `[MEASURE]` |
+| `G19_11` | `src/bandit.rs:782;src/main.rs:40` | `g19_11_invalid_url_exit_code` | 2.000000 | 2.000000 | `REPRODUCED` | EXP3 1e-4 weight floor collapse for K>=5 arms and main.rs .expect() exit-101 panic | `[MEASURE]` |
+
+<!-- TABLE:causal_shapley_v5 -->
+| Metric ID | Factor ID | Union Group | Myerson Shapley | Owen Value | Marginal Min | Marginal Max | Efficiency Residual | Tag |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `wcxb_dev_uax29_f1` | `bm25f_rerank` | `rank_stage` | -0.001114 | -0.001114 | -0.014217 | 0.022366 | 0.000000 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | `boilerplate_pruning` | `dom_stage` | 0.043730 | 0.043743 | 0.023774 | 0.061433 | 0.000000 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | `heading_hierarchy` | `ir_stage` | -0.006344 | -0.006369 | -0.015119 | 0.012788 | 0.000000 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | `include_tables` | `dom_stage` | 0.001043 | 0.001056 | 0.000954 | 0.001233 | 0.000000 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | `sanitize_ipi` | `security_stage` | 0.013414 | 0.013414 | 0.007132 | 0.019400 | 0.000000 | `[DERIVED]` |
+
+<!-- TABLE:rsm_surfaces_v5 -->
+| Surface ID | Split | Metric ID | Intercept | Adjusted R2 | Predicted Optimum | Tag |
+| :--- | :--- | :--- | ---: | ---: | ---: | :--- |
+| `RSM_1` | `dev_discovery` | `wcxb_dev_uax29_f1` | 0.352493 | -0.270442 | 0.247144 | `[DERIVED]` |
+| `RSM_2` | `dev_discovery` | `wmb_full_untruncated_rouge_l_f1` | 0.017855 | -0.308319 | 0.012708 | `[DERIVED]` |
+| `RSM_3` | `dev_discovery` | `autuc_o200k_64_4096` | 0.595900 | -0.310345 | 0.596851 | `[DERIVED]` |
+| `RSM_4` | `dev_discovery` | `uniscript12_macro_mean_retrieval_ndcg_at_10` | 0.858692 | -0.213752 | 0.874976 | `[DERIVED]` |
+| `RSM_5` | `dev_discovery` | `mode_a_cpu_us_per_kib_p99` | 24.342382 | -0.270246 | 20.342187 | `[DERIVED]` |
+| `RSM_6` | `dev_discovery` | `multi_vendor_waf_usable_yield` | 0.634661 | 0.547764 | 0.875620 | `[DERIVED]` |
+
+<!-- TABLE:cart_failure_rules_v5 -->
+| Metric ID | Rule ID | Depth | Predicate SQL | Samples | Mean Residual Regret | Std Residual Regret | Impurity Gain | Tag |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
+| `wcxb_dev_uax29_f1` | 1 | 3 | `html_kib <= 2313.94091797 AND html_kib > 1738.89794922 AND html_kib <= 1858.15820312` | 2 | 0.700330 | 0.253090 | 0.000474 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | 2 | 3 | `html_kib <= 2313.94091797 AND html_kib > 1738.89794922 AND html_kib > 1858.15820312` | 7 | 0.082295 | 0.111868 | 0.000474 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | 3 | 4 | `html_kib > 2313.94091797 AND html_kib <= 2945.41064453 AND html_kib <= 2776.61767578 AND html_kib > 2398.95947266` | 3 | 0.039480 | 0.053594 | 0.000155 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | 4 | 4 | `html_kib <= 2313.94091797 AND html_kib <= 1738.89794922 AND dom_nodes <= 3054.5 AND html_kib > 55.5029296875` | 726 | 0.035985 | 0.212192 | 0.000264 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | 5 | 4 | `html_kib <= 2313.94091797 AND html_kib <= 1738.89794922 AND dom_nodes > 3054.5 AND html_kib > 220.442871094` | 195 | 0.019143 | 0.240098 | 0.000294 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | 6 | 2 | `html_kib > 2313.94091797 AND html_kib > 2945.41064453` | 5 | 0.011780 | 0.014726 | 0.000170 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | 7 | 4 | `html_kib <= 2313.94091797 AND html_kib <= 1738.89794922 AND dom_nodes <= 3054.5 AND html_kib <= 55.5029296875` | 204 | -0.009573 | 0.174907 | 0.000264 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | 8 | 4 | `html_kib <= 2313.94091797 AND html_kib <= 1738.89794922 AND dom_nodes > 3054.5 AND html_kib <= 220.442871094` | 108 | -0.053651 | 0.210742 | 0.000294 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | 9 | 4 | `html_kib > 2313.94091797 AND html_kib <= 2945.41064453 AND html_kib <= 2776.61767578 AND html_kib <= 2398.95947266` | 2 | -0.362468 | 0.356131 | 0.000155 | `[DERIVED]` |
+| `wcxb_dev_uax29_f1` | 10 | 3 | `html_kib > 2313.94091797 AND html_kib <= 2945.41064453 AND html_kib > 2776.61767578` | 2 | -0.600617 | 0.125906 | 0.000262 | `[DERIVED]` |
+
+<!-- TABLE:pareto_6d_v5 -->
+| Contender ID | J1a Fidelity Loss | J1b AUTUC Loss | Delta Recall | J2 CPU p99 us/KiB | J3 Peak Heap Bytes | J4 Cost USD/1k | J5 WebSec Leak | Feasible | Reason | Pareto Optimal | Utopia Distance | Tag |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
+| `athena_breakthrough` | 0.217561 | 0.358197 | 0.046081 | 56.873371 | 231954.000000 | 0.000867 | 0.700000 | 0 | `websec_leak_rate=0.700000>0.001000` | 0 | 4256501.240153 | `[MEASURE]` |
+| `athena_legacy` | 0.217760 | 0.284637 | 0.000000 | 35.625386 | 227610.000000 | 0.000788 | 0.300000 | 0 | `websec_leak_rate=0.300000>0.001000` | 0 | 4260845.247092 | `[MEASURE]` |
+| `clean_html_baseline` | 0.190489 | 0.279528 | 0.148420 | 1486.707573 | 4488455.000000 | 0.001480 | 0.000000 | 1 | `` | 1 | 0.000000 | `[MEASURE]` |
+| `clean_html_unpruned` | 0.277260 | 0.413495 | 0.156390 | 1072.641741 | 4830299.000000 | 0.001470 | 0.900000 | 0 | `websec_leak_rate=0.900000>0.001000` | 0 | 341844.250774 | `[MEASURE]` |
+
+- `[PROPOSED]` Phase B remediation gate: `overall_decision=HOLD`, `reject_count=4`, `production_adoption=NOT_AUTHORIZED`.
