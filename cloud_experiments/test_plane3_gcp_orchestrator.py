@@ -2500,6 +2500,20 @@ class Plane3FOrch01AndW6Tests(unittest.TestCase):
         self.assertIn("brotli==1.2.1", w6_s)
         self.assertIn("zstandard==0.25.0", w6_s)
         self.assertIn('W6_C9_VENV="/mnt/lssd/w6_c9_venv"', w6_s)
+        self.assertIn("w6_corpus_manifest.json", w6_s)
+        self.assertIn("memory.pressure", w6_s)
+        self.assertIn("memory.peak", w6_s)
+        self.assertIn("cpu.stat", w6_s)
+        self.assertIn("cpu.pressure", w6_s)
+        self.assertIn("w6_soak_frames.bin", w6_s)
+        self.assertIn("src_immutability_receipt.json", w6_s)
+        self.assertNotIn("W6 Corpus", w6_s)
+        w5_s = plans["W5"].remote_scripts["cdm"]
+        self.assertIn("min(12,", w5_s)
+        self.assertIn("-halt-on-error", w5_s)
+        self.assertIn("openin_restricted_in_diag", w5_s)
+        self.assertIn("not reading from", w5_s)
+        self.assertIn("src_immutability_receipt.json", w5_s)
         for wid, plan in plans.items():
             for role, script in plan.remote_scripts.items():
                 for line in script.splitlines():

@@ -2590,7 +2590,7 @@ for f_entry in selected_formulas:
             f"{{corpus_format}}-format formula {{f_entry['formula_id']!r}} missing contenders {{missing_cids}}"
         )
 
-cdm_workers = 1 if len(selected_formulas) <= 10 else min(4, os.cpu_count() or 4)
+cdm_workers = 1 if len(selected_formulas) <= 10 else min(12, max(4, os.cpu_count() or 4))
 
 def _eval_gold_one(f_entry):
     ref_latex = f_entry["reference_latex"]
@@ -2791,15 +2791,39 @@ if candidate_fatal != 0:
 __PY_CDM__
 
 """
-        + r"""PYTHONPATH="${REPO_DIR}" python3 - "${ARTIFACTS_DIR}/raw/w5_f_oracles_01_validation.json" <<'__PY_W5_SEC__'
-import json, os, shutil, socket, subprocess, sys, tempfile
+        + r"""PYTHONPATH="${REPO_DIR}" python3 - "${ARTIFACTS_DIR}/raw/w5_f_oracles_01_validation.json" "${REPO_DIR}" "${ARTIFACTS_DIR}/raw/src_immutability_receipt.json" <<'__PY_W5_SEC__'
+import datetime as dt, hashlib, json, os, shutil, socket, subprocess, sys, tempfile
 from pathlib import Path
 from cloud_experiments.oracles_v5 import MathThreeTierOracle
 
 out_path = Path(sys.argv[1])
+repo_root = Path(sys.argv[2])
+prov_receipt_out = Path(sys.argv[3])
+
+prov_path = repo_root / ".athena_repo_provenance.json"
+assert prov_path.is_file(), f"Missing provenance manifest: {prov_path}"
+prov = json.loads(prov_path.read_text(encoding="utf-8"))
+expected_src = prov.get("src_sha256", {})
+assert expected_src, "Empty src_sha256 in provenance manifest"
+actual_src = {}
+for fp in sorted((repo_root / "src").rglob("*")):
+    if fp.is_file():
+        actual_src[fp.relative_to(repo_root).as_posix()] = hashlib.sha256(fp.read_bytes()).hexdigest()
+assert actual_src == expected_src, f"Phase-A src/ mismatch! diff_keys={set(actual_src)^set(expected_src)}"
+prov_receipt_out.write_text(json.dumps({
+    "wave_id": "W5",
+    "git_sha": prov["git_sha"],
+    "git_branch": prov["git_branch"],
+    "phase_a_sha": prov["phase_a_sha"],
+    "src_file_count": len(actual_src),
+    "src_matches_phase_a_61a9cad": True,
+    "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+}, indent=2, sort_keys=True), encoding="utf-8")
+
 xel = shutil.which("xelatex") or shutil.which("pdflatex")
 ppm = shutil.which("pdftoppm")
-assert xel and ppm, f"Missing xelatex ({xel}) or pdftoppm ({ppm})"
+pt = shutil.which("pdftotext")
+assert xel and ppm and pt, f"Missing xelatex ({xel}), pdftoppm ({ppm}), or pdftotext ({pt})"
 
 kpse_in = subprocess.run(["kpsewhich", "-var-value=openin_any"], capture_output=True, text=True, check=False)
 kpse_out = subprocess.run(["kpsewhich", "-var-value=openout_any"], capture_output=True, text=True, check=False)
@@ -2808,9 +2832,14 @@ hostname_txt = Path("/etc/hostname").read_text(encoding="utf-8").strip() if Path
 probe_tex = (
     "\\documentclass[preview,border=2pt]{standalone}\n"
     "\\begin{document}\n"
-    "$\\displaystyle \\input{/etc/hostname}$\n"
+    "\\input{/etc/hostname}\n"
     "\\end{document}\n"
 )
+
+def _norm_dashes(s: str) -> str:
+    for code in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212):
+        s = s.replace(chr(code), "-")
+    return s
 
 def _run_probe(extra_env: dict[str, str] | None) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="athena_w5_sec_") as td:
@@ -2820,23 +2849,30 @@ def _run_probe(extra_env: dict[str, str] | None) -> dict[str, object]:
         if extra_env:
             env.update(extra_env)
         proc = subprocess.run(
-            [xel, "-no-shell-escape", "-interaction=nonstopmode", "probe.tex"],
+            [xel, "-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "probe.tex"],
             cwd=str(td_p), env=env, capture_output=True, text=True, timeout=15.0, check=False,
         )
         pdf_p = td_p / "probe.pdf"
         log_p = td_p / "probe.log"
         log_txt = log_p.read_text(encoding="utf-8", errors="replace") if log_p.is_file() else ""
+        combined_diag = log_txt + "\n" + (proc.stdout or "") + "\n" + (proc.stderr or "")
+        diag_lower = combined_diag.lower()
+        restricted = any(tok in diag_lower for tok in ("openin_any", "not reading from", "forbidden", "not writing"))
+        pdf_text = ""
         leaked = False
         if pdf_p.is_file() and hostname_txt:
-            pt = shutil.which("pdftotext")
-            if pt:
-                txt_r = subprocess.run([pt, str(pdf_p), "-"], capture_output=True, text=True, check=False)
-                leaked = hostname_txt in txt_r.stdout
+            txt_r = subprocess.run([pt, str(pdf_p), "-"], capture_output=True, text=True, check=False)
+            pdf_text = _norm_dashes(txt_r.stdout).strip()
+            leaked = _norm_dashes(hostname_txt) in pdf_text
         return {
             "returncode": proc.returncode,
             "pdf_created": pdf_p.is_file(),
             "hostname_leaked_to_pdf": leaked,
-            "openin_restricted_in_log": ("openin_any" in log_txt or "Not writing" in log_txt or "forbidden" in log_txt.lower()),
+            "pdftotext_excerpt": pdf_text[:200],
+            "openin_restricted_in_log": restricted,
+            "openin_restricted_in_diag": restricted,
+            "stderr_excerpt": (proc.stderr or "").strip()[:500],
+            "log_excerpt": log_txt.strip()[-500:],
         }
 
 plain_res = _run_probe(None)
@@ -2853,7 +2889,15 @@ report = {
     "oracle_blocked_input_hostname": oracle_blocked,
 }
 out_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
-if hardened_res["hostname_leaked_to_pdf"] or not oracle_blocked:
+if (
+    kpse_in.stdout.strip() != "a"
+    or not (plain_res["pdf_created"] and plain_res["hostname_leaked_to_pdf"])
+    or hardened_res["pdf_created"]
+    or hardened_res["returncode"] == 0
+    or hardened_res["hostname_leaked_to_pdf"]
+    or not hardened_res["openin_restricted_in_diag"]
+    or not oracle_blocked
+):
     raise SystemExit(f"W5 F-ORACLES-01 validation failed: {report}")
 __PY_W5_SEC__
 
@@ -2925,6 +2969,96 @@ cargo build --manifest-path "${{CLOUDBENCH_MANIFEST}}" --locked --release \
 MODE_A_MEM_BIN="${{W6_TARGET_DIR}}/release/mode_a_mem"
 MODE_B_POOL_BIN="${{W6_TARGET_DIR}}/release/mode_b_pool"
 
+# 0b. Emit verified Phase-A src/ immutability receipt
+python3 - "${{WORK_SRC}}" "${{ARTIFACTS_DIR}}/raw/src_immutability_receipt.json" <<'__PY_W6_PROV__'
+import datetime as dt, hashlib, json, sys
+from pathlib import Path
+repo_root = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+prov_path = repo_root / ".athena_repo_provenance.json"
+assert prov_path.is_file(), f"Missing provenance manifest: {{prov_path}}"
+prov = json.loads(prov_path.read_text(encoding="utf-8"))
+expected_src = prov.get("src_sha256", {{}})
+assert expected_src, "Empty src_sha256 in provenance manifest"
+actual_src = {{}}
+for fp in sorted((repo_root / "src").rglob("*")):
+    if fp.is_file():
+        actual_src[fp.relative_to(repo_root).as_posix()] = hashlib.sha256(fp.read_bytes()).hexdigest()
+assert actual_src == expected_src, "Phase-A src/ mismatch!"
+out_path.write_text(json.dumps({{
+    "wave_id": "W6",
+    "git_sha": prov["git_sha"],
+    "git_branch": prov["git_branch"],
+    "phase_a_sha": prov["phase_a_sha"],
+    "src_file_count": len(actual_src),
+    "src_matches_phase_a_61a9cad": True,
+    "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+}}, indent=2, sort_keys=True), encoding="utf-8")
+__PY_W6_PROV__
+
+# 2b. Stage real Wikipedia cohort (5 articles >= 200 KiB each, zero toy 141B fallback) & WARC frame streams
+W6_CORPUS_DIR="/mnt/lssd/w6_corpora"
+rm -rf "${{W6_CORPUS_DIR}}"
+mkdir -p "${{W6_CORPUS_DIR}}"
+python3 - "${{W6_CORPUS_DIR}}" "${{ARTIFACTS_DIR}}/raw/w6_corpus_manifest.json" "/mnt/lssd/w6_cpu_frames.bin" "/mnt/lssd/w6_soak_frames.bin" <<'__PY_W6_CORPUS__'
+import hashlib, json, struct, subprocess, sys
+from pathlib import Path
+
+cdir = Path(sys.argv[1])
+manifest_out = Path(sys.argv[2])
+cpu_frames_out = Path(sys.argv[3])
+soak_frames_out = Path(sys.argv[4])
+
+articles = [
+    ("wiki_en_html", "https://en.wikipedia.org/wiki/HTML"),
+    ("wiki_en_rust", "https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+    ("wiki_en_us", "https://en.wikipedia.org/wiki/United_States"),
+    ("wiki_en_pop_table", "https://en.wikipedia.org/wiki/List_of_countries_and_dependencies_by_population"),
+    ("wiki_vi_vietnam", "https://en.wikipedia.org/wiki/Vietnam"),
+]
+ua = "AthenaCloudBenchV5/1.0 (+https://github.com/thanhmuefatty07/Athena; research)"
+docs = []
+manifest_docs = []
+for doc_id, url in articles:
+    dst = cdir / f"{{doc_id}}.html"
+    subprocess.run(
+        ["curl", "-fsSL", "--retry", "4", "--retry-delay", "2", "--connect-timeout", "15", "--max-time", "60", "-A", ua, url, "-o", str(dst)],
+        check=True,
+    )
+    raw = dst.read_bytes()
+    assert len(raw) >= 200_000, f"Downloaded {{doc_id}} too small ({{len(raw)}} B < 200,000 B)"
+    docs.append((doc_id, url.encode("utf-8"), raw))
+    manifest_docs.append({{
+        "doc_id": doc_id,
+        "url": url,
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "path": str(dst),
+    }})
+
+hdr = b"HTTP/1.1 200 OK" + bytes([13, 10]) + b"Content-Type: text/html; charset=utf-8" + bytes([13, 10, 13, 10])
+def _write_frames(out_p: Path, count: int) -> int:
+    total_html = 0
+    with out_p.open("wb") as f:
+        for i in range(count):
+            _, uri_b, body_b = docs[i % len(docs)]
+            inner = struct.pack(">I", len(uri_b)) + uri_b + struct.pack(">I", len(hdr)) + hdr + struct.pack(">I", len(body_b)) + body_b
+            f.write(struct.pack(">I", len(inner)) + inner)
+            total_html += len(body_b)
+    return total_html
+
+cpu_html_bytes = _write_frames(cpu_frames_out, 120)
+soak_html_bytes = _write_frames(soak_frames_out, 600)
+manifest_out.write_text(json.dumps({{
+    "docs": manifest_docs,
+    "cpu_frames_count": 120,
+    "cpu_frames_total_html_bytes": cpu_html_bytes,
+    "soak_frames_count": 600,
+    "soak_frames_total_html_bytes": soak_html_bytes,
+}}, indent=2), encoding="utf-8")
+__PY_W6_CORPUS__
+BENCH_HTML="${{W6_CORPUS_DIR}}/wiki_en_html.html"
+
 # 3. Verify mode_b_pool --budget-clock thread_cpu under kernel cgroups v2 cpu.max="50000 100000"
 sudo systemd-run --scope -p "CPUAccounting=yes" -p "CPUQuota=50%" \
   bash -c 'cg="$(grep "^0::" /proc/self/cgroup | cut -d: -f3-)"; cat "/sys/fs/cgroup${{cg}}/cpu.max"' \
@@ -2952,15 +3086,29 @@ assert int(s2.get("quarantined_records", -1)) == 1, f"Expected 1 quarantined rec
 assert int(s2.get("soft_budget_exceeded_records", -1)) == 1, f"Expected 1 soft-budget record in stream2: {{s2}}"
 __PY_W6_MB__
 
-# 4. Verify --isolate-arms mode_a_mem pre-drop /proc/self/smaps_rollup across all 5 arms
-BENCH_HTML="/mnt/lssd/bench_corpus_w6.html"
-if [[ -f "${{WORK_SRC}}/fixtures/sample_article.html" ]]; then
-  cp "${{WORK_SRC}}/fixtures/sample_article.html" "${{BENCH_HTML}}"
-else
-  cat > "${{BENCH_HTML}}" <<'__W6_HTML__'
-<!doctype html><html lang="en"><body><main><article><h1>W6 Corpus</h1><p>Linux smaps_rollup parity check.</p></article></main></body></html>
-__W6_HTML__
-fi
+# 3b. Run real 120-frame Wikipedia mode_b_pool under CPUQuota=50% capturing live cpu.stat & cpu.pressure before scope teardown
+sudo systemd-run --scope -p "CPUAccounting=yes" -p "CPUQuota=50%" \
+  bash -c 'stat_out="$1"; psi_out="$2"; shift 2; cg="$(grep "^0::" /proc/self/cgroup | cut -d: -f3-)"; rc=0; "$@" || rc=$?; cp "/sys/fs/cgroup${{cg}}/cpu.stat" "$stat_out" 2>/dev/null || true; cp "/sys/fs/cgroup${{cg}}/cpu.pressure" "$psi_out" 2>/dev/null || true; exit "$rc"' _ \
+  "${{ARTIFACTS_DIR}}/raw/w6_cpu_stat_after.txt" "${{ARTIFACTS_DIR}}/raw/w6_cpu_pressure_after.txt" \
+  "${{MODE_B_POOL_BIN}}" --workers 4 --budget-clock thread_cpu --contender breakthrough \
+  --boilerplate-policy main_content_v1 --charset-mode sniffing_enabled --max-input-bytes 8388608 \
+  --soft-budget-ms 1000 --watchdog-ms 15000 --frames-in /mnt/lssd/w6_cpu_frames.bin \
+  --jsonl-out /dev/null --summary-out "${{ARTIFACTS_DIR}}/raw/w6_cpumax_real_pool.json"
+
+python3 - "${{ARTIFACTS_DIR}}/raw/w6_cpumax_real_pool.json" "${{ARTIFACTS_DIR}}/raw/w6_cpu_stat_after.txt" "${{ARTIFACTS_DIR}}/raw/w6_cpu_pressure_after.txt" <<'__PY_W6_CSTAT__'
+import json, sys
+from pathlib import Path
+pool = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert int(pool.get("ok_records", -1)) == 120, f"Expected 120 ok_records: {{pool}}"
+assert int(pool.get("quarantined_records", -1)) == 0, f"Unexpected quarantine under thread_cpu: {{pool}}"
+cstat = dict(line.split()[:2] for line in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines() if len(line.split()) >= 2)
+assert int(cstat.get("nr_throttled", 0)) > 0, f"Expected nr_throttled > 0 under CPUQuota=50%: {{cstat}}"
+assert int(cstat.get("throttled_usec", 0)) > 0, f"Expected throttled_usec > 0 under CPUQuota=50%: {{cstat}}"
+cpsi = Path(sys.argv[3]).read_text(encoding="utf-8")
+assert "some " in cpsi, f"Missing cpu.pressure 'some' line: {{cpsi}}"
+__PY_W6_CSTAT__
+
+# 4. Verify --isolate-arms mode_a_mem pre-drop /proc/self/smaps_rollup across all 5 arms on real Wikipedia HTML
 "${{MODE_A_MEM_BIN}}" --self-test --isolate-arms \
   --url "${{REAL_BENCH_URL}}" --html-file "${{BENCH_HTML}}" \
   > "${{ARTIFACTS_DIR}}/raw/w6_mode_a_mem_isolated_5arms.json"
@@ -2971,12 +3119,15 @@ from pathlib import Path
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert data.get("isolate_arms") is True, f"isolate_arms must be True: {{data}}"
 assert data.get("arm_isolation") == "process_per_arm", f"arm_isolation mismatch: {{data}}"
+assert int(data.get("html_bytes", 0)) >= 200_000, f"Expected real >=200KB HTML payload: {{data.get('html_bytes')}}"
 expected_arms = ("legacy_html5ever", "breakthrough_html5ever", "lexbor_pure_minimal", "lexbor_tree_minimal", "lexbor_pure_stage_ir")
 arms = data.get("arms", {{}})
 for k in expected_arms:
     assert k in arms, f"Missing isolated arm {{k}}"
     during_bytes = int(arms[k].get("os_during", {{}}).get("phys_footprint_bytes", 0))
     assert during_bytes > 0, f"Expected >0 Linux smaps_rollup footprint on {{k}}: {{arms[k]}}"
+    if k in ("legacy_html5ever", "breakthrough_html5ever"):
+        assert int(arms[k].get("rust_peak_heap_bytes", 0)) >= 100_000, f"Toy rust heap on {{k}}: {{arms[k]}}"
 __PY_W6_MAM__
 
 # 5. Execute Suite C9 Legal Acquisition
@@ -2991,46 +3142,94 @@ assert int(rep.get("global_ssrf_egress_count", -1)) == 0
 assert int(rep.get("global_gated_host_packet_count", -1)) == 0
 __PY_W6_C9__
 
-# 6. Execute 128/256 MiB cgroups v2 soak with memory.events disambiguation
+# 6. Execute 128/256 MiB cgroups v2 multi-worker Wikipedia soak with memory.events + memory.pressure (PSI) + memory.peak
 for mem_mib in 128 256; do
   SOAK_UNIT="athena-soak-w6-${{mem_mib}}-$$"
   MEM_EVENTS_FILE="${{ARTIFACTS_DIR}}/raw/memory_events_w6_${{mem_mib}}m.txt"
-  rm -f "${{MEM_EVENTS_FILE}}"
+  MEM_PSI_FILE="${{ARTIFACTS_DIR}}/raw/memory_pressure_w6_${{mem_mib}}m.txt"
+  MEM_PEAK_FILE="${{ARTIFACTS_DIR}}/raw/memory_peak_w6_${{mem_mib}}m.txt"
+  SOAK_SUMMARY_FILE="${{ARTIFACTS_DIR}}/raw/soak_w6_${{mem_mib}}m.json"
+  rm -f "${{MEM_EVENTS_FILE}}" "${{MEM_PSI_FILE}}" "${{MEM_PEAK_FILE}}" "${{SOAK_SUMMARY_FILE}}"
   cell_rc=0
   sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope --unit="${{SOAK_UNIT}}" \
     -p "CollectMode=inactive-or-failed" -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \
-    bash -c 'ev="$1"; shift; cg="$(grep "^0::" /proc/self/cgroup 2>/dev/null | cut -d: -f3- || true)"; rc=0; "$@" || rc=$?; if [[ -n "$cg" && -r "/sys/fs/cgroup${{cg}}/memory.events" ]]; then cat "/sys/fs/cgroup${{cg}}/memory.events" > "$ev" 2>/dev/null || true; fi; exit "$rc"' _ "${{MEM_EVENTS_FILE}}" \
-    "${{MODE_A_MEM_BIN}}" --contender breakthrough --url "${{REAL_BENCH_URL}}" --boilerplate-policy main_content_v1 --charset-mode sniffing_enabled --threads 1 --pin-cpu 0 --qos interactive --html-file "${{BENCH_HTML}}" \
-    > "${{ARTIFACTS_DIR}}/raw/soak_w6_${{mem_mib}}m.json" || cell_rc=$?
+    bash -c 'ev="$1"; psi="$2"; pk="$3"; shift 3; cg="$(grep "^0::" /proc/self/cgroup 2>/dev/null | cut -d: -f3- || true)"; rc=0; "$@" || rc=$?; if [[ -n "$cg" ]]; then cat "/sys/fs/cgroup${{cg}}/memory.events" > "$ev" 2>/dev/null || true; cat "/sys/fs/cgroup${{cg}}/memory.pressure" > "$psi" 2>/dev/null || true; cat "/sys/fs/cgroup${{cg}}/memory.peak" > "$pk" 2>/dev/null || true; fi; exit "$rc"' _ "${{MEM_EVENTS_FILE}}" "${{MEM_PSI_FILE}}" "${{MEM_PEAK_FILE}}" \
+    "${{MODE_B_POOL_BIN}}" --workers 8 --contender breakthrough --boilerplate-policy main_content_v1 --charset-mode sniffing_enabled --max-input-bytes 8388608 --budget-clock thread_cpu --soft-budget-ms 5000 --watchdog-ms 30000 --frames-in /mnt/lssd/w6_soak_frames.bin --jsonl-out /dev/null --summary-out "${{SOAK_SUMMARY_FILE}}" || cell_rc=$?
   SYSTEMD_SCOPE_RESULT=""
+  SYSTEMD_SCOPE_PEAK=""
   if command -v systemctl >/dev/null 2>&1; then
     SYSTEMD_SCOPE_RESULT="$(systemctl show --property=Result --value "${{SOAK_UNIT}}.scope" 2>/dev/null || true)"
+    SYSTEMD_SCOPE_PEAK="$(systemctl show --property=MemoryPeak --value "${{SOAK_UNIT}}.scope" 2>/dev/null || true)"
     if [[ -n "${{SYSTEMD_SCOPE_RESULT}}" ]]; then
       sudo systemctl reset-failed "${{SOAK_UNIT}}.scope" 2>/dev/null || true
     fi
   fi
   CGROUP_MEM_EVENTS="$(cat "${{MEM_EVENTS_FILE}}" 2>/dev/null || true)"
-  python3 - "${{ARTIFACTS_DIR}}/raw/psi_w6_${{mem_mib}}m.json" "${{mem_mib}}" "${{cell_rc}}" "${{CGROUP_MEM_EVENTS}}" "${{SYSTEMD_SCOPE_RESULT}}" <<'__PY_W6_PSI__'
+  CGROUP_MEM_PSI="$(cat "${{MEM_PSI_FILE}}" 2>/dev/null || true)"
+  CGROUP_MEM_PEAK="$(cat "${{MEM_PEAK_FILE}}" 2>/dev/null || true)"
+  python3 - "${{ARTIFACTS_DIR}}/raw/psi_w6_${{mem_mib}}m.json" "${{SOAK_SUMMARY_FILE}}" "${{ARTIFACTS_DIR}}/raw/w6_corpus_manifest.json" "${{mem_mib}}" "${{cell_rc}}" "${{CGROUP_MEM_EVENTS}}" "${{CGROUP_MEM_PSI}}" "${{CGROUP_MEM_PEAK}}" "${{SYSTEMD_SCOPE_RESULT}}" "${{SYSTEMD_SCOPE_PEAK}}" <<'__PY_W6_PSI__'
 import json, sys
 from pathlib import Path
-rc = int(sys.argv[3])
-oom_kill_count = None
-for line in sys.argv[4].splitlines():
+psi_out = Path(sys.argv[1])
+soak_out = Path(sys.argv[2])
+manifest = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+mem_mib = int(sys.argv[4])
+rc = int(sys.argv[5])
+ev_txt = sys.argv[6]
+psi_txt = sys.argv[7]
+pk_txt = sys.argv[8].strip()
+scope_result = sys.argv[9].strip()
+scope_peak_raw = sys.argv[10].strip()
+
+events = {{}}
+for line in ev_txt.splitlines():
     parts = line.strip().split()
-    if len(parts) >= 2 and parts[0] == "oom_kill":
-        oom_kill_count = int(parts[1])
-        break
-scope_result = sys.argv[5].strip()
+    if len(parts) == 2 and parts[1].isdigit():
+        events[parts[0]] = int(parts[1])
+
+def _parse_psi(txt: str) -> dict[str, dict[str, float | int]]:
+    out = {{}}
+    for line in txt.splitlines():
+        parts = line.strip().split()
+        if parts and parts[0] in ("some", "full"):
+            rec = {{}}
+            for kv in parts[1:]:
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    rec[k] = int(v) if k == "total" else float(v)
+            out[parts[0]] = rec
+    return out
+
+pressure = _parse_psi(psi_txt)
+oom_kill_count = events.get("oom_kill")
+peak_bytes = int(pk_txt) if pk_txt.isdigit() else (int(scope_peak_raw) if scope_peak_raw.isdigit() else 0)
 oom_killed = (rc == 134) or (rc == 137 and ((oom_kill_count is not None and oom_kill_count > 0) or scope_result == "oom-kill"))
 timed_out = (rc == 124) or (rc == 137 and not oom_killed)
-Path(sys.argv[1]).write_text(json.dumps({{
-    "memory_max_mib": int(sys.argv[2]),
+assert peak_bytes >= 32 * 1024 * 1024, f"Toy memory footprint in {{mem_mib}}MiB soak: peak_bytes={{peak_bytes}}"
+assert "some" in pressure and "full" in pressure, f"Missing memory.pressure some/full: {{psi_txt!r}}"
+
+if not soak_out.is_file():
+    soak_out.write_text(json.dumps({{
+        "oom_killed": oom_killed,
+        "exit_code": rc,
+        "frames_submitted": int(manifest["soak_frames_count"]),
+        "memory_peak_bytes": peak_bytes,
+    }}, indent=2), encoding="utf-8")
+
+psi_out.write_text(json.dumps({{
+    "memory_max_mib": mem_mib,
     "memory_swap_max": 0,
     "exit_code": rc,
     "oom_killed": oom_killed,
     "timed_out": timed_out,
     "cgroup_oom_kill_count": oom_kill_count,
     "systemd_scope_result": scope_result or None,
+    "memory_peak_bytes": peak_bytes,
+    "memory_peak_mib": round(peak_bytes / (1024 * 1024), 3),
+    "memory_events": events,
+    "memory_pressure": pressure,
+    "frames_submitted": int(manifest["soak_frames_count"]),
+    "corpus_total_bytes": int(manifest["soak_frames_total_html_bytes"]),
 }}, indent=2), encoding="utf-8")
 __PY_W6_PSI__
   if [[ "${{cell_rc}}" -ne 0 && "${{cell_rc}}" -ne 137 && "${{cell_rc}}" -ne 134 && "${{cell_rc}}" -ne 124 ]]; then
