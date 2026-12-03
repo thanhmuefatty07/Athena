@@ -2508,6 +2508,11 @@ class Plane3FOrch01AndW6Tests(unittest.TestCase):
         self.assertIn("w6_soak_frames.bin", w6_s)
         self.assertIn("src_immutability_receipt.json", w6_s)
         self.assertNotIn("W6 Corpus", w6_s)
+        self.assertIn("athena_w6_soak_", w6_s)
+        self.assertIn("cgroup.procs", w6_s)
+        self.assertIn("memory.max", w6_s)
+        self.assertIn("memory.swap.max", w6_s)
+        self.assertIn("direct_cgroup_v2_leaf", w6_s)
         w5_s = plans["W5"].remote_scripts["cdm"]
         self.assertIn("min(12,", w5_s)
         self.assertIn("-halt-on-error", w5_s)

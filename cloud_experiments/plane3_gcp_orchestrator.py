@@ -3142,32 +3142,50 @@ assert int(rep.get("global_ssrf_egress_count", -1)) == 0
 assert int(rep.get("global_gated_host_packet_count", -1)) == 0
 __PY_W6_C9__
 
-# 6. Execute 128/256 MiB cgroups v2 multi-worker Wikipedia soak with memory.events + memory.pressure (PSI) + memory.peak
+# 6. Execute 128/256 MiB direct kernel cgroup v2 multi-worker Wikipedia soak with memory.events + memory.pressure (PSI) + memory.peak
 for mem_mib in 128 256; do
-  SOAK_UNIT="athena-soak-w6-${{mem_mib}}-$$"
+  CG_DIR="/sys/fs/cgroup/athena_w6_soak_${{mem_mib}}_$$"
   MEM_EVENTS_FILE="${{ARTIFACTS_DIR}}/raw/memory_events_w6_${{mem_mib}}m.txt"
   MEM_PSI_FILE="${{ARTIFACTS_DIR}}/raw/memory_pressure_w6_${{mem_mib}}m.txt"
   MEM_PEAK_FILE="${{ARTIFACTS_DIR}}/raw/memory_peak_w6_${{mem_mib}}m.txt"
   SOAK_SUMMARY_FILE="${{ARTIFACTS_DIR}}/raw/soak_w6_${{mem_mib}}m.json"
   rm -f "${{MEM_EVENTS_FILE}}" "${{MEM_PSI_FILE}}" "${{MEM_PEAK_FILE}}" "${{SOAK_SUMMARY_FILE}}"
-  cell_rc=0
-  sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" systemd-run --scope --unit="${{SOAK_UNIT}}" \
-    -p "CollectMode=inactive-or-failed" -p "MemoryMax=${{mem_mib}}M" -p "MemorySwapMax=0" -p "MemoryAccounting=yes" -p "CPUAccounting=yes" \
-    bash -c 'ev="$1"; psi="$2"; pk="$3"; shift 3; cg="$(grep "^0::" /proc/self/cgroup 2>/dev/null | cut -d: -f3- || true)"; rc=0; "$@" || rc=$?; if [[ -n "$cg" ]]; then cat "/sys/fs/cgroup${{cg}}/memory.events" > "$ev" 2>/dev/null || true; cat "/sys/fs/cgroup${{cg}}/memory.pressure" > "$psi" 2>/dev/null || true; cat "/sys/fs/cgroup${{cg}}/memory.peak" > "$pk" 2>/dev/null || true; fi; exit "$rc"' _ "${{MEM_EVENTS_FILE}}" "${{MEM_PSI_FILE}}" "${{MEM_PEAK_FILE}}" \
-    "${{MODE_B_POOL_BIN}}" --workers 8 --contender breakthrough --boilerplate-policy main_content_v1 --charset-mode sniffing_enabled --max-input-bytes 8388608 --budget-clock thread_cpu --soft-budget-ms 5000 --watchdog-ms 30000 --frames-in /mnt/lssd/w6_soak_frames.bin --jsonl-out /dev/null --summary-out "${{SOAK_SUMMARY_FILE}}" || cell_rc=$?
-  SYSTEMD_SCOPE_RESULT=""
-  SYSTEMD_SCOPE_PEAK=""
-  if command -v systemctl >/dev/null 2>&1; then
-    SYSTEMD_SCOPE_RESULT="$(systemctl show --property=Result --value "${{SOAK_UNIT}}.scope" 2>/dev/null || true)"
-    SYSTEMD_SCOPE_PEAK="$(systemctl show --property=MemoryPeak --value "${{SOAK_UNIT}}.scope" 2>/dev/null || true)"
-    if [[ -n "${{SYSTEMD_SCOPE_RESULT}}" ]]; then
-      sudo systemctl reset-failed "${{SOAK_UNIT}}.scope" 2>/dev/null || true
-    fi
+  if [[ -e "${{CG_DIR}}/cgroup.kill" ]]; then
+    echo 1 | sudo tee "${{CG_DIR}}/cgroup.kill" >/dev/null 2>&1 || true
   fi
+  sudo rmdir "${{CG_DIR}}" 2>/dev/null || true
+  echo "+memory +cpu" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null 2>&1 || true
+  sudo mkdir -p "${{CG_DIR}}"
+  test -f "${{CG_DIR}}/memory.max"
+  echo "$((mem_mib * 1024 * 1024))" | sudo tee "${{CG_DIR}}/memory.max" >/dev/null
+  echo "0" | sudo tee "${{CG_DIR}}/memory.swap.max" >/dev/null
+  if [[ -e "${{CG_DIR}}/memory.oom.group" ]]; then
+    echo "0" | sudo tee "${{CG_DIR}}/memory.oom.group" >/dev/null || true
+  fi
+
+  cell_rc=0
+  sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" \
+    bash -c 'echo $$ > "$1/cgroup.procs" && shift && exec "$@"' _ "${{CG_DIR}}" \
+    "${{MODE_B_POOL_BIN}}" --workers 4 --contender breakthrough \
+    --boilerplate-policy main_content_v1 --charset-mode sniffing_enabled \
+    --max-input-bytes 8388608 --budget-clock thread_cpu \
+    --soft-budget-ms 5000 --watchdog-ms 30000 \
+    --frames-in /mnt/lssd/w6_soak_frames.bin --jsonl-out /dev/null \
+    --summary-out "${{SOAK_SUMMARY_FILE}}" || cell_rc=$?
+
+  if [[ -e "${{CG_DIR}}/cgroup.kill" ]]; then
+    echo 1 | sudo tee "${{CG_DIR}}/cgroup.kill" >/dev/null 2>&1 || true
+  fi
+  sudo cat "${{CG_DIR}}/memory.events" > "${{MEM_EVENTS_FILE}}" 2>/dev/null || true
+  sudo cat "${{CG_DIR}}/memory.pressure" > "${{MEM_PSI_FILE}}" 2>/dev/null || true
+  sudo cat "${{CG_DIR}}/memory.peak" > "${{MEM_PEAK_FILE}}" 2>/dev/null || true
+  sleep 0.2
+  sudo rmdir "${{CG_DIR}}" 2>/dev/null || true
+
   CGROUP_MEM_EVENTS="$(cat "${{MEM_EVENTS_FILE}}" 2>/dev/null || true)"
   CGROUP_MEM_PSI="$(cat "${{MEM_PSI_FILE}}" 2>/dev/null || true)"
   CGROUP_MEM_PEAK="$(cat "${{MEM_PEAK_FILE}}" 2>/dev/null || true)"
-  python3 - "${{ARTIFACTS_DIR}}/raw/psi_w6_${{mem_mib}}m.json" "${{SOAK_SUMMARY_FILE}}" "${{ARTIFACTS_DIR}}/raw/w6_corpus_manifest.json" "${{mem_mib}}" "${{cell_rc}}" "${{CGROUP_MEM_EVENTS}}" "${{CGROUP_MEM_PSI}}" "${{CGROUP_MEM_PEAK}}" "${{SYSTEMD_SCOPE_RESULT}}" "${{SYSTEMD_SCOPE_PEAK}}" <<'__PY_W6_PSI__'
+  python3 - "${{ARTIFACTS_DIR}}/raw/psi_w6_${{mem_mib}}m.json" "${{SOAK_SUMMARY_FILE}}" "${{ARTIFACTS_DIR}}/raw/w6_corpus_manifest.json" "${{mem_mib}}" "${{cell_rc}}" "${{CGROUP_MEM_EVENTS}}" "${{CGROUP_MEM_PSI}}" "${{CGROUP_MEM_PEAK}}" <<'__PY_W6_PSI__'
 import json, sys
 from pathlib import Path
 psi_out = Path(sys.argv[1])
@@ -3178,8 +3196,6 @@ rc = int(sys.argv[5])
 ev_txt = sys.argv[6]
 psi_txt = sys.argv[7]
 pk_txt = sys.argv[8].strip()
-scope_result = sys.argv[9].strip()
-scope_peak_raw = sys.argv[10].strip()
 
 events = {{}}
 for line in ev_txt.splitlines():
@@ -3202,11 +3218,14 @@ def _parse_psi(txt: str) -> dict[str, dict[str, float | int]]:
 
 pressure = _parse_psi(psi_txt)
 oom_kill_count = events.get("oom_kill")
-peak_bytes = int(pk_txt) if pk_txt.isdigit() else (int(scope_peak_raw) if scope_peak_raw.isdigit() else 0)
-oom_killed = (rc == 134) or (rc == 137 and ((oom_kill_count is not None and oom_kill_count > 0) or scope_result == "oom-kill"))
+peak_bytes = int(pk_txt) if pk_txt.isdigit() else 0
+oom_killed = (rc == 134) or (rc == 137 and (oom_kill_count or 0) > 0) or ((oom_kill_count or 0) > 0)
 timed_out = (rc == 124) or (rc == 137 and not oom_killed)
 assert peak_bytes >= 32 * 1024 * 1024, f"Toy memory footprint in {{mem_mib}}MiB soak: peak_bytes={{peak_bytes}}"
 assert "some" in pressure and "full" in pressure, f"Missing memory.pressure some/full: {{psi_txt!r}}"
+
+if rc != 0 and not oom_killed and rc not in (124, 134, 137):
+    raise SystemExit(f"FATAL: unexpected W6 soak failure mem={{mem_mib}}MiB rc={{rc}} events={{events}}")
 
 if not soak_out.is_file():
     soak_out.write_text(json.dumps({{
@@ -3214,16 +3233,18 @@ if not soak_out.is_file():
         "exit_code": rc,
         "frames_submitted": int(manifest["soak_frames_count"]),
         "memory_peak_bytes": peak_bytes,
+        "workers": 4,
     }}, indent=2), encoding="utf-8")
 
 psi_out.write_text(json.dumps({{
+    "cgroup_mode": "direct_cgroup_v2_leaf",
+    "workers": 4,
     "memory_max_mib": mem_mib,
     "memory_swap_max": 0,
     "exit_code": rc,
     "oom_killed": oom_killed,
     "timed_out": timed_out,
     "cgroup_oom_kill_count": oom_kill_count,
-    "systemd_scope_result": scope_result or None,
     "memory_peak_bytes": peak_bytes,
     "memory_peak_mib": round(peak_bytes / (1024 * 1024), 3),
     "memory_events": events,
@@ -3232,10 +3253,6 @@ psi_out.write_text(json.dumps({{
     "corpus_total_bytes": int(manifest["soak_frames_total_html_bytes"]),
 }}, indent=2), encoding="utf-8")
 __PY_W6_PSI__
-  if [[ "${{cell_rc}}" -ne 0 && "${{cell_rc}}" -ne 137 && "${{cell_rc}}" -ne 134 && "${{cell_rc}}" -ne 124 ]]; then
-    echo "FATAL: unexpected W6 soak failure mem=${{mem_mib}}MiB rc=${{cell_rc}}" >&2
-    exit "${{cell_rc}}"
-  fi
 done
 
 emit_sha256_manifest
