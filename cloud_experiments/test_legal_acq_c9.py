@@ -2348,6 +2348,38 @@ class Step2Anc4ClosureTests(unittest.TestCase):
             self.assertIn("duplicate_header_name:x-trace", r2.reason)
             self.assertEqual(r2.body, b"")
 
+    def test_brotli_positional_only_output_buffer_limit_compat(self) -> None:
+        from unittest import mock
+
+        real_decomp_cls = c9.brotli.Decompressor
+
+        class _PositionalOnlyBrotliShim:
+            def __init__(self) -> None:
+                self._inner = real_decomp_cls()
+
+            def process(self, data: bytes, output_buffer_limit: int, /) -> bytes:
+                return self._inner.process(data, output_buffer_limit=output_buffer_limit)
+
+            def can_accept_more_data(self) -> bool:
+                return self._inner.can_accept_more_data()
+
+            def is_finished(self) -> bool:
+                return self._inner.is_finished()
+
+        payload = b"hello world " * 500
+        bomb = b"B" * (64 * 1024)
+        with mock.patch.object(c9.brotli, "Decompressor", _PositionalOnlyBrotliShim):
+            self.assertEqual(
+                c9.safe_decompress_body(c9.brotli.compress(payload), "br"),
+                (payload, True),
+            )
+            self.assertEqual(
+                c9.safe_decompress_body(
+                    c9.brotli.compress(bomb), "br", max_output_bytes=4096
+                ),
+                (b"", False),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

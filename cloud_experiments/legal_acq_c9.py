@@ -1596,6 +1596,15 @@ class _BoundedSink:
         return len(data)
 
 
+def _brotli_process_bounded(decomp: Any, chunk: bytes, output_buffer_limit: int) -> bytes:
+    """Call brotli.Decompressor.process with strict output_buffer_limit across brotli 1.1.x & 1.2.x."""
+    try:
+        return decomp.process(chunk, output_buffer_limit=output_buffer_limit)
+    except TypeError:
+        # brotli 1.1.x C extension (e.g. Debian 13 python3-brotli 1.1.0) uses positional-only output_buffer_limit.
+        return decomp.process(chunk, output_buffer_limit)
+
+
 def _decompress_single_layer(data: bytes, enc: str, max_output_bytes: int) -> tuple[bytes, bool]:
     if enc == "identity":
         if len(data) > max_output_bytes:
@@ -1610,16 +1619,17 @@ def _decompress_single_layer(data: bytes, enc: str, max_output_bytes: int) -> tu
             chunk_size = 16384
             for offset in range(0, len(data), chunk_size):
                 remaining = (max_output_bytes + 1) - len(out)
-                piece = decomp.process(
+                piece = _brotli_process_bounded(
+                    decomp,
                     data[offset : offset + chunk_size],
-                    output_buffer_limit=max(1, remaining),
+                    max(1, remaining),
                 )
                 out.extend(piece)
                 if len(out) > max_output_bytes:
                     return b"", False
                 while not decomp.can_accept_more_data():
                     remaining = (max_output_bytes + 1) - len(out)
-                    more = decomp.process(b"", output_buffer_limit=max(1, remaining))
+                    more = _brotli_process_bounded(decomp, b"", max(1, remaining))
                     if not more:
                         break
                     out.extend(more)

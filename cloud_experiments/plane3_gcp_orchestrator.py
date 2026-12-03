@@ -2882,7 +2882,12 @@ REAL_BENCH_URL={shlex.quote(REAL_BENCH_URL)}
 
 mount_lssd
 bootstrap_debian13_rust_env
-sudo apt-get install -y --no-install-recommends python3-brotli python3-zstandard
+sudo apt-get install -y --no-install-recommends python3-venv python3-brotli python3-zstandard
+W6_C9_VENV="/mnt/lssd/w6_c9_venv"
+rm -rf "${{W6_C9_VENV}}"
+python3 -m venv "${{W6_C9_VENV}}"
+"${{W6_C9_VENV}}/bin/python" -m pip install --disable-pip-version-check --no-input --no-cache-dir \
+  brotli==1.2.1 zstandard==0.25.0
 
 WORK_SRC="/mnt/lssd/athena"
 if [[ -d "${{REPO_DIR}}" && ! -d "${{WORK_SRC}}" ]]; then
@@ -2975,7 +2980,7 @@ for k in expected_arms:
 __PY_W6_MAM__
 
 # 5. Execute Suite C9 Legal Acquisition
-PYTHONPATH="${{WORK_SRC}}" python3 "${{WORK_SRC}}/cloud_experiments/legal_acq_c9.py" \
+PYTHONPATH="${{WORK_SRC}}" "${{W6_C9_VENV}}/bin/python" "${{WORK_SRC}}/cloud_experiments/legal_acq_c9.py" \
   --seed 20261124 --out "${{ARTIFACTS_DIR}}/raw/w6_suite_c9.json"
 python3 - "${{ARTIFACTS_DIR}}/raw/w6_suite_c9.json" <<'__PY_W6_C9__'
 import json, sys

@@ -2496,6 +2496,10 @@ class Plane3FOrch01AndW6Tests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             lg_s = plans[wid].remote_scripts["loadgen"]
             self.assertIn("ulimit -n 65536", lg_s)
+        self.assertIn("python3-venv", w6_s)
+        self.assertIn("brotli==1.2.1", w6_s)
+        self.assertIn("zstandard==0.25.0", w6_s)
+        self.assertIn('W6_C9_VENV="/mnt/lssd/w6_c9_venv"', w6_s)
         for wid, plan in plans.items():
             for role, script in plan.remote_scripts.items():
                 for line in script.splitlines():
