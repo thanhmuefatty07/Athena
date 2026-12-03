@@ -1168,8 +1168,7 @@ async fn run_http(port: u16, limiter: Arc<InflightLimiter>) -> Result<(), Box<dy
             enforce_origin_policy(pol, req, next)
         }))
         .layer(middleware::from_fn(authorize));
-    let bounded_listener =
-        HeaderTimeoutListener::new(listener, resolve_header_read_timeout());
+    let bounded_listener = HeaderTimeoutListener::new(listener, resolve_header_read_timeout());
     eprintln!("MCP_READY {bound_port}");
     axum::serve(bounded_listener, app).await?;
     Ok(())
@@ -1884,8 +1883,7 @@ async fn run_http_persistent(port: u16) -> Result<(), Box<dyn Error>> {
         cross_tenant_cancel_rejections: AtomicUsize::new(0),
     });
     let app = build_persistent_gateway_router(state, bind_ip).layer(middleware::from_fn(authorize));
-    let bounded_listener =
-        HeaderTimeoutListener::new(listener, resolve_header_read_timeout());
+    let bounded_listener = HeaderTimeoutListener::new(listener, resolve_header_read_timeout());
     eprintln!("MCP_READY {bound_port}");
     axum::serve(bounded_listener, app).await?;
     Ok(())
@@ -2473,7 +2471,10 @@ mod tests {
 
     #[test]
     fn parse_header_read_timeout_ms_defaults_and_clamps() {
-        assert_eq!(parse_header_read_timeout_ms(None), Duration::from_millis(1_200));
+        assert_eq!(
+            parse_header_read_timeout_ms(None),
+            Duration::from_millis(1_200)
+        );
         assert_eq!(
             parse_header_read_timeout_ms(Some("15000")),
             Duration::from_millis(15_000)
