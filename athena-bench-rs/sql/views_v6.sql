@@ -113,7 +113,7 @@ SELECT
     AVG(boilerplate_tokens_o200k) AS mean_boilerplate_tokens_o200k,
     AVG(bytes_out) AS mean_bytes_out
 FROM oracle_score_rows
-WHERE status = 'ok'
+WHERE LOWER(status) = 'ok'
 GROUP BY
     plane_tier,
     plane_id,

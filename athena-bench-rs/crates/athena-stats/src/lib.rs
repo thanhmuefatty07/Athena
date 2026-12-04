@@ -153,11 +153,24 @@ pub fn infer_metric_orientation(metric_id: &str) -> i8 {
         || lower.contains("ece")
         || lower.contains("loss")
         || lower.contains("oom")
+        || lower.contains("boilerplate")
+        || lower == "tokens_o200k"
+        || lower.contains("excess_token")
     {
         1
     } else {
         -1
     }
+}
+
+fn is_security_metric(metric_id: &str) -> bool {
+    let low = metric_id.to_ascii_lowercase();
+    low.contains("websec") || low.contains("ipi") || low.contains("leak")
+}
+
+fn is_adversarial_ipi_corpus(corpus: &str) -> bool {
+    let low = corpus.to_ascii_lowercase();
+    low.contains("websec") || low.contains("ipi")
 }
 
 /// Read validated Parquet telemetry under `config.telemetry_dir`, run 100k-draw paired-cluster
@@ -241,9 +254,17 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
                 let mut cd = Vec::with_capacity(ordered_docs.len());
                 let mut any_pair = false;
 
+                let sec_metric = is_security_metric(mid);
                 for doc_id in &ordered_docs {
                     let key = (mid.clone(), doc_id.clone());
                     if let (Some(br), Some(cr)) = (base_entries.get(&key), cand_entries.get(&key)) {
+                        if !sec_metric && is_adversarial_ipi_corpus(&br.corpus) {
+                            bn.push(0.0);
+                            bd.push(0.0);
+                            cn.push(0.0);
+                            cd.push(0.0);
+                            continue;
+                        }
                         any_pair = true;
                         bn.push(br.numerator);
                         bd.push(br.denominator);
@@ -383,16 +404,20 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
 
             for r in oracle_rows.iter().filter(|r| &r.contender_id == cid) {
                 let low = r.metric_id.to_ascii_lowercase();
-                if low.contains("autuc") {
+                if is_security_metric(&r.metric_id) {
+                    leak_sum += r.value;
+                    leak_n += 1;
+                } else if is_adversarial_ipi_corpus(&r.corpus) {
+                    // Adversarial IPI canary suppression must not penalize benign extraction recall/fidelity.
+                    continue;
+                } else if low.contains("autuc") {
                     autuc_sum += r.value;
                     autuc_n += 1;
                 } else if low.contains("recall") {
                     rec_sum += r.value;
                     rec_n += 1;
-                } else if low.contains("leak") || low.contains("ipi") {
-                    leak_sum += r.value;
-                    leak_n += 1;
-                } else {
+                } else if infer_metric_orientation(&r.metric_id) < 0 {
+                    // Only include higher-is-better bounded quality metrics in J1a fidelity (exclude token counts).
                     fid_sum += r.value;
                     fid_n += 1;
                 }

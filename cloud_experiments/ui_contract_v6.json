@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://athena-cloudbench.local/schemas/ui_contract_v6.json",
+  "title": "Athena-CloudBench (v6) Multi-Plane Telemetry, Causal & Governance UI Bundle Contract",
+  "contract_version": "6.0.0",
+  "schema_version": "athena-cloudbench-ui-v6/1",
+  "type": "object",
+  "additionalProperties": false,
+  "valid_decisions": [
+    "ADOPT",
+    "HOLD",
+    "REJECT",
+    "PASS_PERFORMANCE",
+    "PASS_EQUIVALENCE",
+    "PENDING"
+  ],
+  "valid_epistemic_tags": [
+    "[STD]",
+    "[DERIVED]",
+    "[IMPLEMENTED]",
+    "[MEASURE]",
+    "[PROPOSED]"
+  ],
+  "valid_plane_statuses": [
+    "verified",
+    "partial",
+    "pending",
+    "missing"
+  ],
+  "canonical_tables": [
+    "doc_records",
+    "contender_outputs",
+    "oracle_score_rows",
+    "timing_samples",
+    "memory_samples",
+    "network_samples",
+    "cost_projection_rows"
+  ],
+  "required_dashboard_sections": [
+    "governance_banner",
+    "contender_arena",
+    "hardware_allocators_psi",
+    "network_protocol_cloudrun",
+    "tco_7layer_calculator",
+    "causal_shapley_rsm_decisions",
+    "security_sarif_fuzz_audit"
+  ],
+  "anti_fabrication_rules": {
+    "forbid_synthetic_urls": true,
+    "forbid_external_cdn_assets": true,
+    "preserve_pending_wave_banners": true,
+    "honest_verdict_from_decision_bundle": true,
+    "reject_forces_overall_hold": true,
+    "surface_honest_regressions_callout": true,
+    "require_cross_plane_provenance_separation": true,
+    "require_html_under_2mb": true,
+    "max_html_bytes": 2097152,
+    "forbid_object_object_rendering": true,
+    "require_sha256_provenance_ledger": true
+  },
+  "required": [
+    "schema_version",
+    "contract_version",
+    "contract_sha256",
+    "bundle_digest_sha256",
+    "generated_at_utc",
+    "governance",
+    "contender_arena",
+    "hardware_and_allocators",
+    "network_and_cloudrun",
+    "tco_7layer",
+    "causal_and_decisions",
+    "security_and_fuzz",
+    "provenance"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "athena-cloudbench-ui-v6/1"
+    },
+    "contract_version": {
+      "type": "string",
+      "const": "6.0.0"
+    },
+    "contract_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "bundle_digest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "generated_at_utc": {
+      "type": "string"
+    },
+    "governance": {
+      "type": "object",
+      "required": [
+        "overall_verdict",
+        "overall_verdict_source",
+        "ledger_clean",
+        "ledger_violations",
+        "duckdb_audit_violations",
+        "total_verified_rows",
+        "sha256_receipt_counts",
+        "planes_status",
+        "decision_counts",
+        "honest_regressions_and_gaps"
+      ],
+      "properties": {
+        "overall_verdict": {
+          "type": "string",
+          "enum": ["ADOPT", "HOLD", "REJECT", "PENDING"]
+        },
+        "overall_verdict_source": { "type": "string" },
+        "ledger_clean": { "type": "boolean" },
+        "ledger_violations": { "type": "integer", "minimum": 0 },
+        "duckdb_audit_violations": { "type": "integer", "minimum": 0 },
+        "total_verified_rows": { "type": "integer", "minimum": 0 },
+        "sha256_receipt_counts": { "type": "object" },
+        "planes_status": { "type": "object" },
+        "decision_counts": { "type": "object" },
+        "honest_regressions_and_gaps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "severity", "title", "metric_evidence", "plane", "epistemic_tag"],
+            "properties": {
+              "id": { "type": "string" },
+              "severity": { "type": "string", "enum": ["critical", "warning", "info"] },
+              "title": { "type": "string" },
+              "metric_evidence": { "type": "string" },
+              "plane": { "type": "string" },
+              "epistemic_tag": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "contender_arena": {
+      "type": "object",
+      "required": [
+        "corpora_integrity",
+        "contenders",
+        "quality_matrix_confirm",
+        "structured_oracles",
+        "timing_cpu",
+        "ablations"
+      ]
+    },
+    "hardware_and_allocators": {
+      "type": "object",
+      "required": [
+        "plane1_mac_allocators",
+        "plane1_orbstack_linux",
+        "plane3_gcp_waves"
+      ]
+    },
+    "network_and_cloudrun": {
+      "type": "object",
+      "required": [
+        "plane1_loadgen",
+        "orbstack_tc_netem",
+        "plane3_vpc_waves",
+        "plane3_w5_cloudrun"
+      ]
+    },
+    "tco_7layer": {
+      "type": "object",
+      "required": [
+        "total_scenarios",
+        "total_mc_trials",
+        "scenarios",
+        "empirical_layer6_token_savings",
+        "available_scales",
+        "available_regions",
+        "available_topologies",
+        "available_llm_tiers",
+        "commitment_multipliers"
+      ]
+    },
+    "causal_and_decisions": {
+      "type": "object",
+      "required": [
+        "shapley_n_dev_docs",
+        "shapley_unique_coalitions",
+        "confirm_psus_excluded",
+        "oa_verification",
+        "shapley_by_metric",
+        "rsm_surfaces",
+        "decision_bundle"
+      ]
+    },
+    "security_and_fuzz": {
+      "type": "object",
+      "required": [
+        "three_repo_audit_sources",
+        "sarif_v2_1_0",
+        "ipi_leaderboard",
+        "proptest",
+        "loom",
+        "libfuzzer",
+        "criterion",
+        "cargo_mutants",
+        "llvm_cov"
+      ]
+    },
+    "provenance": {
+      "type": "object",
+      "required": [
+        "git_shas_seen",
+        "planes_seen",
+        "arches_seen",
+        "source_files_count",
+        "provenance_ledger_path"
+      ]
+    }
+  }
+}
