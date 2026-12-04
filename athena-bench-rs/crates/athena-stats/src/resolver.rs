@@ -354,6 +354,130 @@ pub fn default_policy_for_id(item_id: &str) -> DecisionGatePolicy {
     }
 }
 
+/// Returns `true` iff a measured metric ID (from `OracleScoreRow.metric_id`) genuinely
+/// belongs to the architectural decision `item_id`. Prevents broadcasting unrelated
+/// telemetry across unmeasured decisions (anti-overclaiming invariant).
+#[must_use]
+pub fn decision_owns_metric(item_id: &str, metric_id: &str) -> bool {
+    let m = metric_id.to_ascii_lowercase();
+    match item_id {
+        "H01" => {
+            m.contains("aae")
+                || m.contains("blake3")
+                || m.contains("hash")
+                || m.contains("wire")
+                || m.contains("export")
+                || m.contains("sonic")
+                || m.contains("serde")
+        }
+        "H02" => {
+            m.contains("bm25")
+                || m.contains("rank")
+                || m.contains("selection")
+                || m.contains("nq_")
+                || m.contains("hit_at")
+                || m.contains("mrr")
+                || m.contains("ndcg")
+                || m.contains("retrieval")
+        }
+        "H03" => m.contains("prepared") || m.contains("amortiz"),
+        "H04" => {
+            m.contains("wcxb")
+                || m.contains("uax29")
+                || m.contains("parse")
+                || m.contains("html")
+                || m.contains("attr")
+                || m.contains("boilerplate")
+                || m.contains("cetd")
+                || m.contains("wmb")
+                || m.contains("uniscript")
+                || m.contains("dom_churn")
+                || m.contains("websec")
+                || m.contains("ipi")
+        }
+        "H05" => {
+            m.contains("arena")
+                || m.contains("projection")
+                || m.contains("links")
+                || m.contains("rss")
+                || m.contains("heap")
+                || m.contains("pss")
+        }
+        "H06" => {
+            m.contains("table")
+                || m.contains("teds")
+                || m.contains("grits")
+                || m.contains("reltable")
+                || m.contains("math")
+                || m.contains("cdm")
+                || m.contains("code_10lang")
+        }
+        "H07" => {
+            m.contains("network")
+                || m.contains("tls")
+                || m.contains("http")
+                || m.contains("h2")
+                || m.contains("h3")
+                || m.contains("304")
+                || m.contains("ssrf")
+                || m.contains("deflate")
+                || m.contains("gzip")
+                || m.contains("netem")
+                || m.contains("c9")
+        }
+        "H08" => {
+            m.contains("singleflight")
+                || m.contains("follower")
+                || m.contains("cache")
+                || m.contains("suite_c2")
+                || m.contains("suite_c8")
+                || m.contains("orch")
+                || m.contains("admission")
+        }
+        "H09" => {
+            m.contains("lib_")
+                || m.contains("library")
+                || m.contains("scraper")
+                || m.contains("html5ever")
+        }
+        "H10" => {
+            m.contains("compiler")
+                || m.contains("lto")
+                || m.contains("pgo")
+                || m.contains("bolt")
+                || m.contains("allocator")
+                || m.contains("faf")
+                || m.contains("cgroup")
+                || m.contains("psi")
+                || m.contains("c4a")
+                || m.contains("pmu")
+        }
+        "H11" => {
+            m.contains("bandit")
+                || m.contains("exp3")
+                || m.contains("cusum")
+                || m.contains("proxy")
+                || m.contains("suite_c6")
+                || m.contains("routing")
+        }
+        "H12" => {
+            m.contains("autuc")
+                || m.contains("mcp")
+                || m.contains("suite_c7")
+                || m.contains("compact")
+        }
+        "H13" => m.contains("agent") || m.contains("workflow") || m.contains("sandbox"),
+        "H14" => {
+            m.contains("pipeline")
+                || m.contains("pareto")
+                || m.contains("tco")
+                || m.contains("grounded_answer")
+                || m.contains("whole_path")
+        }
+        _ => false,
+    }
+}
+
 /// Complete resolved bundle for both `core_decisions.json` and `library_decisions.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedDecisionBundle {

@@ -56,8 +56,9 @@ pub use philox::{
 pub use resolver::{
     CORE_DECISION_IDS, DecisionEvidence, DecisionGatePolicy, DecisionStatus, INTERACTION_IDS,
     LANGUAGE_PANEL_IDS, LIBRARY_EDGE_IDS, ResolvedDecisionBundle, ResolvedDecisionRecord,
-    audit_resolved_bundle_strict, default_policy_for_id, resolve_all_decisions,
-    resolve_single_decision, write_resolved_core_decisions, write_resolved_library_decisions,
+    audit_resolved_bundle_strict, decision_owns_metric, default_policy_for_id,
+    resolve_all_decisions, resolve_single_decision, write_resolved_core_decisions,
+    write_resolved_library_decisions,
 };
 pub use shapley_owen::{
     ShapleyAttribution, ShapleyMethod, build_transitive_ancestor_masks,
@@ -454,62 +455,169 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
         Vec::new()
     };
 
-    // Aggregate global security/C9 counters from NetworkSamples
-    let total_gated: u64 = network_rows.iter().map(|r| r.gated_host_packet_count).sum();
-    let total_ssrf: u64 = network_rows.iter().map(|r| r.ssrf_egress_count).sum();
-    let global_planes = ledger_report.planes_seen.clone();
+    // Aggregate contender-scoped WebSec IPI leak rates, security/C9 counters, planes, and stationarity.
+    let mut leak_by_contender: BTreeMap<String, f64> = BTreeMap::new();
+    let mut planes_by_contender: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut gated_by_contender: BTreeMap<String, u64> = BTreeMap::new();
+    let mut ssrf_by_contender: BTreeMap<String, u64> = BTreeMap::new();
 
-    // Build evidence packets strictly from real measured confirmations (unmeasured stays HOLD).
+    for cid in &contenders_set {
+        let mut leak_sum = 0.0_f64;
+        let mut leak_n = 0usize;
+        let planes = planes_by_contender.entry(cid.clone()).or_default();
+        for r in oracle_rows.iter().filter(|r| &r.contender_id == cid) {
+            planes.insert(r.provenance.plane_id.clone());
+            let low = r.metric_id.to_ascii_lowercase();
+            if low.contains("websec") || low.contains("ipi") || low.contains("leak") {
+                leak_sum += r.value;
+                leak_n += 1;
+            }
+        }
+        if leak_n > 0 {
+            leak_by_contender.insert(cid.clone(), leak_sum / (leak_n as f64));
+        }
+        for r in timing_rows.iter().filter(|r| &r.contender_id == cid) {
+            planes.insert(r.provenance.plane_id.clone());
+        }
+        for r in memory_rows.iter().filter(|r| &r.contender_id == cid) {
+            planes.insert(r.provenance.plane_id.clone());
+        }
+        let mut gated = 0u64;
+        let mut ssrf = 0u64;
+        for r in network_rows.iter().filter(|r| &r.contender_id == cid) {
+            planes.insert(r.provenance.plane_id.clone());
+            gated += r.gated_host_packet_count;
+            ssrf += r.ssrf_egress_count;
+        }
+        gated_by_contender.insert(cid.clone(), gated);
+        ssrf_by_contender.insert(cid.clone(), ssrf);
+    }
+
+    let pareto_by_id: BTreeMap<&str, &Pareto6dEvaluation> = pareto_6d
+        .iter()
+        .map(|p| (p.contender_id.as_str(), p))
+        .collect();
+
+    // Helper: contender-scoped macroblock stationarity (false if contender has no macroblocks or any non-stationary cohort).
+    let contender_stationary_ok = |cid: &str| -> bool {
+        let prefix = format!("{cid}::");
+        let mut found = false;
+        for (k, mb) in &macroblocks_by_contender_cohort {
+            if k.starts_with(&prefix) {
+                found = true;
+                if !mb.stationary_ok {
+                    return false;
+                }
+            }
+        }
+        found
+    };
+
+    // Build decision-scoped evidence packets strictly from matching measured telemetry:
+    // - Never pick alphabetically via `.iter().next()`.
+    // - Rank candidate contenders per decision by feasibility, zero rejects, IPI/C9 cleanliness,
+    //   passing owned metrics, and Pareto utopia distance.
+    // - Never broadcast unrelated metrics onto unmeasured decisions (unmeasured stays HOLD!).
+    type CandidateRankKey = (u8, u8, u8, usize, i64);
     let mut evidence_by_id = BTreeMap::new();
-    let best_contender_conf = confirmations_by_contender.iter().next();
-    if let Some((cand_id, conf)) = best_contender_conf {
-        let max_n = conf.metrics.values().map(|m| m.n_obs).max().unwrap_or(0);
-        let any_pass = conf
-            .metrics
-            .values()
-            .any(|m| m.decision == GateDecision::PassPerformance);
-        let min_p_wy = conf
-            .metrics
-            .values()
-            .map(|m| m.p_westfall_young)
-            .fold(1.0_f64, f64::min);
-        let min_q_by = conf
-            .metrics
-            .values()
-            .map(|m| m.q_by_fdr)
-            .fold(1.0_f64, f64::min);
-        let all_mb_stationary = !macroblocks_by_contender_cohort.is_empty()
-            && macroblocks_by_contender_cohort
-                .values()
-                .all(|mb| mb.stationary_ok);
+    for id in CORE_DECISION_IDS {
+        let policy = default_policy_for_id(id);
+        let mut best_choice: Option<(CandidateRankKey, DecisionEvidence)> = None;
 
-        for id in CORE_DECISION_IDS {
-            let policy = default_policy_for_id(id);
-            evidence_by_id.insert(
-                id.to_owned(),
-                DecisionEvidence {
-                    item_id: id.to_owned(),
-                    candidate_id: Some(cand_id.clone()),
-                    n_obs: max_n,
-                    planes_verified: global_planes.clone(),
-                    ledger_clean,
-                    stationary_ok: all_mb_stationary,
-                    primary_metric_passed: any_pass && !conf.has_any_reject,
-                    has_any_metric_reject: conf.has_any_reject,
-                    gated_host_packet_count: total_gated,
-                    ssrf_egress_count: total_ssrf,
-                    websec_leak_rate: None,
-                    rsm_cv_r2_adj: None,
-                    p_westfall_young: Some(min_p_wy),
-                    q_by_fdr: Some(min_q_by),
-                    regret_delta: conf.metrics.values().next().map(|m| m.regret_delta),
-                    policy,
-                    notes: vec![format!(
-                        "derived from measured Parquet telemetry under {}",
-                        config.telemetry_dir.display()
-                    )],
-                },
+        for (cand_id, conf) in &confirmations_by_contender {
+            let owned_metrics: Vec<&MetricConfirmationResult> = conf
+                .metrics
+                .values()
+                .filter(|m| decision_owns_metric(id, &m.metric_id))
+                .collect();
+            if owned_metrics.is_empty() {
+                continue;
+            }
+
+            let max_n = owned_metrics.iter().map(|m| m.n_obs).max().unwrap_or(0);
+            let n_pass = owned_metrics
+                .iter()
+                .filter(|m| m.decision == GateDecision::PassPerformance)
+                .count();
+            let owned_reject = owned_metrics
+                .iter()
+                .any(|m| m.decision == GateDecision::Reject);
+            let any_reject = conf.has_any_reject || owned_reject;
+            let min_p_wy = owned_metrics
+                .iter()
+                .map(|m| m.p_westfall_young)
+                .fold(1.0_f64, f64::min);
+            let min_q_by = owned_metrics
+                .iter()
+                .map(|m| m.q_by_fdr)
+                .fold(1.0_f64, f64::min);
+            let best_regret = owned_metrics
+                .iter()
+                .map(|m| m.regret_delta)
+                .fold(f64::INFINITY, f64::min);
+
+            let cand_leak = leak_by_contender.get(cand_id).copied();
+            let cand_gated = gated_by_contender.get(cand_id).copied().unwrap_or(0);
+            let cand_ssrf = ssrf_by_contender.get(cand_id).copied().unwrap_or(0);
+            let cand_planes = planes_by_contender
+                .get(cand_id)
+                .cloned()
+                .unwrap_or_default();
+            let cand_stationary = contender_stationary_ok(cand_id);
+
+            let leak_clean = cand_leak.is_none_or(|l| l <= policy.max_websec_leak_rate + 1e-12);
+            let sec_clean = cand_gated == 0 && cand_ssrf == 0 && leak_clean;
+            let pareto_feas = pareto_by_id
+                .get(cand_id.as_str())
+                .is_none_or(|p| p.feasible);
+            let pareto_opt = pareto_by_id
+                .get(cand_id.as_str())
+                .is_some_and(|p| p.is_pareto_optimal);
+            let utopia_neg_micros = pareto_by_id
+                .get(cand_id.as_str())
+                .map_or(0_i64, |p| -((p.utopia_distance * 1_000_000.0) as i64));
+
+            let ev = DecisionEvidence {
+                item_id: id.to_owned(),
+                candidate_id: Some(cand_id.clone()),
+                n_obs: max_n,
+                planes_verified: cand_planes,
+                ledger_clean,
+                stationary_ok: cand_stationary,
+                primary_metric_passed: n_pass > 0 && !any_reject,
+                has_any_metric_reject: any_reject,
+                gated_host_packet_count: cand_gated,
+                ssrf_egress_count: cand_ssrf,
+                websec_leak_rate: cand_leak,
+                rsm_cv_r2_adj: None,
+                p_westfall_young: Some(min_p_wy),
+                q_by_fdr: Some(min_q_by),
+                regret_delta: best_regret.is_finite().then_some(best_regret),
+                policy: policy.clone(),
+                notes: vec![format!(
+                    "derived from {} owned measured metric(s) for contender `{cand_id}` under {}",
+                    owned_metrics.len(),
+                    config.telemetry_dir.display()
+                )],
+            };
+
+            let rank_key = (
+                u8::from(sec_clean && pareto_feas && !any_reject),
+                u8::from(cand_stationary),
+                u8::from(pareto_opt),
+                n_pass,
+                utopia_neg_micros,
             );
+            let should_replace = best_choice
+                .as_ref()
+                .is_none_or(|(best_key, _)| rank_key > *best_key);
+            if should_replace {
+                best_choice = Some((rank_key, ev));
+            }
+        }
+
+        if let Some((_, ev)) = best_choice {
+            evidence_by_id.insert(id.to_owned(), ev);
         }
     }
 

@@ -986,30 +986,29 @@ pub fn fit_rsm_quadratic_surface(
     };
 
     // Deterministic k-fold cross-validated R^2 and CV Adjusted R^2.
-    let effective_k = if n <= p_cols + 1 {
+    // Whenever n > p_cols, escalate kf up to LOOCV (kf = n) so EVERY fold has >= p_cols training rows.
+    let effective_k = if n <= p_cols {
         0
     } else {
-        let req = k_folds.clamp(2, n);
-        // Ensure each training fold has at least p_cols observations.
-        let mut kf = req;
-        while kf > 2 && n - n.div_ceil(kf) < p_cols {
+        let mut kf = k_folds.clamp(2, n);
+        while kf < n && n - n.div_ceil(kf) < p_cols {
             kf += 1;
-            if kf > n {
-                kf = n;
-                break;
-            }
         }
         kf
     };
 
-    let (cv_r2, cv_r2_adj) = if effective_k == 0 || ss_tot <= 1e-30 {
-        (r2, r2_adj)
+    let (cv_r2, cv_r2_adj) = if effective_k == 0 {
+        // Saturated design (n == p_cols, 0 residual DoF): cannot cross-validate; never fabricate 1.0!
+        (0.0, 0.0)
+    } else if ss_tot <= 1e-30 {
+        (1.0, 1.0)
     } else {
         let mut perm: Vec<usize> = (0..n).collect();
         let mut rng = PhiloxRng::new(DEFAULT_SEED, 0x5253_4D43, d as u32);
         rng.shuffle(&mut perm);
 
         let mut cv_ss_res = 0.0_f64;
+        let mut evaluated_val_n = 0usize;
         for fold in 0..effective_k {
             let mut train_d = Vec::with_capacity(n);
             let mut train_y = Vec::with_capacity(n);
@@ -1023,7 +1022,10 @@ pub fn fit_rsm_quadratic_surface(
                 }
             }
             if train_d.len() < p_cols || val_idx.is_empty() {
-                continue;
+                return Err(StatsError::NumericalFailure(format!(
+                    "RSM CV fold {fold}/{effective_k} had insufficient training rows ({} < {p_cols})",
+                    train_d.len()
+                )));
             }
             let fold_gamma = solve_ols(&train_d, &train_y)?;
             for &vi in &val_idx {
@@ -1033,7 +1035,13 @@ pub fn fit_rsm_quadratic_surface(
                     .map(|(&a, &b)| a * b)
                     .sum();
                 cv_ss_res += (y[vi] - pred).powi(2);
+                evaluated_val_n += 1;
             }
+        }
+        if evaluated_val_n != n {
+            return Err(StatsError::NumericalFailure(format!(
+                "RSM CV evaluated {evaluated_val_n} held-out rows != expected {n}"
+            )));
         }
         let cr2 = 1.0 - cv_ss_res / ss_tot;
         let cr2_adj = if n > p_cols {

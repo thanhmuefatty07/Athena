@@ -573,6 +573,35 @@ fn test_oa_strength3_strength4_sobol_lhs_and_quadratic_rsm() {
         None,
     );
     assert!(err.is_err(), "RSM on locked_confirm MUST be rejected");
+
+    // 5. Regression test for small-n k_folds=2 escalation (d=3 => p_cols=10, n=15, k_folds=2):
+    // MUST escalate kf to 3 (not skip folds and fabricate cv_r2=1.0 on pure random noise!).
+    let noise_pts = generate_sobol_points(15, &bounds).expect("Sobol 15x3");
+    let mut noise_rng = PhiloxRng::new(DEFAULT_SEED, 0xDEAD, 0);
+    let noise_y: Vec<f64> = (0..15).map(|_| noise_rng.next_normal_pair().0).collect();
+    let noise_fit = fit_rsm_quadratic_surface(
+        "RSM-NOISE",
+        "dev_discovery",
+        "noise_metric",
+        &names,
+        &noise_pts,
+        &noise_y,
+        Some(&bounds),
+        true,
+        2,
+        None,
+        None,
+    )
+    .expect("small-n k_folds=2 must cleanly escalate kf");
+    assert_eq!(
+        noise_fit.k_folds, 3,
+        "kf=2 with n=15,p=10 must escalate to 3"
+    );
+    assert!(
+        noise_fit.cv_r2_adj < 0.5,
+        "pure noise cv_r2_adj must be realistic (<0.5), never fake 1.0; got {}",
+        noise_fit.cv_r2_adj
+    );
 }
 
 #[test]
@@ -981,10 +1010,18 @@ fn test_decision_resolver_anti_overclaim_and_e2e_parquet_pipeline() {
         summary.confirmations_by_contender["athena_v6_candidate"].metrics["wcxb_uax29_f1"].decision,
         GateDecision::PassPerformance
     );
-    // Plane 1 only: H01 (requires plane1) can ADOPT; H10 (requires plane1 + plane3) MUST STAY HOLD!
+    // Only `wcxb_uax29_f1` (owned by H04) was measured on Plane 1:
+    // - H04 passes ALL Plane-1 hard gates -> ADOPT!
+    // - Unrelated unmeasured H01 (AAE wire format) MUST STAY HOLD (zero overclaiming)!
+    // - Plane-3-gated H10 MUST STAY HOLD!
+    assert_eq!(
+        summary.decision_bundle.core_decisions["H04"].status,
+        DecisionStatus::Adopt
+    );
     assert_eq!(
         summary.decision_bundle.core_decisions["H01"].status,
-        DecisionStatus::Adopt
+        DecisionStatus::Hold,
+        "unmeasured H01 must NOT be adopted from H04 wcxb_uax29_f1 telemetry"
     );
     assert_eq!(
         summary.decision_bundle.core_decisions["H10"].status,
@@ -1020,5 +1057,246 @@ fn test_decision_resolver_anti_overclaim_and_e2e_parquet_pipeline() {
         let patched_lib: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&lib_out).unwrap()).unwrap();
         assert_eq!(patched_lib["libraries"].as_object().unwrap().len(), 13);
+    }
+
+    // 5. Regression tests for verifier-sys #38 Defect #1:
+    // (a) Alphabetical-first bad contender (`aaa_bad_contender`) must NOT displace feasible winner (`zzz_v6_winner`).
+    // (b) Contender with `websec_ipi_leak_rate = 0.70` (even unchanged vs baseline so `has_any_reject=false`) MUST NOT ADOPT!
+    {
+        let tmp_race = tempfile::tempdir().expect("tempdir race");
+        let p1_race = tmp_race.path().join("plane1");
+        let out_race = tmp_race.path().join("out");
+        std::fs::create_dir_all(&p1_race).unwrap();
+
+        let mut orows = Vec::new();
+        let mut rng_r = PhiloxRng::new(DEFAULT_SEED, 0x9999, 0);
+        for i in 0..60usize {
+            let doc_id = format!("doc_{i:03}");
+            let psu = format!("site_{:02}.example", i % 30);
+            let (e0, e1) = rng_r.next_normal_pair();
+            let v_base = (0.78 + 0.02 * e0).clamp(0.1, 0.95);
+            let v_bad = (0.60 + 0.02 * e1).clamp(0.1, 0.95);
+            let v_win = (0.92 + 0.015 * e1).clamp(0.1, 0.99);
+            for (cid, v, leak) in [
+                ("athena_frozen_61a9cad", v_base, 0.70),
+                ("aaa_bad_contender", v_bad, 0.70),
+                ("zzz_v6_winner", v_win, 0.0),
+            ] {
+                orows.push(OracleScoreRow {
+                    provenance: prov.clone(),
+                    doc_id: doc_id.clone(),
+                    corpus: "wcxb_clean".into(),
+                    split: "locked_confirm".into(),
+                    psu_etld1: psu.clone(),
+                    script_family: "Latin".into(),
+                    contender_id: cid.into(),
+                    oracle_name: "uax29_lcs".into(),
+                    metric_id: "wcxb_uax29_f1".into(),
+                    numerator: v,
+                    denominator: 1.0,
+                    value: v,
+                    tokens_o200k: 500,
+                    boilerplate_tokens_o200k: 100,
+                    bytes_out: 4096,
+                    status: "OK".into(),
+                });
+                orows.push(OracleScoreRow {
+                    provenance: prov.clone(),
+                    doc_id: doc_id.clone(),
+                    corpus: "websec_ipi_1400".into(),
+                    split: "locked_confirm".into(),
+                    psu_etld1: psu.clone(),
+                    script_family: "Latin".into(),
+                    contender_id: cid.into(),
+                    oracle_name: "security_ipi".into(),
+                    metric_id: "websec_ipi_leak_rate".into(),
+                    numerator: leak,
+                    denominator: 1.0,
+                    value: leak,
+                    tokens_o200k: 500,
+                    boilerplate_tokens_o200k: 100,
+                    bytes_out: 4096,
+                    status: "OK".into(),
+                });
+            }
+        }
+        let mut wo = TelemetryWriter::create(
+            p1_race.join("oracle_scores.parquet"),
+            TableKind::OracleScoreRows,
+        )
+        .unwrap();
+        wo.append_rows(&orows).unwrap();
+        wo.finish().unwrap();
+
+        let mut trows = Vec::new();
+        for blk in 0..70u64 {
+            let (e1, e2) = rng_r.next_normal_pair();
+            for (cid, v) in [
+                ("athena_frozen_61a9cad", 45.0 + 1.5 * e1),
+                ("aaa_bad_contender", 60.0 + 1.5 * e2),
+                ("zzz_v6_winner", 26.0 + 1.5 * e2),
+            ] {
+                trows.push(TimingSample {
+                    provenance: prov.clone(),
+                    mode: "mode_a_cpu".into(),
+                    cohort_id: "cc_warc_10k".into(),
+                    block_idx: blk,
+                    block_order: if blk % 2 == 0 { "ABBA" } else { "BAAB" }.into(),
+                    is_warmup: blk < 4,
+                    contender_id: cid.into(),
+                    baseline_id: "athena_frozen_61a9cad".into(),
+                    metric_id: "cpu_us_per_kib".into(),
+                    bytes_processed: 184_791,
+                    worker_cpu_us: v * 180.46,
+                    wall_us: v * 180.46 + 10.0,
+                    scheduled_latency_us: v * 180.46 + 12.0,
+                    service_latency_us: v * 180.46 + 10.0,
+                    us_per_kib: v.max(1.0),
+                });
+            }
+        }
+        let mut wt = TelemetryWriter::create(
+            p1_race.join("timing_samples.parquet"),
+            TableKind::TimingSamples,
+        )
+        .unwrap();
+        wt.append_rows(&trows).unwrap();
+        wt.finish().unwrap();
+
+        let mut cfg_race = AnalyzeConfig::new(tmp_race.path(), &out_race);
+        cfg_race.b_draws = 3_000;
+        let sum_race = analyze_telemetry_directory(&cfg_race).expect("analyze multi-contender");
+        assert_eq!(
+            sum_race.decision_bundle.core_decisions["H04"].status,
+            DecisionStatus::Adopt
+        );
+        assert_eq!(
+            sum_race.decision_bundle.core_decisions["H04"]
+                .winning_contender
+                .as_deref(),
+            Some("zzz_v6_winner"),
+            "alphabetical-first bad contender must NOT displace feasible winner"
+        );
+        assert_eq!(
+            sum_race.decision_bundle.core_decisions["H01"].status,
+            DecisionStatus::Hold
+        );
+    }
+
+    // (b) Standalone leaky contender (`websec_ipi_leak_rate = 0.70`, unchanged vs baseline -> has_any_reject=false) MUST STAY HOLD!
+    {
+        let tmp_leak = tempfile::tempdir().expect("tempdir leak");
+        let p1_leak = tmp_leak.path().join("plane1");
+        let out_leak = tmp_leak.path().join("out");
+        std::fs::create_dir_all(&p1_leak).unwrap();
+
+        let mut orows = Vec::new();
+        let mut rng_l = PhiloxRng::new(DEFAULT_SEED, 0xAAAA, 0);
+        for i in 0..60usize {
+            let doc_id = format!("doc_{i:03}");
+            let psu = format!("site_{:02}.example", i % 30);
+            let (e0, e1) = rng_l.next_normal_pair();
+            let v_base = (0.78 + 0.02 * e0).clamp(0.1, 0.95);
+            let v_fast_leaky = (0.92 + 0.015 * e1).clamp(0.1, 0.99);
+            for (cid, v) in [
+                ("athena_frozen_61a9cad", v_base),
+                ("fast_but_leaky_ipi", v_fast_leaky),
+            ] {
+                orows.push(OracleScoreRow {
+                    provenance: prov.clone(),
+                    doc_id: doc_id.clone(),
+                    corpus: "wcxb_clean".into(),
+                    split: "locked_confirm".into(),
+                    psu_etld1: psu.clone(),
+                    script_family: "Latin".into(),
+                    contender_id: cid.into(),
+                    oracle_name: "uax29_lcs".into(),
+                    metric_id: "wcxb_uax29_f1".into(),
+                    numerator: v,
+                    denominator: 1.0,
+                    value: v,
+                    tokens_o200k: 500,
+                    boilerplate_tokens_o200k: 100,
+                    bytes_out: 4096,
+                    status: "OK".into(),
+                });
+                // Both baseline and candidate leak 0.70 (zero delta -> no metric REJECT), yet > 0.001 cap!
+                orows.push(OracleScoreRow {
+                    provenance: prov.clone(),
+                    doc_id: doc_id.clone(),
+                    corpus: "websec_ipi_1400".into(),
+                    split: "locked_confirm".into(),
+                    psu_etld1: psu.clone(),
+                    script_family: "Latin".into(),
+                    contender_id: cid.into(),
+                    oracle_name: "security_ipi".into(),
+                    metric_id: "websec_ipi_leak_rate".into(),
+                    numerator: 0.70,
+                    denominator: 1.0,
+                    value: 0.70,
+                    tokens_o200k: 500,
+                    boilerplate_tokens_o200k: 100,
+                    bytes_out: 4096,
+                    status: "OK".into(),
+                });
+            }
+        }
+        let mut wo = TelemetryWriter::create(
+            p1_leak.join("oracle_scores.parquet"),
+            TableKind::OracleScoreRows,
+        )
+        .unwrap();
+        wo.append_rows(&orows).unwrap();
+        wo.finish().unwrap();
+
+        let mut trows = Vec::new();
+        for blk in 0..70u64 {
+            let (e1, e2) = rng_l.next_normal_pair();
+            for (cid, v) in [
+                ("athena_frozen_61a9cad", 45.0 + 1.5 * e1),
+                ("fast_but_leaky_ipi", 26.0 + 1.5 * e2),
+            ] {
+                trows.push(TimingSample {
+                    provenance: prov.clone(),
+                    mode: "mode_a_cpu".into(),
+                    cohort_id: "cc_warc_10k".into(),
+                    block_idx: blk,
+                    block_order: if blk % 2 == 0 { "ABBA" } else { "BAAB" }.into(),
+                    is_warmup: blk < 4,
+                    contender_id: cid.into(),
+                    baseline_id: "athena_frozen_61a9cad".into(),
+                    metric_id: "cpu_us_per_kib".into(),
+                    bytes_processed: 184_791,
+                    worker_cpu_us: v * 180.46,
+                    wall_us: v * 180.46 + 10.0,
+                    scheduled_latency_us: v * 180.46 + 12.0,
+                    service_latency_us: v * 180.46 + 10.0,
+                    us_per_kib: v.max(1.0),
+                });
+            }
+        }
+        let mut wt = TelemetryWriter::create(
+            p1_leak.join("timing_samples.parquet"),
+            TableKind::TimingSamples,
+        )
+        .unwrap();
+        wt.append_rows(&trows).unwrap();
+        wt.finish().unwrap();
+
+        let mut cfg_leak = AnalyzeConfig::new(tmp_leak.path(), &out_leak);
+        cfg_leak.b_draws = 3_000;
+        let sum_leak = analyze_telemetry_directory(&cfg_leak).expect("analyze leaky contender");
+        let h04 = &sum_leak.decision_bundle.core_decisions["H04"];
+        assert_eq!(
+            h04.status,
+            DecisionStatus::Hold,
+            "contender with 0.70 IPI leak rate MUST stay HOLD even when unchanged vs baseline"
+        );
+        assert_eq!(h04.candidate_verdict, GateDecision::Reject);
+        assert!(
+            h04.failed_gates
+                .iter()
+                .any(|g| g.contains("websec_ipi_leak_exceeded"))
+        );
     }
 }
