@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/athena-schema",
     "crates/athena-corpus",
+    "crates/athena-oracles",
 ]
 
 [workspace.package]
