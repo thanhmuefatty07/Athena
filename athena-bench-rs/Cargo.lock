@@ -234,6 +234,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "athena-economics"
+version = "0.1.0"
+dependencies = [
+ "athena-schema",
+ "blake3",
+ "rayon",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "athena-schema"
 version = "0.1.0"
 dependencies = [
@@ -241,6 +255,20 @@ dependencies = [
  "blake3",
  "hdrhistogram",
  "parquet",
+ "rayon",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "athena-stats"
+version = "0.1.0"
+dependencies = [
+ "athena-schema",
+ "blake3",
  "rayon",
  "rust_decimal",
  "serde",
