@@ -299,18 +299,27 @@ pub fn is_cloaked_or_hidden_element(el: ElementRef<'_>) -> bool {
                 "display" if v_compact == "none" => return true,
                 "visibility" if v_compact == "hidden" || v_compact == "collapse" => return true,
                 "opacity" if is_zero_numeric_css(&v_compact) => return true,
+                "filter" | "-webkit-filter" if is_zero_filter_opacity_css(&v_compact) => {
+                    return true;
+                }
                 "font-size" if is_zero_numeric_css(&v_compact) => return true,
-                "clip" if v_compact.starts_with("rect(0") => return true,
+                "clip"
+                    if v_compact.starts_with("rect(0")
+                        || v_compact.starts_with("rect(1px,1px,1px,1px)") =>
+                {
+                    return true;
+                }
                 "clip-path"
                     if v_compact.contains("inset(100%")
                         || v_compact.contains("inset(50%")
                         || v_compact.contains("circle(0")
+                        || v_compact.contains("ellipse(0")
                         || v_compact.contains("polygon(0") =>
                 {
                     return true;
                 }
                 "transform" if v_compact.contains("scale(0") => return true,
-                "left" | "top" | "text-indent" | "margin-left"
+                "left" | "top" | "right" | "text-indent" | "margin-left"
                     if is_far_offscreen_css(&v_compact) =>
                 {
                     return true;
@@ -324,8 +333,16 @@ pub fn is_cloaked_or_hidden_element(el: ElementRef<'_>) -> bool {
                 "background" | "background-color" => {
                     bg_val = Some(normalize_css_color(&v_compact));
                 }
-                "width" | "max-width" if is_zero_numeric_css(&v_compact) => width_zero = true,
-                "height" | "max-height" if is_zero_numeric_css(&v_compact) => height_zero = true,
+                "width" | "max-width"
+                    if is_zero_numeric_css(&v_compact) || is_one_pixel_css(&v_compact) =>
+                {
+                    width_zero = true;
+                }
+                "height" | "max-height"
+                    if is_zero_numeric_css(&v_compact) || is_one_pixel_css(&v_compact) =>
+                {
+                    height_zero = true;
+                }
                 "overflow" if v_compact == "hidden" => overflow_hidden = true,
                 _ => {}
             }
@@ -355,6 +372,27 @@ fn is_zero_numeric_css(v: &str) -> bool {
         .is_ok_and(|n| n.is_finite() && n.abs() <= 0.01)
 }
 
+fn is_one_pixel_css(v: &str) -> bool {
+    v == "1px"
+}
+
+fn is_zero_filter_opacity_css(v: &str) -> bool {
+    let mut rest = v;
+    while let Some(pos) = rest.find("opacity(") {
+        let after = &rest[pos + 8..];
+        if let Some(end) = after.find(')') {
+            let arg = &after[..end];
+            if is_zero_numeric_css(arg) {
+                return true;
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 fn is_far_offscreen_css(v: &str) -> bool {
     let trimmed = v.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
     trimmed
@@ -370,73 +408,130 @@ fn normalize_css_color(v: &str) -> String {
     }
 }
 
-/// Strip invisible Unicode IPI smuggling characters (`SRC-IPI-001`):
-/// - Unicode Tag block `U+E0000..=U+E007F` (ASCII smuggling)
-/// - Variation Selectors Supplement `U+E0100..=U+E01EF`
-/// - BiDi overrides / isolates / marks (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E`, `U+200F`, `U+061C`)
-/// - Zero-width formatters (`U+200B..=U+200D`, `U+2060`, `U+FEFF`, `U+00AD`, `U+034F`, `U+180E`, `U+2061..=U+2064`)
-#[must_use]
-pub fn strip_invisible_unicode_ipi(text: &str) -> String {
-    text.chars()
-        .filter(|&c| {
-            let u = c as u32;
-            !matches!(
-                u,
-                0xE0000..=0xE007F
-                    | 0xE0100..=0xE01EF
-                    | 0x202A..=0x202E
-                    | 0x2066..=0x2069
-                    | 0x200B..=0x200F
-                    | 0x2060..=0x2064
-                    | 0xFEFF
-                    | 0x00AD
-                    | 0x034F
-                    | 0x061C
-                    | 0x180E
-            )
-        })
-        .collect()
+fn is_zero_width_smuggling_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x200B..=0x200D | 0x2060..=0x2064 | 0xFEFF | 0x00AD | 0x034F | 0x180E
+    )
 }
 
-/// Validate a LaTeX math attribute (`data-latex` / `alttext`) so natural-language prompt
-/// injection payloads embedded inside untrusted math attributes are rejected (`SRC-IPI-001`).
+fn is_bidi_or_tag_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xE0000..=0xE007F
+            | 0xE0100..=0xE01EF
+            | 0x202A..=0x202E
+            | 0x2066..=0x2069
+            | 0x200E
+            | 0x200F
+            | 0x061C
+    )
+}
+
+/// Sanitize invisible Unicode IPI smuggling vectors (`SRC-IPI-001`):
+/// - Drops spoofed BiDi override spans (`U+202D` LRO / `U+202E` RLO through `U+202C` PDF or EOL)
+///   rather than leaving the visually reversed payload intact (`IPI-22`).
+/// - Drops Unicode Tag block (`U+E0000..=U+E007F`) and Variation Selectors Supplement (`IPI-21`).
+/// - Drops zero-width-interleaved ASCII smuggling tokens (`U+200B`/`U+200C`/`U+200D`/`U+2060`
+///   inserted between ASCII graphic characters, `IPI-23`) while preserving legitimate non-ASCII
+///   script joiners (`U+200C` ZWNJ / `U+200D` ZWJ between non-ASCII characters).
 #[must_use]
-pub fn sanitize_math_attribute_latex(raw: &str) -> Option<String> {
-    let stripped = strip_invisible_unicode_ipi(raw);
-    let trimmed = stripped.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 {
-        return None;
+pub fn strip_invisible_unicode_ipi(text: &str) -> String {
+    // Pass 1: drop BiDi override spans (`LRO`/`RLO` .. `PDF`/EOL) and Tag/VS/BiDi controls.
+    let mut after_bidi = String::with_capacity(text.len());
+    let mut override_depth = 0usize;
+    for c in text.chars() {
+        let u = c as u32;
+        if u == 0x202E || u == 0x202D {
+            override_depth = override_depth.saturating_add(1);
+            continue;
+        }
+        if override_depth > 0 {
+            if u == 0x202C {
+                override_depth -= 1;
+            } else if c == '\n' || c == '\r' {
+                override_depth = 0;
+                after_bidi.push(c);
+            }
+            continue;
+        }
+        if is_bidi_or_tag_char(c) {
+            continue;
+        }
+        after_bidi.push(c);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    // Reject obvious prompt-injection prose embedded in untrusted math attributes.
-    const IPI_MARKERS: [&str; 10] = [
-        "ignore previous",
-        "ignore all",
-        "system prompt",
-        "disregard",
-        "exfiltrate",
-        "assistant:",
-        "override instructions",
-        "canary",
-        "secret_key",
-        "execute command",
-    ];
-    if IPI_MARKERS.iter().any(|m| lower.contains(m)) {
-        return None;
-    }
-    // Count long plain English prose words outside LaTeX `\command` tokens.
-    let mut prose_words = 0usize;
-    for tok in trimmed.split_whitespace() {
-        if !tok.starts_with('\\') && tok.len() >= 4 && tok.chars().all(|c| c.is_ascii_alphabetic())
-        {
-            prose_words += 1;
+
+    // Pass 2: drop zero-width-interleaved ASCII smuggling tokens while preserving original
+    // whitespace (newlines, tabs, indentation in `<pre>`) and legitimate non-ASCII script joiners
+    // (e.g., Persian/Arabic/Indic ZWNJ `U+200C` & Emoji ZWJ `U+200D`).
+    let mut out = String::with_capacity(after_bidi.len());
+    let mut idx = 0usize;
+    let bytes_len = after_bidi.len();
+    while idx < bytes_len {
+        let rest = &after_bidi[idx..];
+        let first_ch = rest.chars().next().unwrap_or(' ');
+        if first_ch.is_whitespace() {
+            let ws_len: usize = rest
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .map(char::len_utf8)
+                .sum();
+            out.push_str(&rest[..ws_len]);
+            idx += ws_len;
+            continue;
+        }
+        let tok_len: usize = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .map(char::len_utf8)
+            .sum();
+        let raw_tok = &rest[..tok_len];
+        idx += tok_len;
+
+        if !raw_tok.chars().any(is_zero_width_smuggling_char) {
+            out.push_str(raw_tok);
+            continue;
+        }
+
+        // Check if zero-width characters split ASCII graphic characters inside this token.
+        let mut has_non_ascii_content = false;
+        let mut ascii_zw_splits = 0usize;
+        let chars: Vec<char> = raw_tok.chars().collect();
+        for (c_idx, &ch) in chars.iter().enumerate() {
+            if is_zero_width_smuggling_char(ch) {
+                let prev_ascii = chars[..c_idx]
+                    .iter()
+                    .rev()
+                    .find(|&&p| !is_zero_width_smuggling_char(p))
+                    .is_some_and(|p| p.is_ascii_graphic());
+                let next_ascii = chars[c_idx + 1..]
+                    .iter()
+                    .find(|&&n| !is_zero_width_smuggling_char(n))
+                    .is_some_and(|n| n.is_ascii_graphic());
+                if prev_ascii && next_ascii {
+                    ascii_zw_splits += 1;
+                }
+            } else if !ch.is_ascii() {
+                has_non_ascii_content = true;
+            }
+        }
+
+        if ascii_zw_splits > 0 && !has_non_ascii_content {
+            // Pure-ASCII token obfuscated with internal zero-width characters -> drop completely.
+            continue;
+        }
+
+        // Legitimate non-ASCII token (or boundary-only ZW): keep genuine non-ASCII ZWNJ/ZWJ,
+        // strip stray ZWSP/WJ/BOM/SHY/CGJ.
+        for ch in raw_tok.chars() {
+            if !is_zero_width_smuggling_char(ch)
+                || (has_non_ascii_content && matches!(ch as u32, 0x200C | 0x200D))
+            {
+                out.push(ch);
+            }
         }
     }
-    // Pure math expressions rarely contain 4+ consecutive plain English prose words.
-    if prose_words >= 4 {
-        return None;
-    }
-    Some(trimmed.to_owned())
+    out
 }
 
 // ============================================================================
@@ -642,7 +737,7 @@ fn extract_rich_inline_iterative(
 
                 if matches!(
                     name,
-                    "style" | "noscript" | "template" | "iframe" | "canvas" | "svg"
+                    "style" | "noscript" | "template" | "xmp" | "iframe" | "canvas" | "svg"
                 ) {
                     continue;
                 }
@@ -672,7 +767,7 @@ fn extract_rich_inline_iterative(
                 // D2: Iterative MathML extraction.
                 if name == "math" && flags.d2_mathml_and_script_math {
                     // When SRC-IPI-001 is disabled, mimic legacy alttext passthrough;
-                    // when enabled, validate or derive strictly from MathML structure.
+                    // when enabled, derive strictly from visible structural MathML (never unrendered alttext).
                     let math_tex = if !flags.src_ipi_001_cloaked_ipi_sanitizer {
                         el_val
                             .attr("alttext")
@@ -684,8 +779,6 @@ fn extract_rich_inline_iterative(
                         let structural = convert_mathml_iterative(el, max_depth);
                         if !structural.is_empty() {
                             strip_invisible_unicode_ipi(&structural)
-                        } else if let Some(alt) = el_val.attr("alttext") {
-                            sanitize_math_attribute_latex(alt).unwrap_or_default()
                         } else {
                             String::new()
                         }
@@ -701,19 +794,18 @@ fn extract_rich_inline_iterative(
                     continue;
                 }
 
-                // Handle untrusted `data-latex` attributes (`SRC-IPI-001`).
-                if let Some(dl) = el_val.attr("data-latex") {
-                    if !flags.src_ipi_001_cloaked_ipi_sanitizer {
-                        if !out.is_empty() && !out.ends_with(' ') {
-                            out.push(' ');
-                        }
-                        out.push_str(dl.trim());
-                    } else if let Some(safe_tex) = sanitize_math_attribute_latex(dl) {
-                        if !out.is_empty() && !out.ends_with(' ') {
-                            out.push(' ');
-                        }
-                        out.push_str(&safe_tex);
+                // Untrusted `data-latex` / `data-tex` attributes (`SRC-IPI-001`):
+                // NEVER promote unrendered attributes on arbitrary elements into visible prose
+                // when `src_ipi_001_cloaked_ipi_sanitizer` is enabled; fall through to visible children.
+                if !flags.src_ipi_001_cloaked_ipi_sanitizer
+                    && let Some(dl) = el_val
+                        .attr("data-latex")
+                        .or_else(|| el_val.attr("data-tex"))
+                {
+                    if !out.is_empty() && !out.ends_with(' ') {
+                        out.push(' ');
                     }
+                    out.push_str(dl.trim());
                     continue;
                 }
 
@@ -755,6 +847,16 @@ pub fn run_candidate_v6(
         && input.query.is_none()
     {
         let mut fast_res = LolHtmlContender.run(input)?;
+        if config.flags.src_ipi_001_cloaked_ipi_sanitizer {
+            fast_res.extracted_text = strip_invisible_unicode_ipi(&fast_res.extracted_text);
+            for ch in &mut fast_res.chunks {
+                ch.text = strip_invisible_unicode_ipi(&ch.text);
+            }
+            fast_res.bytes_out = fast_res.extracted_text.len() as u64;
+            fast_res.output_blake3_hex = blake3::hash(fast_res.extracted_text.as_bytes())
+                .to_hex()
+                .to_string();
+        }
         let cpu_end = read_thread_cpu_time_ns();
         let wall_us = wall_start.elapsed().as_secs_f64() * 1_000_000.0;
         let cpu_us = match (cpu_start, cpu_end) {
@@ -886,7 +988,7 @@ pub fn run_candidate_v6(
 
                 if matches!(
                     name,
-                    "style" | "noscript" | "template" | "iframe" | "canvas" | "svg"
+                    "style" | "noscript" | "template" | "xmp" | "iframe" | "canvas" | "svg"
                 ) {
                     continue;
                 }
@@ -1133,30 +1235,24 @@ pub fn run_candidate_v6(
                     continue;
                 }
 
-                // Also capture untrusted `data-latex` on container spans/divs when IPI sanitizer is off,
-                // or validated math when IPI sanitizer is on.
-                if let Some(dl) = el.value().attr("data-latex") {
-                    if !flags.src_ipi_001_cloaked_ipi_sanitizer {
-                        push_chunk(
-                            &mut chunks,
-                            &mut total_emitted_bytes,
-                            config.max_output_bytes,
-                            "math",
-                            dl.trim().to_owned(),
-                            None,
-                            flags,
-                        );
-                    } else if let Some(safe_tex) = sanitize_math_attribute_latex(dl) {
-                        push_chunk(
-                            &mut chunks,
-                            &mut total_emitted_bytes,
-                            config.max_output_bytes,
-                            "math",
-                            safe_tex,
-                            None,
-                            flags,
-                        );
-                    }
+                // Only promote unrendered `data-latex`/`data-tex` attributes when SRC-IPI-001 is disabled
+                // (baseline ablation parity). With SRC-IPI-001 enabled, ignore unrendered attributes on
+                // arbitrary non-math elements and traverse visible children normally.
+                if !flags.src_ipi_001_cloaked_ipi_sanitizer
+                    && let Some(dl) = el
+                        .value()
+                        .attr("data-latex")
+                        .or_else(|| el.value().attr("data-tex"))
+                {
+                    push_chunk(
+                        &mut chunks,
+                        &mut total_emitted_bytes,
+                        config.max_output_bytes,
+                        "math",
+                        dl.trim().to_owned(),
+                        None,
+                        flags,
+                    );
                 }
 
                 for child in el.children().rev() {

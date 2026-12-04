@@ -87,23 +87,44 @@ pub fn decode_html_whatwg(
         };
     }
 
-    // 2. Explicit HTTP Content-Type charset, then declared_charset, then HTML <meta> prescan.
-    let candidate_label = extract_charset_from_content_type(content_type)
-        .or_else(|| {
-            let trimmed = declared_charset.trim();
-            if !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case("unknown")
-                && !trimmed.eq_ignore_ascii_case("utf-8")
-                && !trimmed.eq_ignore_ascii_case("utf8")
-            {
-                Some(trimmed.to_ascii_lowercase())
-            } else {
-                None
-            }
-        })
-        .or_else(|| prescan_meta_charset(raw));
+    // 2. Authoritative transport-level charset (HTTP Content-Type or declared_charset, INCLUDING
+    //    explicit `utf-8` when payload is valid UTF-8) takes precedence over `<meta charset>` per
+    //    WHATWG Encoding Standard §13.2.3.1. Only fall back to `<meta>` prescan when transport
+    //    charset is absent/unknown (or when declared `utf-8` has invalid UTF-8 bytes).
+    let transport_label = extract_charset_from_content_type(content_type).or_else(|| {
+        let trimmed = declared_charset.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown") {
+            Some(trimmed.to_ascii_lowercase())
+        } else {
+            None
+        }
+    });
 
-    if let Some(label) = candidate_label
+    if let Some(ref label) = transport_label {
+        if (label == "utf-8" || label == "utf8")
+            && !raw.windows(3).any(|w| w == b"\x1b$B" || w == b"\x1b$@")
+            && let Ok(valid_utf8) = std::str::from_utf8(raw)
+        {
+            return DecodedHtml {
+                text: valid_utf8.to_owned(),
+                resolved_charset: "utf-8".to_owned(),
+                transcoded: false,
+            };
+        }
+        if label != "utf-8"
+            && label != "utf8"
+            && let Some(enc) = Encoding::for_label(label.as_bytes())
+        {
+            let (cow, _, _) = enc.decode(raw);
+            return DecodedHtml {
+                text: cow.into_owned(),
+                resolved_charset: enc.name().to_ascii_lowercase(),
+                transcoded: enc != encoding_rs::UTF_8,
+            };
+        }
+    }
+
+    if let Some(label) = prescan_meta_charset(raw)
         && let Some(enc) = Encoding::for_label(label.as_bytes())
     {
         let (cow, _, _) = enc.decode(raw);
@@ -492,7 +513,7 @@ pub fn collect_text_iterative(root: ElementRef<'_>, max_depth: usize) -> String 
             }
             HtmlNode::Element(el) => {
                 let name = el.name();
-                if matches!(name, "script" | "style" | "noscript" | "template") {
+                if matches!(name, "script" | "style" | "noscript" | "template" | "xmp") {
                     continue;
                 }
                 if name == "br" {

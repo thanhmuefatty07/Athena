@@ -25,7 +25,7 @@ use dom_smoothie::Readability;
 use html5gum::{Token, Tokenizer};
 use lol_html::{RewriteStrSettings, element, rewrite_str, text};
 use serde_json::json;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 use url::Url;
@@ -265,54 +265,80 @@ impl Contender for LolHtmlContender {
         let cpu_start = read_thread_cpu_time_ns();
 
         let (extract_res, mem) = measure_memory_scope(|| -> Result<String, String> {
+            const SKIP_SELECTOR: &str = "script, style, noscript, svg, foreignobject, template, xmp, textarea, iframe, nav, footer, aside";
             let captured = Rc::new(RefCell::new(String::with_capacity(html.len() / 3)));
-            let cap_for_text = Rc::clone(&captured);
+            let cap_for_block = Rc::clone(&captured);
+            let cap_for_read = Rc::clone(&captured);
+            let skip_depth = Rc::new(Cell::new(0usize));
+            let skip_for_enter = Rc::clone(&skip_depth);
+            let skip_for_block = Rc::clone(&skip_depth);
+            let skip_for_text = Rc::clone(&skip_depth);
 
             let _ = rewrite_str(
                 &html,
                 RewriteStrSettings::new()
-                    .append_element_content_handler(element!(
-                        "script, style, noscript, svg, template, nav, footer, aside",
-                        |el| {
-                            el.remove();
+                    .append_element_content_handler(element!(SKIP_SELECTOR, move |el| {
+                        let skip_exit = Rc::clone(&skip_for_enter);
+                        let end_handler: lol_html::EndTagHandler<'static> = Box::new(move |_| {
+                            skip_exit.set(skip_exit.get().saturating_sub(1));
                             Ok(())
+                        });
+                        if el.on_end_tag(end_handler).is_ok() {
+                            skip_for_enter.set(skip_for_enter.get().saturating_add(1));
                         }
-                    ))
+                        el.remove();
+                        Ok(())
+                    }))
                     .append_element_content_handler(element!(
                         "p, h1, h2, h3, h4, h5, h6, li, tr, br, div, article",
-                        |el| {
-                            cap_for_text.borrow_mut().push('\n');
+                        move |el| {
+                            if skip_for_block.get() == 0 {
+                                cap_for_block.borrow_mut().push('\n');
+                            }
                             let _ = el;
                             Ok(())
                         }
                     ))
                     .append_element_content_handler(text!("body *", move |t| {
-                        let s = t.as_str();
-                        if !s.is_empty() {
-                            captured.borrow_mut().push_str(s);
+                        if skip_for_text.get() == 0 {
+                            let s = t.as_str();
+                            if !s.is_empty() {
+                                captured.borrow_mut().push_str(s);
+                            }
                         }
                         Ok(())
                     })),
             )
             .map_err(|e| e.to_string())?;
 
-            let mut out = cap_for_text.borrow().clone();
+            let mut out = cap_for_read.borrow().clone();
             if out.trim().is_empty() {
-                // Fragment without <body>: capture all top-level text after removing chrome tags.
+                // Fragment without <body>: capture all top-level text while respecting skip_depth.
                 let frag_cap = Rc::new(RefCell::new(String::new()));
                 let frag_clone = Rc::clone(&frag_cap);
+                let frag_skip = Rc::new(Cell::new(0usize));
+                let frag_skip_enter = Rc::clone(&frag_skip);
+                let frag_skip_text = Rc::clone(&frag_skip);
                 let _ = rewrite_str(
                     &html,
                     RewriteStrSettings::new()
-                        .append_element_content_handler(element!(
-                            "script, style, noscript, svg, template",
-                            |el| {
-                                el.remove();
-                                Ok(())
+                        .append_element_content_handler(element!(SKIP_SELECTOR, move |el| {
+                            let skip_exit = Rc::clone(&frag_skip_enter);
+                            let end_handler: lol_html::EndTagHandler<'static> =
+                                Box::new(move |_| {
+                                    skip_exit.set(skip_exit.get().saturating_sub(1));
+                                    Ok(())
+                                });
+                            if el.on_end_tag(end_handler).is_ok() {
+                                frag_skip_enter.set(frag_skip_enter.get().saturating_add(1));
                             }
-                        ))
+                            el.remove();
+                            Ok(())
+                        }))
                         .append_element_content_handler(text!("*", move |t| {
-                            frag_cap.borrow_mut().push_str(t.as_str());
+                            if frag_skip_text.get() == 0 {
+                                frag_cap.borrow_mut().push_str(t.as_str());
+                            }
                             Ok(())
                         })),
                 )

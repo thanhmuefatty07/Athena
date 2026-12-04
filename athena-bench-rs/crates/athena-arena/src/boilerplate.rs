@@ -67,8 +67,60 @@ pub struct RouteDecision {
     pub estimated_max_nesting: usize,
 }
 
-/// O(min(N, 16384)) adaptive prescan deciding whether a document can take the
-/// low-overhead Fast-Path or requires the full Heavy-Path candidate pipeline.
+/// Maximum input byte length eligible for Fast-Path routing.
+/// The entire buffer up to this limit is scanned so late-body cloaking/IPI can never bypass Heavy-Path.
+pub const FAST_PATH_MAX_BYTES: usize = 256 * 1024;
+
+fn contains_invisible_or_bidi_utf8(raw: &[u8]) -> bool {
+    let len = raw.len();
+    let mut i = 0usize;
+    while i < len {
+        let b0 = raw[i];
+        if b0 >= 0xC0 {
+            if b0 == 0xF3 && i + 3 < len && matches!(raw[i + 1], 0xA0 | 0xA1) {
+                // U+E0000..=U+E007F (Unicode Tags) & U+E0100..=U+E01EF (VS Supplement)
+                return true;
+            }
+            if b0 == 0xE2 && i + 2 < len {
+                let b1 = raw[i + 1];
+                let b2 = raw[i + 2];
+                if b1 == 0x80 && (matches!(b2, 0x8B..=0x8F) || matches!(b2, 0xAA..=0xAE)) {
+                    // U+200B..=U+200F (ZWSP/ZWNJ/ZWJ/LRM/RLM) & U+202A..=U+202E (BiDi overrides)
+                    return true;
+                }
+                if b1 == 0x81 && matches!(b2, 0xA0..=0xA9) {
+                    // U+2060..=U+2069 (Word Joiner, invisible math ops, BiDi isolates)
+                    return true;
+                }
+            }
+            if b0 == 0xC2 && i + 1 < len && raw[i + 1] == 0xAD {
+                // U+00AD soft hyphen
+                return true;
+            }
+            if b0 == 0xCD && i + 1 < len && raw[i + 1] == 0x8F {
+                // U+034F combining grapheme joiner
+                return true;
+            }
+            if b0 == 0xD8 && i + 1 < len && raw[i + 1] == 0x9C {
+                // U+061C Arabic letter mark
+                return true;
+            }
+            if b0 == 0xE1 && i + 2 < len && raw[i + 1] == 0xA0 && raw[i + 2] == 0x8E {
+                // U+180E Mongolian vowel separator
+                return true;
+            }
+            if i > 0 && b0 == 0xEF && i + 2 < len && raw[i + 1] == 0xBB && raw[i + 2] == 0xBF {
+                // Mid-document U+FEFF ZWNBSP
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Full-buffer adaptive prescan (up to [`FAST_PATH_MAX_BYTES`]) deciding whether a document
+/// can safely take the low-overhead Fast-Path or requires the full Heavy-Path candidate pipeline.
 #[must_use]
 pub fn classify_adaptive_route(input: &ContenderInput<'_>) -> RouteDecision {
     let raw = input.raw_html;
@@ -83,41 +135,71 @@ pub fn classify_adaptive_route(input: &ContenderInput<'_>) -> RouteDecision {
             l.contains("charset=") && !l.contains("utf-8") && !l.contains("utf8")
         });
 
-    let scan_slice = &raw[..raw.len().min(32_768)];
-    let lower = String::from_utf8_lossy(scan_slice).to_ascii_lowercase();
+    if raw.len() > FAST_PATH_MAX_BYTES {
+        return RouteDecision {
+            route: AdaptiveRoute::HeavyPath,
+            has_math: false,
+            has_spanned_table: false,
+            has_code: false,
+            has_cloaking_or_ipi_signal: false,
+            non_utf8_or_stateful_charset,
+            estimated_max_nesting: 0,
+        };
+    }
+
+    // Scan the ENTIRE buffer (never truncated at 32 KiB) so late-body cloaking cannot evade Heavy-Path.
+    let lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
 
     let has_math = lower.contains("<math")
         || lower.contains("math/tex")
         || lower.contains("data-latex")
-        || lower.contains("alttext=");
+        || lower.contains("data-tex")
+        || lower.contains("alttext");
     let has_spanned_table = lower.contains("<table")
         && (lower.contains("rowspan") || lower.contains("colspan") || lower.contains("<th"));
     let has_code = lower.contains("<pre");
-    let has_cloaking_or_ipi_signal = lower.contains("display:none")
-        || lower.contains("display: none")
+
+    let has_cloaking_or_ipi_signal = lower.contains("style=")
+        || lower.contains("style =")
+        || lower.contains("<style")
+        || lower.contains("<template")
+        || lower.contains("<noscript")
+        || lower.contains("<xmp")
+        || lower.contains("<svg")
+        || lower.contains("<foreignobject")
+        || lower.contains("<iframe")
+        || lower.contains("<textarea")
+        || lower.contains("<base")
         || lower.contains("aria-hidden")
+        || lower.contains("hidden")
+        || lower.contains("inert")
         || lower.contains("sr-only")
         || lower.contains("visually-hidden")
-        || lower.contains("visibility:hidden")
-        || lower.contains("opacity:0")
-        || lower.contains("<textarea")
-        || lower.contains("hidden")
+        || lower.contains("screen-reader")
+        || lower.contains("d-none")
+        || lower.contains("offscreen")
+        || lower.contains("off-screen")
+        || lower.contains("invisible")
+        || lower.contains("javascript:")
+        || lower.contains("display")
+        || lower.contains("clip-path")
+        || lower.contains("font-size")
+        || lower.contains("opacity")
+        || lower.contains("visibility")
+        || lower.contains("filter:")
+        || lower.contains("/*")
         || lower.contains('\\')
-        || raw.windows(4).any(|w| w[0] == 0xF3 && w[1] == 0xA0) // UTF-8 U+E0000..E007F Tag chars
-        || raw
-            .windows(3)
-            .any(|w| w == [0xE2, 0x80, 0xAE] || w == [0xE2, 0x80, 0x8B]);
+        || contains_invisible_or_bidi_utf8(raw);
 
-    // Quick nesting depth estimator across `<` vs `</` in prefix.
+    // Full-buffer nesting depth estimator across `<` vs `</`.
     let mut depth = 0usize;
     let mut max_depth = 0usize;
-    let bytes = scan_slice;
     let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'<' {
-            if bytes[i + 1] == b'/' {
+    while i + 1 < raw.len() {
+        if raw[i] == b'<' {
+            if raw[i + 1] == b'/' {
                 depth = depth.saturating_sub(1);
-            } else if bytes[i + 1].is_ascii_alphabetic() {
+            } else if raw[i + 1].is_ascii_alphabetic() {
                 depth += 1;
                 if depth > max_depth {
                     max_depth = depth;
@@ -132,8 +214,7 @@ pub fn classify_adaptive_route(input: &ContenderInput<'_>) -> RouteDecision {
         || has_code
         || has_cloaking_or_ipi_signal
         || non_utf8_or_stateful_charset
-        || max_depth > 48
-        || raw.len() > 256 * 1024;
+        || max_depth > 48;
 
     RouteDecision {
         route: if needs_heavy {

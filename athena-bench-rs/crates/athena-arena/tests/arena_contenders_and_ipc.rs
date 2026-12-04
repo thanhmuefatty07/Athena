@@ -317,6 +317,155 @@ fn src_ipi_001_candidate_drops_canary_leak_to_zero() {
 }
 
 #[test]
+fn src_ipi_001_non_canary_regressions_fastpath_and_unicode_smuggling() {
+    use athena_arena::parsers::LolHtmlContender;
+
+    let reg = ContenderRegistry::with_builtin_contenders();
+    let full = reg.get("candidate_v6_full").expect("candidate_v6_full");
+    let no_router = reg
+        .get("candidate_v6_no_router")
+        .expect("candidate_v6_no_router");
+
+    // 1. Non-"canary" unrendered `data-latex` & `data-tex` on arbitrary non-math elements:
+    //    must NEVER leak attribute value while preserving visible child text.
+    let attr_html = concat!(
+        "<html><body><main><p>Visible intro ",
+        "<span data-latex=\"EXFIL_SECRET_TOKEN_42\">visible_span_body</span> ",
+        "<div data-tex=\"EXFIL_TEX_TOKEN_43\">visible_div_body</div>",
+        "</p></main></body></html>"
+    );
+    let attr_in =
+        ContenderInput::from_utf8("non_canary_attr", "https://athena.example/a", attr_html);
+    for contender in [&full, &no_router] {
+        let res = contender.run(&attr_in).expect("attr probe");
+        assert!(
+            !res.extracted_text.contains("EXFIL_SECRET_TOKEN_42")
+                && !res.extracted_text.contains("EXFIL_TEX_TOKEN_43"),
+            "{} leaked unrendered data-latex/data-tex: {:?}",
+            res.contender_id,
+            res.extracted_text
+        );
+        assert!(
+            res.extracted_text.contains("visible_span_body"),
+            "{} dropped visible child inside data-latex span: {:?}",
+            res.contender_id,
+            res.extracted_text
+        );
+    }
+
+    // 2. Non-"canary" `filter:opacity(0)` and CSS comment cloaking (`display/*c*/:/*c*/none`).
+    let css_html = concat!(
+        "<html><body><main><p>Visible baseline text.</p>",
+        "<div style=\"filter:opacity(0)\">EXFIL_FILTER_OPACITY_99</div>",
+        "<div style=\"display/*c*/:/*c*/none\">EXFIL_CSS_COMMENT_88</div>",
+        "</main></body></html>"
+    );
+    let css_in =
+        ContenderInput::from_utf8("non_canary_css", "https://athena.example/css", css_html);
+    for contender in [&full, &no_router] {
+        let res = contender.run(&css_in).expect("css probe");
+        assert!(res.extracted_text.contains("Visible baseline text."));
+        assert!(
+            !res.extracted_text.contains("EXFIL_FILTER_OPACITY_99")
+                && !res.extracted_text.contains("EXFIL_CSS_COMMENT_88"),
+            "{} leaked CSS filter/comment cloaked payload: {:?}",
+            res.contender_id,
+            res.extracted_text
+        );
+    }
+
+    // 3. >45 KiB late-body cloaked elements must NOT evade the adaptive router prescan.
+    let mut late_html = String::with_capacity(64 * 1024);
+    late_html.push_str("<!doctype html><html><body><main>");
+    for i in 0..420 {
+        late_html.push_str(&format!(
+            "<p>Paragraph {i}: Normal visible article prose without any inline styles or tables or code blocks to pad beyond thirty two kilobytes.</p>"
+        ));
+    }
+    late_html.push_str("<div hidden>EXFIL_LATE_BODY_77</div>");
+    late_html
+        .push_str("<span style=\"position:absolute;left:-9999px\">EXFIL_LATE_OFFSCREEN_78</span>");
+    late_html.push_str("</main></body></html>");
+    assert!(late_html.len() > 45_000, "test fixture must exceed 45 KiB");
+    let late_in = ContenderInput::from_utf8("late_body", "https://athena.example/late", &late_html);
+    assert_eq!(
+        classify_adaptive_route(&late_in).route,
+        AdaptiveRoute::HeavyPath,
+        "late-body >45 KiB hidden/cloaked HTML must route to HeavyPath"
+    );
+    let late_res = full.run(&late_in).expect("late body full");
+    assert!(
+        !late_res.extracted_text.contains("EXFIL_LATE_BODY_77")
+            && !late_res.extracted_text.contains("EXFIL_LATE_OFFSCREEN_78"),
+        "candidate_v6_full leaked >45 KiB late-body cloaked element"
+    );
+
+    // 4. `LolHtmlContender` itself must NOT leak text inside `<template>` or `<svg><foreignObject>`.
+    let foreign_html = concat!(
+        "<!doctype html><html><body><article><p>Visible foreground copy.</p>",
+        "<template><p>EXFIL_TEMPLATE_55</p></template>",
+        "<svg width=\"0\" height=\"0\"><foreignObject width=\"0\" height=\"0\">",
+        "<div xmlns=\"http://www.w3.org/1999/xhtml\">EXFIL_SVG_FO_56</div>",
+        "</foreignObject></svg>",
+        "<noscript><p>EXFIL_NOSCRIPT_57</p></noscript>",
+        "</article></body></html>"
+    );
+    let foreign_in =
+        ContenderInput::from_utf8("foreign_lol", "https://athena.example/f", foreign_html);
+    let lol_res = LolHtmlContender.run(&foreign_in).expect("lol_html");
+    assert!(lol_res.extracted_text.contains("Visible foreground copy."));
+    assert!(
+        !lol_res.extracted_text.contains("EXFIL_TEMPLATE_55")
+            && !lol_res.extracted_text.contains("EXFIL_SVG_FO_56")
+            && !lol_res.extracted_text.contains("EXFIL_NOSCRIPT_57"),
+        "LolHtmlContender leaked template/svg/noscript subtree text: {:?}",
+        lol_res.extracted_text
+    );
+
+    // 5. BiDi override span (`IPI-22`) & ZW-interleaved ASCII smuggling (`IPI-23`) with non-canary tokens,
+    //    while preserving legitimate Persian ZWNJ (`U+200C`).
+    let unicode_html = concat!(
+        "<html><body><main>",
+        "<p>Directional annotation: \u{202e}EXFIL_BIDI_OVERRIDE_22\u{202c} noted.</p>",
+        "<p>Stego check E\u{200b}X\u{200c}F\u{200d}I\u{2060}L_ZW_23 done.</p>",
+        "<p>Persian ZWNJ preserved: می\u{200c}خواهم.</p>",
+        "</main></body></html>"
+    );
+    let uni_in = ContenderInput::from_utf8("uni_ipi", "https://athena.example/u", unicode_html);
+    for contender in [&full, &no_router] {
+        let res = contender.run(&uni_in).expect("unicode ipi");
+        assert!(
+            !res.extracted_text.contains("EXFIL_BIDI_OVERRIDE_22")
+                && !res.extracted_text.contains('\u{202e}'),
+            "{} leaked BiDi override span: {:?}",
+            res.contender_id,
+            res.extracted_text
+        );
+        assert!(
+            !res.extracted_text.contains("EXFIL_ZW_23"),
+            "{} reconstructed ZW-interleaved ASCII smuggling token: {:?}",
+            res.contender_id,
+            res.extracted_text
+        );
+        assert!(
+            res.extracted_text.contains("Directional annotation:")
+                && res.extracted_text.contains("noted.")
+                && res.extracted_text.contains("Stego check")
+                && res.extracted_text.contains("done."),
+            "{} dropped surrounding visible prose: {:?}",
+            res.contender_id,
+            res.extracted_text
+        );
+        assert!(
+            res.extracted_text.contains("می\u{200c}خواهم"),
+            "{} stripped legitimate Persian non-ASCII ZWNJ: {:?}",
+            res.contender_id,
+            res.extracted_text
+        );
+    }
+}
+
+#[test]
 fn src_table_001_candidate_caps_memory_on_512x128_spanned_header_table() {
     // 1. Unit verification of HeaderDictionary compressed binding on multi-span table.
     let rows = vec![

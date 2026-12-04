@@ -24,7 +24,7 @@ rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-url = "2.5"
+url = "2.5.9"
 libc = "0.2"
 scraper = "=0.27.0"
 ego-tree = "0.11"
