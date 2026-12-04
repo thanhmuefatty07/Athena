@@ -4060,20 +4060,21 @@ def _render_v6_cpu_mem_pmu_wave_script(
         bolt_stage_block = """
     # Stage 3: llvm-bolt/llvm-bolt-19 --instrument on athena-harness + real staged shard training + relink
     LLVM_BOLT_BIN="$(resolve_llvm_bolt)"
+    LLVM_BOLT_REAL="$(readlink -f "${LLVM_BOLT_BIN}" 2>/dev/null || echo "${LLVM_BOLT_BIN}")"
     MERGE_FDATA_BIN="$(resolve_merge_fdata)"
-    BOLT_RT_LIB=""
-    if _rt_cand="$(resolve_bolt_rt_instr 2>/dev/null)"; then
-      BOLT_RT_LIB="${_rt_cand}"
-    fi
+    BOLT_DEFAULT_LIBDIR="$(cd "$(dirname "${LLVM_BOLT_REAL}")/.." 2>/dev/null && pwd)/lib"
     BOLT_FDATA_DIR="${WORK_ROOT}/bolt_v6_${tc_slug}_${cpu}_fdata"
     BOLT_DATA="${WORK_ROOT}/bolt_v6_${tc_slug}_${cpu}_harness.fdata"
     rm -rf "${BOLT_FDATA_DIR}" "${BOLT_DATA}" "${HARNESS_BIN}.inst" "${HARNESS_BIN}.bolt"
     mkdir -p "${BOLT_FDATA_DIR}"
     BOLT_INST_ARGS=(--instrument --instrumentation-file="${BOLT_FDATA_DIR}/athena_harness.fdata" --instrumentation-file-append-pid)
-    if [[ -n "${BOLT_RT_LIB}" ]]; then
-      BOLT_INST_ARGS+=(--runtime-instrumentation-lib="${BOLT_RT_LIB}")
+    if [[ ! -f "${BOLT_DEFAULT_LIBDIR}/libbolt_rt_instr.a" ]]; then
+      if _rt_cand="$(resolve_bolt_rt_instr 2>/dev/null)"; then
+        BOLT_RT_REL="$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "${_rt_cand}" "${BOLT_DEFAULT_LIBDIR}")"
+        BOLT_INST_ARGS+=(--runtime-instrumentation-lib="${BOLT_RT_REL}")
+      fi
     fi
-    "${LLVM_BOLT_BIN}" "${HARNESS_BIN}" "${BOLT_INST_ARGS[@]}" -o "${HARNESS_BIN}.inst"
+    "${LLVM_BOLT_REAL}" "${HARNESS_BIN}" "${BOLT_INST_ARGS[@]}" -o "${HARNESS_BIN}.inst"
     "${HARNESS_BIN}.inst" mode-cpu \\
       --input "${CORPUS_INPUT_DIR}" \\
       --max-docs "${SAMPLE_DOCS}" \\
@@ -4094,7 +4095,7 @@ def _render_v6_cpu_mem_pmu_wave_script(
     [[ "${#FDATA_FILES[@]}" -gt 0 ]] || { echo "FATAL: no non-empty BOLT .fdata files in ${BOLT_FDATA_DIR}" >&2; exit 1; }
     "${MERGE_FDATA_BIN}" "${FDATA_FILES[@]}" -o "${BOLT_DATA}"
     [[ -s "${BOLT_DATA}" ]] || { echo "FATAL: empty BOLT profile ${BOLT_DATA}" >&2; exit 1; }
-    "${LLVM_BOLT_BIN}" "${HARNESS_BIN}" -o "${HARNESS_BIN}.bolt" -data="${BOLT_DATA}" \\
+    "${LLVM_BOLT_REAL}" "${HARNESS_BIN}" -o "${HARNESS_BIN}.bolt" -data="${BOLT_DATA}" \\
       -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats \\
       > "${ARTIFACTS_DIR}/raw/bolt_relink_${tc_slug}_${cpu}.log" 2>&1
     [[ -x "${HARNESS_BIN}.bolt" ]] || { echo "FATAL: BOLT relinked athena-harness missing" >&2; exit 1; }
