@@ -183,22 +183,22 @@ where
         self.coalesced_followers.load(Ordering::Relaxed)
     }
 
-    /// Coalesce on `key` via a supervised background task. If the caller drops or
-    /// times out, the supervised task finishes and delivers the result to all followers
-    /// and any retrying callers before releasing the flight entry and permits.
-    pub async fn call<F, Fut>(&self, key: K, work: F) -> Result<V, FlightError<E>>
+    /// Coalesce on `key` via a supervised background task, atomically returning
+    /// `(result, is_leader)` where `is_leader` is determined under `self.active.lock()`
+    /// to prevent multi-threaded TOCTOU leader/follower accounting races.
+    pub async fn call_with_role<F, Fut>(&self, key: K, work: F) -> (Result<V, FlightError<E>>, bool)
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<V, E>> + Send + 'static,
     {
-        let mut rx = {
+        let (mut rx, is_leader) = {
             let mut guard = self
                 .active
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = guard.get(&key) {
                 self.coalesced_followers.fetch_add(1, Ordering::Relaxed);
-                existing.clone()
+                (existing.clone(), false)
             } else {
                 let (tx, rx) = watch::channel(None);
                 guard.insert(key.clone(), rx.clone());
@@ -213,18 +213,29 @@ where
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     map.remove(&key_owned);
                 });
-                rx
+                (rx, true)
             }
         };
 
         loop {
             if let Some(res) = rx.borrow().clone() {
-                return res.map_err(FlightError::Upstream);
+                return (res.map_err(FlightError::Upstream), is_leader);
             }
             if rx.changed().await.is_err() {
-                return Err(FlightError::LeaderCancelled);
+                return (Err(FlightError::LeaderCancelled), is_leader);
             }
         }
+    }
+
+    /// Coalesce on `key` via a supervised background task. If the caller drops or
+    /// times out, the supervised task finishes and delivers the result to all followers
+    /// and any retrying callers before releasing the flight entry and permits.
+    pub async fn call<F, Fut>(&self, key: K, work: F) -> Result<V, FlightError<E>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<V, E>> + Send + 'static,
+    {
+        self.call_with_role(key, work).await.0
     }
 }
 
@@ -419,11 +430,15 @@ pub struct SuiteC2Report {
     pub candidate_coalesced_followers: u64,
     pub baseline_errors: u64,
     pub candidate_errors: u64,
+    pub baseline_caller_timeouts: u64,
+    pub candidate_caller_timeouts: u64,
     pub network_samples: Vec<NetworkSample>,
 }
 
 /// Execute paired Suite C2: open-loop schedule (capable of 200k-1M arrivals)
 /// plus paired `D10`/`SRC-ORCH-003` survival verification emitting `NetworkSample`s.
+/// Both paired arms apply strictly symmetric classification for intentional caller
+/// `short_timeout` cancellations so `error_count` measures only genuine follower/upstream failures.
 pub async fn run_suite_c2(
     provenance: &PlaneProvenance,
     arrivals_per_arm: usize,
@@ -443,9 +458,6 @@ pub async fn run_suite_c2(
         ArrivalProcess::Poisson { rate_rps }
     };
 
-    // Precompute identical Philox4x32-10 schedule for paired baseline vs candidate runs.
-    // To scale cleanly to 200k-1M arrivals within seconds when rate_rps is very high,
-    // use the schedule's exact offsets directly.
     let schedule = Arc::new(ArrivalSchedule::generate(
         process,
         arrivals_per_arm.max(1),
@@ -453,11 +465,14 @@ pub async fn run_suite_c2(
         0xC200_0001,
     )?);
 
-    // Baseline arm: short-timeout leader drops kill coalesced followers.
+    // Baseline arm: short-timeout leader drops kill coalesced followers (`FlightError::LeaderCancelled`).
     let base_sf = Arc::new(BaselineSingleFlight::<u32, u64, &'static str>::new());
     let base_sf_run = Arc::clone(&base_sf);
+    let base_timeouts = Arc::new(AtomicU64::new(0));
+    let base_timeouts_run = Arc::clone(&base_timeouts);
     let base_report = OpenLoopPacer::run_schedule(Arc::clone(&schedule), 64, move |idx| {
         let sf = Arc::clone(&base_sf_run);
+        let timeouts = Arc::clone(&base_timeouts_run);
         async move {
             let key = (idx % 32) as u32;
             let short_timeout = idx.is_multiple_of(20);
@@ -468,10 +483,14 @@ pub async fn run_suite_c2(
                 Ok::<u64, &'static str>(u64::from(key))
             });
             let ok = if short_timeout {
-                matches!(
-                    tokio::time::timeout(Duration::from_micros(50), fut).await,
-                    Ok(Ok(_))
-                )
+                match tokio::time::timeout(Duration::from_micros(50), fut).await {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(_)) => false,
+                    Err(_elapsed) => {
+                        timeouts.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                }
             } else {
                 fut.await.is_ok()
             };
@@ -484,11 +503,14 @@ pub async fn run_suite_c2(
     })
     .await?;
 
-    // Candidate arm: detached supervised SingleFlight preserves followers.
+    // Candidate arm: detached supervised SingleFlight preserves followers; identical timeout classification.
     let cand_sf = Arc::new(DetachedSingleFlight::<u32, u64, &'static str>::new());
     let cand_sf_run = Arc::clone(&cand_sf);
+    let cand_timeouts = Arc::new(AtomicU64::new(0));
+    let cand_timeouts_run = Arc::clone(&cand_timeouts);
     let cand_report = OpenLoopPacer::run_schedule(schedule, 64, move |idx| {
         let sf = Arc::clone(&cand_sf_run);
+        let timeouts = Arc::clone(&cand_timeouts_run);
         async move {
             let key = (idx % 32) as u32;
             let short_timeout = idx.is_multiple_of(20);
@@ -499,9 +521,14 @@ pub async fn run_suite_c2(
                 Ok::<u64, &'static str>(u64::from(key))
             });
             let ok = if short_timeout {
-                // Caller still enforces its own budget, but does NOT abort followers.
-                let _ = tokio::time::timeout(Duration::from_micros(50), fut).await;
-                true
+                match tokio::time::timeout(Duration::from_micros(50), fut).await {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(_)) => false,
+                    Err(_elapsed) => {
+                        timeouts.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                }
             } else {
                 fut.await.is_ok()
             };
@@ -546,6 +573,8 @@ pub async fn run_suite_c2(
         candidate_coalesced_followers: cand_sf.coalesced_followers(),
         baseline_errors: base_report.error_count,
         candidate_errors: cand_report.error_count,
+        baseline_caller_timeouts: base_timeouts.load(Ordering::Relaxed),
+        candidate_caller_timeouts: cand_timeouts.load(Ordering::Relaxed),
         network_samples: vec![base_sample, cand_sample],
     })
 }

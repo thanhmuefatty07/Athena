@@ -335,6 +335,11 @@ async fn suite_c2_detached_follower_survival_vs_baseline_drop_and_200k_schedule(
     assert_eq!(c2.network_samples.len(), 2);
     assert_eq!(c2.network_samples[0].follower_survival_rate, 0.0);
     assert!((c2.network_samples[1].follower_survival_rate - 1.0).abs() < 1e-9);
+    // Symmetric timeout accounting: candidate has 0 follower/upstream errors while both arms
+    // record intentional short_timeout caller cancellations identically.
+    assert_eq!(c2.candidate_errors, 0);
+    assert!(c2.baseline_errors >= c2.candidate_errors);
+    assert!(c2.baseline_caller_timeouts > 0 || c2.candidate_caller_timeouts > 0);
 }
 
 #[test]
@@ -436,4 +441,47 @@ async fn suite_c9_all_subsuites_pass_with_zero_bypass_and_f_legal_fixes() {
         .expect("write C9 parquet");
     let ledger = verify_cross_plane_ledger(tmp.path()).expect("ledger verify");
     assert_eq!(ledger.violations.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suite_c9_5_multithread_singleflight_zero_toctou_race() {
+    let prov = test_provenance();
+    // Repeatedly execute full C9 (including 8-way concurrent C9.5 SingleFlight)
+    // on a real 4-worker multi-threaded Tokio runtime to guarantee zero TOCTOU race.
+    for run in 0..8 {
+        let report = run_suite_c9(&prov).await.expect("multithread run_suite_c9");
+        let c9_5 = report
+            .subsuites
+            .iter()
+            .find(|s| s.subsuite == "C9.5")
+            .expect("C9.5 subsuite present");
+        assert!(
+            c9_5.passed,
+            "multi-thread C9.5 failed on run {run}: {}",
+            c9_5.detail
+        );
+        assert!(report.all_passed, "multi-thread C9 failed on run {run}");
+        assert_eq!(report.global_gated_host_packet_count, 0);
+        assert_eq!(report.global_ssrf_egress_count, 0);
+    }
+}
+
+#[tokio::test]
+async fn open_loop_pacer_honors_hawkes_process_under_artificial_stall() {
+    let report = OpenLoopPacer::run_artificial_stall_probe_with_process(
+        ArrivalProcess::Hawkes {
+            baseline_rps: 180.0,
+            alpha: 120.0,
+            beta: 300.0,
+        },
+        60,
+        1,
+        15,
+        Duration::from_millis(50),
+        2026_1204,
+    )
+    .await
+    .expect("hawkes stall probe succeeds");
+    assert_eq!(report.process.kind_label(), "hawkes");
+    assert!(report.max_queue_delay_us >= 25_000);
 }

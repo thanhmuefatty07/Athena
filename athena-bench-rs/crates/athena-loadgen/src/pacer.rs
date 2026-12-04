@@ -564,20 +564,21 @@ impl OpenLoopPacer {
         })
     }
 
-    /// Run a deterministic real-clock open-loop stall probe proving that
-    /// coordinated-omission-corrected total latency captures stalls missed by
-    /// raw service time alone.
-    pub async fn run_artificial_stall_probe(
-        rate_rps: f64,
+    /// Run a deterministic real-clock open-loop stall probe under any `ArrivalProcess`
+    /// (`Poisson` or `Hawkes`), proving coordinated-omission-corrected total latency
+    /// captures stalls missed by raw service time alone.
+    pub async fn run_artificial_stall_probe_with_process(
+        process: ArrivalProcess,
         total_requests: usize,
+        max_in_flight: usize,
         stall_index: usize,
         stall_duration: Duration,
         seed: u64,
     ) -> Result<PacerReport, LoadGenError> {
         let cfg = PacerConfig {
-            process: ArrivalProcess::Poisson { rate_rps },
+            process,
             total_requests,
-            max_in_flight: 1,
+            max_in_flight: max_in_flight.max(1),
             seed,
             stream: 0x57A1_1001,
         };
@@ -593,6 +594,25 @@ impl OpenLoopPacer {
                 ok: true,
             }
         })
+        .await
+    }
+
+    /// Run a deterministic real-clock open-loop Poisson stall probe.
+    pub async fn run_artificial_stall_probe(
+        rate_rps: f64,
+        total_requests: usize,
+        stall_index: usize,
+        stall_duration: Duration,
+        seed: u64,
+    ) -> Result<PacerReport, LoadGenError> {
+        Self::run_artificial_stall_probe_with_process(
+            ArrivalProcess::Poisson { rate_rps },
+            total_requests,
+            1,
+            stall_index,
+            stall_duration,
+            seed,
+        )
         .await
     }
 }

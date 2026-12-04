@@ -2499,7 +2499,6 @@ impl ZeroBypassAcquirer {
         }
 
         let sf_key = format!("{}|{:?}|{accept_key}", norm_url, opts.purpose);
-        let calls_before = self.shared_sf.upstream_calls();
         let tls_addr = self.tls_addr;
         let client_cfg = Arc::clone(&self.client_cfg);
         let signing_key = self.signing_key.clone();
@@ -2516,9 +2515,11 @@ impl ZeroBypassAcquirer {
         let extra_cl = clean_extra.clone();
         let accept_owned = accept_key.to_owned();
 
-        let sf_res = self
+        // Atomic leader/follower role returned directly from under DetachedSingleFlight's lock
+        // (eliminates multi-threaded TOCTOU race on upstream_calls delta).
+        let (sf_res, is_leader) = self
             .shared_sf
-            .call(sf_key, move || async move {
+            .call_with_role(sf_key, move || async move {
                 let runner = ZeroBypassAcquirer {
                     tls_addr,
                     client_cfg,
@@ -2552,9 +2553,7 @@ impl ZeroBypassAcquirer {
             })
             .await;
 
-        let calls_after = self.shared_sf.upstream_calls();
-        let was_leader = calls_after > calls_before;
-        if was_leader {
+        if is_leader {
             self.shared_upstream_calls.fetch_add(1, Ordering::Relaxed);
         } else {
             self.shared_coalesced_waiters
@@ -2563,7 +2562,7 @@ impl ZeroBypassAcquirer {
 
         match sf_res {
             Ok(mut r) => {
-                r.coalesced = !was_leader;
+                r.coalesced = !is_leader;
                 r
             }
             Err(_) => self.finalize_denied(

@@ -174,24 +174,25 @@ async fn run() -> Result<(), LoadGenError> {
             stall_ms,
             out_parquet,
         } => {
+            let proc_kind = match process {
+                ProcessArg::Poisson => ArrivalProcess::Poisson { rate_rps },
+                ProcessArg::Hawkes => ArrivalProcess::Hawkes {
+                    baseline_rps: rate_rps * 0.6,
+                    alpha: rate_rps * 0.4,
+                    beta: rate_rps,
+                },
+            };
             let report = if stall_ms > 0 {
-                OpenLoopPacer::run_artificial_stall_probe(
-                    rate_rps,
+                OpenLoopPacer::run_artificial_stall_probe_with_process(
+                    proc_kind,
                     arrivals,
+                    1,
                     arrivals / 4,
                     Duration::from_millis(stall_ms),
                     cli.seed,
                 )
                 .await?
             } else {
-                let proc_kind = match process {
-                    ProcessArg::Poisson => ArrivalProcess::Poisson { rate_rps },
-                    ProcessArg::Hawkes => ArrivalProcess::Hawkes {
-                        baseline_rps: rate_rps * 0.6,
-                        alpha: rate_rps * 0.4,
-                        beta: rate_rps,
-                    },
-                };
                 OpenLoopPacer::run_async(
                     PacerConfig {
                         process: proc_kind,
