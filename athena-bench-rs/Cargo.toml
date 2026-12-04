@@ -5,6 +5,8 @@ members = [
     "crates/athena-corpus",
     "crates/athena-oracles",
     "crates/athena-loadgen",
+    "crates/athena-stats",
+    "crates/athena-economics",
 ]
 
 [workspace.package]

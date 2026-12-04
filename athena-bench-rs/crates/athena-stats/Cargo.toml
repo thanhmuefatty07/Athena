@@ -1,0 +1,22 @@
+[package]
+name = "athena-stats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust 100k-draw paired-cluster statistics, causal discovery, and decision resolver for Athena-CloudBench v6"
+
+[dependencies]
+athena-schema = { path = "../athena-schema" }
+blake3.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rust_decimal.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

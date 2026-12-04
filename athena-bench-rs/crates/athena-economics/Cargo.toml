@@ -1,0 +1,22 @@
+[package]
+name = "athena-economics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Exact Decimal 7-layer GCP TCO engine and 10k-trial Monte Carlo simulator for Athena-CloudBench v6"
+
+[dependencies]
+athena-schema = { path = "../athena-schema" }
+blake3.workspace = true
+rayon.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
