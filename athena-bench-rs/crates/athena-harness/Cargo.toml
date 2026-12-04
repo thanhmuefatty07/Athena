@@ -1,0 +1,33 @@
+[package]
+name = "athena-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Unified Track A + Track B benchmark harness CLI emitting validated Athena-CloudBench v6 Parquet telemetry"
+
+[features]
+default = ["alloc-system"]
+alloc-system = ["athena-arena/alloc-system"]
+alloc-jemalloc = ["athena-arena/alloc-jemalloc"]
+alloc-mimalloc = ["athena-arena/alloc-mimalloc"]
+alloc-snmalloc = ["athena-arena/alloc-snmalloc"]
+reranker-fastembed = ["athena-arena/reranker-fastembed"]
+
+[dependencies]
+athena-schema = { path = "../athena-schema" }
+athena-arena = { path = "../athena-arena", default-features = false }
+blake3 = { workspace = true }
+clap = { version = "4.6", features = ["derive"] }
+hdrhistogram = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
