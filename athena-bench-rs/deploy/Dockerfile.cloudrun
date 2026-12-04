@@ -30,7 +30,7 @@ COPY athena-bench-rs/Cargo.toml athena-bench-rs/Cargo.lock /build/athena-bench-r
 COPY athena-bench-rs/crates /build/athena-bench-rs/crates
 RUN if [ "${INCLUDE_LOADGEN}" = "1" ]; then \
       apt-get update -qq \
-      && apt-get install -y --no-install-recommends build-essential pkg-config cmake clang \
+      && apt-get install -y --no-install-recommends build-essential pkg-config cmake clang unzip \
       && rm -rf /var/lib/apt/lists/* \
       && cargo build --manifest-path /build/athena-bench-rs/Cargo.toml --locked --release -p athena-loadgen \
       && cp /build/athena-bench-rs/target/release/athena-loadgen /out/athena-loadgen; \

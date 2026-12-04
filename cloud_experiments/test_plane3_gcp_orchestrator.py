@@ -2640,6 +2640,7 @@ class Plane3V6RustWaveAndCloudRunTests(unittest.TestCase):
 
                 # Debian 13 has no python3-pyarrow apt package; embedded scripts stay stdlib-only
                 self.assertNotIn("python3-pyarrow", script)
+                self.assertIn("unzip", script)
 
                 py_blocks = self._extract_embedded_python_blocks(script)
                 self.assertGreaterEqual(
@@ -2967,6 +2968,7 @@ class Plane3V6RustWaveAndCloudRunTests(unittest.TestCase):
         self.assertIn("HEALTHCHECK", df_txt)
         self.assertIn("--healthcheck", df_txt)
         self.assertIn('ENTRYPOINT ["/usr/local/bin/athena-cloudrun-worker"]', df_txt)
+        self.assertIn("build-essential pkg-config cmake clang unzip", df_txt)
 
         rs_txt = worker_rs.read_text(encoding="utf-8")
         self.assertIn("#![forbid(unsafe_code)]", rs_txt)
