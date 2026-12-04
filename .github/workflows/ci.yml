@@ -347,7 +347,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast
+          # Exclude Mac-only ~/athena_venv Python SOTA IPC test (offloaded to Plane 1 Mac).
+          cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast \
+            -E 'not test(dual_clock_python_sota_ipc_parity_and_zero_fork)'
       - name: Generate and validate athena-sec-fuzz SARIF v2.1.0 security report
         if: matrix.toolchain == '1.99.1'
         shell: bash
@@ -439,7 +441,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast
+          # Exclude Mac-only ~/athena_venv Python SOTA IPC test (offloaded to Plane 1 Mac).
+          cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast \
+            -E 'not test(dual_clock_python_sota_ipc_parity_and_zero_fork)'
 
   nightly-sanitizers-loom-fuzz:
     runs-on: ubuntu-24.04
