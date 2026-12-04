@@ -1,0 +1,33 @@
+[package]
+name = "athena-corpus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "High-speed pure-Rust corpus curation, anti-leakage partitioning, and SHA-256 verification engine for Athena-CloudBench v6"
+
+[dependencies]
+athena-schema = { path = "../athena-schema" }
+arrow.workspace = true
+parquet.workspace = true
+blake3.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+encoding_rs = "0.8"
+flate2 = "1.1"
+memchr = "2.8"
+psl = "2.1"
+regex = "1.13"
+sha2 = "0.10"
+tar = "0.4"
+url = "2.5"
+zstd = "0.14"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
