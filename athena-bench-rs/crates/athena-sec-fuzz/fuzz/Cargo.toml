@@ -1,0 +1,55 @@
+[package]
+name = "athena-sec-fuzz-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+athena-core-v2 = { path = "../../../..", features = ["research-probes"] }
+athena-sec-fuzz = { path = ".." }
+libfuzzer-sys = "0.4"
+scraper = "=0.27.0"
+url = "2.5"
+
+# Standalone fuzz package per cargo-fuzz convention so regular stable workspace builds stay clean.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_html_proj"
+path = "fuzz_targets/fuzz_html_proj.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_table_grid"
+path = "fuzz_targets/fuzz_table_grid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_math_ast"
+path = "fuzz_targets/fuzz_math_ast.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_compression"
+path = "fuzz_targets/fuzz_compression.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ip_ssrf"
+path = "fuzz_targets/fuzz_ip_ssrf.rs"
+test = false
+doc = false
+bench = false
