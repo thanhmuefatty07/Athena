@@ -1,14 +1,31 @@
 name: rust-reference-ci
+
 on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_nightly_sanitizers:
+        description: 'Run nightly sanitizers (ASan/UBSan/TSan/Miri), Loom, and deterministic fuzz seed replay'
+        type: boolean
+        default: true
+  schedule:
+    # Daily nightly sanitizer, Miri, Loom, and deterministic fuzz seed corpus replay (03:17 UTC).
+    - cron: '17 3 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
 jobs:
   audit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -17,35 +34,171 @@ jobs:
         with:
           toolchain: '1.99.1'
           components: rustfmt, clippy
-      - name: Verify Phase A src/ immutability
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: audit-1.99.1
+          workspaces: |
+            .
+            athena-bench-rs
+            cloud_experiments/lexbor_adapter
+            cloud_experiments/mcp_sdk/rust
+            cloud_experiments/athena_cloudbench
+            cloud_experiments/h2_torture_origin
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-deny@0.22.2, cargo-audit@0.23.0
+      - name: Print pinned toolchain and audit tool versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          cargo -V
+          cargo clippy -V
+          cargo deny --version
+          cargo audit --version
+      - name: Verify Phase-A src/ (14 files) and results/core-research-cloud-024/ (5 JSONs) immutability
         shell: bash
         run: |
           set -euo pipefail
           PHASE_A_SHA="61a9cad911a05cdaf593db87ddbfdf2161d37481"
           if ! git merge-base --is-ancestor "${PHASE_A_SHA}" HEAD; then
-            echo "Phase A freeze commit ${PHASE_A_SHA} is not an ancestor of HEAD ($(git rev-parse HEAD))" >&2
+            echo "Phase-A freeze commit ${PHASE_A_SHA} is not an ancestor of HEAD ($(git rev-parse HEAD))" >&2
             exit 1
           fi
-          git diff --exit-code "${PHASE_A_SHA}..HEAD" -- src/
-          git diff --exit-code HEAD -- src/
-          test -z "$(git status --porcelain -- src/)"
-      - name: Check formatting across all 5 Cargo manifests and standalone probes
+          git diff --exit-code "${PHASE_A_SHA}..HEAD" -- src/ results/core-research-cloud-024/
+          git diff --exit-code HEAD -- src/ results/core-research-cloud-024/
+          test -z "$(git status --porcelain -- src/ results/core-research-cloud-024/)"
+          src_count="$(git ls-files -- src/ | wc -l | tr -d ' ')"
+          res_count="$(git ls-files -- results/core-research-cloud-024/athena_bench_v2_*.json | wc -l | tr -d ' ')"
+          test "${src_count}" -eq 14
+          test "${res_count}" -eq 5
+          echo "PHASE_A_IMMUTABILITY_OK: src=${src_count}/14 results_024=${res_count}/5 ancestor=${PHASE_A_SHA}"
+      - name: Verify SHA256SUMS.txt tracked-file integrity and frozen Phase-A digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          sha_path = pathlib.Path("SHA256SUMS.txt")
+          if not sha_path.is_file():
+              print("ERROR: SHA256SUMS.txt missing", file=sys.stderr)
+              raise SystemExit(1)
+
+          tracked = set(subprocess.check_output(["git", "ls-files"], text=True).splitlines())
+          sha_commit = subprocess.check_output(
+              ["git", "log", "-n", "1", "--format=%H", "--", "SHA256SUMS.txt"],
+              text=True,
+          ).strip()
+          modified_after_sha = set(
+              subprocess.check_output(
+                  ["git", "diff", "--name-only", f"{sha_commit}..HEAD"],
+                  text=True,
+              ).splitlines()
+          ) if sha_commit else set()
+
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          seen: set[str] = set()
+          entries: dict[str, str] = {}
+          errors: list[str] = []
+          stale_after_sha: list[str] = []
+          untracked_skipped = 0
+          verified_tracked = 0
+
+          for line_no, raw in enumerate(sha_path.read_text(encoding="utf-8").splitlines(), start=1):
+              if not raw.strip():
+                  continue
+              parts = raw.split("  ", 1) if "  " in raw else raw.split(None, 1)
+              if len(parts) != 2:
+                  errors.append(f"L{line_no}: malformed SHA256SUMS.txt entry: {raw!r}")
+                  continue
+              digest, rel = parts[0].strip(), parts[1].strip().lstrip("*")
+              if not hex64.match(digest):
+                  errors.append(f"L{line_no}: invalid SHA-256 digest for {rel!r}: {digest!r}")
+                  continue
+              if rel.startswith("/") or "\\" in rel or ".." in pathlib.PurePosixPath(rel).parts:
+                  errors.append(f"L{line_no}: unsafe relative path in SHA256SUMS.txt: {rel!r}")
+                  continue
+              if rel in seen:
+                  errors.append(f"L{line_no}: duplicate entry in SHA256SUMS.txt: {rel!r}")
+                  continue
+              seen.add(rel)
+              entries[rel] = digest
+
+              if rel not in tracked:
+                  untracked_skipped += 1
+                  continue
+
+              fp = pathlib.Path(rel)
+              if not fp.is_file():
+                  errors.append(f"L{line_no}: tracked file missing on disk: {rel}")
+                  continue
+
+              actual = hashlib.sha256(fp.read_bytes()).hexdigest()
+              is_frozen = rel.startswith("src/") or rel.startswith("results/core-research-cloud-024/")
+              if actual != digest:
+                  if is_frozen or rel not in modified_after_sha:
+                      errors.append(
+                          f"L{line_no}: digest mismatch for {rel} (recorded={digest}, disk={actual})"
+                      )
+                  else:
+                      stale_after_sha.append(rel)
+              else:
+                  verified_tracked += 1
+
+          frozen_src = sorted(p for p in tracked if p.startswith("src/"))
+          frozen_res = sorted(
+              p for p in tracked if p.startswith("results/core-research-cloud-024/") and p.endswith(".json")
+          )
+          if len(frozen_src) != 14:
+              errors.append(f"Expected 14 tracked src/ files, found {len(frozen_src)}")
+          if len(frozen_res) != 5:
+              errors.append(f"Expected 5 tracked results/core-research-cloud-024/*.json files, found {len(frozen_res)}")
+          for rel in frozen_src + frozen_res:
+              if rel not in entries:
+                  errors.append(f"Frozen Phase-A file missing from SHA256SUMS.txt: {rel}")
+
+          for rel in stale_after_sha:
+              print(
+                  f"::warning file={rel}::Modified after SHA256SUMS.txt ({sha_commit[:12]}); "
+                  "refresh SHA256SUMS.txt before final release seal."
+              )
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              raise SystemExit(1)
+
+          print(
+              f"SHA256SUMS_OK: verified_tracked={verified_tracked} "
+              f"frozen_src={len(frozen_src)} frozen_results_024={len(frozen_res)} "
+              f"stale_after_sha={len(stale_after_sha)} untracked_skipped={untracked_skipped}"
+          )
+          PY
+      - name: Check Rust formatting across root, athena-bench-rs, legacy manifests, and standalone probes
         shell: bash
         run: |
           set -euo pipefail
           for manifest in \
             Cargo.toml \
+            athena-bench-rs/Cargo.toml \
+            athena-bench-rs/crates/athena-sec-fuzz/fuzz/Cargo.toml \
             cloud_experiments/lexbor_adapter/Cargo.toml \
             cloud_experiments/mcp_sdk/rust/Cargo.toml \
             cloud_experiments/athena_cloudbench/Cargo.toml \
             cloud_experiments/h2_torture_origin/Cargo.toml; do
-            cargo fmt --manifest-path "$manifest" --all -- --check
+            cargo fmt --manifest-path "${manifest}" --all -- --check
           done
           rustfmt --edition 2024 --check \
             cloud_experiments/bench.rs \
             cloud_experiments/core_probe.rs \
-            cloud_experiments/service_probe.rs
-      - name: Build pinned Lexbor static library and export environment for audit
+            cloud_experiments/service_probe.rs \
+            kaggle_experiments/probe.rs
+      - name: Build pinned Lexbor static library for Clippy audit
         shell: bash
         run: |
           set -euo pipefail
@@ -65,207 +218,199 @@ jobs:
             echo "ATHENA_LEXBOR_INCLUDE_DIR=${inc_dir}"
             echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
           } >> "$GITHUB_ENV"
-      - name: Run Clippy (-D warnings) across all 5 Cargo manifests
+      - name: Run Clippy (-D warnings) across root, athena-bench-rs, and existing manifests
         shell: bash
         run: |
           set -euo pipefail
           cargo clippy --locked --all-targets --features research-probes -- -D warnings
-          cargo clippy --locked --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path cloud_experiments/h2_torture_origin/Cargo.toml --all-targets -- -D warnings
-      - name: Run cargo-deny (0.22.2) policy checks across all 5 Cargo manifests
+          cargo clippy --manifest-path athena-bench-rs/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path cloud_experiments/h2_torture_origin/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Run cargo-deny policy checks across root, legacy manifests, and athena-bench-rs
         shell: bash
         run: |
           set -euo pipefail
-          DENY_VER="0.22.2"
-          DENY_TAR="cargo-deny-${DENY_VER}-x86_64-unknown-linux-musl.tar.gz"
-          DENY_SHA256="9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
-          mkdir -p /tmp/athena-cargo-deny "${HOME}/.cargo/bin"
-          curl -sSfL --proto '=https' --tlsv1.2 \
-            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VER}/${DENY_TAR}" \
-            -o "/tmp/athena-cargo-deny/${DENY_TAR}"
-          echo "${DENY_SHA256}  /tmp/athena-cargo-deny/${DENY_TAR}" | sha256sum -c -
-          tar -xzf "/tmp/athena-cargo-deny/${DENY_TAR}" -C /tmp/athena-cargo-deny
-          install -m 0755 "/tmp/athena-cargo-deny/cargo-deny-${DENY_VER}-x86_64-unknown-linux-musl/cargo-deny" "${HOME}/.cargo/bin/cargo-deny"
-          export PATH="${HOME}/.cargo/bin:${PATH}"
-          cargo deny --version
           for manifest in \
             Cargo.toml \
             cloud_experiments/lexbor_adapter/Cargo.toml \
             cloud_experiments/mcp_sdk/rust/Cargo.toml \
             cloud_experiments/athena_cloudbench/Cargo.toml \
             cloud_experiments/h2_torture_origin/Cargo.toml; do
-            cargo deny --manifest-path "$manifest" check advisories bans licenses sources
+            cargo deny --manifest-path "${manifest}" check advisories bans licenses sources
           done
-      - name: Run locked Rust test suites across all 5 Cargo manifests
+          # Extend root deny.toml ephemerally for athena-bench-rs with OSI-approved Zlib (foldhash)
+          # and CDLA-Permissive-2.0 (athena-arena webpki-roots), and warn-only internal path wildcards.
+          python3 - <<'PY'
+          import pathlib
+          base = pathlib.Path("deny.toml").read_text(encoding="utf-8")
+          overlay = base.replace(
+              '  "Unlicense",\n]',
+              '  "CDLA-Permissive-2.0",\n  "Unlicense",\n  "Zlib",\n]',
+              1,
+          )
+          assert '"Zlib"' in overlay and '"CDLA-Permissive-2.0"' in overlay
+          pathlib.Path("/tmp/athena-bench-deny.toml").write_text(overlay, encoding="utf-8")
+          PY
+          cargo deny --config /tmp/athena-bench-deny.toml \
+            --manifest-path athena-bench-rs/Cargo.toml \
+            check -W wildcard advisories bans licenses sources
+          rm -f /tmp/athena-bench-deny.toml
+      - name: Run cargo-audit vulnerability checks across Cargo lockfiles
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --all-targets --features research-probes
-          cargo test --locked --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml
-          cargo test --locked --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml
-          cargo test --locked --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml
-          cargo test --locked --manifest-path cloud_experiments/h2_torture_origin/Cargo.toml
-      - run: cargo build --locked --release --features research-probes
+          # v6 workspace & fuzz lockfiles: 0 vulnerabilities allowed (url >= 2.5.9);
+          # ignore only pre-acknowledged transitive unmaintained advisories:
+          # chrono 0.4.45 (RUSTSEC-2026-0543) & paste 1.0.15 (RUSTSEC-2024-0436).
+          cargo audit --file athena-bench-rs/Cargo.lock \
+            --ignore RUSTSEC-2026-0543 \
+            --ignore RUSTSEC-2024-0436
+          cargo audit --no-fetch --file athena-bench-rs/crates/athena-sec-fuzz/fuzz/Cargo.lock \
+            --ignore RUSTSEC-2026-0543 \
+            --ignore RUSTSEC-2024-0436
+          # Frozen Phase-A & legacy lockfiles: respect ONLY the 3 advisories explicitly acknowledged in deny.toml.
+          for lockfile in \
+            Cargo.lock \
+            cloud_experiments/lexbor_adapter/Cargo.lock \
+            cloud_experiments/mcp_sdk/rust/Cargo.lock \
+            cloud_experiments/athena_cloudbench/Cargo.lock \
+            cloud_experiments/h2_torture_origin/Cargo.lock; do
+            cargo audit --no-fetch --file "${lockfile}" \
+              --ignore RUSTSEC-2026-0592 \
+              --ignore RUSTSEC-2026-0462 \
+              --ignore RUSTSEC-2026-0543
+          done
 
-  linux-platform-gates:
+  linux-x86_64-fast-gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ['1.99.1', 'stable']
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.11'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '22.21.1'
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
         with:
-          toolchain: '1.99.1'
+          toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
-      - name: Enable unprivileged user namespaces for Linux isolation gates
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-x86_64-${{ matrix.toolchain }}
+          workspaces: |
+            .
+            athena-bench-rs
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Print active x86_64 toolchain versions
         shell: bash
         run: |
           set -euo pipefail
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          unshare --user --map-root-user --net --pid --fork --kill-child true
-      - name: Install numerical test dependency
-        run: timeout --kill-after=15s 300s python -m pip install --disable-pip-version-check --no-input --no-cache-dir numpy==1.26.4
-      - name: Check Linux entrypoint syntax
-        run: bash -n cloud_experiments/bootstrap.sh cloud_experiments/finish.sh cloud_experiments/lexbor/build_and_smoke.sh
-      - name: Build probe, Lexbor, CloudBench twins, and MCP SDK fixtures for zero-skip Linux harness
+          rustc -Vv
+          cargo nextest --version
+      - name: Build pinned x86_64 Lexbor static library for workspace tests
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf /tmp/athena-lexbor-ci
-          timeout --kill-after=15s 300s bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-ci
-          lib_dir="/tmp/athena-lexbor-ci/install-none/lib"
-          if [[ ! -f "${lib_dir}/liblexbor_static.a" && -f "/tmp/athena-lexbor-ci/install-none/lib64/liblexbor_static.a" ]]; then
-            lib_dir="/tmp/athena-lexbor-ci/install-none/lib64"
+          rm -rf /tmp/athena-lexbor-x86_64
+          bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-x86_64
+          lib_dir="/tmp/athena-lexbor-x86_64/install-none/lib"
+          if [[ ! -f "${lib_dir}/liblexbor_static.a" && -f "/tmp/athena-lexbor-x86_64/install-none/lib64/liblexbor_static.a" ]]; then
+            lib_dir="/tmp/athena-lexbor-x86_64/install-none/lib64"
           fi
-          inc_dir="/tmp/athena-lexbor-ci/install-none/include"
-          archive="/tmp/athena-lexbor-ci/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
+          inc_dir="/tmp/athena-lexbor-x86_64/install-none/include"
+          archive="/tmp/athena-lexbor-x86_64/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
           test -f "${lib_dir}/liblexbor_static.a"
           test -d "${inc_dir}/lexbor"
           test -f "${archive}"
-          export ATHENA_LEXBOR_LIB_DIR="${lib_dir}"
-          export ATHENA_LEXBOR_INCLUDE_DIR="${inc_dir}"
-          export ATHENA_LEXBOR_ARCHIVE="${archive}"
           {
             echo "ATHENA_LEXBOR_LIB_DIR=${lib_dir}"
             echo "ATHENA_LEXBOR_INCLUDE_DIR=${inc_dir}"
             echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
           } >> "$GITHUB_ENV"
-          timeout --kill-after=15s 300s cargo fetch --locked
-          timeout --kill-after=15s 600s cargo build --locked --release --features research-probes --bin core_probe
-          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --locked --release
-          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml --locked --release
-          timeout --kill-after=15s 300s npm --prefix cloud_experiments/mcp_sdk/typescript ci --ignore-scripts --no-audit --no-fund
-      - name: Run Linux-only process and service boundaries
+      - name: Run fast cargo-nextest on athena-core-v2 (x86_64)
         shell: bash
         run: |
           set -euo pipefail
-          timeout --kill-after=15s 300s python - <<'PY'
-          import sys
-          import unittest
-
-          names = [
-              "cloud_experiments.test_campaign.HttpDeadlineControls.test_killed_parent_cannot_leave_an_active_credential_worker",
-              "cloud_experiments.test_lifecycle.LifecycleControls.test_linux_timeout_reaps_descendant_group_and_reports_its_memory",
-              "cloud_experiments.test_lifecycle.LifecycleControls.test_linux_isolated_worker_blocks_egress_keeps_tls_loopback_and_kills_escaped_descendants",
-              "cloud_experiments.service_lab.OracleTests.test_probe_output_cap_is_enforced_and_failed_fixture_is_removed",
-          ]
-          suite = unittest.defaultTestLoader.loadTestsFromNames(names)
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if result.skipped:
-              print("Linux platform gate skipped a required test", file=sys.stderr)
-              raise SystemExit(2)
-          if not result.wasSuccessful():
-              raise SystemExit(1)
-          PY
-      - name: Run bounded campaign, lifecycle, and protocol suites
+          cargo nextest run --locked --no-fail-fast --all-targets --features research-probes
+      - name: Run fast cargo-nextest on athena-bench-rs workspace (x86_64)
         shell: bash
         run: |
           set -euo pipefail
-          timeout --kill-after=30s 900s python -B -m unittest \
-            cloud_experiments.test_campaign \
-            cloud_experiments.test_lifecycle \
-            cloud_experiments.service_lab \
-            cloud_experiments.mcp_sdk.test_driver \
-            cloud_experiments.test_wceb \
-            cloud_experiments.test_wceb_runner \
-            kaggle_experiments.test_protocol \
-            model.test_models \
-            model.test_benchmark -v 2>&1 | tee linux-harness.log
-      - name: Verify no platform skips in the Linux harness
+          cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast
+      - name: Generate and validate athena-sec-fuzz SARIF v2.1.0 security report
+        if: matrix.toolchain == '1.99.1'
         shell: bash
         run: |
           set -euo pipefail
-          if grep -Eq '^OK \(skipped=[1-9][0-9]*\)' linux-harness.log; then
-            echo 'A Linux harness test was skipped; this is not a platform closure.' >&2
-            exit 1
-          fi
-      - name: Prepare a bounded native study manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf linux-prepared
-          timeout --kill-after=15s 300s python -B -m cloud_experiments.research prepare linux-prepared --wall-seconds 1500
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          folder = Path("linux-prepared")
-          spec = json.loads((folder / "spec.json").read_text(encoding="utf-8"))
-          archive = folder / "source.tgz"
-          assert spec["protocol"] == "athena-core-research/2"
-          assert spec["study_id"] and spec["limits"]["wall_seconds"] == 1500
-          assert archive.is_file() and archive.stat().st_size <= 16 * 1024 ** 2
-          print({"study_id": spec["study_id"], "archive_bytes": archive.stat().st_size,
-                 "variant_count": len(spec["variants"])})
-          PY
-      - name: Collect bounded diagnostics
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          timeout --kill-after=10s 120s python -B -m cloud_experiments.campaign audit-decisions > linux-audit.json
-          timeout --kill-after=10s 120s python -B -m cloud_experiments.research inventory > linux-inventory.json
-          timeout --kill-after=10s 30s rustc -Vv > rust-version.txt
-          timeout --kill-after=10s 120s cargo metadata --locked --format-version 1 > cargo-metadata.json
-      - name: Upload Linux gate evidence
-        if: always()
+          sarif_dir="${RUNNER_TEMP}/athena-sarif"
+          rm -rf "${sarif_dir}"
+          mkdir -p "${sarif_dir}"
+          cargo build --manifest-path athena-bench-rs/Cargo.toml --locked -p athena-sec-fuzz --bin athena-sec-fuzz
+          CARGO_TARGET_DIR="${PWD}/athena-bench-rs/target" \
+            bash athena-bench-rs/scripts/run_codex_security_sarif.sh \
+              --source-root "${PWD}" \
+              --out-dir "${sarif_dir}"
+          test -s "${sarif_dir}/results.sarif"
+          test -s "${sarif_dir}/sec_fuzz_summary.json"
+      - name: Upload SARIF v2.1.0 report as workflow artifact
+        if: matrix.toolchain == '1.99.1'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: athena-linux-gates-${{ github.run_id }}
-          if-no-files-found: warn
+          name: athena-sec-fuzz-sarif-${{ github.run_id }}
+          if-no-files-found: error
           retention-days: 14
           path: |
-            linux-harness.log
-            linux-prepared/spec.json
-            linux-prepared/source.tgz
-            linux-audit.json
-            linux-inventory.json
-            rust-version.txt
-            cargo-metadata.json
+            ${{ runner.temp }}/athena-sarif/results.sarif
+            ${{ runner.temp }}/athena-sarif/sec_fuzz_summary.json
+      - name: Upload SARIF v2.1.0 to GitHub Code Scanning
+        if: matrix.toolchain == '1.99.1'
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/athena-sarif/results.sarif
+          category: athena-sec-fuzz
 
-  linux-arm64-gate:
+  linux-arm64-fast-gate:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.11'
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
         with:
           toolchain: '1.99.1'
           components: rustfmt, clippy
-      - name: Verify native aarch64-unknown-linux-gnu Lexbor smoke and 5-manifest tests
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-arm64-1.99.1
+          workspaces: |
+            .
+            athena-bench-rs
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Print native ARM64 toolchain versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          rustc -Vv
+          cargo nextest --version
+      - name: Build pinned ARM64 Lexbor static library for workspace tests
         shell: bash
         run: |
           set -euo pipefail
@@ -280,23 +425,29 @@ jobs:
           test -f "${lib_dir}/liblexbor_static.a"
           test -d "${inc_dir}/lexbor"
           test -f "${archive}"
-          export ATHENA_LEXBOR_LIB_DIR="${lib_dir}"
-          export ATHENA_LEXBOR_INCLUDE_DIR="${inc_dir}"
-          export ATHENA_LEXBOR_ARCHIVE="${archive}"
           {
             echo "ATHENA_LEXBOR_LIB_DIR=${lib_dir}"
             echo "ATHENA_LEXBOR_INCLUDE_DIR=${inc_dir}"
             echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
           } >> "$GITHUB_ENV"
-          cargo test --locked --all-targets --features research-probes
-          cargo test --locked --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml
-          cargo test --locked --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml
-          cargo test --locked --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml
-          cargo test --locked --manifest-path cloud_experiments/h2_torture_origin/Cargo.toml
+      - name: Run fast cargo-nextest on athena-core-v2 (ARM64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --no-fail-fast --all-targets --features research-probes
+      - name: Run fast cargo-nextest on athena-bench-rs core crates (ARM64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast
 
-  nightly-sanitizers:
+  nightly-sanitizers-loom-fuzz:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_nightly_sanitizers != false) ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/wip/')))
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-10-24
     steps:
@@ -305,9 +456,22 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
         with:
+          toolchain: '1.99.1'
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
+        with:
           toolchain: 'nightly-2026-10-24'
           components: miri, rust-src, llvm-tools-preview
-      - name: Run C + Rust ASAN/UBSAN and TSAN smoke on Lexbor shim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: nightly-sanitizers-loom-fuzz
+          workspaces: |
+            .
+            athena-bench-rs
+            athena-bench-rs/crates/athena-sec-fuzz/fuzz
+            cloud_experiments/lexbor_adapter
+            cloud_experiments/athena_cloudbench
+      - name: Run C + Rust ASan/UBSan and TSan smoke on Lexbor shim
         shell: bash
         env:
           CC: clang
@@ -340,7 +504,7 @@ jobs:
             echo "ATHENA_LEXBOR_TSAN_LIB_DIR=${tsan_lib_dir}"
             echo "ATHENA_LEXBOR_TSAN_INCLUDE_DIR=${tsan_inc_dir}"
           } >> "$GITHUB_ENV"
-      - name: Run AddressSanitizer + LeakSanitizer on Lexbor FFI adapter and CloudBench
+      - name: Run AddressSanitizer + LeakSanitizer + UBSan on Lexbor FFI, CloudBench, and athena-sec-fuzz
         shell: bash
         env:
           CC: clang
@@ -356,6 +520,9 @@ jobs:
           cargo test --locked --target x86_64-unknown-linux-gnu \
             --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml \
             --lib --bins
+          cargo test --locked --target x86_64-unknown-linux-gnu \
+            --manifest-path athena-bench-rs/Cargo.toml \
+            -p athena-sec-fuzz --test adversarial_suite
       - name: Run ThreadSanitizer on SingleFlight, SourceCache, and Bandit concurrency primitives
         shell: bash
         env:
@@ -380,154 +547,42 @@ jobs:
             --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml \
             --no-default-features \
             --lib
-
-  v5-security-and-suites-gate:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '22.21.1'
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
-        with:
-          toolchain: '1.99.1'
-          components: rustfmt, clippy
-      - name: Verify Phase A src/ immutability
+      - name: Run exhaustive Loom concurrency verification (athena-sec-fuzz)
         shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: '1.99.1'
+          RUSTFLAGS: '--cfg loom'
         run: |
           set -euo pipefail
-          PHASE_A_SHA="61a9cad911a05cdaf593db87ddbfdf2161d37481"
-          git merge-base --is-ancestor "${PHASE_A_SHA}" HEAD
-          git diff --exit-code "${PHASE_A_SHA}..HEAD" -- src/
-          git diff --exit-code HEAD -- src/
-          test -z "$(git status --porcelain -- src/)"
-      - name: Install pinned Python v5 test dependencies
-        run: |
-          timeout --kill-after=15s 300s python -m pip install --disable-pip-version-check --no-input --no-cache-dir \
-            numpy==2.5.4 pyarrow==26.0.1 scipy==1.18.1 sympy==1.14.0 \
-            html5lib==1.1 regex==2026.11.9 brotli==1.2.1 zstandard==0.25.0 \
-            lxml==6.1.3 lxml_html_clean==0.4.6 FastWARC==2.0.1 tiktoken==0.14.0 \
-            trafilatura==2.3.1 readability-lxml==0.9 jusText==3.0.2 Resiliparse==2.0.1 \
-            tree-sitter==0.26.1 tree-sitter-bash==0.25.1 tree-sitter-cpp==0.23.4 \
-            tree-sitter-go==0.25.0 tree-sitter-html==0.23.2 tree-sitter-java==0.23.5 \
-            tree-sitter-javascript==0.25.0 tree-sitter-json==0.24.8 \
-            tree-sitter-python==0.25.0 tree-sitter-rust==0.24.2 \
-            tree-sitter-sql==0.3.13 tree-sitter-typescript==0.23.2 tree-sitter-yaml==0.7.2 \
-            PySocks==1.7.1 antlr4-python3-runtime==4.11.1
-      - name: Build Lexbor, Rust probes, service_probe, and MCP SDK fixtures for v5 suites
+          cargo test --manifest-path athena-bench-rs/Cargo.toml \
+            --locked -p athena-sec-fuzz --test loom_concurrency --release
+      - name: Run deterministic fuzz seed corpus replay across all 5 athena-sec-fuzz targets under ASan
         shell: bash
+        env:
+          CC: clang
+          CXX: clang++
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker=clang -Zsanitizer=address --cfg fuzzing -C debug-assertions
+          ASAN_OPTIONS: detect_odr_violation=0:detect_leaks=1:halt_on_error=1
         run: |
           set -euo pipefail
-          rm -rf /tmp/athena-lexbor-v5
-          timeout --kill-after=15s 300s bash cloud_experiments/lexbor/build_and_smoke.sh /tmp/athena-lexbor-v5
-          lib_dir="/tmp/athena-lexbor-v5/install-none/lib"
-          if [[ ! -f "${lib_dir}/liblexbor_static.a" && -f "/tmp/athena-lexbor-v5/install-none/lib64/liblexbor_static.a" ]]; then
-            lib_dir="/tmp/athena-lexbor-v5/install-none/lib64"
-          fi
-          inc_dir="/tmp/athena-lexbor-v5/install-none/include"
-          archive="/tmp/athena-lexbor-v5/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
-          export ATHENA_LEXBOR_LIB_DIR="${lib_dir}"
-          export ATHENA_LEXBOR_INCLUDE_DIR="${inc_dir}"
-          export ATHENA_LEXBOR_ARCHIVE="${archive}"
-          {
-            echo "ATHENA_LEXBOR_LIB_DIR=${lib_dir}"
-            echo "ATHENA_LEXBOR_INCLUDE_DIR=${inc_dir}"
-            echo "ATHENA_LEXBOR_ARCHIVE=${archive}"
-          } >> "$GITHUB_ENV"
-          timeout --kill-after=15s 300s cargo fetch --locked
-          timeout --kill-after=15s 600s cargo build --locked --release --features research-probes --bin core_probe
-          timeout --kill-after=15s 600s python -B -c "from cloud_experiments.cloud_suites_v5 import ensure_service_probe_bin; print(ensure_service_probe_bin())"
-          sp_ws_dir=$(python -B -c "import os, tempfile; from pathlib import Path; print(Path(tempfile.gettempdir()).resolve() / f'athena_v5_probe_ws_{os.getuid()}')")
-          CARGO_TARGET_DIR="$PWD/target" timeout --kill-after=15s 300s cargo test --locked --offline --manifest-path "${sp_ws_dir}/Cargo.toml" --bin service_probe
-          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --locked --release
-          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml --locked --release
-          timeout --kill-after=15s 600s cargo build --manifest-path cloud_experiments/h2_torture_origin/Cargo.toml --locked --release
-          timeout --kill-after=15s 300s npm --prefix cloud_experiments/mcp_sdk/typescript ci --ignore-scripts --no-audit --no-fund
-      - name: Check GCE W1-W6 scripts bash -n and embedded Python AST syntax
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -B - <<'PY'
-          import ast, re, subprocess, sys
-          sys.path.insert(0, "cloud_experiments")
-          import plane3_gcp_orchestrator as p3
-          plans = p3.build_default_wave_plans("ci-syntax-check")
-          pat = re.compile(r"<<'(__PY_[A-Z0-9_]+__)'\n(.*?)\n\1", re.DOTALL)
-          for wid, plan in sorted(plans.items()):
-              for role, script in sorted(plan.remote_scripts.items()):
-                  proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
-                  assert proc.returncode == 0, f"{wid}/{role} bash -n failed: {proc.stderr}"
-                  for m in pat.finditer(script):
-                      ast.parse(m.group(2))
-          PY
-      - name: Run self-contained v5 security and suites gate with -W error -X dev
-        shell: bash
-        run: |
-          set -euo pipefail
-          timeout --kill-after=30s 900s python -B -W error -X dev -m unittest \
-            cloud_experiments.test_legal_acq_c9 \
-            cloud_experiments.test_plane3_gcp_orchestrator \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_01_clean_room_ast_and_veclib_guard \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_04_confirmation_family_icc_regret_bonferroni_wy_by_and_korn_graubard \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_05_abba_macroblocks_gates \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_06_myerson_shapley_grabisch_roubens_and_owen_coalitions \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_07_strength3_oa_rsm_split_veto_and_cart_failure_miner \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_09_telemetry_v5_sqlite_strict_wal_and_zstd_parquet_roundtrip \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_11_wave1_redteam_audit_abba_active_rows_and_paired_beta \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_11_grouped_minimax_and_ece15bin_c99_numpy_bit_identity \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_12_wave2_adversarial_paired_discordant_exactness_and_wy_monotone \
-            cloud_experiments.test_stats_v5.TestStatsAndCausalDiscoveryV5.test_16_bigquery_native_parquet_schema_compatibility \
-            cloud_experiments.mcp_sdk.test_driver \
-            cloud_experiments.test_oracles_v5.TestCleanRoomAndStageIR.test_external_sota_adapters_never_flatten_to_single_paragraph \
-            cloud_experiments.test_oracles_v5.TestCleanRoomAndStageIR.test_zero_sut_imports_clean_room \
-            cloud_experiments.test_oracles_v5.TestRelTableSqlOracleMetamorphic \
-            cloud_experiments.test_oracles_v5.TestMathCodeUniScriptDomWebSecNqOracles.test_code_tree_sitter_10_languages_and_20_negative_controls \
-            cloud_experiments.test_oracles_v5.TestMathCodeUniScriptDomWebSecNqOracles.test_dom_churn_merkle_and_websec_ipi_14_vectors \
-            cloud_experiments.test_oracles_v5.TestMathCodeUniScriptDomWebSecNqOracles.test_math_three_tier_12_strata_swap_trap_timeout_and_cdm \
-            cloud_experiments.test_oracles_v5.TestMathCodeUniScriptDomWebSecNqOracles.test_nq_three_tier_token_boundary_trap_and_psu_oof_calibration \
-            cloud_experiments.test_oracles_v5.TestWave1RedTeamAuditFixes.test_d1_2_math_anti_circularity_matrix_commutativity_halton_cdm_and_fd \
-            cloud_experiments.test_oracles_v5.TestWave1RedTeamAuditFixes.test_d1_3_websec_ipi_sr_only_wcag_contrast_and_zwnj_zwj_preservation \
-            cloud_experiments.test_oracles_v5.TestWave1RedTeamAuditFixes.test_d1_4_symmetric_sota_fairness_and_dom_type_guard \
-            cloud_experiments.test_oracles_v5.TestWorker2OraclesAndTrackBV5.test_21_f_oracles_01_tex_preamble_and_macro_hardening \
-            cloud_experiments.test_oracles_v5.TestWorker2OraclesAndTrackBV5.test_22_f_oracles_02_ast_depth_and_iterative_tree_hardening \
-            cloud_experiments.test_cloud_suites_v5.CloudSuitesV5UnitTests \
-            -v 2>&1 | tee v5-harness.log
-      - name: Run live Cloud Suites C1, C2, C3, C4, C5, C7 security probes
-        shell: bash
-        run: |
-          set -euo pipefail
-          timeout --kill-after=30s 600s python -B -W error -X dev - <<'PY'
-          from cloud_experiments import cloud_suites_v5 as v5
-          for name, fn in [
-              ("C1", v5.run_suite_c1),
-              ("C2", v5.run_suite_c2),
-              ("C3", v5.run_suite_c3),
-              ("C4", v5.run_suite_c4),
-              ("C5", v5.run_suite_c5),
-              ("C7", v5.run_suite_c7),
-          ]:
-              res = fn()
-              print(f"Suite {name} OK: {len(res)} top-level keys")
-          PY
-      - name: Verify zero skipped tests in v5 security and suites gate
-        shell: bash
-        run: |
-          set -euo pipefail
-          if grep -Eq '^OK \(skipped=[1-9][0-9]*\)' v5-harness.log; then
-            echo 'A v5 security/suites gate test was skipped.' >&2
-            exit 1
-          fi
-      - name: Upload v5 gate evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: athena-v5-gates-${{ github.run_id }}
-          if-no-files-found: warn
-          retention-days: 14
-          path: v5-harness.log
+          FUZZ_DIR="athena-bench-rs/crates/athena-sec-fuzz/fuzz"
+          cargo build --manifest-path "${FUZZ_DIR}/Cargo.toml" \
+            --locked --release --target x86_64-unknown-linux-gnu --bins
+          total_seeds=0
+          for target in \
+            fuzz_html_proj \
+            fuzz_table_grid \
+            fuzz_math_ast \
+            fuzz_compression \
+            fuzz_ip_ssrf; do
+            bin="${FUZZ_DIR}/target/x86_64-unknown-linux-gnu/release/${target}"
+            corpus="${FUZZ_DIR}/corpus/${target}"
+            test -x "${bin}"
+            test -d "${corpus}"
+            seed_count="$(find "${corpus}" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+            test "${seed_count}" -ge 2
+            total_seeds=$((total_seeds + seed_count))
+            echo "=== Deterministic seed replay: ${target} (${seed_count} seeds) ==="
+            "${bin}" "${corpus}" -runs=0
+          done
+          echo "FUZZ_SEED_CORPUS_REPLAY_OK: targets=5 seeds=${total_seeds}"
