@@ -1,0 +1,67 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage slim Debian 13 (Trixie) Rust Cloud Run worker image for Athena-CloudBench v6 W5v6.
+# Supports both ARM64 (OrbStack Mac M1 Pro) and x86_64 (GCP Cloud Build / Cloud Run us-central1).
+#
+# Build examples (context = repository root):
+#   docker build -f athena-bench-rs/deploy/Dockerfile.cloudrun -t athena-v6-worker:w5v6 .
+#   docker build --build-arg INCLUDE_LOADGEN=1 -f athena-bench-rs/deploy/Dockerfile.cloudrun -t athena-v6-worker:w5v6 .
+
+ARG RUST_BUILDER_IMAGE=rust:1.99.1-slim-trixie
+ARG DEBIAN_RUNTIME_IMAGE=debian:trixie-slim
+ARG INCLUDE_LOADGEN=0
+
+FROM ${RUST_BUILDER_IMAGE} AS builder
+
+ARG INCLUDE_LOADGEN
+WORKDIR /build
+
+COPY athena-bench-rs/deploy/cloudrun_worker.rs /build/cloudrun_worker.rs
+RUN mkdir -p /out \
+    && rustc --edition=2024 -C opt-level=3 -C lto=fat -C codegen-units=1 -C strip=symbols -D warnings \
+        /build/cloudrun_worker.rs -o /out/athena-cloudrun-worker
+
+# Optional full-workspace `athena-loadgen` probe binary when INCLUDE_LOADGEN=1
+# Includes root manifest + src + core_probe + lexbor_adapter so post-arena workspace resolution succeeds.
+COPY Cargo.toml Cargo.lock /build/
+COPY src /build/src
+COPY cloud_experiments/core_probe.rs /build/cloud_experiments/core_probe.rs
+COPY cloud_experiments/lexbor_adapter /build/cloud_experiments/lexbor_adapter
+COPY athena-bench-rs/Cargo.toml athena-bench-rs/Cargo.lock /build/athena-bench-rs/
+COPY athena-bench-rs/crates /build/athena-bench-rs/crates
+RUN if [ "${INCLUDE_LOADGEN}" = "1" ]; then \
+      apt-get update -qq \
+      && apt-get install -y --no-install-recommends build-essential pkg-config cmake clang \
+      && rm -rf /var/lib/apt/lists/* \
+      && cargo build --manifest-path /build/athena-bench-rs/Cargo.toml --locked --release -p athena-loadgen \
+      && cp /build/athena-bench-rs/target/release/athena-loadgen /out/athena-loadgen; \
+    fi
+
+FROM ${DEBIAN_RUNTIME_IMAGE} AS runtime
+
+LABEL org.opencontainers.image.title="athena-v6-cloudrun-worker" \
+      org.opencontainers.image.description="Athena-CloudBench v6 Plane-3 W5v6 Cloud Run Direct VPC Egress vs Default Egress worker" \
+      athena.suite="athena-v6" \
+      athena.plane="plane3" \
+      athena.wave="w5v6" \
+      athena.datacloud="antigravity"
+
+RUN apt-get update -qq \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 --system athena \
+    && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin athena
+
+COPY --from=builder /out/ /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/athena-cloudrun-worker
+
+ENV PORT=8080 \
+    ATHENA_WAVE_ID=W5v6 \
+    ATHENA_CLOUDRUN_EGRESS_MODE=default
+
+EXPOSE 8080
+USER 10001:10001
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/athena-cloudrun-worker", "--healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/athena-cloudrun-worker"]
