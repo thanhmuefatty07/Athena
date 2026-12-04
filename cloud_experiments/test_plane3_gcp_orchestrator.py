@@ -12,6 +12,10 @@ from pathlib import Path
 import subprocess
 import shutil
 import tempfile
+import ast
+import importlib.util
+import re
+import sys
 import unittest
 from contextlib import redirect_stdout
 
@@ -2528,6 +2532,787 @@ class Plane3FOrch01AndW6Tests(unittest.TestCase):
                             line,
                             f"{wid}:{role} heredoc stdin must not be overridden by </dev/null: {line}",
                         )
+
+
+
+class Plane3V6RustWaveAndCloudRunTests(unittest.TestCase):
+    """Comprehensive v6 wave-plan, bash -n, ast.parse, zero-toy-fallback, and Cloud Run W5v6 tests."""
+
+    @staticmethod
+    def _extract_embedded_python_blocks(script: str) -> list[tuple[str, str]]:
+        return [
+            (m.group(1), m.group(2))
+            for m in re.finditer(r"<<'(__PY_[A-Z0-9_]+__)'\n(.*?)\n\1", script, re.DOTALL)
+        ]
+
+    def test_v6_wave_plans_quotas_machine_types_labels_and_delete_termination(self) -> None:
+        # Preserve all existing v5 wave plans 100% intact
+        v5 = p3.build_default_wave_plans("v5-preserve-01")
+        self.assertEqual(set(v5.keys()), {"W1", "W2", "W3", "W4", "W5", "W6"})
+
+        gce_v6 = p3.build_v6_gce_wave_plans("v6-test-01", zone="us-central1-a", c4a_zone="us-central1-b")
+        self.assertEqual(set(gce_v6.keys()), {"W1v6", "W2v6", "W2b_v6", "W3v6", "W4v6"})
+
+        all_v6 = p3.build_v6_wave_plans("v6-test-01", zone="us-central1-a", c4a_zone="us-central1-b")
+        self.assertEqual(set(all_v6.keys()), {"W1v6", "W2v6", "W2b_v6", "W3v6", "W4v6", "W5v6"})
+        self.assertIsInstance(all_v6["W5v6"], p3.CloudRunWavePlan)
+
+        # W1v6: c4-standard-16-lssd x86_64
+        q1 = p3.validate_wave_quotas(gce_v6["W1v6"])
+        self.assertEqual(q1["total_vcpus"], 16)
+        self.assertEqual(q1["c4_vcpus"], 16)
+        cmd_w1 = p3.build_vm_create_command(gce_v6["W1v6"].vms[0])
+        self.assertIn("--machine-type=c4-standard-16-lssd", cmd_w1)
+        self.assertIn("--image-family=debian-13", cmd_w1)
+        self.assertIn("--performance-monitoring-unit=standard", cmd_w1)
+        self.assertIn("--threads-per-core=1", cmd_w1)
+        self.assertIn("--turbo-mode=ALL_CORE_MAX", cmd_w1)
+
+        # W2v6: c4a-standard-16-lssd ARM64 Axion (MUST omit --threads-per-core & --turbo-mode)
+        q2 = p3.validate_wave_quotas(gce_v6["W2v6"])
+        self.assertEqual(q2["total_vcpus"], 16)
+        self.assertEqual(q2["c4a_vcpus"], 16)
+        cmd_w2 = p3.build_vm_create_command(gce_v6["W2v6"].vms[0])
+        self.assertIn("--machine-type=c4a-standard-16-lssd", cmd_w2)
+        self.assertIn("--image-family=debian-13-arm64", cmd_w2)
+        self.assertIn("--performance-monitoring-unit=standard", cmd_w2)
+        self.assertFalse(any(a.startswith("--threads-per-core") for a in cmd_w2))
+        self.assertFalse(any(a.startswith("--turbo-mode") for a in cmd_w2))
+
+        # W2b_v6: n4-standard-16 x86_64 (no LSSD, omits --turbo-mode)
+        q2b = p3.validate_wave_quotas(gce_v6["W2b_v6"])
+        self.assertEqual(q2b["total_vcpus"], 16)
+        self.assertEqual(q2b["n4_vcpus"], 16)
+        self.assertEqual(q2b["total_lssd_gb"], 0)
+        cmd_w2b = p3.build_vm_create_command(gce_v6["W2b_v6"].vms[0])
+        self.assertIn("--machine-type=n4-standard-16", cmd_w2b)
+        self.assertIn("--image-family=debian-13", cmd_w2b)
+        self.assertFalse(any(a.startswith("--turbo-mode") for a in cmd_w2b))
+
+        # W3v6 & W4v6: 2-VM VPC separated (32/32 vCPU, 200/500 GB HDB)
+        for wid, sut_type in (("W3v6", "c4-standard-16-lssd"), ("W4v6", "c4a-standard-16-lssd")):
+            plan = gce_v6[wid]
+            q = p3.validate_wave_quotas(plan)
+            self.assertEqual(q["total_vcpus"], 32)
+            self.assertEqual(q["n4_vcpus"], 16)
+            self.assertEqual(q["total_hdb_gb"], 200)
+            self.assertTrue(plan.requires_two_vm_vpc)
+            roles = {vm.role: vm for vm in plan.vms}
+            self.assertEqual(roles["loadgen"].machine_type, "n4-standard-16")
+            self.assertEqual(roles["sut"].machine_type, sut_type)
+
+        # Every v6 GCE VM MUST carry required suite=athena-v6 labels and DELETE termination action
+        for wid, plan in gce_v6.items():
+            for vm in plan.vms:
+                cmd = p3.build_vm_create_command(vm)
+                self.assertIn("--instance-termination-action=DELETE", cmd, f"{wid}/{vm.name}")
+                self.assertIn("--no-service-account", cmd, f"{wid}/{vm.name}")
+                self.assertIn("--no-scopes", cmd, f"{wid}/{vm.name}")
+                self.assertIn("--no-address", cmd, f"{wid}/{vm.name}")
+                self.assertIn("--boot-disk-type=hyperdisk-balanced", cmd, f"{wid}/{vm.name}")
+                self.assertFalse(any(a.startswith("--local-ssd") for a in cmd))
+                self.assertFalse(any("SPOT" in a or "preemptible" in a for a in cmd))
+                label_arg = next((a for a in cmd if a.startswith("--labels=")), "")
+                self.assertTrue(
+                    label_arg.startswith("--labels=suite=athena-v6,plane=plane3,datacloud=antigravity,"),
+                    f"Unexpected labels for {wid}/{vm.name}: {label_arg}",
+                )
+
+    def test_v6_all_gce_scripts_pass_bash_n_and_embedded_python_ast_parse(self) -> None:
+        gce_v6 = p3.build_v6_gce_wave_plans("v6-syntax-01")
+        checked_scripts = 0
+        checked_py_blocks = 0
+        for wid, plan in gce_v6.items():
+            for role, script in plan.remote_scripts.items():
+                proc = subprocess.run(
+                    ["bash", "-n"],
+                    input=script,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"bash -n failed for {wid}/{role}: {proc.stderr}",
+                )
+                checked_scripts += 1
+
+                # Debian 13 has no python3-pyarrow apt package; embedded scripts stay stdlib-only
+                self.assertNotIn("python3-pyarrow", script)
+                self.assertIn("unzip", script)
+
+                py_blocks = self._extract_embedded_python_blocks(script)
+                self.assertGreaterEqual(
+                    len(py_blocks),
+                    1,
+                    f"Expected embedded Python verification blocks in {wid}/{role}",
+                )
+                for tag, code in py_blocks:
+                    try:
+                        ast.parse(code)
+                    except SyntaxError as exc:
+                        self.fail(f"ast.parse failed for {wid}/{role} ({tag}): {exc}")
+                    checked_py_blocks += 1
+
+        self.assertEqual(checked_scripts, 7)
+        self.assertGreaterEqual(checked_py_blocks, 15)
+
+    def test_v6_w1_w2_w2b_zero_toy_fallback_and_full_matrix_invariants(self) -> None:
+        gce_v6 = p3.build_v6_gce_wave_plans("v6-matrix-01")
+        for wid in ("W1v6", "W2v6", "W2b_v6"):
+            script = gce_v6[wid].remote_scripts["sut"]
+            # Strict zero toy-fallback invariants
+            self.assertNotIn("<!doctype html>", script.lower())
+            self.assertNotIn("sample_article.html", script)
+            self.assertNotIn("HyperText Markup Language", script)
+            self.assertIn('"toy_fallback_allowed": false', script)
+            self.assertIn("cc_warc_10k", script)
+            self.assertIn("wikimedia_full", script)
+            self.assertIn("SAMPLE_DOCS=1000", script)
+            self.assertIn('b"PAR1"', script)
+
+            # Rust binaries, PGO + BOLT, toolchains 1.99.1 vs 1.100.0, hardware PMU
+            self.assertIn("athena-harness", script)
+            self.assertIn("athena-oracles", script)
+            self.assertIn("perf stat", script)
+            self.assertIn("rust_1_99_1", script)
+            self.assertIn("rust_1_100_0", script)
+            self.assertIn("-Cprofile-generate=", script)
+            self.assertIn("-Cprofile-use=", script)
+            self.assertIn("resolve_llvm_bolt", script)
+            self.assertIn("resolve_merge_fdata", script)
+
+            # All 4 compile-time allocators for FAF_end
+            for feat in ("alloc-system", "alloc-jemalloc", "alloc-mimalloc", "alloc-snmalloc"):
+                self.assertIn(feat, script)
+            self.assertIn("system_glibc:alloc-system", script)
+
+            # Direct kernel cgroups v2 PSI (memory.pressure, memory.peak, memory.events) at 128/256/512 + CPUQuota=50%
+            self.assertIn("CGROUP_MEM_MIBS=(128 256 512)", script)
+            self.assertIn("memory.pressure", script)
+            self.assertIn("memory.peak", script)
+            self.assertIn("memory.events", script)
+            self.assertIn("memory.swap.max", script)
+            self.assertIn("50000 100000", script)
+            self.assertIn("CPUQuota=50%", script)
+
+            # Safe workdir fallback for non-LSSD W2b_v6 (n4-standard-16)
+            self.assertIn('WORK_ROOT="/var/tmp/athena_v6_work"', script)
+
+            # Receipts & integrity
+            self.assertIn("src_immutability_receipt.json", script)
+            self.assertIn("emit_sha256_manifest", script)
+
+        # Reject undersampled corpus (< 1,000 real docs)
+        with self.assertRaises(p3.SpecValidationError):
+            p3.render_w1v6_x86_c4_script("v6-bad-n", sample_docs=100)
+
+    def test_v6_w3_w4_pure_rust_loadgen_wan_mcp_c2_c8_c9_invariants(self) -> None:
+        gce_v6 = p3.build_v6_gce_wave_plans("v6-net-01")
+        for wid in ("W3v6", "W4v6"):
+            sut = gce_v6[wid].remote_scripts["sut"]
+            lg = gce_v6[wid].remote_scripts["loadgen"]
+
+            # Zero Python cloud_suites_v5 loadgen fallback
+            self.assertNotIn("cloud_suites_v5.py", lg)
+            self.assertIn("-p athena-loadgen", lg)
+            self.assertIn("athena-loadgen", sut)
+
+            # Open-loop 200k C2 (Poisson + Hawkes paired SingleFlight survival)
+            self.assertIn("C2_ARRIVALS=200000", lg)
+            self.assertIn("suite-c2", lg)
+            self.assertIn("--hawkes", lg)
+            self.assertIn("network_samples_c2_poisson.parquet", lg)
+            self.assertIn("network_samples_c2_hawkes.parquet", lg)
+
+            # protocol-matrix (H1/H2/QUIC-H3, aws-lc-rs vs ring, 304, Accept: text/markdown)
+            self.assertIn("protocol-matrix", lg)
+            self.assertIn("network_samples_protocol_matrix.parquet", lg)
+            self.assertIn("aws_lc_rs_vs_ring", lg)
+            self.assertIn("accept_text_markdown", lg)
+
+            # tc-netem WAN 1ms / 40ms / 180ms + SUT-filtered tc prio + trap cleanup
+            self.assertIn("wan_1ms|delay 1ms", lg)
+            self.assertIn("wan_40ms|delay 40ms", lg)
+            self.assertIn("wan_180ms|delay 180ms", lg)
+            self.assertIn("tc filter add dev", lg)
+            self.assertIn("tso off gso off", lg)
+            self.assertIn("trap cleanup_tc EXIT", lg)
+
+            # suite-c7 (MCP 1..512 sessions), suite-c8, suite-c9 zero-bypass
+            self.assertIn("MCP_SESSIONS=(1 4 16 64 128 256 512)", lg)
+            self.assertIn("suite-c7", lg)
+            self.assertIn("suite-c8", lg)
+            self.assertIn("suite-c9", lg)
+            self.assertIn("global_gated_host_packet_count", lg)
+            self.assertIn("global_ssrf_egress_count", lg)
+            self.assertIn("src_immutability_receipt.json", sut)
+            self.assertIn("src_immutability_receipt.json", lg)
+            self.assertIn("emit_sha256_manifest", sut)
+            self.assertIn("emit_sha256_manifest", lg)
+
+        with self.assertRaises(p3.SpecValidationError):
+            p3.render_w3v6_loadgen_script("v6-bad-c2", c2_arrivals=10_000)
+
+    def test_v6_w5v6_cloudrun_plan_teardown_commands_and_driver_lifecycle(self) -> None:
+        plan = p3.build_w5v6_cloudrun_plan("v6-cr-01")
+        self.assertEqual(plan.wave_id, "W5v6")
+        self.assertEqual(
+            plan.image_uri,
+            "us-central1-docker.pkg.dev/athena-core-research-261017/athena-v6/worker:w5v6",
+        )
+
+        # Direct VPC Egress deploy command
+        dv_cmd = list(plan.commands["deploy_direct_vpc"])
+        self.assertIn("--network=athena-research", dv_cmd)
+        self.assertIn("--subnet=athena-research-us", dv_cmd)
+        self.assertIn("--vpc-egress=all-traffic", dv_cmd)
+        self.assertIn("--no-allow-unauthenticated", dv_cmd)
+        self.assertIn(
+            "--labels=suite=athena-v6,plane=plane3,datacloud=antigravity,wave=w5v6,egress=direct-vpc",
+            dv_cmd,
+        )
+
+        # Default egress deploy command
+        df_cmd = list(plan.commands["deploy_default_egress"])
+        self.assertIn("--clear-network", df_cmd)
+        self.assertIn("--no-allow-unauthenticated", df_cmd)
+        self.assertFalse(any(a.startswith("--network=") for a in df_cmd))
+        self.assertIn(
+            "--labels=suite=athena-v6,plane=plane3,datacloud=antigravity,wave=w5v6,egress=default",
+            df_cmd,
+        )
+
+        # Teardown commands (both Cloud Run services + AR image + AR repo)
+        del_dv = list(plan.commands["delete_direct_vpc"])
+        del_df = list(plan.commands["delete_default_egress"])
+        del_img = list(plan.commands["delete_ar_image"])
+        del_repo = list(plan.commands["delete_ar_repo"])
+        self.assertEqual(del_dv[:4], ["gcloud", "run", "services", "delete"])
+        self.assertIn("--region=us-central1", del_dv)
+        self.assertEqual(del_df[:4], ["gcloud", "run", "services", "delete"])
+        self.assertEqual(del_img[:5], ["gcloud", "artifacts", "docker", "images", "delete"])
+        self.assertIn("--delete-tags", del_img)
+        self.assertEqual(del_repo[:4], ["gcloud", "artifacts", "repositories", "delete"])
+        self.assertIn("athena-v6", del_repo)
+
+        # Validation rejects wrong project / wrong VPC / bad egress mode
+        with self.assertRaises(p3.SpecValidationError):
+            p3.build_cloudrun_deploy_command(
+                "athena-w5v6-bad",
+                egress_mode="direct_vpc",
+                network="wrong-vpc",
+            )
+        with self.assertRaises(p3.SpecValidationError):
+            p3.build_cloudrun_deploy_command(
+                "athena-w5v6-bad",
+                egress_mode="invalid_mode",
+            )
+
+        # Dynamically import run_cloudrun_w5v6.py and exercise full lifecycle + teardown + orphan guard
+        repo_root = Path(__file__).resolve().parent.parent
+        driver_script = repo_root / "athena-bench-rs" / "scripts" / "run_cloudrun_w5v6.py"
+        self.assertTrue(driver_script.is_file(), f"Missing {driver_script}")
+        spec = importlib.util.spec_from_file_location("run_cloudrun_w5v6_testmod", driver_script)
+        assert spec is not None and spec.loader is not None
+        cr_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cr_mod)
+
+        env = cr_mod.build_w5v6_gcloud_env({"CLOUDSDK_METRICS_ENVIRONMENT": ""})
+        self.assertEqual(env["CLOUDSDK_METRICS_ENVIRONMENT"], "antigravity datacloud.antigravity")
+
+        def make_fake_runner(*, orphan_services: list[dict] | None = None):
+            def _runner(cmd, timeout_s=600.0, allow_fail=False, recorded=None):
+                cmd_list = list(cmd)
+                if recorded is not None:
+                    recorded.append(cmd_list)
+                if cmd_list[:4] == ["gcloud", "run", "services", "describe"]:
+                    svc = cmd_list[4]
+                    return p3.CommandResult(0, f"https://{svc}-uc.a.run.app\n", "")
+                if cmd_list[:3] == ["gcloud", "auth", "print-identity-token"]:
+                    return p3.CommandResult(0, "fake-id-token-never-logged\n", "")
+                if cmd_list[:4] == ["gcloud", "run", "services", "list"]:
+                    return p3.CommandResult(0, json.dumps(orphan_services or []), "")
+                if cmd_list[:4] == ["gcloud", "artifacts", "repositories", "list"]:
+                    return p3.CommandResult(0, "[]", "")
+                return p3.CommandResult(0, "", "")
+
+            return _runner
+
+        call_counts: dict[str, int] = {}
+
+        def fake_probe(url: str, headers: dict[str, str], timeout_s: float):
+            self.assertTrue(headers.get("Authorization", "").startswith("Bearer "))
+            host = url.split("/")[2]
+            idx = call_counts.get(host, 0)
+            call_counts[host] = idx + 1
+            is_cold = idx == 0
+            is_direct_vpc = "directvpc" in host
+            wall_ms = (210.0 if is_direct_vpc else 165.0) if is_cold else (18.5 if is_direct_vpc else 12.2)
+            return (
+                200,
+                wall_ms,
+                {
+                    "status": "ok",
+                    "cold_start": is_cold,
+                    "worker_cpu_us": 4200,
+                    "rss_kib": 18432,
+                    "egress_probe_ms": 9.4 if is_direct_vpc else 6.1,
+                },
+            )
+
+        # 1. Full happy path -> measurements + delta + 0-orphan teardown + SHA256SUMS.txt + zero token leak
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "w5v6_out"
+            receipt = cr_mod.run_w5v6_cloudrun_benchmark(
+                run_id="v6-cr-sim",
+                repo_root=repo_root,
+                out_dir=out_dir,
+                warm_requests=5,
+                cli_runner=make_fake_runner(),
+                http_probe=fake_probe,
+            )
+            self.assertTrue(receipt["zero_orphans_verified"])
+            self.assertEqual(len(receipt["teardown"]["services_deleted"]), 2)
+            self.assertTrue(receipt["teardown"]["ar_image_deleted"])
+            self.assertTrue(receipt["teardown"]["ar_repo_deleted"])
+            self.assertIn("direct_vpc", receipt["measurements"])
+            self.assertIn("default", receipt["measurements"])
+            self.assertGreater(receipt["measurements"]["direct_vpc"]["cold_start_ms"], 100.0)
+            self.assertGreater(
+                receipt["measurements"]["direct_vpc"]["billing"]["projected_1m_req_cloud_nat_usd"],
+                0.0,
+            )
+            self.assertEqual(
+                receipt["measurements"]["default"]["billing"]["projected_1m_req_cloud_nat_usd"],
+                0.0,
+            )
+            # Token MUST NEVER appear in persisted telemetry JSON
+            raw_receipt = (out_dir / "w5v6_cloudrun_telemetry.json").read_text(encoding="utf-8")
+            self.assertNotIn("fake-id-token-never-logged", raw_receipt)
+            verified = p3.verify_sha256_manifest(out_dir)
+            self.assertIn("w5v6_cloudrun_telemetry.json", verified)
+
+        # 2. Failure mid-probe MUST STILL tear down both Cloud Run services + AR image & repo
+        recorded_fail: list[list[str]] = []
+
+        def failing_probe(url: str, headers: dict[str, str], timeout_s: float):
+            raise RuntimeError("simulated Cloud Run probe failure")
+
+        def tracking_runner(cmd, timeout_s=600.0, allow_fail=False, recorded=None):
+            res = make_fake_runner()(cmd, timeout_s, allow_fail, recorded)
+            recorded_fail.append(list(cmd))
+            return res
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError):
+                cr_mod.run_w5v6_cloudrun_benchmark(
+                    run_id="v6-cr-fail",
+                    repo_root=repo_root,
+                    out_dir=Path(td) / "fail_out",
+                    warm_requests=2,
+                    cli_runner=tracking_runner,
+                    http_probe=failing_probe,
+                )
+        self.assertTrue(
+            any(c[:4] == ["gcloud", "run", "services", "delete"] for c in recorded_fail)
+        )
+        self.assertTrue(
+            any(c[:5] == ["gcloud", "artifacts", "docker", "images", "delete"] for c in recorded_fail)
+        )
+        self.assertTrue(
+            any(c[:4] == ["gcloud", "artifacts", "repositories", "delete"] for c in recorded_fail)
+        )
+
+        # 3. Lingering orphan Cloud Run service after teardown MUST fail closed
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError):
+                cr_mod.run_w5v6_cloudrun_benchmark(
+                    run_id="v6-cr-orphan",
+                    repo_root=repo_root,
+                    out_dir=Path(td) / "orphan_out",
+                    warm_requests=2,
+                    cli_runner=make_fake_runner(
+                        orphan_services=[{"metadata": {"name": "athena-w5v6-directvpc-v6-cr-orphan"}}]
+                    ),
+                    http_probe=fake_probe,
+                )
+
+        # 4. Dry-run executes cleanly without live GCP calls
+        with tempfile.TemporaryDirectory() as td:
+            dry = cr_mod.run_w5v6_cloudrun_benchmark(
+                run_id="v6-cr-dry",
+                repo_root=repo_root,
+                out_dir=Path(td) / "dry_out",
+                dry_run=True,
+            )
+            self.assertTrue(dry["dry_run"])
+            self.assertTrue(any(c[:3] == ["gcloud", "run", "deploy"] for c in dry["commands_recorded"]))
+            self.assertTrue(any(c[:4] == ["gcloud", "run", "services", "delete"] for c in dry["commands_recorded"]))
+
+    def test_v6_dockerfile_cloudrun_structure_and_cli_integration(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        dockerfile = repo_root / "athena-bench-rs" / "deploy" / "Dockerfile.cloudrun"
+        worker_rs = repo_root / "athena-bench-rs" / "deploy" / "cloudrun_worker.rs"
+        self.assertTrue(dockerfile.is_file(), f"Missing {dockerfile}")
+        self.assertTrue(worker_rs.is_file(), f"Missing {worker_rs}")
+
+        df_txt = dockerfile.read_text(encoding="utf-8")
+        self.assertIn("rust:1.99.1-slim-trixie", df_txt)
+        self.assertIn("debian:trixie-slim", df_txt)
+        self.assertIn("AS builder", df_txt)
+        self.assertIn("AS runtime", df_txt)
+        self.assertIn("USER 10001:10001", df_txt)
+        self.assertIn("EXPOSE 8080", df_txt)
+        self.assertIn("HEALTHCHECK", df_txt)
+        self.assertIn("--healthcheck", df_txt)
+        self.assertIn('ENTRYPOINT ["/usr/local/bin/athena-cloudrun-worker"]', df_txt)
+        self.assertIn("build-essential pkg-config cmake clang unzip", df_txt)
+
+        rs_txt = worker_rs.read_text(encoding="utf-8")
+        self.assertIn("#![forbid(unsafe_code)]", rs_txt)
+        self.assertIn('"/health"', rs_txt)
+        self.assertIn('"/bench"', rs_txt)
+        self.assertIn("is_forbidden_ssrf_ip", rs_txt)
+        self.assertIn("metadata.google.internal", rs_txt)
+
+        # CLI --print-plan-json supports all 6 v6 waves cleanly
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = p3.main(
+                [
+                    "--run-id",
+                    "v6-cli-plan",
+                    "--waves",
+                    "W1v6,W2v6,W2b_v6,W3v6,W4v6,W5v6",
+                    "--print-plan-json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(set(parsed.keys()), {"W1v6", "W2v6", "W2b_v6", "W3v6", "W4v6", "W5v6"})
+        self.assertEqual(parsed["W5v6"]["wave_type"], "cloud_run")
+        for wid in ("W1v6", "W2v6", "W2b_v6", "W3v6", "W4v6"):
+            for cmd in parsed[wid]["create_commands"]:
+                self.assertIn("--instance-termination-action=DELETE", cmd)
+                self.assertTrue(
+                    any(
+                        a.startswith("--labels=suite=athena-v6,plane=plane3,datacloud=antigravity,")
+                        for a in cmd
+                    )
+                )
+
+        # Plane3Orchestrator dry-run campaign executes all 5 GCE v6 waves sequentially
+        with tempfile.TemporaryDirectory() as td:
+            orch = p3.Plane3Orchestrator(dry_run=True)
+            summary = orch.run_campaign(
+                run_id="v6-dry-camp",
+                wave_ids=("W1v6", "W2v6", "W2b_v6", "W3v6", "W4v6"),
+                local_work_root=Path(td),
+                ensure_wave0=False,
+            )
+            self.assertEqual(
+                [w["wave_id"] for w in summary["waves"]],
+                ["W1v6", "W2v6", "W2b_v6", "W3v6", "W4v6"],
+            )
+            self.assertTrue(all(w["status"] == "dry_run" for w in summary["waves"]))
+
+
+    def test_v6_embedded_python_runtime_validators_and_win_cli_routing(self) -> None:
+        gce = p3.build_v6_gce_wave_plans("v6-rt-unit")
+        w1_script = gce["W1v6"].remote_scripts["sut"]
+        w3_sut = gce["W3v6"].remote_scripts["sut"]
+        w3_lg = gce["W3v6"].remote_scripts["loadgen"]
+
+        def _extract(script: str, tag: str) -> str:
+            m = re.search(rf"<<'{tag}'\n(.*?)\n{tag}", script, re.DOTALL)
+            self.assertIsNotNone(m, f"Missing embedded Python heredoc {tag}")
+            return m.group(1)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            # 1. __PY_V6_CORPUS__: rejects empty dir (zero toy fallback) and succeeds on valid stratified PAR1 shards
+            corpus_code = _extract(w1_script, "__PY_V6_CORPUS__")
+            empty_dir = tmp / "empty"
+            empty_dir.mkdir()
+            p_empty = subprocess.run(
+                [sys.executable, "-", str(empty_dir), "1000", str(tmp / "c_fail.json"), str(tmp / "flat_fail")],
+                input=corpus_code,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(p_empty.returncode, 0)
+            self.assertIn("zero toy fallback", p_empty.stderr.lower())
+
+            staged = tmp / "staged"
+            (staged / "cc_warc_10k").mkdir(parents=True)
+            (staged / "wikimedia_full").mkdir(parents=True)
+            par1_blob = b"PAR1" + (b"\x00" * 4096) + b"PAR1"
+            (staged / "cc_warc_10k" / "part-00000.parquet").write_bytes(par1_blob)
+            (staged / "wikimedia_full" / "part-00000.parquet").write_bytes(par1_blob)
+            (staged / "corpus_manifest_v6.json").write_text(
+                json.dumps(
+                    {
+                        "datasets": {
+                            "cc_warc_10k": {"total_docs": 600, "truncated_count": 0},
+                            "wikimedia_full": {"total_docs": 400, "truncated_count": 0},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            c_out = tmp / "c_ok.json"
+            flat_ok = tmp / "flat_ok"
+            p_ok = subprocess.run(
+                [sys.executable, "-", str(staged), "1000", str(c_out), str(flat_ok)],
+                input=corpus_code,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            crec = json.loads(c_out.read_text(encoding="utf-8"))
+            self.assertEqual(crec["stratified_cc_wiki_docs"], 1000)
+            self.assertFalse(crec["toy_fallback_allowed"])
+            flat_links = sorted(p.name for p in flat_ok.iterdir())
+            self.assertEqual(
+                flat_links,
+                ["0000_cc_warc_10k_part-00000.parquet", "0001_wikimedia_full_part-00000.parquet"],
+            )
+
+            # 2. __PY_V6_PSI__: disambiguates cgroup OOM-kill (rc=137 + oom_kill=1) vs timeout (rc=137 + oom_kill=0)
+            psi_code = _extract(w1_script, "__PY_V6_PSI__")
+            ev_oom = tmp / "ev_oom.txt"
+            ev_to = tmp / "ev_to.txt"
+            psi_f = tmp / "psi.txt"
+            pk_f = tmp / "pk.txt"
+            cpu_f = tmp / "cpu.txt"
+            ev_oom.write_text("high 5\nmax 2\noom 1\noom_kill 1\n", encoding="utf-8")
+            ev_to.write_text("high 0\nmax 0\noom 0\noom_kill 0\n", encoding="utf-8")
+            psi_f.write_text(
+                "some avg10=1.20 avg60=0.40 avg300=0.10 total=25000\n"
+                "full avg10=0.30 avg60=0.10 avg300=0.02 total=9000\n",
+                encoding="utf-8",
+            )
+            pk_f.write_text(str(128 * 1024 * 1024), encoding="utf-8")
+            cpu_f.write_text("usage_usec 400000\nnr_throttled 12\n", encoding="utf-8")
+
+            psi_oom_out = tmp / "psi_oom.json"
+            r_oom = subprocess.run(
+                [sys.executable, "-", str(psi_oom_out), "jemalloc", "alloc-jemalloc", "128", "137", str(ev_oom), str(psi_f), str(pk_f), str(cpu_f)],
+                input=psi_code,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_oom.returncode, 0, r_oom.stderr)
+            d_oom = json.loads(psi_oom_out.read_text(encoding="utf-8"))
+            self.assertTrue(d_oom["oom_killed"])
+            self.assertFalse(d_oom["timed_out"])
+
+            psi_to_out = tmp / "psi_to.json"
+            r_to = subprocess.run(
+                [sys.executable, "-", str(psi_to_out), "snmalloc", "alloc-snmalloc", "256", "137", str(ev_to), str(psi_f), str(pk_f), str(cpu_f)],
+                input=psi_code,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_to.returncode, 0, r_to.stderr)
+            d_to = json.loads(psi_to_out.read_text(encoding="utf-8"))
+            self.assertFalse(d_to["oom_killed"])
+            self.assertTrue(d_to["timed_out"])
+
+            # 3. __PY_V6_NET_VERIFY__: fails closed if C9 gated_host_packet_count > 0, passes when == 0
+            net_code = _extract(w3_lg, "__PY_V6_NET_VERIFY__")
+            art = tmp / "art"
+            (art / "parquet").mkdir(parents=True)
+            (art / "raw").mkdir(parents=True)
+            (art / "parquet" / "network_samples_c9.parquet").write_bytes(b"PAR1" + b"\x00" * 32 + b"PAR1")
+            (art / "raw" / "suite_c8.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
+            (art / "raw" / "suite_c9.json").write_text(
+                json.dumps({"all_passed": True, "global_gated_host_packet_count": 1, "global_ssrf_egress_count": 0}),
+                encoding="utf-8",
+            )
+            r_bad_c9 = subprocess.run([sys.executable, "-", str(art)], input=net_code, text=True, capture_output=True, check=False)
+            self.assertNotEqual(r_bad_c9.returncode, 0)
+
+            (art / "raw" / "suite_c9.json").write_text(
+                json.dumps({"all_passed": True, "global_gated_host_packet_count": 0, "global_ssrf_egress_count": 0}),
+                encoding="utf-8",
+            )
+            r_ok_c9 = subprocess.run([sys.executable, "-", str(art)], input=net_code, text=True, capture_output=True, check=False)
+            self.assertEqual(r_ok_c9.returncode, 0, r_ok_c9.stderr)
+
+            # 4. __PY_V6_MCP_HTTP__: preserves literal CRLF HTTP delimiters
+            mcp_code = _extract(w3_sut, "__PY_V6_MCP_HTTP__")
+            self.assertIn(r'b"\r\n\r\n"', mcp_code)
+
+            # 5. run_cloudrun_w5v6.load_cli_runner_and_ssl routes through run_plane3_wave_win.run_cli when present
+            repo_root = Path(__file__).resolve().parent.parent
+            driver_script = repo_root / "athena-bench-rs" / "scripts" / "run_cloudrun_w5v6.py"
+            spec = importlib.util.spec_from_file_location("run_cloudrun_w5v6_route_test", driver_script)
+            assert spec is not None and spec.loader is not None
+            cr_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cr_mod)
+
+            fake_drv_dir = tmp / "fake_drv"
+            fake_drv_dir.mkdir()
+            (fake_drv_dir / "run_plane3_wave_win.py").write_text(
+                "import ssl\n"
+                "from cloud_experiments.plane3_gcp_orchestrator import CommandResult\n"
+                "_HTTP_SSL_CTX = ssl.create_default_context()\n"
+                "CALLS = []\n"
+                "def run_cli(cmd, *, timeout_s=600.0, allow_fail=False, recorded=None):\n"
+                "    CALLS.append(list(cmd))\n"
+                "    if recorded is not None:\n"
+                "        recorded.append(list(cmd))\n"
+                "    return CommandResult(0, 'ok', '')\n",
+                encoding="utf-8",
+            )
+            saved_mod = sys.modules.pop("run_plane3_wave_win", None)
+            try:
+                runner, _ctx, backend = cr_mod.load_cli_runner_and_ssl(fake_drv_dir)
+                self.assertEqual(backend, "run_plane3_wave_win.run_cli")
+                rec_cmds: list[list[str]] = []
+                res = runner(["gcloud", "version"], 30.0, False, rec_cmds)
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(rec_cmds, [["gcloud", "version"]])
+            finally:
+                sys.modules.pop("run_plane3_wave_win", None)
+                if saved_mod is not None:
+                    sys.modules["run_plane3_wave_win"] = saved_mod
+                if str(fake_drv_dir) in sys.path:
+                    sys.path.remove(str(fake_drv_dir))
+
+
+    def test_v6_plane_id_matches_vm_host_arch_coherence_across_all_waves(self) -> None:
+        """Every v6 GCE VM script's PLANE_ID MUST satisfy athena-schema check_plane_arch_coherence."""
+
+        def _assert_plane_arch_coherence(plane_id: str, norm_arch: str, ctx: str) -> None:
+            expects_arm64 = any(
+                tok in plane_id
+                for tok in ("mac_m1", "orbstack_linux_arm64", "arm64", "aarch64", "c4a")
+            )
+            expects_x86_64 = (
+                "x86_64" in plane_id
+                or "amd64" in plane_id
+                or ("gcp_c4_" in plane_id and "c4a" not in plane_id)
+                or plane_id.endswith("gcp_c4")
+                or "gcp_n4" in plane_id
+            )
+            if expects_arm64:
+                self.assertEqual(
+                    norm_arch,
+                    "arm64",
+                    f"{ctx}: plane_id={plane_id!r} expects arm64 but VM arch is {norm_arch!r}",
+                )
+            if expects_x86_64:
+                self.assertEqual(
+                    norm_arch,
+                    "x86_64",
+                    f"{ctx}: plane_id={plane_id!r} expects x86_64 but VM arch is {norm_arch!r}",
+                )
+
+        gce_v6 = p3.build_v6_gce_wave_plans("v6-coherence-01")
+        checked = 0
+        for wid, plan in gce_v6.items():
+            for vm in plan.vms:
+                script = plan.remote_scripts[vm.role]
+                m = re.search(r'^PLANE_ID=[\'"]?([a-z0-9_-]+)[\'"]?$', script, re.MULTILINE)
+                self.assertIsNotNone(m, f"Missing PLANE_ID assignment in {wid}/{vm.role}")
+                plane_id = m.group(1)
+                expected_arch = "arm64" if vm.image_family == "debian-13-arm64" else "x86_64"
+                self.assertEqual(vm.arch, expected_arch, f"VM catalog arch mismatch for {wid}/{vm.role}")
+                _assert_plane_arch_coherence(plane_id, expected_arch, f"{wid}/{vm.role} ({vm.machine_type})")
+                checked += 1
+
+        self.assertEqual(checked, 7)
+
+        # Explicitly verify W4v6 & W3v6 Load-Gen (n4-standard-16 x86_64) use x86_64-coherent plane_id
+        # while recording exact sut_arch & sut_plane_id in *_loadgen_plan.json
+        w4_lg = gce_v6["W4v6"].remote_scripts["loadgen"]
+        self.assertIn("PLANE_ID=plane3_gcp_n4_x86_64", w4_lg)
+        self.assertIn('"sut_arch": "arm64"', w4_lg)
+        self.assertIn('"sut_plane_id": "plane3_gcp_c4a_arm64"', w4_lg)
+        self.assertIn("vpc_sut_arm64_mcp_v6_", w4_lg)
+
+        w3_lg = gce_v6["W3v6"].remote_scripts["loadgen"]
+        self.assertIn("PLANE_ID=plane3_gcp_n4_x86_64", w3_lg)
+        self.assertIn('"sut_arch": "x86_64"', w3_lg)
+        self.assertIn('"sut_plane_id": "plane3_gcp_c4_x86_64"', w3_lg)
+        self.assertIn("vpc_sut_x86_64_mcp_v6_", w3_lg)
+
+    def test_v6_w5v6_orphan_verification_fails_closed_on_list_errors_and_bad_json(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        driver_script = repo_root / "athena-bench-rs" / "scripts" / "run_cloudrun_w5v6.py"
+        spec = importlib.util.spec_from_file_location("run_cloudrun_w5v6_failclosed_test", driver_script)
+        assert spec is not None and spec.loader is not None
+        cr_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cr_mod)
+
+        def fake_probe(url: str, headers: dict[str, str], timeout_s: float):
+            return (
+                200,
+                25.0,
+                {
+                    "status": "ok",
+                    "cold_start": True,
+                    "worker_cpu_us": 2000,
+                    "rss_kib": 16384,
+                    "egress_probe_ms": 5.0,
+                },
+            )
+
+        cases = [
+            ("run_list_rc1", p3.CommandResult(1, "", "API unavailable"), p3.CommandResult(0, "[]", "")),
+            ("run_list_bad_json", p3.CommandResult(0, "not-json", ""), p3.CommandResult(0, "[]", "")),
+            ("run_list_non_list", p3.CommandResult(0, "{}", ""), p3.CommandResult(0, "[]", "")),
+            ("ar_list_rc1", p3.CommandResult(0, "[]", ""), p3.CommandResult(1, "", "permission denied")),
+            ("ar_list_bad_json", p3.CommandResult(0, "[]", ""), p3.CommandResult(0, "not-json", "")),
+            ("ar_list_non_list", p3.CommandResult(0, "[]", ""), p3.CommandResult(0, "{}", "")),
+        ]
+
+        for idx, (label, run_list_res, ar_list_res) in enumerate(cases):
+            with self.subTest(case=label):
+                def _runner(cmd, timeout_s=600.0, allow_fail=False, recorded=None, _r=run_list_res, _a=ar_list_res):
+                    cmd_list = list(cmd)
+                    if recorded is not None:
+                        recorded.append(cmd_list)
+                    if cmd_list[:4] == ["gcloud", "run", "services", "describe"]:
+                        return p3.CommandResult(0, f"https://{cmd_list[4]}-uc.a.run.app\n", "")
+                    if cmd_list[:3] == ["gcloud", "auth", "print-identity-token"]:
+                        return p3.CommandResult(0, "tok-secret\n", "")
+                    if cmd_list[:4] == ["gcloud", "run", "services", "list"]:
+                        return _r
+                    if cmd_list[:4] == ["gcloud", "artifacts", "repositories", "list"]:
+                        return _a
+                    return p3.CommandResult(0, "", "")
+
+                with tempfile.TemporaryDirectory() as td:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        cr_mod.run_w5v6_cloudrun_benchmark(
+                            run_id=f"v6-fc-{idx}",
+                            repo_root=repo_root,
+                            out_dir=Path(td) / "out",
+                            warm_requests=1,
+                            cli_runner=_runner,
+                            http_probe=fake_probe,
+                        )
+                    self.assertIn("Failed to verify zero orphan", str(ctx.exception))
+
+        # Dry-run MUST NOT falsely claim zero_orphans_verified == True
+        with tempfile.TemporaryDirectory() as td:
+            dry = cr_mod.run_w5v6_cloudrun_benchmark(
+                run_id="v6-dry-honest",
+                repo_root=repo_root,
+                out_dir=Path(td) / "dry",
+                dry_run=True,
+            )
+            self.assertFalse(dry["zero_orphans_verified"])
 
 
 if __name__ == "__main__":
