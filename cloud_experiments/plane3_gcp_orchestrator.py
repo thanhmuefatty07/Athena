@@ -5205,6 +5205,7 @@ def _render_v6_two_vm_loadgen_script(
     wave_id: str,
     sut_arch: str,
     plane_id: str,
+    sut_plane_id: str,
     run_id: str,
     *,
     c2_arrivals: int = V6_C2_MIN_ARRIVALS,
@@ -5339,6 +5340,7 @@ cat > "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_loadgen_plan.json" <<EOF
   "wave_id": "{wave_id}",
   "suite": "athena-v6",
   "plane_id": "{plane_id}",
+  "sut_plane_id": "{sut_plane_id}",
   "role": "loadgen",
   "loadgen_engine": "athena-loadgen-rust-v6",
   "sut_arch": "{sut_arch}",
@@ -5411,7 +5413,7 @@ for entry in "${{WAN_PROFILES[@]}}"; do
       --target-rps 1500 \\
       --cancel-probes 8 \\
       --target-url "http://${{SUT_INTERNAL_IP}}:${{MCP_V6_HTTP_PORT}}/mcp" \\
-      --contender-label "vpc_sut_mcp_v6_${{prof_name}}_s${{sess}}" \\
+      --contender-label "vpc_sut_{sut_arch}_mcp_v6_${{prof_name}}_s${{sess}}" \\
       --out-parquet "${{ARTIFACTS_DIR}}/parquet/network_samples_c7_${{prof_name}}_s${{sess}}.parquet" \\
       > "${{ARTIFACTS_DIR}}/raw/suite_c7_${{prof_name}}_s${{sess}}.json"
   done
@@ -5511,11 +5513,12 @@ def render_w3v6_sut_script(run_id: str) -> str:
 
 
 def render_w3v6_loadgen_script(run_id: str, *, c2_arrivals: int = V6_C2_MIN_ARRIVALS) -> str:
-    """Render W3v6 2-VM x86_64 pure-Rust athena-loadgen script."""
+    """Render W3v6 2-VM x86_64 pure-Rust athena-loadgen script (runs on n4-standard-16 x86_64 loadgen VM)."""
     return _render_v6_two_vm_loadgen_script(
         wave_id="W3v6",
         sut_arch="x86_64",
-        plane_id="plane3_gcp_c4_x86_64",
+        plane_id="plane3_gcp_n4_x86_64",
+        sut_plane_id="plane3_gcp_c4_x86_64",
         run_id=run_id,
         c2_arrivals=c2_arrivals,
     )
@@ -5533,11 +5536,12 @@ def render_w4v6_sut_script(run_id: str) -> str:
 
 
 def render_w4v6_loadgen_script(run_id: str, *, c2_arrivals: int = V6_C2_MIN_ARRIVALS) -> str:
-    """Render W4v6 2-VM ARM64 pure-Rust athena-loadgen script."""
+    """Render W4v6 2-VM ARM64 SUT pure-Rust athena-loadgen script (runs on n4-standard-16 x86_64 loadgen VM)."""
     return _render_v6_two_vm_loadgen_script(
         wave_id="W4v6",
         sut_arch="arm64",
-        plane_id="plane3_gcp_c4a_arm64",
+        plane_id="plane3_gcp_n4_x86_64",
+        sut_plane_id="plane3_gcp_c4a_arm64",
         run_id=run_id,
         c2_arrivals=c2_arrivals,
     )

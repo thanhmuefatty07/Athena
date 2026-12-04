@@ -403,6 +403,10 @@ def run_w5v6_cloudrun_benchmark(
         "services_deleted": [],
         "ar_image_deleted": False,
         "ar_repo_deleted": False,
+        "services_list_ok": False,
+        "services_list_error": None,
+        "ar_list_ok": keep_ar_repo,
+        "ar_list_error": None,
         "remaining_cloudrun_services": [],
         "remaining_ar_repos": [],
     }
@@ -627,38 +631,82 @@ def run_w5v6_cloudrun_benchmark(
             if repo_res.returncode == 0 or _NOT_FOUND_RE.search(f"{repo_res.stdout}\n{repo_res.stderr}"):
                 teardown_report["ar_repo_deleted"] = True
 
-        # Strict zero-orphan verification
+        # Strict fail-closed zero-orphan verification
         list_svc_res = _exec(
             build_cloudrun_list_command(region=region, project_id=project_id),
             timeout_s=120.0,
             allow_fail=True,
         )
-        if not dry_run and list_svc_res.returncode == 0 and list_svc_res.stdout.strip():
-            parsed_svcs = json.loads(list_svc_res.stdout)
-            teardown_report["remaining_cloudrun_services"] = [
-                str(item.get("metadata", {}).get("name") or item.get("name") or "?")
-                for item in parsed_svcs
-            ]
+        if not dry_run:
+            if list_svc_res.returncode != 0:
+                teardown_report["services_list_ok"] = False
+                teardown_report["services_list_error"] = (
+                    f"gcloud run services list failed (rc={list_svc_res.returncode}): "
+                    f"{list_svc_res.stderr.strip()}"
+                )
+            else:
+                try:
+                    parsed_svcs = json.loads(list_svc_res.stdout)
+                    if not isinstance(parsed_svcs, list):
+                        raise ValueError(
+                            f"expected JSON list from gcloud run services list, got {type(parsed_svcs).__name__}"
+                        )
+                    teardown_report["remaining_cloudrun_services"] = [
+                        str(item.get("metadata", {}).get("name") or item.get("name") or "?")
+                        for item in parsed_svcs
+                    ]
+                    teardown_report["services_list_ok"] = True
+                except Exception as parse_exc:
+                    teardown_report["services_list_ok"] = False
+                    teardown_report["services_list_error"] = (
+                        f"invalid JSON from gcloud run services list: {parse_exc}"
+                    )
 
         list_ar_res = _exec(
             build_ar_repo_list_command(region=region, project_id=project_id),
             timeout_s=120.0,
             allow_fail=True,
         )
-        if not dry_run and not keep_ar_repo and list_ar_res.returncode == 0 and list_ar_res.stdout.strip():
-            parsed_repos = json.loads(list_ar_res.stdout)
-            matching_repos = [
-                str(r.get("name", ""))
-                for r in parsed_repos
-                if str(r.get("name", "")).endswith(f"/repositories/{artifact_repo}")
-                or str(r.get("name", "")) == artifact_repo
-            ]
-            teardown_report["remaining_ar_repos"] = matching_repos
+        if not dry_run and not keep_ar_repo:
+            if list_ar_res.returncode != 0:
+                teardown_report["ar_list_ok"] = False
+                teardown_report["ar_list_error"] = (
+                    f"gcloud artifacts repositories list failed (rc={list_ar_res.returncode}): "
+                    f"{list_ar_res.stderr.strip()}"
+                )
+            else:
+                try:
+                    parsed_repos = json.loads(list_ar_res.stdout)
+                    if not isinstance(parsed_repos, list):
+                        raise ValueError(
+                            f"expected JSON list from gcloud artifacts repositories list, got {type(parsed_repos).__name__}"
+                        )
+                    matching_repos = [
+                        str(r.get("name", ""))
+                        for r in parsed_repos
+                        if str(r.get("name", "")).endswith(f"/repositories/{artifact_repo}")
+                        or str(r.get("name", "")) == artifact_repo
+                    ]
+                    teardown_report["remaining_ar_repos"] = matching_repos
+                    teardown_report["ar_list_ok"] = True
+                except Exception as parse_exc:
+                    teardown_report["ar_list_ok"] = False
+                    teardown_report["ar_list_error"] = (
+                        f"invalid JSON from gcloud artifacts repositories list: {parse_exc}"
+                    )
 
     if not dry_run:
+        if not teardown_report["services_list_ok"]:
+            raise RuntimeError(
+                f"Failed to verify zero orphan Cloud Run services: {teardown_report['services_list_error']}"
+            )
         if teardown_report["remaining_cloudrun_services"]:
             raise RuntimeError(
                 f"Orphan Cloud Run services remain after W5v6 teardown: {teardown_report['remaining_cloudrun_services']}"
+            )
+        if not keep_ar_repo and not teardown_report["ar_list_ok"]:
+            raise RuntimeError(
+                f"Failed to verify zero orphan Artifact Registry repositories: {teardown_report['ar_list_error']}"
             )
         if not keep_ar_repo and teardown_report["remaining_ar_repos"]:
             raise RuntimeError(
@@ -706,8 +754,16 @@ def run_w5v6_cloudrun_benchmark(
         "direct_vpc_vs_default_delta": delta,
         "teardown": teardown_report,
         "zero_orphans_verified": (
-            len(teardown_report["remaining_cloudrun_services"]) == 0
-            and (keep_ar_repo or len(teardown_report["remaining_ar_repos"]) == 0)
+            (not dry_run)
+            and bool(teardown_report["services_list_ok"])
+            and len(teardown_report["remaining_cloudrun_services"]) == 0
+            and (
+                keep_ar_repo
+                or (
+                    bool(teardown_report["ar_list_ok"])
+                    and len(teardown_report["remaining_ar_repos"]) == 0
+                )
+            )
         ),
         "commands_recorded": recorded,
         "error": error_msg,

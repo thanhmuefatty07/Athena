@@ -3187,5 +3187,131 @@ class Plane3V6RustWaveAndCloudRunTests(unittest.TestCase):
                     sys.path.remove(str(fake_drv_dir))
 
 
+    def test_v6_plane_id_matches_vm_host_arch_coherence_across_all_waves(self) -> None:
+        """Every v6 GCE VM script's PLANE_ID MUST satisfy athena-schema check_plane_arch_coherence."""
+
+        def _assert_plane_arch_coherence(plane_id: str, norm_arch: str, ctx: str) -> None:
+            expects_arm64 = any(
+                tok in plane_id
+                for tok in ("mac_m1", "orbstack_linux_arm64", "arm64", "aarch64", "c4a")
+            )
+            expects_x86_64 = (
+                "x86_64" in plane_id
+                or "amd64" in plane_id
+                or ("gcp_c4_" in plane_id and "c4a" not in plane_id)
+                or plane_id.endswith("gcp_c4")
+                or "gcp_n4" in plane_id
+            )
+            if expects_arm64:
+                self.assertEqual(
+                    norm_arch,
+                    "arm64",
+                    f"{ctx}: plane_id={plane_id!r} expects arm64 but VM arch is {norm_arch!r}",
+                )
+            if expects_x86_64:
+                self.assertEqual(
+                    norm_arch,
+                    "x86_64",
+                    f"{ctx}: plane_id={plane_id!r} expects x86_64 but VM arch is {norm_arch!r}",
+                )
+
+        gce_v6 = p3.build_v6_gce_wave_plans("v6-coherence-01")
+        checked = 0
+        for wid, plan in gce_v6.items():
+            for vm in plan.vms:
+                script = plan.remote_scripts[vm.role]
+                m = re.search(r'^PLANE_ID=[\'"]?([a-z0-9_-]+)[\'"]?$', script, re.MULTILINE)
+                self.assertIsNotNone(m, f"Missing PLANE_ID assignment in {wid}/{vm.role}")
+                plane_id = m.group(1)
+                expected_arch = "arm64" if vm.image_family == "debian-13-arm64" else "x86_64"
+                self.assertEqual(vm.arch, expected_arch, f"VM catalog arch mismatch for {wid}/{vm.role}")
+                _assert_plane_arch_coherence(plane_id, expected_arch, f"{wid}/{vm.role} ({vm.machine_type})")
+                checked += 1
+
+        self.assertEqual(checked, 7)
+
+        # Explicitly verify W4v6 & W3v6 Load-Gen (n4-standard-16 x86_64) use x86_64-coherent plane_id
+        # while recording exact sut_arch & sut_plane_id in *_loadgen_plan.json
+        w4_lg = gce_v6["W4v6"].remote_scripts["loadgen"]
+        self.assertIn("PLANE_ID=plane3_gcp_n4_x86_64", w4_lg)
+        self.assertIn('"sut_arch": "arm64"', w4_lg)
+        self.assertIn('"sut_plane_id": "plane3_gcp_c4a_arm64"', w4_lg)
+        self.assertIn("vpc_sut_arm64_mcp_v6_", w4_lg)
+
+        w3_lg = gce_v6["W3v6"].remote_scripts["loadgen"]
+        self.assertIn("PLANE_ID=plane3_gcp_n4_x86_64", w3_lg)
+        self.assertIn('"sut_arch": "x86_64"', w3_lg)
+        self.assertIn('"sut_plane_id": "plane3_gcp_c4_x86_64"', w3_lg)
+        self.assertIn("vpc_sut_x86_64_mcp_v6_", w3_lg)
+
+    def test_v6_w5v6_orphan_verification_fails_closed_on_list_errors_and_bad_json(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        driver_script = repo_root / "athena-bench-rs" / "scripts" / "run_cloudrun_w5v6.py"
+        spec = importlib.util.spec_from_file_location("run_cloudrun_w5v6_failclosed_test", driver_script)
+        assert spec is not None and spec.loader is not None
+        cr_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cr_mod)
+
+        def fake_probe(url: str, headers: dict[str, str], timeout_s: float):
+            return (
+                200,
+                25.0,
+                {
+                    "status": "ok",
+                    "cold_start": True,
+                    "worker_cpu_us": 2000,
+                    "rss_kib": 16384,
+                    "egress_probe_ms": 5.0,
+                },
+            )
+
+        cases = [
+            ("run_list_rc1", p3.CommandResult(1, "", "API unavailable"), p3.CommandResult(0, "[]", "")),
+            ("run_list_bad_json", p3.CommandResult(0, "not-json", ""), p3.CommandResult(0, "[]", "")),
+            ("run_list_non_list", p3.CommandResult(0, "{}", ""), p3.CommandResult(0, "[]", "")),
+            ("ar_list_rc1", p3.CommandResult(0, "[]", ""), p3.CommandResult(1, "", "permission denied")),
+            ("ar_list_bad_json", p3.CommandResult(0, "[]", ""), p3.CommandResult(0, "not-json", "")),
+            ("ar_list_non_list", p3.CommandResult(0, "[]", ""), p3.CommandResult(0, "{}", "")),
+        ]
+
+        for idx, (label, run_list_res, ar_list_res) in enumerate(cases):
+            with self.subTest(case=label):
+                def _runner(cmd, timeout_s=600.0, allow_fail=False, recorded=None, _r=run_list_res, _a=ar_list_res):
+                    cmd_list = list(cmd)
+                    if recorded is not None:
+                        recorded.append(cmd_list)
+                    if cmd_list[:4] == ["gcloud", "run", "services", "describe"]:
+                        return p3.CommandResult(0, f"https://{cmd_list[4]}-uc.a.run.app\n", "")
+                    if cmd_list[:3] == ["gcloud", "auth", "print-identity-token"]:
+                        return p3.CommandResult(0, "tok-secret\n", "")
+                    if cmd_list[:4] == ["gcloud", "run", "services", "list"]:
+                        return _r
+                    if cmd_list[:4] == ["gcloud", "artifacts", "repositories", "list"]:
+                        return _a
+                    return p3.CommandResult(0, "", "")
+
+                with tempfile.TemporaryDirectory() as td:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        cr_mod.run_w5v6_cloudrun_benchmark(
+                            run_id=f"v6-fc-{idx}",
+                            repo_root=repo_root,
+                            out_dir=Path(td) / "out",
+                            warm_requests=1,
+                            cli_runner=_runner,
+                            http_probe=fake_probe,
+                        )
+                    self.assertIn("Failed to verify zero orphan", str(ctx.exception))
+
+        # Dry-run MUST NOT falsely claim zero_orphans_verified == True
+        with tempfile.TemporaryDirectory() as td:
+            dry = cr_mod.run_w5v6_cloudrun_benchmark(
+                run_id="v6-dry-honest",
+                repo_root=repo_root,
+                out_dir=Path(td) / "dry",
+                dry_run=True,
+            )
+            self.assertFalse(dry["zero_orphans_verified"])
+
+
 if __name__ == "__main__":
     unittest.main()
