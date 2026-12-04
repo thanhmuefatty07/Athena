@@ -1,0 +1,50 @@
+[package]
+name = "athena-arena"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "10-subsystem Contender Arena, isolated v6 candidate fixes, C-heap/allocator probes, and persistent Python SOTA IPC bridge"
+
+[features]
+default = ["alloc-system"]
+alloc-system = []
+alloc-jemalloc = ["dep:tikv-jemallocator"]
+alloc-mimalloc = ["dep:mimalloc"]
+alloc-snmalloc = ["dep:snmalloc-rs"]
+reranker-fastembed = ["dep:fastembed"]
+
+[dependencies]
+athena-schema = { path = "../athena-schema" }
+athena-core-v2 = { path = "../../..", version = "=0.1.0", features = ["research-probes"] }
+athena-lexbor-adapter-research = { path = "../../../cloud_experiments/lexbor_adapter", version = "=0.1.0" }
+blake3 = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = "2.5.9"
+libc = "0.2"
+scraper = "=0.27.0"
+ego-tree = "0.11"
+encoding_rs = "0.8"
+unicode-normalization = "0.1.26"
+lol_html = "3.0.3"
+html5gum = "0.9.2"
+dom_smoothie = "0.20.0"
+tantivy = "0.27.0"
+sonic-rs = "0.5.12"
+tikv-jemallocator = { version = "0.7.0", optional = true }
+mimalloc = { version = "0.1.52", optional = true }
+snmalloc-rs = { version = "0.7.6", optional = true }
+fastembed = { version = "7.8.0", optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

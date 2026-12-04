@@ -4,6 +4,8 @@ members = [
     "crates/athena-schema",
     "crates/athena-corpus",
     "crates/athena-oracles",
+    "crates/athena-arena",
+    "crates/athena-harness",
     "crates/athena-loadgen",
     "crates/athena-stats",
     "crates/athena-economics",
