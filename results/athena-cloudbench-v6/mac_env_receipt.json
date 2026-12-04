@@ -1,0 +1,174 @@
+{
+  "epistemic_tag": "[MEASURE]",
+  "git": {
+    "branch": "wip/athena-cloudbench-v6",
+    "head_sha": "7d30eb594717eda4d6d70b29628315afb3573c95",
+    "phase_a_baseline_sha": "61a9cad911a05cdaf593db87ddbfdf2161d37481",
+    "phase_a_src_and_results_immutable": true,
+    "worktree": "/Users/ngohuy/worktrees/athena-cloudbench-v6"
+  },
+  "host": {
+    "cpu_brand": "Apple M1 Pro",
+    "disk_df_k": "Filesystem   1024-blocks      Used Available Capacity iused      ifree %iused  Mounted on\n/dev/disk3s5   482797652 213043116 236701000    48% 1736627 2367010000    0%   /System/Volumes/Data",
+    "host_arch": "arm64",
+    "hostname": "Ngos-MacBook-Pro.local",
+    "logical_cpus": 10,
+    "memory_bytes": 34359738368,
+    "os": "Darwin",
+    "os_release": "27.0.0",
+    "os_version": "Darwin Kernel Version 27.0.0: Tue Aug 11 21:22:49 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T6000"
+  },
+  "plane_id": "plane1_mac_m1pro",
+  "probed_at_utc": "2026-12-04T00:19:30Z",
+  "required_v6_tools_all_present": true,
+  "schema_version": "athena_mac_env_receipt_v6_1",
+  "tools": {
+    "cargo_audit": {
+      "available": true,
+      "path": "/opt/homebrew/bin/cargo",
+      "raw_stdout": "cargo-audit-audit 0.23.0",
+      "stderr": "",
+      "version": "cargo-audit-audit 0.23.0"
+    },
+    "cargo_deny": {
+      "available": true,
+      "path": "/opt/homebrew/bin/cargo",
+      "raw_stdout": "cargo-deny 0.22.2",
+      "stderr": "",
+      "version": "cargo-deny 0.22.2"
+    },
+    "cargo_fuzz": {
+      "available": true,
+      "path": "/opt/homebrew/bin/cargo",
+      "raw_stdout": "cargo-fuzz 0.13.2",
+      "stderr": "",
+      "version": "cargo-fuzz 0.13.2"
+    },
+    "cargo_homebrew": {
+      "available": true,
+      "path": "/opt/homebrew/bin/cargo",
+      "raw_stdout": "cargo 1.100.1 (3acc79c0c 2026-11-05) (Homebrew)",
+      "stderr": "",
+      "version": "cargo 1.100.1 (3acc79c0c 2026-11-05) (Homebrew)"
+    },
+    "cargo_llvm_cov": {
+      "available": true,
+      "path": "/opt/homebrew/bin/cargo",
+      "raw_stdout": "cargo-llvm-cov 0.9.2",
+      "stderr": "",
+      "version": "cargo-llvm-cov 0.9.2"
+    },
+    "cargo_mutants": {
+      "available": true,
+      "path": "/opt/homebrew/bin/cargo",
+      "raw_stdout": "cargo-mutants 27.1.0",
+      "stderr": "",
+      "version": "cargo-mutants 27.1.0"
+    },
+    "cargo_nextest": {
+      "available": true,
+      "path": "/opt/homebrew/bin/cargo",
+      "raw_stdout": "cargo-nextest 0.9.152\nrelease: 0.9.152\nhost: aarch64-apple-darwin",
+      "stderr": "",
+      "version": "cargo-nextest 0.9.152"
+    },
+    "cargo_pinned_1_99_1": {
+      "available": true,
+      "path": "/Users/ngohuy/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/cargo",
+      "raw_stdout": "cargo 1.99.1 (5f94df478 2026-08-27)",
+      "stderr": "",
+      "version": "cargo 1.99.1 (5f94df478 2026-08-27)"
+    },
+    "clippy_homebrew": {
+      "available": true,
+      "path": "/opt/homebrew/bin/cargo",
+      "raw_stdout": "clippy 0.1.100",
+      "stderr": "",
+      "version": "clippy 0.1.100"
+    },
+    "clippy_pinned_1_99_1": {
+      "available": true,
+      "path": "/Users/ngohuy/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/cargo-clippy",
+      "raw_stdout": "clippy 0.1.99 (58cf8f9c35 2026-10-13)",
+      "stderr": "",
+      "version": "clippy 0.1.99 (58cf8f9c35 2026-10-13)"
+    },
+    "docker": {
+      "available": true,
+      "path": "/opt/homebrew/bin/docker",
+      "raw_stdout": "Docker version 29.10.0, build fdd4b8e5da",
+      "stderr": "",
+      "version": "Docker version 29.10.0, build fdd4b8e5da"
+    },
+    "duckdb": {
+      "available": true,
+      "path": "/opt/homebrew/bin/duckdb",
+      "raw_stdout": "v2.0.1 (Cyanoptera) 8d78114e90",
+      "stderr": "",
+      "version": "v2.0.1 (Cyanoptera) 8d78114e90"
+    },
+    "hyperfine": {
+      "available": true,
+      "path": "/opt/homebrew/bin/hyperfine",
+      "raw_stdout": "hyperfine 2.0.0",
+      "stderr": "",
+      "version": "hyperfine 2.0.0"
+    },
+    "node": {
+      "available": true,
+      "path": "/opt/homebrew/bin/node",
+      "raw_stdout": "v26.13.1",
+      "stderr": "",
+      "version": "v26.13.1"
+    },
+    "orb": {
+      "available": true,
+      "path": "/opt/homebrew/bin/orb",
+      "raw_stdout": "Version: 2.2.5 (2020500)\nCommit: bf842321f95fc3ca7cda3227bf0cd41cb188c471 (v2.2.5)",
+      "stderr": "",
+      "version": "Version: 2.2.5 (2020500)"
+    },
+    "python3": {
+      "available": true,
+      "path": "/usr/local/bin/python3",
+      "raw_stdout": "Python 3.15.0",
+      "stderr": "",
+      "version": "Python 3.15.0"
+    },
+    "rustc_homebrew": {
+      "available": true,
+      "path": "/opt/homebrew/bin/rustc",
+      "raw_stdout": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",
+      "stderr": "",
+      "version": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)"
+    },
+    "rustc_pinned_1_99_1": {
+      "available": true,
+      "path": "/Users/ngohuy/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc",
+      "raw_stdout": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "stderr": "",
+      "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)"
+    },
+    "rustfmt_homebrew": {
+      "available": true,
+      "path": "/opt/homebrew/bin/cargo",
+      "raw_stdout": "rustfmt 1.11.0",
+      "stderr": "",
+      "version": "rustfmt 1.11.0"
+    },
+    "rustfmt_pinned_1_99_1": {
+      "available": true,
+      "path": "/Users/ngohuy/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/cargo-fmt",
+      "raw_stdout": "rustfmt 1.10.0-stable (58cf8f9c35 2026-10-13)",
+      "stderr": "",
+      "version": "rustfmt 1.10.0-stable (58cf8f9c35 2026-10-13)"
+    },
+    "sccache": {
+      "available": true,
+      "path": "/opt/homebrew/bin/sccache",
+      "raw_stdout": "sccache 0.20.0",
+      "stderr": "",
+      "version": "sccache 0.20.0"
+    }
+  }
+}

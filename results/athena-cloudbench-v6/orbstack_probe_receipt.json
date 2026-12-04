@@ -1,0 +1,86 @@
+{
+  "capabilities": {
+    "cgroups_v2": {
+      "available": true,
+      "controllers": [
+        "cpuset",
+        "cpu",
+        "io",
+        "memory",
+        "pids"
+      ],
+      "kernel_config_memcg": "CONFIG_MEMCG=y",
+      "memory_events_readable": true,
+      "memory_max_128m_bytes": 134217728,
+      "memory_max_enforced_128mib": true,
+      "memory_peak_readable": true,
+      "mount_line": "209 208 0:32 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate"
+    },
+    "linux_perf": {
+      "event_source_devices": [
+        "breakpoint",
+        "kprobe",
+        "software",
+        "tracepoint",
+        "uprobe"
+      ],
+      "hardware_pmu_available": false,
+      "hardware_pmu_detail": "Error: No supported events found. The cycles event is not supported.",
+      "kernel_config_arm_pmu": "",
+      "kernel_config_hw_perf_events": "",
+      "kernel_config_perf_events": "",
+      "perf_event_paranoid": "2",
+      "perf_version": "perf version 7.1.5",
+      "software_event_detail": "Performance counter stats for 'true': 0.29 msec task-clock 0.000410869 seconds time elapsed 0.000000000 seconds user 0.000463000 seconds sys",
+      "software_events_available": true
+    },
+    "psi_memory_pressure": {
+      "available": false,
+      "cgroup_memory_pressure_present": false,
+      "kernel_config_psi": "",
+      "note": "OrbStack kernel does not compile CONFIG_PSI; use cgroups v2 memory.max/memory.peak/memory.events locally and measure PSI on Plane 3 GCP Linux.",
+      "proc_pressure_cpu_present": false,
+      "proc_pressure_io_present": false,
+      "proc_pressure_memory_present": false
+    },
+    "tc_netem": {
+      "available": true,
+      "kernel_config_net_sch_netem": "CONFIG_NET_SCH_NETEM=m",
+      "loaded_module": "sch_netem 20480 0 - Live 0x0000000000000000",
+      "probe_detail": "qdisc netem 8005: root refcnt 2 limit 1000 delay 10ms seed 6544670016760169821;",
+      "tc_version": "tc utility, iproute2-v7.0.0"
+    }
+  },
+  "container_probe": {
+    "caps": [
+      "NET_ADMIN",
+      "PERFMON"
+    ],
+    "exit_ok": true,
+    "host_arch": "aarch64",
+    "image": "alpine:latest",
+    "kernel_release": "7.2.12-orbstack-00394-gbecdd6130068",
+    "memory_cap_flag": "128m",
+    "uname": "Linux f98c2b4a9096 7.2.12-orbstack-00394-gbecdd6130068 #1 SMP PREEMPT Thu Oct 22 22:17:17 UTC 2026 aarch64 Linux"
+  },
+  "epistemic_tag": "[MEASURE]",
+  "git_sha": "7d30eb594717eda4d6d70b29628315afb3573c95",
+  "orbstack": {
+    "docker_engine": {
+      "architecture": "aarch64",
+      "cgroup_driver": "cgroupfs",
+      "cgroup_version": "2",
+      "kernel_version": "7.2.12-orbstack-00394-gbecdd6130068",
+      "mem_total": 16818991104,
+      "ncpu": 10,
+      "os_type": "linux",
+      "server_version": "29.8.2"
+    },
+    "linux_machines_json": [],
+    "status": "Running",
+    "version": "Version: 2.2.5 (2020500)\nCommit: bf842321f95fc3ca7cda3227bf0cd41cb188c471 (v2.2.5)"
+  },
+  "plane_id": "plane1_orbstack_linux_arm64",
+  "probed_at_utc": "2026-12-04T00:19:58Z",
+  "schema_version": "athena_orbstack_probe_receipt_v6_1"
+}
