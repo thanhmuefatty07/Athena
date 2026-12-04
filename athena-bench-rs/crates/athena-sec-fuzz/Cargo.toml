@@ -1,0 +1,39 @@
+[package]
+name = "athena-sec-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "3-repo security, adversarial, proptest, loom, fuzz, microbench, and SARIF v2.1.0 offline diff-scan gate for Athena-CloudBench v6"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(loom))'.dependencies]
+athena-core-v2 = { path = "../../..", features = ["research-probes"] }
+athena-schema = { path = "../athena-schema" }
+blake3.workspace = true
+bytes = "1.10"
+encoding_rs = "0.8"
+scraper = "=0.27.0"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "time"] }
+url = "2.5"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.3"
+
+[target.'cfg(not(loom))'.dev-dependencies]
+criterion = "0.8.2"
+divan = "0.1.21"
+futures-util = "0.3"
+proptest = "1.12.0"
+tempfile.workspace = true
+
+[[bench]]
+name = "micro_criterion_divan"
+harness = false
+
+[lints]
+workspace = true
