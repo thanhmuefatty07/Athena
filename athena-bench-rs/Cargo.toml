@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/athena-schema",
+    "crates/athena-loadgen",
 ]
 
 [workspace.package]
