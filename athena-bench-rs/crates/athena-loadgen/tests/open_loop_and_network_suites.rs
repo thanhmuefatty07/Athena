@@ -485,3 +485,19 @@ async fn open_loop_pacer_honors_hawkes_process_under_artificial_stall() {
     assert_eq!(report.process.kind_label(), "hawkes");
     assert!(report.max_queue_delay_us >= 25_000);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn singleflight_survival_probe_20x_multicore_no_lost_wakeup_deadlock() {
+    for run in 0..20 {
+        let probe = tokio::time::timeout(
+            Duration::from_secs(5),
+            athena_loadgen::singleflight_c2::run_singleflight_survival_probe(6),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("run {run}: singleflight survival probe deadlocked"))
+        .expect("survival probe succeeds");
+        assert!(probe.passed, "run {run}: survival probe failed: {probe:?}");
+        assert_eq!(probe.baseline_survival_rate, 0.0);
+        assert_eq!(probe.candidate_survival_rate, 1.0);
+    }
+}

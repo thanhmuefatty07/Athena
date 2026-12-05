@@ -262,21 +262,20 @@ pub async fn run_singleflight_survival_probe(
 
     // 1. Baseline D10: leader cancelled after 15ms while upstream takes 45ms -> followers abort.
     let base_sf = Arc::new(BaselineSingleFlight::<String, u64, String>::new());
-    let base_started = Arc::new(tokio::sync::Notify::new());
+    let (base_started_tx, base_started_rx) = tokio::sync::oneshot::channel::<()>();
     let base_leader_sf = Arc::clone(&base_sf);
-    let base_notify = Arc::clone(&base_started);
     let base_leader = tokio::spawn(async move {
         let _ = tokio::time::timeout(
             Duration::from_millis(15),
             base_leader_sf.call("hot-key".to_owned(), move || async move {
-                base_notify.notify_waiters();
+                let _ = base_started_tx.send(());
                 tokio::time::sleep(Duration::from_millis(45)).await;
                 Ok::<u64, String>(42)
             }),
         )
         .await;
     });
-    base_started.notified().await;
+    let _ = base_started_rx.await;
     let mut base_handles = Vec::with_capacity(followers);
     for _ in 0..followers {
         let sf = Arc::clone(&base_sf);
@@ -298,21 +297,20 @@ pub async fn run_singleflight_survival_probe(
 
     // 2. Candidate D10: detached supervised flight survives leader timeout -> 100% followers get 42.
     let cand_sf = Arc::new(DetachedSingleFlight::<String, u64, String>::new());
-    let cand_started = Arc::new(tokio::sync::Notify::new());
+    let (cand_started_tx, cand_started_rx) = tokio::sync::oneshot::channel::<()>();
     let cand_leader_sf = Arc::clone(&cand_sf);
-    let cand_notify = Arc::clone(&cand_started);
     let cand_leader = tokio::spawn(async move {
         let _ = tokio::time::timeout(
             Duration::from_millis(15),
             cand_leader_sf.call("hot-key".to_owned(), move || async move {
-                cand_notify.notify_waiters();
+                let _ = cand_started_tx.send(());
                 tokio::time::sleep(Duration::from_millis(45)).await;
                 Ok::<u64, String>(42)
             }),
         )
         .await;
     });
-    cand_started.notified().await;
+    let _ = cand_started_rx.await;
     let mut cand_handles = Vec::with_capacity(followers);
     for _ in 0..followers {
         let sf = Arc::clone(&cand_sf);

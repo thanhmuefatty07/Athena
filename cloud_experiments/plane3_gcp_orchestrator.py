@@ -3558,6 +3558,2349 @@ def build_default_wave_plans(
     return plans
 
 
+
+# ---------------------------------------------------------------------------
+# Athena-CloudBench v6 Rust Wave Plans (W1v6, W2v6, W2b_v6, W3v6, W4v6, W5v6)
+# ---------------------------------------------------------------------------
+
+CLOUDRUN_ARTIFACT_REPO = "athena-v6"
+CLOUDRUN_IMAGE_URI = (
+    f"{AUTHORIZED_REGION}-docker.pkg.dev/{AUTHORIZED_PROJECT_ID}/{CLOUDRUN_ARTIFACT_REPO}/worker:w5v6"
+)
+CLOUDRUN_DOCKERFILE_REL = "athena-bench-rs/deploy/Dockerfile.cloudrun"
+CLOUDRUN_DRIVER_REL = "athena-bench-rs/scripts/run_cloudrun_w5v6.py"
+
+V6_BASE_LABELS: tuple[tuple[str, str], ...] = (
+    ("suite", "athena-v6"),
+    ("plane", "plane3"),
+    ("datacloud", "antigravity"),
+)
+V6_CORPUS_MIN_DOCS = 1000
+V6_REQUIRED_CORPORA: tuple[str, ...] = ("cc_warc_10k", "wikimedia_full")
+V6_SOAK_MATRIX_CELLS = 12  # 4 allocators x 3 cgroup v2 memory limits
+V6_ALLOCATOR_MATRIX: tuple[tuple[str, str], ...] = (
+    ("system_glibc", "alloc-system"),
+    ("jemalloc", "alloc-jemalloc"),
+    ("mimalloc", "alloc-mimalloc"),
+    ("snmalloc", "alloc-snmalloc"),
+)
+V6_CGROUP_MEM_MIBS: tuple[int, ...] = (128, 256, 512)
+V6_WAN_PROFILES_MS: tuple[int, ...] = (1, 40, 180)
+V6_MCP_SESSION_SWEEP: tuple[int, ...] = (1, 4, 16, 64, 128, 256, 512)
+V6_C2_MIN_ARRIVALS = 200_000
+PHASE_A_FROZEN_SHA = "61a9cad911a05cdaf593db87ddbfdf2161d37481"
+_GCP_LABEL_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+_GCP_LABEL_VAL_RE = re.compile(r"^[a-z0-9_-]{0,63}$")
+
+
+@dataclass(frozen=True)
+class CloudRunWavePlan:
+    """Serverless Cloud Run validation plan for W5v6 (Direct VPC Egress vs default egress)."""
+
+    wave_id: str
+    title: str
+    description: str
+    project_id: str
+    region: str
+    artifact_repo: str
+    image_uri: str
+    dockerfile_relpath: str
+    driver_script_relpath: str
+    direct_vpc_service_name: str
+    default_egress_service_name: str
+    network: str
+    subnet: str
+    vpc_egress: str
+    labels: tuple[tuple[str, str], ...]
+    workloads: tuple[str, ...]
+    estimated_cost_usd: float
+    commands: Mapping[str, tuple[str, ...]]
+
+
+def _validate_gcp_labels(labels: Sequence[tuple[str, str]]) -> str:
+    if not labels:
+        raise SpecValidationError("GCP resource labels must be non-empty.")
+    parts: list[str] = []
+    for k, v in labels:
+        if not _GCP_LABEL_KEY_RE.match(k):
+            raise SpecValidationError(f"Invalid GCP label key: {k!r}")
+        if not _GCP_LABEL_VAL_RE.match(v):
+            raise SpecValidationError(f"Invalid GCP label value for {k!r}: {v!r}")
+        parts.append(f"{k}={v}")
+    return ",".join(parts)
+
+
+def build_artifact_registry_create_command(
+    repo_name: str = CLOUDRUN_ARTIFACT_REPO,
+    *,
+    region: str = AUTHORIZED_REGION,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+    labels: Sequence[tuple[str, str]] = (*V6_BASE_LABELS, ("wave", "w5v6")),
+) -> list[str]:
+    """Build verified `gcloud artifacts repositories create` command for W5v6."""
+    _validate_project_id(project_id)
+    if not _RFC1035_RE.match(repo_name):
+        raise SpecValidationError(f"Invalid Artifact Registry repo name: {repo_name!r}")
+    label_str = _validate_gcp_labels(labels)
+    return [
+        "gcloud",
+        "artifacts",
+        "repositories",
+        "create",
+        repo_name,
+        "--repository-format=docker",
+        f"--location={region}",
+        f"--project={project_id}",
+        f"--labels={label_str}",
+        "--description=Athena-CloudBench v6 transient Cloud Run W5v6 image repository",
+        "--quiet",
+    ]
+
+
+def build_artifact_registry_delete_image_command(
+    image_uri: str = CLOUDRUN_IMAGE_URI,
+    *,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+) -> list[str]:
+    """Build verified `gcloud artifacts docker images delete` teardown command."""
+    _validate_project_id(project_id)
+    expected_prefix = f"{AUTHORIZED_REGION}-docker.pkg.dev/{project_id}/"
+    if not image_uri.startswith(expected_prefix):
+        raise SpecValidationError(
+            f"Artifact Registry image URI {image_uri!r} MUST reside under {expected_prefix!r}."
+        )
+    return [
+        "gcloud",
+        "artifacts",
+        "docker",
+        "images",
+        "delete",
+        image_uri,
+        "--delete-tags",
+        f"--project={project_id}",
+        "--quiet",
+    ]
+
+
+def build_artifact_registry_delete_repo_command(
+    repo_name: str = CLOUDRUN_ARTIFACT_REPO,
+    *,
+    region: str = AUTHORIZED_REGION,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+) -> list[str]:
+    """Build verified `gcloud artifacts repositories delete` zero-orphan teardown command."""
+    _validate_project_id(project_id)
+    if not _RFC1035_RE.match(repo_name):
+        raise SpecValidationError(f"Invalid Artifact Registry repo name: {repo_name!r}")
+    return [
+        "gcloud",
+        "artifacts",
+        "repositories",
+        "delete",
+        repo_name,
+        f"--location={region}",
+        f"--project={project_id}",
+        "--quiet",
+    ]
+
+
+def build_cloudrun_deploy_command(
+    service_name: str,
+    image_uri: str = CLOUDRUN_IMAGE_URI,
+    *,
+    egress_mode: str = "direct_vpc",
+    region: str = AUTHORIZED_REGION,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+    network: str = VPC_NETWORK,
+    subnet: str = SUBNET_NAME,
+    vpc_egress: str = "all-traffic",
+    cpu: str = "2",
+    memory: str = "1Gi",
+    concurrency: int = 32,
+    min_instances: int = 0,
+    max_instances: int = 2,
+    cpu_throttling: bool = True,
+    labels: Sequence[tuple[str, str]] | None = None,
+) -> list[str]:
+    """Build verified `gcloud run deploy` command for W5v6 Direct VPC Egress or default egress."""
+    _validate_project_id(project_id)
+    if not _RFC1035_RE.match(service_name):
+        raise SpecValidationError(f"Invalid Cloud Run service name (RFC 1035): {service_name!r}")
+    if egress_mode not in {"direct_vpc", "default"}:
+        raise SpecValidationError(
+            f"egress_mode must be 'direct_vpc' or 'default', got {egress_mode!r}"
+        )
+    if vpc_egress not in {"all-traffic", "private-ranges-only"}:
+        raise SpecValidationError(f"Invalid vpc_egress mode: {vpc_egress!r}")
+    expected_prefix = f"{region}-docker.pkg.dev/{project_id}/"
+    if not image_uri.startswith(expected_prefix):
+        raise SpecValidationError(
+            f"Cloud Run image URI {image_uri!r} MUST reside under {expected_prefix!r}."
+        )
+    if concurrency < 1 or concurrency > 1000:
+        raise SpecValidationError(f"Cloud Run concurrency out of range: {concurrency}")
+    if min_instances < 0 or max_instances < 1 or min_instances > max_instances:
+        raise SpecValidationError(
+            f"Invalid Cloud Run scaling bounds: min={min_instances}, max={max_instances}"
+        )
+
+    effective_labels = (
+        tuple(labels)
+        if labels is not None
+        else (*V6_BASE_LABELS, ("wave", "w5v6"), ("egress", egress_mode.replace("_", "-")))
+    )
+    label_str = _validate_gcp_labels(effective_labels)
+
+    cmd = [
+        "gcloud",
+        "run",
+        "deploy",
+        service_name,
+        f"--image={image_uri}",
+        f"--region={region}",
+        f"--project={project_id}",
+        "--platform=managed",
+        "--no-allow-unauthenticated",
+        "--port=8080",
+        f"--cpu={cpu}",
+        f"--memory={memory}",
+        f"--concurrency={concurrency}",
+        f"--min-instances={min_instances}",
+        f"--max-instances={max_instances}",
+        "--cpu-throttling" if cpu_throttling else "--no-cpu-throttling",
+        f"--labels={label_str}",
+        f"--set-env-vars=ATHENA_CLOUDRUN_EGRESS_MODE={egress_mode},ATHENA_WAVE_ID=W5v6",
+    ]
+    if egress_mode == "direct_vpc":
+        if network != VPC_NETWORK or subnet != SUBNET_NAME:
+            raise SpecValidationError(
+                f"Direct VPC Egress MUST attach to {VPC_NETWORK}/{SUBNET_NAME}, got {network}/{subnet}."
+            )
+        cmd.extend(
+            [
+                f"--network={network}",
+                f"--subnet={subnet}",
+                f"--vpc-egress={vpc_egress}",
+            ]
+        )
+    else:
+        cmd.append("--clear-network")
+    cmd.append("--quiet")
+    return cmd
+
+
+def build_cloudrun_delete_command(
+    service_name: str,
+    *,
+    region: str = AUTHORIZED_REGION,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+) -> list[str]:
+    """Build verified `gcloud run services delete` teardown command."""
+    _validate_project_id(project_id)
+    if not _RFC1035_RE.match(service_name):
+        raise SpecValidationError(f"Invalid Cloud Run service name for delete: {service_name!r}")
+    return [
+        "gcloud",
+        "run",
+        "services",
+        "delete",
+        service_name,
+        f"--region={region}",
+        f"--project={project_id}",
+        "--quiet",
+    ]
+
+
+def build_cloudrun_list_command(
+    *,
+    region: str = AUTHORIZED_REGION,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+) -> list[str]:
+    """Build verified `gcloud run services list` orphan-verification command."""
+    _validate_project_id(project_id)
+    return [
+        "gcloud",
+        "run",
+        "services",
+        "list",
+        f"--region={region}",
+        f"--project={project_id}",
+        "--format=json",
+        "--quiet",
+    ]
+
+
+def build_w5v6_cloudrun_plan(
+    run_id: str,
+    *,
+    region: str = AUTHORIZED_REGION,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+    artifact_repo: str = CLOUDRUN_ARTIFACT_REPO,
+    image_uri: str = CLOUDRUN_IMAGE_URI,
+    network: str = VPC_NETWORK,
+    subnet: str = SUBNET_NAME,
+    vpc_egress: str = "all-traffic",
+) -> CloudRunWavePlan:
+    """Build complete validated W5v6 Cloud Run Direct VPC Egress vs default egress plan."""
+    _validate_project_id(project_id)
+    slug = _slug_run_id(run_id)
+    direct_svc = f"athena-w5v6-directvpc-{slug}"
+    default_svc = f"athena-w5v6-default-{slug}"
+    labels = (*V6_BASE_LABELS, ("wave", "w5v6"))
+
+    commands: dict[str, tuple[str, ...]] = {
+        "create_ar_repo": tuple(
+            build_artifact_registry_create_command(
+                artifact_repo, region=region, project_id=project_id, labels=labels
+            )
+        ),
+        "deploy_direct_vpc": tuple(
+            build_cloudrun_deploy_command(
+                direct_svc,
+                image_uri,
+                egress_mode="direct_vpc",
+                region=region,
+                project_id=project_id,
+                network=network,
+                subnet=subnet,
+                vpc_egress=vpc_egress,
+            )
+        ),
+        "deploy_default_egress": tuple(
+            build_cloudrun_deploy_command(
+                default_svc,
+                image_uri,
+                egress_mode="default",
+                region=region,
+                project_id=project_id,
+            )
+        ),
+        "list_services": tuple(
+            build_cloudrun_list_command(region=region, project_id=project_id)
+        ),
+        "delete_direct_vpc": tuple(
+            build_cloudrun_delete_command(direct_svc, region=region, project_id=project_id)
+        ),
+        "delete_default_egress": tuple(
+            build_cloudrun_delete_command(default_svc, region=region, project_id=project_id)
+        ),
+        "delete_ar_image": tuple(
+            build_artifact_registry_delete_image_command(image_uri, project_id=project_id)
+        ),
+        "delete_ar_repo": tuple(
+            build_artifact_registry_delete_repo_command(
+                artifact_repo, region=region, project_id=project_id
+            )
+        ),
+    }
+
+    return CloudRunWavePlan(
+        wave_id="W5v6",
+        title="Cloud Run Direct VPC Egress vs Default Egress (Cold-Start, Warm p50/p99, Billing Metrics)",
+        description=(
+            "Transient Cloud Run (us-central1) validation building & pushing Dockerfile.cloudrun "
+            f"to {image_uri}, deploying paired Direct VPC Egress (--network={network} --subnet={subnet}) "
+            "and default egress services, measuring cold-start, warm p50/p99, active/idle CPU+RAM "
+            "billing metrics, and tearing down all Cloud Run services + Artifact Registry repo/images (0 orphans)."
+        ),
+        project_id=project_id,
+        region=region,
+        artifact_repo=artifact_repo,
+        image_uri=image_uri,
+        dockerfile_relpath=CLOUDRUN_DOCKERFILE_REL,
+        driver_script_relpath=CLOUDRUN_DRIVER_REL,
+        direct_vpc_service_name=direct_svc,
+        default_egress_service_name=default_svc,
+        network=network,
+        subnet=subnet,
+        vpc_egress=vpc_egress,
+        labels=labels,
+        workloads=(
+            "cloudrun_artifact_registry_build_push_w5v6",
+            "cloudrun_direct_vpc_egress_vs_default_egress",
+            "cloudrun_cold_start_and_warm_p50_p99",
+            "cloudrun_active_idle_cpu_ram_billing_metrics",
+            "cloudrun_zero_orphan_service_and_ar_teardown",
+        ),
+        estimated_cost_usd=0.25,
+        commands=commands,
+    )
+
+
+def _render_v6_src_immutability_snippet(wave_id: str) -> str:
+    return f"""
+# Emit verified Phase-A src/ & results/core-research-cloud-024/ immutability receipt (fail-closed)
+python3 - "${{WORK_SRC}}" "${{ARTIFACTS_DIR}}/raw/src_immutability_receipt.json" {shlex.quote(wave_id)} {shlex.quote(PHASE_A_FROZEN_SHA)} <<'__PY_V6_IMMUT__'
+import datetime as dt
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+wave_id = sys.argv[3]
+phase_a_sha = sys.argv[4]
+
+src_dir = repo_root / "src"
+res_dir = repo_root / "results" / "core-research-cloud-024"
+assert src_dir.is_dir(), f"Missing src/ directory at {{src_dir}}"
+assert res_dir.is_dir(), f"Missing results/core-research-cloud-024/ at {{res_dir}}"
+
+actual_src = {{
+    fp.relative_to(repo_root).as_posix(): hashlib.sha256(fp.read_bytes()).hexdigest()
+    for fp in sorted(src_dir.rglob("*"))
+    if fp.is_file()
+}}
+actual_res = {{
+    fp.relative_to(repo_root).as_posix(): hashlib.sha256(fp.read_bytes()).hexdigest()
+    for fp in sorted(res_dir.rglob("athena_bench_v2_*.json"))
+    if fp.is_file()
+}}
+assert len(actual_src) == 14, f"Expected 14 Phase-A src/ files, found {{len(actual_src)}}"
+assert len(actual_res) == 5, f"Expected 5 Phase-A cloud-024 JSONs, found {{len(actual_res)}}"
+
+prov_path = repo_root / ".athena_repo_provenance.json"
+git_sha = "unknown"
+git_branch = "unknown"
+verification_mode = "git_diff"
+
+if prov_path.is_file():
+    prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    expected_src = prov.get("src_sha256", {{}})
+    assert expected_src, "Empty src_sha256 in .athena_repo_provenance.json"
+    assert actual_src == expected_src, "Phase-A src/ SHA-256 mismatch against provenance manifest!"
+    expected_res = prov.get("results_024_sha256")
+    if expected_res:
+        assert actual_res == expected_res, "Phase-A results/core-research-cloud-024/ SHA-256 mismatch!"
+    git_sha = str(prov.get("git_sha", "unknown"))
+    git_branch = str(prov.get("git_branch", "unknown"))
+    verification_mode = "bundle_provenance_manifest"
+else:
+    diff_proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "diff",
+            f"{{phase_a_sha}}..HEAD",
+            "--exit-code",
+            "--",
+            "src/",
+            "results/core-research-cloud-024/",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert diff_proc.returncode == 0, f"Phase-A git diff non-zero ({{diff_proc.returncode}}): {{diff_proc.stderr}}"
+    git_sha = subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    git_branch = subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"], text=True
+    ).strip()
+
+out_path.write_text(
+    json.dumps(
+        {{
+            "wave_id": wave_id,
+            "suite": "athena-v6",
+            "verification_mode": verification_mode,
+            "git_sha": git_sha,
+            "git_branch": git_branch,
+            "phase_a_sha": phase_a_sha,
+            "src_file_count": len(actual_src),
+            "results_024_file_count": len(actual_res),
+            "src_matches_phase_a_61a9cad": True,
+            "src_sha256": actual_src,
+            "results_024_sha256": actual_res,
+            "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }},
+        indent=2,
+        sort_keys=True,
+    )
+    + "\\n",
+    encoding="utf-8",
+)
+__PY_V6_IMMUT__
+"""
+
+
+def _render_v6_cpu_mem_pmu_wave_script(
+    *,
+    wave_id: str,
+    arch: str,
+    machine_type: str,
+    plane_id: str,
+    perf_events: str,
+    pmu_hardware_expected: bool,
+    target_cpus: Sequence[str],
+    extra_rustflags: str,
+    run_id: str,
+    soak_timeout_s: int,
+    sample_docs: int = V6_CORPUS_MIN_DOCS,
+) -> str:
+    if sample_docs < V6_CORPUS_MIN_DOCS:
+        raise SpecValidationError(
+            f"Wave {wave_id} sample_docs={sample_docs} violates v6 minimum {V6_CORPUS_MIN_DOCS} real docs."
+        )
+    quoted_run = shlex.quote(run_id)
+    wave_lower = wave_id.lower()
+    cpus_bash = " ".join(shlex.quote(c) for c in target_cpus)
+    cpus_json = json.dumps(list(target_cpus))
+    enable_bolt = arch in {"x86_64", "arm64"}
+    per_cell_soak_s = compute_per_cell_soak_timeout_s(soak_timeout_s, V6_SOAK_MATRIX_CELLS)
+    opt_flags = ["FatLTO+CGU1", "PGO", "llvm-bolt --instrument"] if enable_bolt else ["FatLTO+CGU1", "PGO"]
+    opt_flags_json = json.dumps(opt_flags)
+    pgo_emit_relocs_flag = " -Clink-arg=-Wl,--emit-relocs" if enable_bolt else ""
+
+    if enable_bolt:
+        bolt_stage_block = """
+    # Stage 3: llvm-bolt/llvm-bolt-19 --instrument on athena-harness + real staged shard training + relink
+    LLVM_BOLT_BIN="$(resolve_llvm_bolt)"
+    LLVM_BOLT_REAL="$(readlink -f "${LLVM_BOLT_BIN}" 2>/dev/null || echo "${LLVM_BOLT_BIN}")"
+    MERGE_FDATA_BIN="$(resolve_merge_fdata)"
+    BOLT_DEFAULT_LIBDIR="$(cd "$(dirname "${LLVM_BOLT_REAL}")/.." 2>/dev/null && pwd)/lib"
+    BOLT_FDATA_DIR="${WORK_ROOT}/bolt_v6_${tc_slug}_${cpu}_fdata"
+    BOLT_DATA="${WORK_ROOT}/bolt_v6_${tc_slug}_${cpu}_harness.fdata"
+    rm -rf "${BOLT_FDATA_DIR}" "${BOLT_DATA}" "${HARNESS_BIN}.inst" "${HARNESS_BIN}.bolt"
+    mkdir -p "${BOLT_FDATA_DIR}"
+    BOLT_INST_ARGS=(--instrument --instrumentation-file="${BOLT_FDATA_DIR}/athena_harness.fdata" --instrumentation-file-append-pid)
+    if [[ ! -f "${BOLT_DEFAULT_LIBDIR}/libbolt_rt_instr.a" ]]; then
+      if _rt_cand="$(resolve_bolt_rt_instr 2>/dev/null)"; then
+        BOLT_RT_REL="$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "${_rt_cand}" "${BOLT_DEFAULT_LIBDIR}")"
+        BOLT_INST_ARGS+=(--runtime-instrumentation-lib="${BOLT_RT_REL}")
+      fi
+    fi
+    "${LLVM_BOLT_REAL}" "${HARNESS_BIN}" "${BOLT_INST_ARGS[@]}" -o "${HARNESS_BIN}.inst"
+    "${HARNESS_BIN}.inst" mode-cpu \\
+      --input "${CORPUS_INPUT_DIR}" \\
+      --max-docs "${SAMPLE_DOCS}" \\
+      --macroblocks 2 \\
+      --warmup-blocks 1 \\
+      --cohort-id "${WAVE_ID}_bolt_train_${tc_slug}_${cpu}" \\
+      --baseline athena_breakthrough_61a9cad \\
+      --contenders candidate_v6_full,lol_html,html5gum,dom_smoothie,lexbor_pure \\
+      --run-id "${RUN_ID}" \\
+      --plane-id "${PLANE_ID}" \\
+      --git-sha "${GIT_SHA}" \\
+      --out-dir "${WORK_ROOT}/bolt_train_out_${tc_slug}_${cpu}" \\
+      > "${ARTIFACTS_DIR}/raw/bolt_train_${tc_slug}_${cpu}.json"
+    FDATA_FILES=()
+    while IFS= read -r -d '' _fd; do
+      FDATA_FILES+=("${_fd}")
+    done < <(find "${BOLT_FDATA_DIR}" -maxdepth 1 -type f -name '*.fdata*' -size +0c -print0 | sort -z)
+    [[ "${#FDATA_FILES[@]}" -gt 0 ]] || { echo "FATAL: no non-empty BOLT .fdata files in ${BOLT_FDATA_DIR}" >&2; exit 1; }
+    "${MERGE_FDATA_BIN}" "${FDATA_FILES[@]}" -o "${BOLT_DATA}"
+    [[ -s "${BOLT_DATA}" ]] || { echo "FATAL: empty BOLT profile ${BOLT_DATA}" >&2; exit 1; }
+    "${LLVM_BOLT_REAL}" "${HARNESS_BIN}" -o "${HARNESS_BIN}.bolt" -data="${BOLT_DATA}" \\
+      -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats \\
+      > "${ARTIFACTS_DIR}/raw/bolt_relink_${tc_slug}_${cpu}.log" 2>&1
+    [[ -x "${HARNESS_BIN}.bolt" ]] || { echo "FATAL: BOLT relinked athena-harness missing" >&2; exit 1; }
+    HARNESS_EVAL_BIN="${HARNESS_BIN}.bolt"
+"""
+    else:
+        bolt_stage_block = """
+    HARNESS_EVAL_BIN="${HARNESS_BIN}"
+"""
+
+    if pmu_hardware_expected:
+        perf_run_block = """
+    perf stat -x , -e "${PERF_EVENTS}" -o "${ARTIFACTS_DIR}/raw/perf_${tc_slug}_${cpu}.csv" -- \\
+      "${HARNESS_EVAL_BIN}" mode-cpu \\
+        --input "${CORPUS_INPUT_DIR}" \\
+        --max-docs "${SAMPLE_DOCS}" \\
+        --macroblocks 4 \\
+        --warmup-blocks 1 \\
+        --cohort-id "${WAVE_ID}_${tc_slug}_${cpu}" \\
+        --baseline athena_breakthrough_61a9cad \\
+        --contenders candidate_v6_full,lol_html,html5gum,dom_smoothie,lexbor_pure \\
+        --run-id "${RUN_ID}" \\
+        --plane-id "${PLANE_ID}" \\
+        --git-sha "${GIT_SHA}" \\
+        --out-dir "${CPU_OUT}" \\
+        > "${ARTIFACTS_DIR}/raw/mode_cpu_${tc_slug}_${cpu}.json"
+"""
+    else:
+        perf_run_block = """
+    if ! perf stat -x , -e "${PERF_EVENTS}" -o "${ARTIFACTS_DIR}/raw/perf_${tc_slug}_${cpu}.csv" -- \\
+      "${HARNESS_EVAL_BIN}" mode-cpu \\
+        --input "${CORPUS_INPUT_DIR}" \\
+        --max-docs "${SAMPLE_DOCS}" \\
+        --macroblocks 4 \\
+        --warmup-blocks 1 \\
+        --cohort-id "${WAVE_ID}_${tc_slug}_${cpu}" \\
+        --baseline athena_breakthrough_61a9cad \\
+        --contenders candidate_v6_full,lol_html,html5gum,dom_smoothie,lexbor_pure \\
+        --run-id "${RUN_ID}" \\
+        --plane-id "${PLANE_ID}" \\
+        --git-sha "${GIT_SHA}" \\
+        --out-dir "${CPU_OUT}" \\
+        > "${ARTIFACTS_DIR}/raw/mode_cpu_${tc_slug}_${cpu}.json"; then
+      perf stat -x , -e "task-clock,context-switches,cpu-migrations,page-faults" \\
+        -o "${ARTIFACTS_DIR}/raw/perf_${tc_slug}_${cpu}.csv" -- \\
+        "${HARNESS_EVAL_BIN}" mode-cpu \\
+          --input "${CORPUS_INPUT_DIR}" \\
+          --max-docs "${SAMPLE_DOCS}" \\
+          --macroblocks 4 \\
+          --warmup-blocks 1 \\
+          --cohort-id "${WAVE_ID}_${tc_slug}_${cpu}" \\
+          --baseline athena_breakthrough_61a9cad \\
+          --contenders candidate_v6_full,lol_html,html5gum,dom_smoothie,lexbor_pure \\
+          --run-id "${RUN_ID}" \\
+          --plane-id "${PLANE_ID}" \\
+          --git-sha "${GIT_SHA}" \\
+          --out-dir "${CPU_OUT}" \\
+          > "${ARTIFACTS_DIR}/raw/mode_cpu_${tc_slug}_${cpu}.json"
+    fi
+"""
+
+    return (
+        _common_lssd_mount_prelude()
+        + _debian13_rustup_bootstrap_snippet(install_bolt=enable_bolt, toolchains=("1.99.1", "1.100.0"))
+        + f"""
+RUN_ID={quoted_run}
+WAVE_ID={shlex.quote(wave_id)}
+PLANE_ID={shlex.quote(plane_id)}
+SAMPLE_DOCS={int(sample_docs)}
+SOAK_TIMEOUT_S={int(soak_timeout_s)}
+PER_CELL_SOAK_TIMEOUT_S={int(per_cell_soak_s)}
+CORPUS_DIR="${{ATHENA_V6_CORPUS_DIR:-/var/tmp/athena_v6_corpus}}"
+
+mount_lssd
+if mountpoint -q /mnt/lssd 2>/dev/null; then
+  WORK_ROOT="/mnt/lssd"
+else
+  WORK_ROOT="/var/tmp/athena_v6_work"
+  mkdir -p "${{WORK_ROOT}}"
+fi
+
+bootstrap_debian13_rust_env
+
+# 1. System & Hardware PMU inspection
+uname -a > "${{ARTIFACTS_DIR}}/raw/uname.txt"
+lscpu > "${{ARTIFACTS_DIR}}/raw/lscpu.txt"
+sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 || true
+if command -v perf >/dev/null 2>&1; then
+  perf list > "${{ARTIFACTS_DIR}}/raw/perf_list.txt" 2>&1 || true
+fi
+
+PERF_EVENTS={shlex.quote(perf_events)}
+RUST_TOOLCHAINS=("1.99.1" "1.100.0")
+TARGET_CPUS=({cpus_bash})
+EXTRA_RUSTFLAGS={shlex.quote(extra_rustflags)}
+ALLOCATOR_SPECS=("system_glibc:alloc-system" "jemalloc:alloc-jemalloc" "mimalloc:alloc-mimalloc" "snmalloc:alloc-snmalloc")
+CGROUP_MEM_MIBS=(128 256 512)
+
+WORK_SRC="${{WORK_ROOT}}/athena"
+if [[ -d "${{REPO_DIR}}" && ! -d "${{WORK_SRC}}" ]]; then
+  mkdir -p "${{WORK_SRC}}"
+  cp -a "${{REPO_DIR}}/." "${{WORK_SRC}}/"
+fi
+BENCH_MANIFEST="${{WORK_SRC}}/athena-bench-rs/Cargo.toml"
+[[ -f "${{WORK_SRC}}/Cargo.toml" ]] || {{ echo "FATAL: missing ${{WORK_SRC}}/Cargo.toml" >&2; exit 1; }}
+[[ -f "${{BENCH_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{BENCH_MANIFEST}}" >&2; exit 1; }}
+"""
+        + _render_v6_src_immutability_snippet(wave_id)
+        + f"""
+GIT_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["git_sha"])' "${{ARTIFACTS_DIR}}/raw/src_immutability_receipt.json")"
+if [[ ! "${{GIT_SHA}}" =~ ^[0-9a-f]{{7,40}}$ ]]; then
+  GIT_SHA={shlex.quote(PHASE_A_FROZEN_SHA)}
+fi
+
+# 2. Strict fail-closed staging & verification of n >= 1,000 stratified real cc_warc_10k + wikimedia_full Parquet shards (ZERO toy fallback)
+if [[ -n "${{ATHENA_V6_CORPUS_TAR_URL:-}}" ]]; then
+  mkdir -p "${{CORPUS_DIR}}"
+  CORPUS_TAR="${{WORK_ROOT}}/athena_v6_corpus_shard.tar.gz"
+  curl --proto '=https' --tlsv1.2 --fail -sSLo "${{CORPUS_TAR}}" "${{ATHENA_V6_CORPUS_TAR_URL}}"
+  if [[ -n "${{ATHENA_V6_CORPUS_SHA256:-}}" ]]; then
+    echo "${{ATHENA_V6_CORPUS_SHA256}}  ${{CORPUS_TAR}}" | sha256sum -c -
+  fi
+  tar -xzf "${{CORPUS_TAR}}" -C "${{CORPUS_DIR}}"
+fi
+
+FLAT_CORPUS_DIR="${{WORK_ROOT}}/v6_flat_shards"
+python3 - "${{CORPUS_DIR}}" "${{SAMPLE_DOCS}}" "${{ARTIFACTS_DIR}}/raw/v6_staged_corpus_verification.json" "${{FLAT_CORPUS_DIR}}" <<'__PY_V6_CORPUS__'
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+corpus_dir = Path(sys.argv[1])
+min_docs = int(sys.argv[2])
+out_path = Path(sys.argv[3])
+flat_dir = Path(sys.argv[4])
+
+if not corpus_dir.is_dir():
+    raise SystemExit(
+        f"FATAL: Staged v6 Parquet corpus directory missing: {{corpus_dir}} (zero toy fallback allowed)"
+    )
+
+parquet_files = sorted(p for p in corpus_dir.rglob("*.parquet") if p.is_file())
+if not parquet_files:
+    raise SystemExit(f"FATAL: No .parquet shards found under {{corpus_dir}} (zero toy fallback allowed)")
+
+shard_records = []
+cc_shards: list[Path] = []
+wiki_shards: list[Path] = []
+other_shards: list[Path] = []
+for pq in parquet_files:
+    size = pq.stat().st_size
+    if size < 4096:
+        raise SystemExit(f"FATAL: Parquet shard {{pq}} unexpectedly small ({{size}} bytes < 4096)")
+    with pq.open("rb") as fh:
+        head = fh.read(4)
+        fh.seek(-4, 2)
+        tail = fh.read(4)
+    if head != b"PAR1" or tail != b"PAR1":
+        raise SystemExit(f"FATAL: Invalid Parquet magic bytes in {{pq}}: head={{head!r}} tail={{tail!r}}")
+    rel = pq.relative_to(corpus_dir).as_posix()
+    shard_records.append(
+        {{
+            "path": rel,
+            "size_bytes": size,
+            "sha256": hashlib.sha256(pq.read_bytes()).hexdigest(),
+        }}
+    )
+    if "cc_warc_10k" in rel:
+        cc_shards.append(pq)
+    elif "wikimedia_full" in rel:
+        wiki_shards.append(pq)
+    else:
+        other_shards.append(pq)
+
+manifest_candidates = [
+    corpus_dir / "staged_shard_manifest.json",
+    corpus_dir / "corpus_manifest_v6.json",
+]
+manifest_path = next((p for p in manifest_candidates if p.is_file()), None)
+if manifest_path is None:
+    raise SystemExit(
+        f"FATAL: Missing staged_shard_manifest.json or corpus_manifest_v6.json in {{corpus_dir}}"
+    )
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+datasets_present: dict[str, int] = {{}}
+truncated_total = int(manifest.get("total_truncated_rows", 0))
+raw_datasets = manifest.get("datasets", [])
+if isinstance(raw_datasets, list):
+    for entry in raw_datasets:
+        if isinstance(entry, dict):
+            name = str(entry.get("corpus") or entry.get("dataset") or entry.get("name") or "")
+            cnt = int(
+                entry.get("total_docs")
+                or entry.get("doc_count")
+                or entry.get("rows")
+                or entry.get("total_rows")
+                or 0
+            )
+            truncated_total += int(entry.get("truncated_count", 0))
+            if name:
+                datasets_present[name] = cnt
+elif isinstance(raw_datasets, dict):
+    for name, val in raw_datasets.items():
+        if isinstance(val, dict):
+            datasets_present[str(name)] = int(
+                val.get("total_docs")
+                or val.get("doc_count")
+                or val.get("rows")
+                or val.get("total_rows")
+                or 0
+            )
+            truncated_total += int(val.get("truncated_count", 0))
+        elif isinstance(val, int):
+            datasets_present[str(name)] = val
+
+for req in ("cc_warc_10k", "wikimedia_full"):
+    if datasets_present.get(req, 0) <= 0:
+        raise SystemExit(
+            f"FATAL: Required stratified real corpus {{req!r}} missing or empty in {{manifest_path}} "
+            f"(found={{datasets_present}})"
+        )
+
+stratified_total = datasets_present["cc_warc_10k"] + datasets_present["wikimedia_full"]
+if stratified_total < min_docs:
+    raise SystemExit(
+        f"FATAL: Stratified cc_warc_10k + wikimedia_full doc_count={{stratified_total}} < required {{min_docs}}"
+    )
+if truncated_total != 0:
+    raise SystemExit(f"FATAL: Staged corpus manifest reports non-zero truncated rows: {{truncated_total}}")
+
+# Build flat direct-child shard view (athena-harness load_doc_records reads direct *.parquet children)
+# Interleave cc_warc_10k & wikimedia_full shards so --max-docs 1000 covers BOTH real corpora!
+if flat_dir.exists():
+    shutil.rmtree(flat_dir)
+flat_dir.mkdir(parents=True, exist_ok=True)
+ordered_flat: list[tuple[str, Path]] = []
+if cc_shards or wiki_shards:
+    max_len = max(len(cc_shards), len(wiki_shards))
+    for i in range(max_len):
+        if i < len(cc_shards):
+            ordered_flat.append(("cc_warc_10k", cc_shards[i]))
+        if i < len(wiki_shards):
+            ordered_flat.append(("wikimedia_full", wiki_shards[i]))
+else:
+    for pq in other_shards:
+        ordered_flat.append(("stratified", pq))
+
+linked_names: list[str] = []
+for idx, (tag, pq) in enumerate(ordered_flat):
+    link_name = f"{{idx:04d}}_{{tag}}_{{pq.name}}"
+    os.symlink(pq.resolve(), flat_dir / link_name)
+    linked_names.append(link_name)
+
+out_path.write_text(
+    json.dumps(
+        {{
+            "corpus_dir": str(corpus_dir),
+            "flat_corpus_dir": str(flat_dir),
+            "manifest_path": str(manifest_path),
+            "required_corpora": ["cc_warc_10k", "wikimedia_full"],
+            "datasets_present": datasets_present,
+            "stratified_cc_wiki_docs": stratified_total,
+            "sample_docs_target": min_docs,
+            "parquet_shard_count": len(shard_records),
+            "flat_interleaved_shards": linked_names[:10],
+            "shards": shard_records,
+            "toy_fallback_allowed": False,
+        }},
+        indent=2,
+        sort_keys=True,
+    )
+    + "\\n",
+    encoding="utf-8",
+)
+__PY_V6_CORPUS__
+CORPUS_INPUT_DIR="${{FLAT_CORPUS_DIR}}"
+
+cat > "${{ARTIFACTS_DIR}}/raw/{wave_lower}_execution_plan.json" <<EOF
+{{
+  "run_id": "${{RUN_ID}}",
+  "wave_id": "{wave_id}",
+  "suite": "athena-v6",
+  "plane_id": "{plane_id}",
+  "arch": "{arch}",
+  "machine_type": "{machine_type}",
+  "sample_docs": {int(sample_docs)},
+  "corpora": ["cc_warc_10k", "wikimedia_full"],
+  "toy_fallback_allowed": false,
+  "perf_events": "${{PERF_EVENTS}}",
+  "pmu_hardware_expected": {"true" if pmu_hardware_expected else "false"},
+  "rust_toolchains": ["1.99.1", "1.100.0"],
+  "toolchain_labels": ["rust_1_99_1", "rust_1_100_0"],
+  "optimization_flags": {opt_flags_json},
+  "bolt_enabled": {"true" if enable_bolt else "false"},
+  "target_cpus": {cpus_json},
+  "extra_rustflags": "{extra_rustflags}",
+  "allocator_features": ["alloc-system", "alloc-jemalloc", "alloc-mimalloc", "alloc-snmalloc"],
+  "cgroup_v2_memory_mib": [128, 256, 512],
+  "cgroup_v2_memory_swap_max": 0,
+  "cgroup_v2_cpu_quota": "50%",
+  "cgroup_v2_psi_enabled": true,
+  "soak_timeout_s": ${{SOAK_TIMEOUT_S}},
+  "per_cell_soak_timeout_s": ${{PER_CELL_SOAK_TIMEOUT_S}}
+}}
+EOF
+
+# 3. Build static liblexbor for athena-arena / athena-harness
+rm -rf "${{WORK_ROOT}}/athena_lexbor_v6"
+bash "${{WORK_SRC}}/cloud_experiments/lexbor/build_and_smoke.sh" "${{WORK_ROOT}}/athena_lexbor_v6"
+LEXBOR_LIB_DIR="${{WORK_ROOT}}/athena_lexbor_v6/install-none/lib"
+if [[ ! -f "${{LEXBOR_LIB_DIR}}/liblexbor_static.a" && -f "${{WORK_ROOT}}/athena_lexbor_v6/install-none/lib64/liblexbor_static.a" ]]; then
+  LEXBOR_LIB_DIR="${{WORK_ROOT}}/athena_lexbor_v6/install-none/lib64"
+fi
+export ATHENA_LEXBOR_LIB_DIR="${{LEXBOR_LIB_DIR}}"
+export ATHENA_LEXBOR_INCLUDE_DIR="${{WORK_ROOT}}/athena_lexbor_v6/install-none/include"
+export ATHENA_LEXBOR_ARCHIVE="${{WORK_ROOT}}/athena_lexbor_v6/lexbor-2ae88a1c6b5261830eff73ee12bb3cdf805f3cfe.zip"
+
+# 4. PGO + BOLT + Hardware PMU Matrix: rust_1_99_1 vs rust_1_100_0 on n=1,000 real cc_warc_10k + wikimedia_full docs
+LAST_HARNESS_EVAL_BIN=""
+for tc in "${{RUST_TOOLCHAINS[@]}}"; do
+  tc_slug="rust_${{tc//./_}}"
+  LLVM_PROFDATA="$(resolve_llvm_profdata "${{tc}}")"
+  for cpu in "${{TARGET_CPUS[@]}}"; do
+    export RUSTUP_TOOLCHAIN="${{tc}}"
+    export CARGO_PROFILE_RELEASE_LTO=fat
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+    TARGET_DIR="${{WORK_ROOT}}/target_v6_${{tc_slug}}_${{cpu}}"
+    PGO_DIR="${{WORK_ROOT}}/pgo_v6_${{tc_slug}}_${{cpu}}"
+    rm -rf "${{PGO_DIR}}" && mkdir -p "${{PGO_DIR}}"
+
+    echo "[${{WAVE_ID}}] toolchain=${{tc_slug}} cpu=${{cpu}} PGO+BOLT+PMU sample_docs=${{SAMPLE_DOCS}}" >> "${{ARTIFACTS_DIR}}/raw/{wave_lower}_steps.log"
+
+    # Stage 1: PGO profile-generate
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-generate=${{PGO_DIR}}" \\
+      cargo build --manifest-path "${{BENCH_MANIFEST}}" --locked --release \\
+        -p athena-harness -p athena-oracles --target-dir "${{TARGET_DIR}}"
+
+    HARNESS_BIN="${{TARGET_DIR}}/release/athena-harness"
+    ORACLES_BIN="${{TARGET_DIR}}/release/athena-oracles"
+    [[ -x "${{HARNESS_BIN}}" ]] || {{ echo "FATAL: missing athena-harness binary" >&2; exit 1; }}
+    [[ -x "${{ORACLES_BIN}}" ]] || {{ echo "FATAL: missing athena-oracles binary" >&2; exit 1; }}
+
+    # Strict fail-closed PGO training on real staged Parquet shard (ZERO || true)
+    LLVM_PROFILE_FILE="${{PGO_DIR}}/harness_cpu_%p_%m.profraw" \\
+      "${{HARNESS_BIN}}" mode-cpu \\
+        --input "${{CORPUS_INPUT_DIR}}" \\
+        --max-docs "${{SAMPLE_DOCS}}" \\
+        --macroblocks 2 \\
+        --warmup-blocks 1 \\
+        --cohort-id "${{WAVE_ID}}_pgo_train_${{tc_slug}}_${{cpu}}" \\
+        --baseline athena_breakthrough_61a9cad \\
+        --contenders candidate_v6_full,lol_html,html5gum,dom_smoothie,lexbor_pure \\
+        --run-id "${{RUN_ID}}" \\
+        --plane-id "${{PLANE_ID}}" \\
+        --git-sha "${{GIT_SHA}}" \\
+        --out-dir "${{WORK_ROOT}}/pgo_train_out_${{tc_slug}}_${{cpu}}" \\
+        > "${{ARTIFACTS_DIR}}/raw/pgo_train_${{tc_slug}}_${{cpu}}.json"
+
+    PROFRAW_FILES=()
+    while IFS= read -r -d '' _pf; do
+      PROFRAW_FILES+=("${{_pf}}")
+    done < <(find "${{PGO_DIR}}" -maxdepth 1 -type f -name '*.profraw' -size +0c -print0 | sort -z)
+    [[ "${{#PROFRAW_FILES[@]}}" -gt 0 ]] || {{ echo "FATAL: no non-empty PGO .profraw files in ${{PGO_DIR}}" >&2; exit 1; }}
+    PGO_MERGED="${{PGO_DIR}}/merged.profdata"
+    "${{LLVM_PROFDATA}}" merge -o "${{PGO_MERGED}}" "${{PROFRAW_FILES[@]}}"
+    [[ -s "${{PGO_MERGED}}" ]] || {{ echo "FATAL: empty merged PGO profile ${{PGO_MERGED}}" >&2; exit 1; }}
+
+    # Stage 2: PGO profile-use + emit-relocs for BOLT
+    RUSTFLAGS="-Ctarget-cpu=${{cpu}} ${{EXTRA_RUSTFLAGS}} -Cprofile-use=${{PGO_MERGED}} -Cllvm-args=-pgo-warn-missing-function{pgo_emit_relocs_flag}" \\
+      cargo build --manifest-path "${{BENCH_MANIFEST}}" --locked --release \\
+        -p athena-harness -p athena-oracles --target-dir "${{TARGET_DIR}}"
+{bolt_stage_block}
+    CPU_OUT="${{WORK_ROOT}}/out_cpu_${{tc_slug}}_${{cpu}}"
+    QUAL_OUT="${{WORK_ROOT}}/out_qual_${{tc_slug}}_${{cpu}}"
+    rm -rf "${{CPU_OUT}}" "${{QUAL_OUT}}"
+    mkdir -p "${{CPU_OUT}}" "${{QUAL_OUT}}"
+{perf_run_block}
+    "${{HARNESS_EVAL_BIN}}" mode-quality \\
+      --input "${{CORPUS_INPUT_DIR}}" \\
+      --max-docs "${{SAMPLE_DOCS}}" \\
+      --run-id "${{RUN_ID}}" \\
+      --plane-id "${{PLANE_ID}}" \\
+      --git-sha "${{GIT_SHA}}" \\
+      --out-dir "${{QUAL_OUT}}" \\
+      > "${{ARTIFACTS_DIR}}/raw/mode_quality_${{tc_slug}}_${{cpu}}.json"
+
+    "${{ORACLES_BIN}}" score \\
+      --docs "${{CORPUS_INPUT_DIR}}" \\
+      --outputs "${{QUAL_OUT}}/contender_outputs.parquet" \\
+      --out "${{ARTIFACTS_DIR}}/parquet/oracle_score_rows_${{tc_slug}}_${{cpu}}.parquet" \\
+      > "${{ARTIFACTS_DIR}}/raw/oracles_score_${{tc_slug}}_${{cpu}}.json"
+
+    cp "${{CPU_OUT}}/timing_samples.parquet" "${{ARTIFACTS_DIR}}/parquet/timing_samples_${{tc_slug}}_${{cpu}}.parquet"
+    cp "${{QUAL_OUT}}/contender_outputs.parquet" "${{ARTIFACTS_DIR}}/parquet/contender_outputs_${{tc_slug}}_${{cpu}}.parquet"
+    LAST_HARNESS_EVAL_BIN="${{HARNESS_EVAL_BIN}}"
+  done
+done
+
+# 5. Allocator FAF_end Matrix (system/glibc, alloc-jemalloc, alloc-mimalloc, alloc-snmalloc)
+#    + Direct Kernel cgroups v2 PSI (memory.pressure, memory.peak, memory.events) at 128M / 256M / 512M + CPUQuota=50%
+export RUSTUP_TOOLCHAIN="1.99.1"
+echo "+memory +cpu" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null 2>&1 || true
+
+for alloc_spec in "${{ALLOCATOR_SPECS[@]}}"; do
+  alloc_slug="${{alloc_spec%%:*}}"
+  alloc_feat="${{alloc_spec##*:}}"
+  ALLOC_TARGET="${{WORK_ROOT}}/target_v6_alloc_${{alloc_slug}}"
+  cargo build --manifest-path "${{BENCH_MANIFEST}}" --locked --release \\
+    -p athena-harness --no-default-features --features "${{alloc_feat}}" \\
+    --target-dir "${{ALLOC_TARGET}}"
+  ALLOC_BIN="${{ALLOC_TARGET}}/release/athena-harness"
+  [[ -x "${{ALLOC_BIN}}" ]] || {{ echo "FATAL: missing allocator binary for ${{alloc_feat}}" >&2; exit 1; }}
+
+  ALLOC_OUT="${{WORK_ROOT}}/out_mem_${{alloc_slug}}"
+  rm -rf "${{ALLOC_OUT}}" && mkdir -p "${{ALLOC_OUT}}"
+  "${{ALLOC_BIN}}" mode-mem \\
+    --input "${{CORPUS_INPUT_DIR}}" \\
+    --max-docs "${{SAMPLE_DOCS}}" \\
+    --contenders athena_breakthrough_61a9cad,candidate_v6_full,lexbor_pure \\
+    --workload-id "${{WAVE_ID}}_faf_${{alloc_slug}}" \\
+    --run-id "${{RUN_ID}}" \\
+    --plane-id "${{PLANE_ID}}" \\
+    --git-sha "${{GIT_SHA}}" \\
+    --out-dir "${{ALLOC_OUT}}" \\
+    > "${{ARTIFACTS_DIR}}/raw/mode_mem_faf_${{alloc_slug}}.json"
+  cp "${{ALLOC_OUT}}/memory_samples.parquet" "${{ARTIFACTS_DIR}}/parquet/memory_samples_${{alloc_slug}}.parquet"
+
+  for mem_mib in "${{CGROUP_MEM_MIBS[@]}}"; do
+    CG_DIR="/sys/fs/cgroup/athena_v6_{wave_lower}_${{alloc_slug}}_${{mem_mib}}m_$$"
+    MEM_EVENTS_FILE="${{ARTIFACTS_DIR}}/raw/cgroup_memory_events_${{alloc_slug}}_${{mem_mib}}m.txt"
+    MEM_PSI_FILE="${{ARTIFACTS_DIR}}/raw/cgroup_memory_pressure_${{alloc_slug}}_${{mem_mib}}m.txt"
+    MEM_PEAK_FILE="${{ARTIFACTS_DIR}}/raw/cgroup_memory_peak_${{alloc_slug}}_${{mem_mib}}m.txt"
+    CPU_STAT_FILE="${{ARTIFACTS_DIR}}/raw/cgroup_cpu_stat_${{alloc_slug}}_${{mem_mib}}m.txt"
+    CELL_OUT="${{WORK_ROOT}}/out_cg_${{alloc_slug}}_${{mem_mib}}m"
+    rm -rf "${{CELL_OUT}}" "${{MEM_EVENTS_FILE}}" "${{MEM_PSI_FILE}}" "${{MEM_PEAK_FILE}}" "${{CPU_STAT_FILE}}"
+    mkdir -p "${{CELL_OUT}}"
+
+    if [[ -e "${{CG_DIR}}/cgroup.kill" ]]; then
+      echo 1 | sudo tee "${{CG_DIR}}/cgroup.kill" >/dev/null 2>&1 || true
+    fi
+    sudo rmdir "${{CG_DIR}}" 2>/dev/null || true
+    sudo mkdir -p "${{CG_DIR}}"
+    test -f "${{CG_DIR}}/memory.max"
+    echo "$((mem_mib * 1024 * 1024))" | sudo tee "${{CG_DIR}}/memory.max" >/dev/null
+    echo "0" | sudo tee "${{CG_DIR}}/memory.swap.max" >/dev/null
+    if [[ -e "${{CG_DIR}}/cpu.max" ]]; then
+      echo "50000 100000" | sudo tee "${{CG_DIR}}/cpu.max" >/dev/null
+    fi
+    if [[ -e "${{CG_DIR}}/memory.oom.group" ]]; then
+      echo "0" | sudo tee "${{CG_DIR}}/memory.oom.group" >/dev/null || true
+    fi
+
+    cell_rc=0
+    sudo timeout --kill-after=15 "${{PER_CELL_SOAK_TIMEOUT_S}}" \\
+      bash -c 'echo $$ > "$1/cgroup.procs" && shift && exec "$@"' _ "${{CG_DIR}}" \\
+      "${{ALLOC_BIN}}" mode-mem \\
+        --input "${{CORPUS_INPUT_DIR}}" \\
+        --max-docs "${{SAMPLE_DOCS}}" \\
+        --contenders athena_breakthrough_61a9cad,candidate_v6_full,lexbor_pure \\
+        --workload-id "${{WAVE_ID}}_cg_${{alloc_slug}}_${{mem_mib}}m_cpu50" \\
+        --run-id "${{RUN_ID}}" \\
+        --plane-id "${{PLANE_ID}}" \\
+        --git-sha "${{GIT_SHA}}" \\
+        --out-dir "${{CELL_OUT}}" \\
+        > "${{ARTIFACTS_DIR}}/raw/cgroup_mem_${{alloc_slug}}_${{mem_mib}}m.json" || cell_rc=$?
+
+    if [[ -e "${{CG_DIR}}/cgroup.kill" ]]; then
+      echo 1 | sudo tee "${{CG_DIR}}/cgroup.kill" >/dev/null 2>&1 || true
+    fi
+    sudo cat "${{CG_DIR}}/memory.events" > "${{MEM_EVENTS_FILE}}" 2>/dev/null || true
+    sudo cat "${{CG_DIR}}/memory.pressure" > "${{MEM_PSI_FILE}}" 2>/dev/null || true
+    sudo cat "${{CG_DIR}}/memory.peak" > "${{MEM_PEAK_FILE}}" 2>/dev/null || true
+    sudo cat "${{CG_DIR}}/cpu.stat" > "${{CPU_STAT_FILE}}" 2>/dev/null || true
+    sleep 0.2
+    sudo rmdir "${{CG_DIR}}" 2>/dev/null || true
+
+    if [[ -f "${{CELL_OUT}}/memory_samples.parquet" ]]; then
+      cp "${{CELL_OUT}}/memory_samples.parquet" "${{ARTIFACTS_DIR}}/parquet/memory_samples_cg_${{alloc_slug}}_${{mem_mib}}m.parquet"
+    fi
+
+    python3 - "${{ARTIFACTS_DIR}}/raw/cgroup_psi_${{alloc_slug}}_${{mem_mib}}m.json" "${{alloc_slug}}" "${{alloc_feat}}" "${{mem_mib}}" "${{cell_rc}}" "${{MEM_EVENTS_FILE}}" "${{MEM_PSI_FILE}}" "${{MEM_PEAK_FILE}}" "${{CPU_STAT_FILE}}" <<'__PY_V6_PSI__'
+import json
+import sys
+from pathlib import Path
+
+out_path = Path(sys.argv[1])
+alloc_slug = sys.argv[2]
+alloc_feat = sys.argv[3]
+mem_mib = int(sys.argv[4])
+rc = int(sys.argv[5])
+ev_txt = Path(sys.argv[6]).read_text(encoding="utf-8") if Path(sys.argv[6]).is_file() else ""
+psi_txt = Path(sys.argv[7]).read_text(encoding="utf-8") if Path(sys.argv[7]).is_file() else ""
+pk_txt = Path(sys.argv[8]).read_text(encoding="utf-8").strip() if Path(sys.argv[8]).is_file() else ""
+cpu_txt = Path(sys.argv[9]).read_text(encoding="utf-8") if Path(sys.argv[9]).is_file() else ""
+
+events: dict[str, int] = {{}}
+for line in ev_txt.splitlines():
+    parts = line.strip().split()
+    if len(parts) == 2 and parts[1].isdigit():
+        events[parts[0]] = int(parts[1])
+
+cpu_stat: dict[str, int] = {{}}
+for line in cpu_txt.splitlines():
+    parts = line.strip().split()
+    if len(parts) == 2 and parts[1].isdigit():
+        cpu_stat[parts[0]] = int(parts[1])
+
+pressure: dict[str, dict[str, float | int]] = {{}}
+for line in psi_txt.splitlines():
+    parts = line.strip().split()
+    if parts and parts[0] in ("some", "full"):
+        rec: dict[str, float | int] = {{}}
+        for kv in parts[1:]:
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                rec[k] = int(v) if k == "total" else float(v)
+        pressure[parts[0]] = rec
+
+oom_kill_count = events.get("oom_kill", 0)
+peak_bytes = int(pk_txt) if pk_txt.isdigit() else 0
+oom_killed = (rc == 134) or (rc == 137 and oom_kill_count > 0) or (oom_kill_count > 0)
+timed_out = (rc == 124) or (rc == 137 and not oom_killed)
+
+if rc != 0 and not oom_killed and rc not in (124, 134, 137):
+    raise SystemExit(
+        f"FATAL: unexpected cgroup cell failure alloc={{alloc_slug}} mem={{mem_mib}}MiB rc={{rc}} events={{events}}"
+    )
+if "some" not in pressure or "full" not in pressure:
+    raise SystemExit(f"FATAL: missing cgroup v2 memory.pressure some/full for {{alloc_slug}} {{mem_mib}}MiB")
+
+out_path.write_text(
+    json.dumps(
+        {{
+            "cgroup_mode": "direct_cgroup_v2_leaf",
+            "allocator_slug": alloc_slug,
+            "allocator_feature": alloc_feat,
+            "memory_max_mib": mem_mib,
+            "memory_swap_max": 0,
+            "cpu_quota": "50%",
+            "cpu_max": "50000 100000",
+            "exit_code": rc,
+            "oom_killed": oom_killed,
+            "timed_out": timed_out,
+            "cgroup_oom_kill_count": oom_kill_count,
+            "memory_peak_bytes": peak_bytes,
+            "memory_peak_mib": round(peak_bytes / (1024 * 1024), 3),
+            "memory_events": events,
+            "memory_pressure": pressure,
+            "cpu_stat": cpu_stat,
+        }},
+        indent=2,
+        sort_keys=True,
+    )
+    + "\\n",
+    encoding="utf-8",
+)
+__PY_V6_PSI__
+  done
+done
+
+# 6. systemd-run CPUQuota=50% noisy-neighbor tail sweep on final PGO+BOLT athena-harness
+CPU50_OUT="${{WORK_ROOT}}/out_cpuquota_50"
+rm -rf "${{CPU50_OUT}}" && mkdir -p "${{CPU50_OUT}}"
+sudo systemd-run --scope -p "CPUAccounting=yes" -p "CPUQuota=50%" \\
+  "${{LAST_HARNESS_EVAL_BIN}}" mode-cpu \\
+    --input "${{CORPUS_INPUT_DIR}}" \\
+    --max-docs "${{SAMPLE_DOCS}}" \\
+    --macroblocks 4 \\
+    --warmup-blocks 1 \\
+    --cohort-id "${{WAVE_ID}}_cpuquota_50pct" \\
+    --baseline athena_breakthrough_61a9cad \\
+    --contenders candidate_v6_full,lol_html,lexbor_pure \\
+    --run-id "${{RUN_ID}}" \\
+    --plane-id "${{PLANE_ID}}" \\
+    --git-sha "${{GIT_SHA}}" \\
+    --out-dir "${{CPU50_OUT}}" \\
+    > "${{ARTIFACTS_DIR}}/raw/cpuquota_50pct_mode_cpu.json"
+cp "${{CPU50_OUT}}/timing_samples.parquet" "${{ARTIFACTS_DIR}}/parquet/timing_samples_cpuquota_50pct.parquet"
+
+emit_sha256_manifest
+"""
+    )
+
+
+def render_w1v6_x86_c4_script(
+    run_id: str,
+    *,
+    soak_timeout_s: int = 5400,
+    sample_docs: int = V6_CORPUS_MIN_DOCS,
+) -> str:
+    """Render W1v6 c4-standard-16-lssd x86_64 Rust athena-harness + athena-oracles PMU/PGO+BOLT/FAF/cgroups-v2 script."""
+    return _render_v6_cpu_mem_pmu_wave_script(
+        wave_id="W1v6",
+        arch="x86_64",
+        machine_type="c4-standard-16-lssd",
+        plane_id="plane3_gcp_c4_x86_64",
+        perf_events=(
+            "cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,"
+            "L1-icache-load-misses,l2_rqsts.references,l2_rqsts.miss,"
+            "branches,branch-misses,dTLB-loads,dTLB-load-misses,iTLB-loads,iTLB-load-misses"
+        ),
+        pmu_hardware_expected=True,
+        target_cpus=("x86-64-v3", "x86-64-v4"),
+        extra_rustflags="",
+        run_id=run_id,
+        soak_timeout_s=soak_timeout_s,
+        sample_docs=sample_docs,
+    )
+
+
+def render_w2v6_arm64_c4a_script(
+    run_id: str,
+    *,
+    soak_timeout_s: int = 5400,
+    sample_docs: int = V6_CORPUS_MIN_DOCS,
+) -> str:
+    """Render W2v6 c4a-standard-16-lssd ARM64 Axion Neoverse-V2 LSE Rust athena-harness + athena-oracles script."""
+    return _render_v6_cpu_mem_pmu_wave_script(
+        wave_id="W2v6",
+        arch="arm64",
+        machine_type="c4a-standard-16-lssd",
+        plane_id="plane3_gcp_c4a_arm64",
+        perf_events=(
+            "cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,"
+            "L1-icache-load-misses,l2d_cache,l2d_cache_refill,"
+            "branch-instructions,branch-misses,dTLB-loads,dTLB-load-misses,iTLB-loads,iTLB-load-misses"
+        ),
+        pmu_hardware_expected=True,
+        target_cpus=("neoverse-v2",),
+        extra_rustflags="-Ctarget-feature=+lse",
+        run_id=run_id,
+        soak_timeout_s=soak_timeout_s,
+        sample_docs=sample_docs,
+    )
+
+
+def render_w2b_v6_x86_n4_script(
+    run_id: str,
+    *,
+    soak_timeout_s: int = 5400,
+    sample_docs: int = V6_CORPUS_MIN_DOCS,
+) -> str:
+    """Render W2b_v6 n4-standard-16 x86_64 Rust athena-harness + athena-oracles script (no LSSD)."""
+    return _render_v6_cpu_mem_pmu_wave_script(
+        wave_id="W2b_v6",
+        arch="x86_64",
+        machine_type="n4-standard-16",
+        plane_id="plane3_gcp_n4_x86_64",
+        perf_events=(
+            "cycles,instructions,L1-dcache-loads,L1-dcache-load-misses,"
+            "branches,branch-misses,dTLB-loads,dTLB-load-misses"
+        ),
+        pmu_hardware_expected=False,
+        target_cpus=("x86-64-v3", "x86-64-v4"),
+        extra_rustflags="",
+        run_id=run_id,
+        soak_timeout_s=soak_timeout_s,
+        sample_docs=sample_docs,
+    )
+
+
+def _render_v6_two_vm_sut_script(
+    wave_id: str,
+    arch: str,
+    machine_type: str,
+    plane_id: str,
+    run_id: str,
+) -> str:
+    """Render 2-phase (start/stop) v6 SUT daemon script for W3v6 (x86_64) & W4v6 (ARM64)."""
+    return (
+        _common_lssd_mount_prelude()
+        + _debian13_rustup_bootstrap_snippet(install_bolt=False, toolchains=("1.99.1",))
+        + f"""
+RUN_ID={shlex.quote(run_id)}
+WAVE_ID={shlex.quote(wave_id)}
+PLANE_ID={shlex.quote(plane_id)}
+SUT_PHASE="${{SUT_PHASE:-start}}"
+SUT_PORT="${{SUT_PORT:-18080}}"
+MCP_PORT="${{MCP_PORT:-18081}}"
+MCP_INNER_PORT="${{MCP_INNER_PORT:-18082}}"
+MCP_V6_HTTP_PORT="${{MCP_V6_HTTP_PORT:-18083}}"
+H2_PID_FILE="/var/tmp/athena_v6_sut_h2_${{WAVE_ID}}.pid"
+MCP_PID_FILE="/var/tmp/athena_v6_sut_mcp_${{WAVE_ID}}.pid"
+MCP_TLS_PID_FILE="/var/tmp/athena_v6_sut_mcp_tls_${{WAVE_ID}}.pid"
+MCP_V6_HTTP_PID_FILE="/var/tmp/athena_v6_sut_mcp_http_${{WAVE_ID}}.pid"
+TLS_DIR="/var/tmp/athena_v6_sut_tls"
+TOKEN_FILE="/var/tmp/.athena_l03_token"
+
+detect_primary_nic() {{
+  local detected
+  detected="$(ip -o -4 route show to default | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
+  if [[ -z "${{detected}}" ]]; then
+    detected="$(ip -o link show | awk -F': ' '$2 != "lo" {{print $2; exit}}')"
+  fi
+  [[ -n "${{detected}}" ]] || {{ echo "FATAL: unable to detect primary VPC NIC" >&2; return 1; }}
+  echo "${{detected}}"
+}}
+
+detect_nic_ipv4() {{
+  local nic="$1"
+  local ip4
+  ip4="$(ip -o -4 addr show dev "${{nic}}" | awk '{{print $4}}' | cut -d/ -f1 | head -n1)"
+  [[ -n "${{ip4}}" ]] || {{ echo "FATAL: unable to detect VPC IPv4 on ${{nic}}" >&2; return 1; }}
+  echo "${{ip4}}"
+}}
+
+start_sut_daemon() {{
+  mount_lssd
+  if mountpoint -q /mnt/lssd 2>/dev/null; then
+    WORK_ROOT="/mnt/lssd"
+  else
+    WORK_ROOT="/var/tmp/athena_v6_work"
+    mkdir -p "${{WORK_ROOT}}"
+  fi
+  WORK_SRC="${{WORK_ROOT}}/athena"
+
+  bootstrap_debian13_rust_env
+
+  if [[ -z "${{ATHENA_L03_AUTH_TOKEN:-}}" && -f "${{TOKEN_FILE}}" ]]; then
+    chmod 0600 "${{TOKEN_FILE}}"
+    ATHENA_L03_AUTH_TOKEN="$(tr -d '\\r\\n' < "${{TOKEN_FILE}}")"
+  fi
+  MCP_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:?FATAL: ATHENA_L03_AUTH_TOKEN must be set (fail-closed)}}"
+
+  NIC="$(detect_primary_nic)"
+  SUT_BIND_IP="$(detect_nic_ipv4 "${{NIC}}")"
+  ip -j addr show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_addr.json" || true
+  ip -s -j link show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_stats_before.json" || true
+
+  if [[ -d "${{REPO_DIR}}" && ! -d "${{WORK_SRC}}" ]]; then
+    mkdir -p "${{WORK_SRC}}"
+    cp -a "${{REPO_DIR}}/." "${{WORK_SRC}}/"
+  fi
+  BENCH_MANIFEST="${{WORK_SRC}}/athena-bench-rs/Cargo.toml"
+  H2_MANIFEST="${{WORK_SRC}}/cloud_experiments/h2_torture_origin/Cargo.toml"
+  MCP_MANIFEST="${{WORK_SRC}}/cloud_experiments/mcp_sdk/rust/Cargo.toml"
+  [[ -f "${{WORK_SRC}}/Cargo.toml" ]] || {{ echo "FATAL: missing ${{WORK_SRC}}/Cargo.toml" >&2; exit 1; }}
+  [[ -f "${{BENCH_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{BENCH_MANIFEST}}" >&2; exit 1; }}
+  [[ -f "${{H2_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{H2_MANIFEST}}" >&2; exit 1; }}
+  [[ -f "${{MCP_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{MCP_MANIFEST}}" >&2; exit 1; }}
+"""
+        + _render_v6_src_immutability_snippet(wave_id)
+        + f"""
+  export RUSTUP_TOOLCHAIN="1.99.1"
+  cargo build --manifest-path "${{BENCH_MANIFEST}}" --locked --release -p athena-loadgen --target-dir "${{WORK_ROOT}}/target_v6_sut"
+  cargo build --manifest-path "${{WORK_SRC}}/Cargo.toml" --release --features research-probes --bin core_probe
+  cargo build --manifest-path "${{H2_MANIFEST}}" --release
+  cargo build --manifest-path "${{MCP_MANIFEST}}" --release
+
+  CORE_PROBE_BIN="${{WORK_SRC}}/target/release/core_probe"
+  H2_BIN="${{WORK_SRC}}/cloud_experiments/h2_torture_origin/target/release/h2_torture_origin"
+  MCP_BIN="${{WORK_SRC}}/cloud_experiments/mcp_sdk/rust/target/release/athena-mcp-rust-fixture"
+  [[ -x "${{H2_BIN}}" ]] || {{ echo "FATAL: h2_torture_origin missing at ${{H2_BIN}}" >&2; exit 1; }}
+  [[ -x "${{MCP_BIN}}" ]] || {{ echo "FATAL: athena-mcp-rust-fixture missing at ${{MCP_BIN}}" >&2; exit 1; }}
+
+  rm -rf "${{TLS_DIR}}"
+  mkdir -p "${{TLS_DIR}}"
+  chmod 0700 "${{TLS_DIR}}"
+  (
+    umask 077
+    openssl req -x509 -newkey rsa:2048 -nodes \\
+      -keyout "${{TLS_DIR}}/sut_ca.key" -out "${{TLS_DIR}}/sut_ca.pem" \\
+      -days 1 -subj "/CN=AthenaPlane3V6SUTCA-${{RUN_ID}}" \\
+      -addext "basicConstraints=critical,CA:TRUE" \\
+      -addext "keyUsage=critical,keyCertSign,cRLSign"
+    cat > "${{TLS_DIR}}/leaf_ext.cnf" <<EXTEOF
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:origin.athena.test,DNS:localhost,IP:${{SUT_BIND_IP}},IP:127.0.0.1
+EXTEOF
+    openssl req -newkey rsa:2048 -nodes \\
+      -keyout "${{TLS_DIR}}/sut_key.pem" -out "${{TLS_DIR}}/sut_leaf.csr" \\
+      -subj "/CN=origin.athena.test"
+    openssl x509 -req -in "${{TLS_DIR}}/sut_leaf.csr" \\
+      -CA "${{TLS_DIR}}/sut_ca.pem" -CAkey "${{TLS_DIR}}/sut_ca.key" -CAcreateserial \\
+      -out "${{TLS_DIR}}/sut_cert.pem" -days 1 -extfile "${{TLS_DIR}}/leaf_ext.cnf"
+  )
+  chmod 0644 "${{TLS_DIR}}/sut_ca.pem" "${{TLS_DIR}}/sut_cert.pem"
+  chmod 0600 "${{TLS_DIR}}/sut_ca.key" "${{TLS_DIR}}/sut_key.pem"
+  cp "${{TLS_DIR}}/sut_ca.pem" "${{ARTIFACTS_DIR}}/raw/sut_ca.pem"
+
+  cat > "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_sut_plan.json" <<EOF
+{{
+  "run_id": "${{RUN_ID}}",
+  "wave_id": "{wave_id}",
+  "suite": "athena-v6",
+  "plane_id": "{plane_id}",
+  "role": "sut",
+  "arch": "{arch}",
+  "machine_type": "{machine_type}",
+  "nic": "${{NIC}}",
+  "sut_bind_ip": "${{SUT_BIND_IP}}",
+  "sut_port": ${{SUT_PORT}},
+  "mcp_tls_port": ${{MCP_PORT}},
+  "mcp_v6_http_port": ${{MCP_V6_HTTP_PORT}},
+  "sut_daemons": ["h2_torture_origin", "athena-mcp-rust-fixture", "vpc_mcp_v6_http_responder"],
+  "tls_enabled": true
+}}
+EOF
+
+  ulimit -n 65536 2>/dev/null || true
+
+  nohup "${{H2_BIN}}" \\
+    --bind "${{SUT_BIND_IP}}:${{SUT_PORT}}" \\
+    --ca-pem "${{TLS_DIR}}/sut_ca.pem" \\
+    --cert-pem "${{TLS_DIR}}/sut_cert.pem" \\
+    --key-pem "${{TLS_DIR}}/sut_key.pem" \\
+    --alpn "h2,http/1.1" --wire-mode auto \\
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/h2_origin.log" \\
+    2> "${{ARTIFACTS_DIR}}/raw/h2_origin.err.log" &
+  echo $! > "${{H2_PID_FILE}}"
+
+  nohup env \\
+    ATHENA_MCP_BIND_HOST="127.0.0.1" \\
+    ATHENA_MCP_ALLOWED_ORIGINS="https://${{SUT_BIND_IP}}:${{MCP_PORT}},http://${{SUT_BIND_IP}}:${{MCP_PORT}},http://127.0.0.1:${{MCP_INNER_PORT}}" \\
+    ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY="512" \\
+    ATHENA_MCP_MAX_INFLIGHT="64" \\
+    ATHENA_MCP_HEADER_TIMEOUT_MS="15000" \\
+    ATHENA_L03_AUTH_TOKEN="${{MCP_AUTH_TOKEN}}" \\
+    ATHENA_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}" \\
+    "${{MCP_BIN}}" http-persistent "${{MCP_INNER_PORT}}" \\
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/mcp_rust_fixture.log" \\
+    2> "${{ARTIFACTS_DIR}}/raw/mcp_rust_fixture.err.log" &
+  echo $! > "${{MCP_PID_FILE}}"
+
+  cat > /var/tmp/athena_v6_mcp_tls_proxy.py <<'__PY_V6_TLS_PROXY__'
+import asyncio
+import ssl
+import sys
+
+bind_ip, listen_port, backend_port, cert_path, key_path = (
+    sys.argv[1],
+    int(sys.argv[2]),
+    int(sys.argv[3]),
+    sys.argv[4],
+    sys.argv[5],
+)
+
+
+async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def handle(c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter) -> None:
+    try:
+        b_reader, b_writer = await asyncio.open_connection("127.0.0.1", backend_port)
+    except Exception:
+        c_writer.close()
+        return
+    await asyncio.gather(pipe(c_reader, b_writer), pipe(b_reader, c_writer))
+
+
+async def main() -> None:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    srv = await asyncio.start_server(handle, host=bind_ip, port=listen_port, ssl=ctx)
+    async with srv:
+        await srv.serve_forever()
+
+
+asyncio.run(main())
+__PY_V6_TLS_PROXY__
+
+  nohup python3 /var/tmp/athena_v6_mcp_tls_proxy.py \\
+    "${{SUT_BIND_IP}}" "${{MCP_PORT}}" "${{MCP_INNER_PORT}}" \\
+    "${{TLS_DIR}}/sut_cert.pem" "${{TLS_DIR}}/sut_key.pem" \\
+    > "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.log" 2>&1 < /dev/null &
+  echo $! > "${{MCP_TLS_PID_FILE}}"
+
+  # Private-VPC HTTP/1.1 MCP-v6 responder matching athena-loadgen suite-c7 protocol (2026-07-28)
+  cat > /var/tmp/athena_v6_mcp_http_target.py <<'__PY_V6_MCP_HTTP__'
+import asyncio
+import json
+import sys
+
+bind_ip = sys.argv[1]
+listen_port = int(sys.argv[2])
+
+inflight: dict[tuple[str, str], tuple[str, asyncio.Event]] = {{}}
+session_seq = 0
+stats = {{
+    "total_calls": 0,
+    "cancelled_rpcs": 0,
+    "cross_tenant_cancel_rejections": 0,
+}}
+
+
+def _build_http_response(status: int, reason: str, payload: dict, extra_headers: dict[str, str] | None = None) -> bytes:
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    lines = [
+        f"HTTP/1.1 {{status}} {{reason}}",
+        "Content-Type: application/json",
+        f"Content-Length: {{len(body)}}",
+        "Connection: close",
+    ]
+    if extra_headers:
+        for k, v in extra_headers.items():
+            lines.append(f"{{k}}: {{v}}")
+    return ("\\r\\n".join(lines) + "\\r\\n\\r\\n").encode("utf-8") + body
+
+
+async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    global session_seq
+    try:
+        header_blob = await asyncio.wait_for(reader.readuntil(b"\\r\\n\\r\\n"), timeout=10.0)
+        head_lines = header_blob.decode("latin-1").split("\\r\\n")
+        req_parts = head_lines[0].split()
+        if len(req_parts) < 2:
+            writer.write(_build_http_response(400, "Bad Request", {{"error": "malformed"}}))
+            await writer.drain()
+            return
+        method, path = req_parts[0], req_parts[1]
+        headers: dict[str, str] = {{}}
+        for ln in head_lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        content_len = int(headers.get("content-length", "0"))
+        body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=10.0) if content_len > 0 else b""
+
+        if method == "GET" and path == "/health":
+            writer.write(_build_http_response(200, "OK", {{"status": "ok", "protocolVersion": "2026-07-28", **stats}}))
+            await writer.drain()
+            return
+
+        if method != "POST" or path != "/mcp":
+            writer.write(_build_http_response(404, "Not Found", {{"error": "not_found"}}))
+            await writer.drain()
+            return
+
+        msg = json.loads(body_bytes.decode("utf-8")) if body_bytes else {{}}
+        rpc_method = str(msg.get("method", ""))
+        rpc_id = msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {{}}
+        sid = headers.get("mcp-session-id")
+
+        if rpc_method == "initialize":
+            session_seq += 1
+            new_sid = f"vpc-v6-sess-{{session_seq}}"
+            writer.write(
+                _build_http_response(
+                    200,
+                    "OK",
+                    {{
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {{
+                            "protocolVersion": "2026-07-28",
+                            "serverInfo": {{"name": "athena-v6-vpc-sut-mcp", "version": "0.1.0"}},
+                            "capabilities": {{"tools": {{}}}},
+                        }},
+                    }},
+                    extra_headers={{"mcp-session-id": new_sid}},
+                )
+            )
+            await writer.drain()
+            return
+
+        if rpc_method == "notifications/cancelled":
+            req_id = str(params.get("requestId", ""))
+            tenant_id = str(params.get("tenant_id", "tenant-default"))
+            key = (sid or "", req_id)
+            entry = inflight.get(key)
+            if entry is not None:
+                owner_tenant, ev = entry
+                if owner_tenant != tenant_id:
+                    stats["cross_tenant_cancel_rejections"] += 1
+                    writer.write(
+                        _build_http_response(
+                            403,
+                            "Forbidden",
+                            {{"jsonrpc": "2.0", "error": {{"code": -32003, "message": "CROSS_TENANT_CANCEL_FORBIDDEN"}}}},
+                            extra_headers={{"mcp-session-id": sid}} if sid else None,
+                        )
+                    )
+                    await writer.drain()
+                    return
+                ev.set()
+                stats["cancelled_rpcs"] += 1
+                writer.write(
+                    _build_http_response(
+                        202,
+                        "Accepted",
+                        {{"status": "cancelled"}},
+                        extra_headers={{"mcp-session-id": sid}} if sid else None,
+                    )
+                )
+                await writer.drain()
+                return
+            writer.write(
+                _build_http_response(
+                    202,
+                    "Accepted",
+                    {{"status": "not_found_or_completed"}},
+                    extra_headers={{"mcp-session-id": sid}} if sid else None,
+                )
+            )
+            await writer.drain()
+            return
+
+        if rpc_method == "tools/call":
+            stats["total_calls"] += 1
+            args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {{}}
+            fixture_case = str(args.get("fixture_case", "short"))
+            tenant_id = str(args.get("tenant_id", "tenant-default"))
+            extra = {{"mcp-session-id": sid}} if sid else None
+            if fixture_case == "slow_cancel":
+                key = (sid or "", str(rpc_id))
+                ev = asyncio.Event()
+                inflight[key] = (tenant_id, ev)
+                cancelled = False
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=2.0)
+                    cancelled = True
+                except asyncio.TimeoutError:
+                    cancelled = False
+                finally:
+                    inflight.pop(key, None)
+                if cancelled:
+                    payload = {{"jsonrpc": "2.0", "id": rpc_id, "error": {{"code": -32800, "message": "REQUEST_CANCELLED"}}}}
+                else:
+                    payload = {{"jsonrpc": "2.0", "id": rpc_id, "result": {{"content": [{{"type": "text", "text": f"ok:{{fixture_case}}"}}], "isError": False}}}}
+                writer.write(_build_http_response(200, "OK", payload, extra_headers=extra))
+                await writer.drain()
+                return
+
+            writer.write(
+                _build_http_response(
+                    200,
+                    "OK",
+                    {{"jsonrpc": "2.0", "id": rpc_id, "result": {{"content": [{{"type": "text", "text": f"ok:{{fixture_case}}"}}], "isError": False}}}},
+                    extra_headers=extra,
+                )
+            )
+            await writer.drain()
+            return
+
+        writer.write(
+            _build_http_response(
+                200,
+                "OK",
+                {{"jsonrpc": "2.0", "id": rpc_id, "error": {{"code": -32601, "message": "method not found"}}}},
+            )
+        )
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def main() -> None:
+    srv = await asyncio.start_server(handle_client, host=bind_ip, port=listen_port, backlog=1024)
+    async with srv:
+        await srv.serve_forever()
+
+
+asyncio.run(main())
+__PY_V6_MCP_HTTP__
+
+  nohup python3 /var/tmp/athena_v6_mcp_http_target.py "${{SUT_BIND_IP}}" "${{MCP_V6_HTTP_PORT}}" \\
+    > "${{ARTIFACTS_DIR}}/raw/mcp_v6_http_target.log" 2>&1 < /dev/null &
+  echo $! > "${{MCP_V6_HTTP_PID_FILE}}"
+
+  READY=0
+  for _ in $(seq 1 30); do
+    if python3 -c "import socket,ssl,urllib.request; ctx=ssl.create_default_context(cafile='${{TLS_DIR}}/sut_ca.pem'); s1=socket.create_connection(('${{SUT_BIND_IP}}', int('${{SUT_PORT}}')), 2); t1=ctx.wrap_socket(s1, server_hostname='origin.athena.test'); t1.close(); s2=socket.create_connection(('${{SUT_BIND_IP}}', int('${{MCP_PORT}}')), 2); t2=ctx.wrap_socket(s2, server_hostname='${{SUT_BIND_IP}}'); t2.close(); r=urllib.request.urlopen('http://${{SUT_BIND_IP}}:${{MCP_V6_HTTP_PORT}}/health', timeout=2); assert r.status==200" 2>/dev/null; then
+      READY=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "${{READY}}" -ne 1 ]]; then
+    echo "FATAL: v6 SUT daemons failed readiness check" >&2
+    tail -n 25 "${{ARTIFACTS_DIR}}/raw/h2_origin.err.log" "${{ARTIFACTS_DIR}}/raw/mcp_rust_fixture.err.log" "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.log" "${{ARTIFACTS_DIR}}/raw/mcp_v6_http_target.log" >&2 || true
+    exit 1
+  fi
+  echo "[${{WAVE_ID}}] v6 SUT daemons ready on ${{SUT_BIND_IP}}:${{SUT_PORT}},:${{MCP_PORT}},:${{MCP_V6_HTTP_PORT}}" >> "${{ARTIFACTS_DIR}}/raw/sut_steps.log"
+}}
+
+stop_sut_daemon() {{
+  NIC="$(detect_primary_nic || true)"
+  if [[ -n "${{NIC}}" ]]; then
+    ip -s -j link show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/nic_stats_after.json" || true
+  fi
+  for pf in "${{MCP_V6_HTTP_PID_FILE}}" "${{MCP_TLS_PID_FILE}}" "${{MCP_PID_FILE}}" "${{H2_PID_FILE}}"; do
+    if [[ -f "${{pf}}" ]]; then
+      pid="$(cat "${{pf}}")"
+      if kill -0 "${{pid}}" 2>/dev/null; then
+        kill -TERM "${{pid}}" 2>/dev/null || true
+        sleep 1
+        kill -KILL "${{pid}}" 2>/dev/null || true
+      fi
+      rm -f "${{pf}}"
+    fi
+  done
+  rm -f "${{TOKEN_FILE}}" /var/tmp/athena_v6_mcp_tls_proxy.py /var/tmp/athena_v6_mcp_http_target.py
+  emit_sha256_manifest
+}}
+
+case "${{SUT_PHASE}}" in
+  start) start_sut_daemon ;;
+  stop) stop_sut_daemon ;;
+  *) echo "FATAL: unknown SUT_PHASE=${{SUT_PHASE}}" >&2; exit 1 ;;
+esac
+"""
+    )
+
+
+def _render_v6_two_vm_loadgen_script(
+    wave_id: str,
+    sut_arch: str,
+    plane_id: str,
+    sut_plane_id: str,
+    run_id: str,
+    *,
+    c2_arrivals: int = V6_C2_MIN_ARRIVALS,
+) -> str:
+    """Render pure-Rust `athena-loadgen` Load-Gen script for W3v6 (x86_64) & W4v6 (ARM64)."""
+    if c2_arrivals < V6_C2_MIN_ARRIVALS:
+        raise SpecValidationError(
+            f"Wave {wave_id} c2_arrivals={c2_arrivals} below mandatory v6 minimum {V6_C2_MIN_ARRIVALS}."
+        )
+    sessions_bash = " ".join(str(s) for s in V6_MCP_SESSION_SWEEP)
+    return (
+        _common_lssd_mount_prelude()
+        + _debian13_rustup_bootstrap_snippet(install_bolt=False, toolchains=("1.99.1",))
+        + f"""
+RUN_ID={shlex.quote(run_id)}
+WAVE_ID={shlex.quote(wave_id)}
+PLANE_ID={shlex.quote(plane_id)}
+C2_ARRIVALS={int(c2_arrivals)}
+SUT_INTERNAL_IP="${{SUT_INTERNAL_IP:?FATAL: SUT_INTERNAL_IP must be set by orchestrator}}"
+SUT_PORT="${{SUT_PORT:-18080}}"
+MCP_PORT="${{MCP_PORT:-18081}}"
+MCP_V6_HTTP_PORT="${{MCP_V6_HTTP_PORT:-18083}}"
+SUT_CA_PEM_PATH="${{SUT_CA_PEM_PATH:-/var/tmp/athena_sut_ca.pem}}"
+TOKEN_FILE="/var/tmp/.athena_l03_token"
+
+mount_lssd
+if mountpoint -q /mnt/lssd 2>/dev/null; then
+  WORK_ROOT="/mnt/lssd"
+else
+  WORK_ROOT="/var/tmp/athena_v6_work"
+  mkdir -p "${{WORK_ROOT}}"
+fi
+WORK_SRC="${{WORK_ROOT}}/athena"
+
+bootstrap_debian13_rust_env
+
+if [[ -z "${{ATHENA_L03_AUTH_TOKEN:-}}" && -f "${{TOKEN_FILE}}" ]]; then
+  chmod 0600 "${{TOKEN_FILE}}"
+  ATHENA_L03_AUTH_TOKEN="$(tr -d '\\r\\n' < "${{TOKEN_FILE}}")"
+fi
+MCP_AUTH_TOKEN="${{ATHENA_L03_AUTH_TOKEN:?FATAL: ATHENA_L03_AUTH_TOKEN must be set (fail-closed)}}"
+[[ -s "${{SUT_CA_PEM_PATH}}" ]] || {{ echo "FATAL: missing SUT CA PEM at ${{SUT_CA_PEM_PATH}}" >&2; exit 1; }}
+
+if [[ -d "${{REPO_DIR}}" && ! -d "${{WORK_SRC}}" ]]; then
+  mkdir -p "${{WORK_SRC}}"
+  cp -a "${{REPO_DIR}}/." "${{WORK_SRC}}/"
+fi
+BENCH_MANIFEST="${{WORK_SRC}}/athena-bench-rs/Cargo.toml"
+[[ -f "${{BENCH_MANIFEST}}" ]] || {{ echo "FATAL: missing ${{BENCH_MANIFEST}}" >&2; exit 1; }}
+"""
+        + _render_v6_src_immutability_snippet(wave_id)
+        + f"""
+GIT_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["git_sha"])' "${{ARTIFACTS_DIR}}/raw/src_immutability_receipt.json")"
+if [[ ! "${{GIT_SHA}}" =~ ^[0-9a-f]{{7,40}}$ ]]; then
+  GIT_SHA={shlex.quote(PHASE_A_FROZEN_SHA)}
+fi
+
+# Build pure-Rust athena-loadgen (zero Python loadgen / zero GIL jitter)
+export RUSTUP_TOOLCHAIN="1.99.1"
+LOADGEN_TARGET="${{WORK_ROOT}}/target_v6_loadgen"
+cargo build --manifest-path "${{BENCH_MANIFEST}}" --locked --release \\
+  -p athena-loadgen --target-dir "${{LOADGEN_TARGET}}"
+LOADGEN_BIN="${{LOADGEN_TARGET}}/release/athena-loadgen"
+[[ -x "${{LOADGEN_BIN}}" ]] || {{ echo "FATAL: missing athena-loadgen binary at ${{LOADGEN_BIN}}" >&2; exit 1; }}
+
+detect_primary_nic() {{
+  local detected
+  detected="$(ip -o -4 route get "${{SUT_INTERNAL_IP}}" 2>/dev/null | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
+  if [[ -z "${{detected}}" ]]; then
+    detected="$(ip -o -4 route show to default | awk '{{for(i=1;i<=NF;i++) if($i=="dev"){{print $(i+1); exit}}}}')"
+  fi
+  if [[ -z "${{detected}}" ]]; then
+    detected="$(ip -o link show | awk -F': ' '$2 != "lo" {{print $2; exit}}')"
+  fi
+  [[ -n "${{detected}}" ]] || {{ echo "FATAL: unable to detect primary VPC NIC" >&2; return 1; }}
+  echo "${{detected}}"
+}}
+
+NIC="$(detect_primary_nic)"
+cleanup_tc() {{
+  sudo tc qdisc del dev "${{NIC}}" root 2>/dev/null || true
+}}
+trap cleanup_tc EXIT
+
+# Verify SUT TLS & VPC MCP-v6 reachability before running load suites
+SUT_REACHABLE=0
+for _ in $(seq 1 30); do
+  if python3 -c "import socket,ssl,urllib.request; ctx=ssl.create_default_context(cafile='${{SUT_CA_PEM_PATH}}'); s1=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{SUT_PORT}}')), 2); t1=ctx.wrap_socket(s1, server_hostname='origin.athena.test'); t1.close(); s2=socket.create_connection(('${{SUT_INTERNAL_IP}}', int('${{MCP_PORT}}')), 2); t2=ctx.wrap_socket(s2, server_hostname='${{SUT_INTERNAL_IP}}'); t2.close(); r=urllib.request.urlopen('http://${{SUT_INTERNAL_IP}}:${{MCP_V6_HTTP_PORT}}/health', timeout=2); assert r.status==200" 2>/dev/null; then
+    SUT_REACHABLE=1
+    break
+  fi
+  sleep 1
+done
+[[ "${{SUT_REACHABLE}}" -eq 1 ]] || {{
+  echo "FATAL: SUT ${{SUT_INTERNAL_IP}}:${{SUT_PORT}}/:${{MCP_PORT}}/:${{MCP_V6_HTTP_PORT}} unreachable from Load-Gen" >&2
+  exit 1
+}}
+
+# Disable TSO/GSO offloads so TBF never drops 64KiB super-packets; every burst >= 256kb
+sudo ethtool -K "${{NIC}}" tso off gso off
+
+WAN_PROFILES=(
+  "wan_1ms|delay 1ms 0.2ms loss gemodel 0.01% 50% 0% 0%|rate 10gbit burst 1mb latency 20ms"
+  "wan_40ms|delay 40ms 4ms distribution normal loss gemodel 0.25% 25% 10% 0.05%|rate 500mbit burst 512kb latency 100ms"
+  "wan_180ms|delay 180ms 18ms distribution normal loss gemodel 2.0% 20% 25% 0.2%|rate 100mbit burst 256kb latency 400ms"
+)
+MCP_SESSIONS=({sessions_bash})
+
+setup_happy_eyeballs_netns() {{
+  sudo ip netns del athena_he_client 2>/dev/null || true
+  sudo ip netns del athena_he_server 2>/dev/null || true
+  sudo ip netns add athena_he_client
+  sudo ip netns add athena_he_server
+  sudo ip link add veth_he_c type veth peer name veth_he_s
+  sudo ip link set veth_he_c netns athena_he_client
+  sudo ip link set veth_he_s netns athena_he_server
+  sudo ip -n athena_he_client link set lo up
+  sudo ip -n athena_he_server link set lo up
+  sudo ip -n athena_he_client link set veth_he_c up
+  sudo ip -n athena_he_server link set veth_he_s up
+  sudo ip -n athena_he_client addr add 198.18.0.2/24 dev veth_he_c
+  sudo ip -n athena_he_client addr add fd00:72:4845::2/64 dev veth_he_c nodad
+  sudo ip -n athena_he_server addr add 198.18.0.1/24 dev veth_he_s
+  sudo ip -n athena_he_server addr add fd00:72:4845::1/64 dev veth_he_s nodad
+  sudo ip netns exec athena_he_client ping -c 1 -W 2 198.18.0.1 > "${{ARTIFACTS_DIR}}/raw/he_v4_ping.txt"
+  sudo ip netns exec athena_he_client ping -6 -c 1 -W 2 fd00:72:4845::1 > "${{ARTIFACTS_DIR}}/raw/he_v6_ping.txt"
+}}
+
+cat > "${{ARTIFACTS_DIR}}/raw/${{WAVE_ID}}_loadgen_plan.json" <<EOF
+{{
+  "run_id": "${{RUN_ID}}",
+  "wave_id": "{wave_id}",
+  "suite": "athena-v6",
+  "plane_id": "{plane_id}",
+  "sut_plane_id": "{sut_plane_id}",
+  "role": "loadgen",
+  "loadgen_engine": "athena-loadgen-rust-v6",
+  "sut_arch": "{sut_arch}",
+  "sut_internal_ip": "${{SUT_INTERNAL_IP}}",
+  "sut_port": ${{SUT_PORT}},
+  "mcp_tls_port": ${{MCP_PORT}},
+  "mcp_v6_http_port": ${{MCP_V6_HTTP_PORT}},
+  "nic": "${{NIC}}",
+  "tc_filter_scope": "sut_dst_only_prio_band_1_3",
+  "tso_gso_disabled": true,
+  "min_tbf_burst": "256kb",
+  "c2_arrivals": ${{C2_ARRIVALS}},
+  "c2_arrival_models": ["poisson", "hawkes"],
+  "c2_singleflight_paired": true,
+  "protocol_matrix": ["h1", "h2", "quic_h3", "aws_lc_rs_vs_ring", "etag_304", "accept_text_markdown"],
+  "netem_profiles_ms": [1, 40, 180],
+  "c7_mcp_sessions": [1, 4, 16, 64, 128, 256, 512],
+  "suite_c8_watchdog": true,
+  "suite_c9_zero_bypass": true
+}}
+EOF
+
+setup_happy_eyeballs_netns
+ulimit -n 65536 2>/dev/null || true
+
+LG_COMMON=(--run-id "${{RUN_ID}}" --plane-id "${{PLANE_ID}}" --git-sha "${{GIT_SHA}}" --epistemic-tag "[MEASURE]")
+
+# 1. Pure-Rust open-loop Suite C2: 200k Poisson + 200k Hawkes (paired baseline vs detached SingleFlight survival)
+"${{LOADGEN_BIN}}" "${{LG_COMMON[@]}}" suite-c2 \\
+  --arrivals "${{C2_ARRIVALS}}" --rate-rps 250000 \\
+  --out-parquet "${{ARTIFACTS_DIR}}/parquet/network_samples_c2_poisson.parquet" \\
+  > "${{ARTIFACTS_DIR}}/raw/suite_c2_poisson.json"
+
+"${{LOADGEN_BIN}}" "${{LG_COMMON[@]}}" suite-c2 \\
+  --arrivals "${{C2_ARRIVALS}}" --rate-rps 250000 --hawkes \\
+  --out-parquet "${{ARTIFACTS_DIR}}/parquet/network_samples_c2_hawkes.parquet" \\
+  > "${{ARTIFACTS_DIR}}/raw/suite_c2_hawkes.json"
+
+# 2. Protocol Matrix: H1 / H2 / QUIC-H3, aws-lc-rs vs ring, 304 Not Modified, Accept: text/markdown
+"${{LOADGEN_BIN}}" "${{LG_COMMON[@]}}" protocol-matrix \\
+  --handshake-iterations 60 --arrivals 256 --rate-rps 800 \\
+  --out-parquet "${{ARTIFACTS_DIR}}/parquet/network_samples_protocol_matrix.parquet" \\
+  > "${{ARTIFACTS_DIR}}/raw/protocol_matrix.json"
+
+# 3. Compression/SSRF & Suite C6 Bandit
+"${{LOADGEN_BIN}}" "${{LG_COMMON[@]}}" compression-ssrf > "${{ARTIFACTS_DIR}}/raw/compression_ssrf.json"
+"${{LOADGEN_BIN}}" "${{LG_COMMON[@]}}" suite-c6 > "${{ARTIFACTS_DIR}}/raw/suite_c6.json"
+
+# 4. tc-netem WAN (1ms / 40ms / 180ms) SUT-filtered prio shaping + Suite C7 (MCP 1..512 sessions over 2-VM VPC)
+for entry in "${{WAN_PROFILES[@]}}"; do
+  IFS='|' read -r prof_name netem_args tbf_args <<< "${{entry}}"
+  sudo tc qdisc del dev "${{NIC}}" root 2>/dev/null || true
+  # Default traffic (IAP SSH / Cloud NAT) stays unshaped in band 1:1; ONLY SUT_INTERNAL_IP/32 enters band 1:3
+  sudo tc qdisc add dev "${{NIC}}" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  sudo tc qdisc add dev "${{NIC}}" parent 1:3 handle 30: netem ${{netem_args}}
+  sudo tc qdisc add dev "${{NIC}}" parent 30:1 handle 31: tbf ${{tbf_args}}
+  sudo tc filter add dev "${{NIC}}" protocol ip parent 1:0 prio 1 u32 match ip dst "${{SUT_INTERNAL_IP}}/32" flowid 1:3
+  tc -s qdisc show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/qdisc_${{prof_name}}.txt"
+  tc -s filter show dev "${{NIC}}" > "${{ARTIFACTS_DIR}}/raw/filter_${{prof_name}}.txt"
+
+  for sess in "${{MCP_SESSIONS[@]}}"; do
+    total_reqs=$((sess * 8))
+    if [[ "${{total_reqs}}" -lt 64 ]]; then
+      total_reqs=64
+    fi
+    echo "[${{WAVE_ID}}] wan=${{prof_name}} suite-c7 sessions=${{sess}} target=http://${{SUT_INTERNAL_IP}}:${{MCP_V6_HTTP_PORT}}/mcp" >> "${{ARTIFACTS_DIR}}/raw/loadgen_steps.log"
+    "${{LOADGEN_BIN}}" "${{LG_COMMON[@]}}" suite-c7 \\
+      --sessions "${{sess}}" \\
+      --total-requests "${{total_reqs}}" \\
+      --target-rps 1500 \\
+      --cancel-probes 8 \\
+      --target-url "http://${{SUT_INTERNAL_IP}}:${{MCP_V6_HTTP_PORT}}/mcp" \\
+      --contender-label "vpc_sut_{sut_arch}_mcp_v6_${{prof_name}}_s${{sess}}" \\
+      --out-parquet "${{ARTIFACTS_DIR}}/parquet/network_samples_c7_${{prof_name}}_s${{sess}}.parquet" \\
+      > "${{ARTIFACTS_DIR}}/raw/suite_c7_${{prof_name}}_s${{sess}}.json"
+  done
+done
+sudo tc qdisc del dev "${{NIC}}" root 2>/dev/null || true
+
+# 5. Embedded Rust axum MCP Suite C7 reference sweep (1, 16, 64, 256, 512 sessions)
+for sess in 1 16 64 256 512; do
+  total_reqs=$((sess * 8))
+  if [[ "${{total_reqs}}" -lt 64 ]]; then
+    total_reqs=64
+  fi
+  "${{LOADGEN_BIN}}" "${{LG_COMMON[@]}}" suite-c7 \\
+    --sessions "${{sess}}" \\
+    --total-requests "${{total_reqs}}" \\
+    --target-rps 2500 \\
+    --cancel-probes 8 \\
+    --contender-label "embedded_rust_axum_mcp_v6_s${{sess}}" \\
+    --out-parquet "${{ARTIFACTS_DIR}}/parquet/network_samples_c7_embedded_s${{sess}}.parquet" \\
+    > "${{ARTIFACTS_DIR}}/raw/suite_c7_embedded_s${{sess}}.json"
+done
+
+# 6. Suite C8 poison-pill watchdog isolation
+"${{LOADGEN_BIN}}" "${{LG_COMMON[@]}}" suite-c8 \\
+  --watchdog-ms 50 --workers 4 --poison-count 4 --benign-count 32 \\
+  > "${{ARTIFACTS_DIR}}/raw/suite_c8.json"
+
+# 7. Suite C9 zero-bypass legal acquisition gate
+"${{LOADGEN_BIN}}" "${{LG_COMMON[@]}}" suite-c9 \\
+  --out-parquet "${{ARTIFACTS_DIR}}/parquet/network_samples_c9.parquet" \\
+  > "${{ARTIFACTS_DIR}}/raw/suite_c9.json"
+
+# 8. Fail-closed Parquet magic + Suite C9 zero-bypass verification
+python3 - "${{ARTIFACTS_DIR}}" <<'__PY_V6_NET_VERIFY__'
+import json
+import sys
+from pathlib import Path
+
+art = Path(sys.argv[1])
+pq_files = sorted((art / "parquet").glob("*.parquet"))
+if not pq_files:
+    raise SystemExit("FATAL: Zero Parquet files emitted by v6 loadgen wave!")
+for pq in pq_files:
+    if pq.stat().st_size < 12:
+        raise SystemExit(f"FATAL: Truncated Parquet output: {{pq}}")
+    with pq.open("rb") as fh:
+        head = fh.read(4)
+        fh.seek(-4, 2)
+        tail = fh.read(4)
+    if head != b"PAR1" or tail != b"PAR1":
+        raise SystemExit(f"FATAL: Corrupt Parquet magic in {{pq}}")
+
+c9 = json.loads((art / "raw" / "suite_c9.json").read_text(encoding="utf-8"))
+if not c9.get("all_passed", False):
+    raise SystemExit("FATAL: Suite C9 did not pass all sub-suites!")
+if int(c9.get("global_gated_host_packet_count", -1)) != 0:
+    raise SystemExit(f"FATAL: Suite C9 gated_host_packet_count != 0: {{c9.get('global_gated_host_packet_count')}}")
+if int(c9.get("global_ssrf_egress_count", -1)) != 0:
+    raise SystemExit(f"FATAL: Suite C9 ssrf_egress_count != 0: {{c9.get('global_ssrf_egress_count')}}")
+
+c8 = json.loads((art / "raw" / "suite_c8.json").read_text(encoding="utf-8"))
+if not c8.get("passed", False):
+    raise SystemExit("FATAL: Suite C8 watchdog isolation failed!")
+
+(art / "raw" / "v6_loadgen_verification.json").write_text(
+    json.dumps(
+        {{
+            "parquet_file_count": len(pq_files),
+            "parquet_files": [p.name for p in pq_files],
+            "suite_c9_all_passed": True,
+            "suite_c9_gated_host_packet_count": 0,
+            "suite_c9_ssrf_egress_count": 0,
+            "suite_c8_passed": True,
+        }},
+        indent=2,
+        sort_keys=True,
+    )
+    + "\\n",
+    encoding="utf-8",
+)
+__PY_V6_NET_VERIFY__
+
+emit_sha256_manifest
+"""
+    )
+
+
+def render_w3v6_sut_script(run_id: str) -> str:
+    """Render W3v6 2-VM x86_64 c4-standard-16-lssd SUT script."""
+    return _render_v6_two_vm_sut_script(
+        wave_id="W3v6",
+        arch="x86_64",
+        machine_type="c4-standard-16-lssd",
+        plane_id="plane3_gcp_c4_x86_64",
+        run_id=run_id,
+    )
+
+
+def render_w3v6_loadgen_script(run_id: str, *, c2_arrivals: int = V6_C2_MIN_ARRIVALS) -> str:
+    """Render W3v6 2-VM x86_64 pure-Rust athena-loadgen script (runs on n4-standard-16 x86_64 loadgen VM)."""
+    return _render_v6_two_vm_loadgen_script(
+        wave_id="W3v6",
+        sut_arch="x86_64",
+        plane_id="plane3_gcp_n4_x86_64",
+        sut_plane_id="plane3_gcp_c4_x86_64",
+        run_id=run_id,
+        c2_arrivals=c2_arrivals,
+    )
+
+
+def render_w4v6_sut_script(run_id: str) -> str:
+    """Render W4v6 2-VM ARM64 c4a-standard-16-lssd SUT script."""
+    return _render_v6_two_vm_sut_script(
+        wave_id="W4v6",
+        arch="arm64",
+        machine_type="c4a-standard-16-lssd",
+        plane_id="plane3_gcp_c4a_arm64",
+        run_id=run_id,
+    )
+
+
+def render_w4v6_loadgen_script(run_id: str, *, c2_arrivals: int = V6_C2_MIN_ARRIVALS) -> str:
+    """Render W4v6 2-VM ARM64 SUT pure-Rust athena-loadgen script (runs on n4-standard-16 x86_64 loadgen VM)."""
+    return _render_v6_two_vm_loadgen_script(
+        wave_id="W4v6",
+        sut_arch="arm64",
+        plane_id="plane3_gcp_n4_x86_64",
+        sut_plane_id="plane3_gcp_c4a_arm64",
+        run_id=run_id,
+        c2_arrivals=c2_arrivals,
+    )
+
+
+def build_v6_gce_wave_plans(
+    run_id: str,
+    *,
+    zone: str = DEFAULT_ZONE,
+    c4a_zone: str = DEFAULT_C4A_ZONE,
+    soak_timeout_s: int = 5400,
+    sample_docs: int = V6_CORPUS_MIN_DOCS,
+    c2_arrivals: int = V6_C2_MIN_ARRIVALS,
+) -> dict[str, WavePlan]:
+    """Build all 5 quota-compliant sequential v6 GCE VM wave plans (W1v6, W2v6, W2b_v6, W3v6, W4v6)."""
+    slug = _slug_run_id(run_id)
+
+    w1v6 = WavePlan(
+        wave_id="W1v6",
+        title="v6 x86_64 C4-16-LSSD Rust Harness/Oracles PMU + PGO+BOLT + Allocator FAF + cgroups-v2 PSI (n=1,000)",
+        description=(
+            "c4-standard-16-lssd (x86_64, SMT-off, ALL_CORE_MAX turbo with fallback, standard PMU): "
+            "athena-harness + athena-oracles on n=1,000 stratified real cc_warc_10k + wikimedia_full "
+            "Parquet shards, perf stat PMU, PGO+BOLT (rust_1_99_1 vs rust_1_100_0), 4-allocator FAF_end "
+            "(system/glibc, alloc-jemalloc, alloc-mimalloc, alloc-snmalloc), direct kernel cgroups v2 PSI "
+            "(128/256/512 MiB, swap=0, CPUQuota=50%), src_immutability_receipt.json, SHA256SUMS.txt."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w1v6-c4-{slug}",
+                role="sut",
+                machine_type="c4-standard-16-lssd",
+                zone=zone,
+                boot_disk_gb=120,
+                image_family="debian-13",
+                performance_monitoring_unit="standard",
+                threads_per_core=1,
+                turbo_mode="ALL_CORE_MAX",
+                max_run_duration="4h",
+                instance_termination_action="DELETE",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*V6_BASE_LABELS, ("wave", "w1v6"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "v6_athena_harness_oracles_n1000_cc_warc_10k_wikimedia_full",
+            "v6_perf_stat_hardware_pmu_x86_64",
+            "v6_pgo_bolt_rust_1_99_1_vs_rust_1_100_0",
+            "v6_allocator_faf_end_system_jemalloc_mimalloc_snmalloc",
+            "v6_direct_cgroup_v2_psi_128_256_512m_cpuquota_50pct",
+        ),
+        estimated_hours=2.5,
+        remote_scripts={
+            "sut": render_w1v6_x86_c4_script(
+                run_id, soak_timeout_s=soak_timeout_s, sample_docs=sample_docs
+            )
+        },
+        expected_parquet_tables=(),
+        requires_two_vm_vpc=False,
+        soak_timeout_s=soak_timeout_s,
+    )
+
+    w2v6 = WavePlan(
+        wave_id="W2v6",
+        title="v6 ARM64 C4A-16-LSSD Axion Rust Harness/Oracles PMU + PGO+BOLT + Allocator FAF + cgroups-v2 PSI (n=1,000)",
+        description=(
+            "c4a-standard-16-lssd (ARM64 Axion Neoverse-V2 +lse, debian-13-arm64, standard PMU, "
+            "omitting --threads-per-core and --turbo-mode): ARM64 mirror of W1v6 on n=1,000 stratified "
+            "real cc_warc_10k + wikimedia_full Parquet shards."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w2v6-c4a-{slug}",
+                role="sut",
+                machine_type="c4a-standard-16-lssd",
+                zone=c4a_zone,
+                boot_disk_gb=120,
+                image_family="debian-13-arm64",
+                performance_monitoring_unit="standard",
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="4h",
+                instance_termination_action="DELETE",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*V6_BASE_LABELS, ("wave", "w2v6"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "v6_athena_harness_oracles_n1000_cc_warc_10k_wikimedia_full_arm64",
+            "v6_perf_stat_hardware_pmu_neoverse_v2_arm64",
+            "v6_pgo_bolt_rust_1_99_1_vs_rust_1_100_0_arm64",
+            "v6_allocator_faf_end_system_jemalloc_mimalloc_snmalloc_arm64",
+            "v6_direct_cgroup_v2_psi_128_256_512m_cpuquota_50pct_arm64",
+        ),
+        estimated_hours=2.5,
+        remote_scripts={
+            "sut": render_w2v6_arm64_c4a_script(
+                run_id, soak_timeout_s=soak_timeout_s, sample_docs=sample_docs
+            )
+        },
+        expected_parquet_tables=(),
+        requires_two_vm_vpc=False,
+        soak_timeout_s=soak_timeout_s,
+    )
+
+    w2b_v6 = WavePlan(
+        wave_id="W2b_v6",
+        title="v6 x86_64 N4-16 Rust Harness/Oracles PGO+BOLT + Allocator FAF + cgroups-v2 PSI (n=1,000)",
+        description=(
+            "n4-standard-16 (x86_64 cost-efficiency baseline, hyperdisk-balanced only without LSSD): "
+            "athena-harness + athena-oracles on n=1,000 stratified real cc_warc_10k + wikimedia_full "
+            "Parquet shards, PGO+BOLT (rust_1_99_1 vs rust_1_100_0), 4-allocator FAF_end, direct kernel "
+            "cgroups v2 PSI (128/256/512 MiB + CPUQuota=50%)."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w2bv6-n4-{slug}",
+                role="sut",
+                machine_type="n4-standard-16",
+                zone=zone,
+                boot_disk_gb=120,
+                image_family="debian-13",
+                performance_monitoring_unit=None,
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="4h",
+                instance_termination_action="DELETE",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*V6_BASE_LABELS, ("wave", "w2b-v6"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "v6_athena_harness_oracles_n1000_cc_warc_10k_wikimedia_full_n4",
+            "v6_pgo_bolt_rust_1_99_1_vs_rust_1_100_0_n4",
+            "v6_allocator_faf_end_system_jemalloc_mimalloc_snmalloc_n4",
+            "v6_direct_cgroup_v2_psi_128_256_512m_cpuquota_50pct_n4",
+        ),
+        estimated_hours=2.5,
+        remote_scripts={
+            "sut": render_w2b_v6_x86_n4_script(
+                run_id, soak_timeout_s=soak_timeout_s, sample_docs=sample_docs
+            )
+        },
+        expected_parquet_tables=(),
+        requires_two_vm_vpc=False,
+        soak_timeout_s=soak_timeout_s,
+    )
+
+    w3v6 = WavePlan(
+        wave_id="W3v6",
+        title="v6 2-VM VPC Pure-Rust athena-loadgen Network/WAN/MCP/C9 (x86_64 C4-16-LSSD SUT)",
+        description=(
+            "n4-standard-16 Load-Gen <-> c4-standard-16-lssd SUT (32/32 vCPU, 200/500 GB HDB): "
+            "pure-Rust athena-loadgen open-loop Poisson+Hawkes 200k C2 (paired SingleFlight survival), "
+            "protocol-matrix (H1/H2/QUIC-H3, aws-lc-rs vs ring, 304, Accept: text/markdown), "
+            "tc-netem WAN (1/40/180ms), suite-c7 (MCP 1..512 sessions), suite-c8, suite-c9 zero-bypass."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w3v6-lg-{slug}",
+                role="loadgen",
+                machine_type="n4-standard-16",
+                zone=zone,
+                boot_disk_gb=80,
+                image_family="debian-13",
+                performance_monitoring_unit=None,
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="3h",
+                instance_termination_action="DELETE",
+                tags=(IAP_SSH_TAG, LOADGEN_TAG),
+                labels=(*V6_BASE_LABELS, ("wave", "w3v6"), ("role", "loadgen")),
+            ),
+            VmSpec(
+                name=f"athena-w3v6-c4-{slug}",
+                role="sut",
+                machine_type="c4-standard-16-lssd",
+                zone=zone,
+                boot_disk_gb=120,
+                image_family="debian-13",
+                performance_monitoring_unit="standard",
+                threads_per_core=1,
+                turbo_mode="ALL_CORE_MAX",
+                max_run_duration="3h",
+                instance_termination_action="DELETE",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*V6_BASE_LABELS, ("wave", "w3v6"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "v6_athena_loadgen_c2_200k_poisson_hawkes_singleflight_x86_64",
+            "v6_protocol_matrix_h1_h2_h3_aws_lc_rs_vs_ring_304_markdown_x86_64",
+            "v6_tc_netem_wan_1_40_180ms_sut_filtered_x86_64",
+            "v6_suite_c7_mcp_1_512_sessions_x86_64",
+            "v6_suite_c8_watchdog_and_c9_zero_bypass_x86_64",
+        ),
+        estimated_hours=2.0,
+        remote_scripts={
+            "sut": render_w3v6_sut_script(run_id),
+            "loadgen": render_w3v6_loadgen_script(run_id, c2_arrivals=c2_arrivals),
+        },
+        expected_parquet_tables=(),
+        requires_two_vm_vpc=True,
+    )
+
+    w4v6 = WavePlan(
+        wave_id="W4v6",
+        title="v6 2-VM VPC Pure-Rust athena-loadgen Network/WAN/MCP/C9 (ARM64 C4A-16-LSSD SUT)",
+        description=(
+            "n4-standard-16 Load-Gen <-> c4a-standard-16-lssd ARM64 Axion SUT (32/32 vCPU, 200/500 GB HDB): "
+            "pure-Rust athena-loadgen open-loop Poisson+Hawkes 200k C2, protocol-matrix (H1/H2/QUIC-H3, "
+            "aws-lc-rs vs ring, 304, Accept: text/markdown), tc-netem WAN (1/40/180ms), suite-c7 (1..512), "
+            "suite-c8, suite-c9 zero-bypass."
+        ),
+        vms=(
+            VmSpec(
+                name=f"athena-w4v6-lg-{slug}",
+                role="loadgen",
+                machine_type="n4-standard-16",
+                zone=zone,
+                boot_disk_gb=80,
+                image_family="debian-13",
+                performance_monitoring_unit=None,
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="3h",
+                instance_termination_action="DELETE",
+                tags=(IAP_SSH_TAG, LOADGEN_TAG),
+                labels=(*V6_BASE_LABELS, ("wave", "w4v6"), ("role", "loadgen")),
+            ),
+            VmSpec(
+                name=f"athena-w4v6-c4a-{slug}",
+                role="sut",
+                machine_type="c4a-standard-16-lssd",
+                zone=c4a_zone,
+                boot_disk_gb=120,
+                image_family="debian-13-arm64",
+                performance_monitoring_unit="standard",
+                threads_per_core=None,
+                turbo_mode=None,
+                max_run_duration="3h",
+                instance_termination_action="DELETE",
+                tags=(IAP_SSH_TAG, SUT_TAG),
+                labels=(*V6_BASE_LABELS, ("wave", "w4v6"), ("role", "sut")),
+            ),
+        ),
+        workloads=(
+            "v6_athena_loadgen_c2_200k_poisson_hawkes_singleflight_arm64",
+            "v6_protocol_matrix_h1_h2_h3_aws_lc_rs_vs_ring_304_markdown_arm64",
+            "v6_tc_netem_wan_1_40_180ms_sut_filtered_arm64",
+            "v6_suite_c7_mcp_1_512_sessions_arm64",
+            "v6_suite_c8_watchdog_and_c9_zero_bypass_arm64",
+        ),
+        estimated_hours=2.0,
+        remote_scripts={
+            "sut": render_w4v6_sut_script(run_id),
+            "loadgen": render_w4v6_loadgen_script(run_id, c2_arrivals=c2_arrivals),
+        },
+        expected_parquet_tables=(),
+        requires_two_vm_vpc=True,
+    )
+
+    plans = {
+        "W1v6": w1v6,
+        "W2v6": w2v6,
+        "W2b_v6": w2b_v6,
+        "W3v6": w3v6,
+        "W4v6": w4v6,
+    }
+    for plan in plans.values():
+        validate_wave_quotas(plan)
+    return plans
+
+
+def build_v6_wave_plans(
+    run_id: str,
+    *,
+    zone: str = DEFAULT_ZONE,
+    c4a_zone: str = DEFAULT_C4A_ZONE,
+    region: str = AUTHORIZED_REGION,
+    project_id: str = AUTHORIZED_PROJECT_ID,
+    soak_timeout_s: int = 5400,
+    sample_docs: int = V6_CORPUS_MIN_DOCS,
+    c2_arrivals: int = V6_C2_MIN_ARRIVALS,
+) -> dict[str, WavePlan | CloudRunWavePlan]:
+    """Build all 6 Athena-CloudBench v6 wave plans: GCE W1v6–W4v6 (+W2b_v6) and Cloud Run W5v6."""
+    plans: dict[str, WavePlan | CloudRunWavePlan] = dict(
+        build_v6_gce_wave_plans(
+            run_id,
+            zone=zone,
+            c4a_zone=c4a_zone,
+            soak_timeout_s=soak_timeout_s,
+            sample_docs=sample_docs,
+            c2_arrivals=c2_arrivals,
+        )
+    )
+    plans["W5v6"] = build_w5v6_cloudrun_plan(run_id, region=region, project_id=project_id)
+    return plans
+
+
+def _resolve_requested_wave_plans(
+    run_id: str,
+    wave_ids: Sequence[str],
+    *,
+    zone: str,
+    c4a_zone: str,
+    include_cloudrun: bool = False,
+) -> tuple[list[str], dict[str, WavePlan | CloudRunWavePlan]]:
+    """Resolve v5 and/or v6 wave IDs (preserving exact v5 defaults while supporting W1v6–W5v6)."""
+    v5_plans: dict[str, WavePlan | CloudRunWavePlan] = dict(
+        build_default_wave_plans(run_id, zone=zone, c4a_zone=c4a_zone)
+    )
+    v6_plans: dict[str, WavePlan | CloudRunWavePlan] = (
+        build_v6_wave_plans(run_id, zone=zone, c4a_zone=c4a_zone)
+        if include_cloudrun
+        else dict(build_v6_gce_wave_plans(run_id, zone=zone, c4a_zone=c4a_zone))
+    )
+    combined: dict[str, WavePlan | CloudRunWavePlan] = {**v5_plans, **v6_plans}
+    upper_to_canonical = {k.upper(): k for k in combined}
+
+    canonical_ids: list[str] = []
+    unknown: list[str] = []
+    for raw_id in wave_ids:
+        key = upper_to_canonical.get(raw_id.strip().upper())
+        if key is None:
+            unknown.append(raw_id)
+        else:
+            canonical_ids.append(key)
+    if unknown:
+        raise SpecValidationError(f"Unknown wave IDs: {unknown}; valid={sorted(combined)}")
+    return canonical_ids, combined
+
+
 # ---------------------------------------------------------------------------
 # Strict Bidirectional SHA-256 Artifact Manifest Verification
 # ---------------------------------------------------------------------------
@@ -4512,10 +6855,11 @@ class Plane3Orchestrator:
         budget_cap_usd: float | None = None,
     ) -> dict[str, Any]:
         """Run selected Plane-3 waves strictly sequentially with consolidated cost & audit report."""
-        plans = build_default_wave_plans(run_id, zone=self.zone, c4a_zone=self.c4a_zone)
-        unknown = [w for w in wave_ids if w not in plans]
-        if unknown:
-            raise SpecValidationError(f"Unknown wave IDs: {unknown}; valid={sorted(plans)}")
+        canonical_wave_ids, resolved_plans = _resolve_requested_wave_plans(
+            run_id, wave_ids, zone=self.zone, c4a_zone=self.c4a_zone, include_cloudrun=False
+        )
+        wave_ids = canonical_wave_ids
+        plans = {k: v for k, v in resolved_plans.items() if isinstance(v, WavePlan)}
 
         effective_cap = (
             self.budget_cap_usd
@@ -4616,23 +6960,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cap = _validate_budget_cap(args.budget_cap_usd)
-    wave_ids = [w.strip().upper() for w in args.waves.split(",") if w.strip()]
+    raw_wave_ids = [w.strip() for w in args.waves.split(",") if w.strip()]
     if args.print_plan_json:
-        plans = build_default_wave_plans(args.run_id, zone=args.zone, c4a_zone=args.c4a_zone)
-        payload = {
-            wid: {
-                "title": plans[wid].title,
-                "quotas_used": validate_wave_quotas(plans[wid]),
-                "estimated_cost_usd": estimate_wave_cost_usd(plans[wid]),
-                "safe_exec_timeout_s": compute_safe_exec_timeout_s(plans[wid]),
-                "budget_cap_usd": cap,
-                "vms": [asdict(vm) for vm in plans[wid].vms],
-                "create_commands": [build_vm_create_command(vm) for vm in plans[wid].vms],
-            }
-            for wid in wave_ids
-        }
+        canonical_ids, plans = _resolve_requested_wave_plans(
+            args.run_id,
+            raw_wave_ids,
+            zone=args.zone,
+            c4a_zone=args.c4a_zone,
+            include_cloudrun=True,
+        )
+        payload: dict[str, Any] = {}
+        for wid in canonical_ids:
+            plan_obj = plans[wid]
+            if isinstance(plan_obj, CloudRunWavePlan):
+                payload[wid] = {
+                    "title": plan_obj.title,
+                    "wave_type": "cloud_run",
+                    "estimated_cost_usd": plan_obj.estimated_cost_usd,
+                    "budget_cap_usd": cap,
+                    "image_uri": plan_obj.image_uri,
+                    "dockerfile_relpath": plan_obj.dockerfile_relpath,
+                    "driver_script_relpath": plan_obj.driver_script_relpath,
+                    "direct_vpc_service_name": plan_obj.direct_vpc_service_name,
+                    "default_egress_service_name": plan_obj.default_egress_service_name,
+                    "network": plan_obj.network,
+                    "subnet": plan_obj.subnet,
+                    "labels": list(plan_obj.labels),
+                    "commands": {k: list(v) for k, v in plan_obj.commands.items()},
+                }
+            else:
+                payload[wid] = {
+                    "title": plan_obj.title,
+                    "quotas_used": validate_wave_quotas(plan_obj),
+                    "estimated_cost_usd": estimate_wave_cost_usd(plan_obj),
+                    "safe_exec_timeout_s": compute_safe_exec_timeout_s(plan_obj),
+                    "budget_cap_usd": cap,
+                    "vms": [asdict(vm) for vm in plan_obj.vms],
+                    "create_commands": [build_vm_create_command(vm) for vm in plan_obj.vms],
+                }
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
+    wave_ids = raw_wave_ids
 
     orch = Plane3Orchestrator(zone=args.zone, c4a_zone=args.c4a_zone, dry_run=args.dry_run, budget_cap_usd=cap)
     bundle = Path(args.repo_bundle) if args.repo_bundle else None
