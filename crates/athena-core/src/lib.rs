@@ -1,18 +1,49 @@
 #![forbid(unsafe_code)]
-//! Athena vNext core primitives: shared errors, budgets, semantic document types,
-//! compact grounded tables, parser backend interface, and outer-layer async traits.
+//! Athena vNext core primitives: WHATWG charset decoding, single-pass iterative DOM projection,
+//! airtight `SRC-IPI-001` visibility sanitization, Presentation MathML/LaTeX conversion,
+//! bounded grounded tables, LLM Markdown rendering, streaming AAE JSONL, and outer-layer traits.
 
+pub mod aae;
 pub mod config;
+pub mod dom;
 pub mod error;
+pub mod markdown;
 pub mod parser;
+pub mod projection;
+pub mod sanitizer;
+pub mod structured;
 pub mod table;
 pub mod traits;
 pub mod types;
 
-pub use config::{ExtractionConfig, ParseBudget};
+pub use aae::{
+    ContrastiveNegativeSample, ContrastiveTrainingRecord, DEFAULT_MAX_AAE_BYTES, LinkMode,
+    MerkleProvenanceTuple, compute_merkle_provenance, export_contrastive_jsonl_with_scores,
+    export_contrastive_training_records_with_scores, export_jsonl, export_jsonl_to_writer,
+    export_jsonl_with_highlights, export_jsonl_with_limit,
+};
+pub use config::{
+    BoilerplatePolicy, CommentUnwrapPolicy, ExtractionConfig, ParseBudget, ProjectionOptions,
+};
+pub use dom::{DomAdapter, DomNodeKind, FlatDom, FlatNode, ScraperDom, unwrap_comments_stateful};
 pub use error::{CoreError, CoreResult};
-pub use parser::{HtmlParserBackend, ParsedDocument, decode_html_bytes};
-pub use table::{CompactGroundedTable, GroundedCell, HeaderDictionary};
+pub use markdown::{
+    join_query_passages_markdown, render_parsed_markdown, render_parsed_markdown_with_limit,
+    render_projected_markdown, render_projected_markdown_with_limit,
+};
+pub use parser::{
+    DecodedHtml, Html5EverBackend, HtmlParserBackend, ParsedDocument, decode_html_bytes,
+    decode_html_whatwg, normalize_nfc_full,
+};
+pub use projection::{
+    AnnasArchiveRecord, ProjectedChunk, ProjectedDocument, extract_annas_archive_records,
+    is_cetd_boilerplate, project_bytes, project_dom, project_html,
+};
+pub use table::{
+    Cell, CompactGroundedTable, Grid, GridError, GroundedCell, HeaderDictionary, Row,
+    TableGroundingStats, expand, expand_tolerant, expand_tolerant_with_slot_limit,
+    expand_with_slot_limit, ground_grid_cells_compact,
+};
 pub use traits::{
     BoxFuture, BrowserFallback, BrowserRenderRequest, BrowserRenderResponse, BrowserRenderTrigger,
     EgressRequest, EgressResponse, EgressTransport, OuterLayerProvenance, QualityDimensionScore,
