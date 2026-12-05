@@ -327,6 +327,58 @@ console.log("NODE_DOM_SMOKE_OK");
             errs_sz = mod.validate_against_contract(bundle, "x" * (2 * 1024 * 1024 + 5), contract)
             self.assertTrue(any("2 MiB" in e for e in errs_sz))
 
+    def test_full_3plane_plus_plane2_has_zero_pending_waves_and_zero_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "results"
+            out = pathlib.Path(tmp) / "out"
+            populate_minimal_plane1(root, decision_status="HOLD")
+
+            # Add W1v6, W2b_v6, W3v6 (sut+loadgen), W4v6 (sut+loadgen), plane2, and unified_3plane
+            for wk, arch in (("W1v6", "x86_64"), ("W2b_v6", "x86_64")):
+                wd = root / "plane3_gcp" / wk
+                (wd / "raw").mkdir(parents=True, exist_ok=True)
+                (wd / "raw/lscpu.txt").write_text(f"Architecture: {arch}\nCPU(s): 16\n", encoding="utf-8")
+                (wd / "SHA256SUMS.txt").write_text("0" * 64 + "  raw/lscpu.txt\n", encoding="utf-8")
+            for wk in ("W3v6", "W4v6"):
+                wd = root / "plane3_gcp" / wk
+                (wd / "sut").mkdir(parents=True, exist_ok=True)
+                (wd / "sut/SHA256SUMS.txt").write_text("0" * 64 + "  sut.log\n", encoding="utf-8")
+                raw = wd / "loadgen/raw"
+                raw.mkdir(parents=True, exist_ok=True)
+                (wd / "loadgen/SHA256SUMS.txt").write_text("0" * 64 + "  raw/protocol_matrix.json\n", encoding="utf-8")
+                write_json(raw / "protocol_matrix.json", {"tls_handshakes": {"aws_lc_rs": {"p50_us": 632.0}, "ring": {"p50_us": 1847.0}}, "quic_h3_probe": {"p50_us": 52.0}, "etag_304": {"bytes_saved": 2656}, "accept_markdown": {"reduction_ratio": 0.9611}})
+                write_json(raw / "suite_c2_poisson.json", {"baseline_errors": 633, "candidate_errors": 0, "candidate_coalesced_followers": 35442, "survival_probe": {"candidate_survival_rate": 1.0}})
+                write_json(raw / "suite_c7_wan_1ms_s512.json", {"achieved_rps": 1496.4, "error_count": 0})
+                write_json(raw / "suite_c9.json", {"subsuites": [{"passed": True}], "global_gated_host_packet_count": 0, "global_ssrf_egress_count": 0})
+            p2 = root / "plane2"
+            write_json(p2 / "gha_run_v6.json", {
+                "run_id": 123456789,
+                "head_sha": "deadbeef",
+                "conclusion": "success",
+                "html_url": "https://github.com/example/Athena/actions/runs/123456789",
+                "jobs": [{"name": "audit", "status": "completed", "conclusion": "success"}],
+                "artifacts": [{"name": "athena-sec-fuzz-sarif-123456789", "size_in_bytes": 42000, "expired": False}],
+            })
+            (p2 / "SHA256SUMS.txt").write_text("0" * 64 + "  gha_run_v6.json\n", encoding="utf-8")
+            u3 = root / "unified_3plane"
+            write_json(u3 / "decision_bundle_v6_3plane.json", json.loads((root / "plane1_mac/decision_bundle_v6.json").read_text()))
+            write_json(u3 / "analysis_v6_3plane.json", {"unified_verify_ledger_strict": {"passed": True, "violations": 0, "total_rows": 3548169}, "duckdb_audit_violations": 0, "total_rows_across_all_planes": 4306933})
+
+            rc = mod.main(["--results-root", str(root), "--out-dir", str(out), "--contract", str(CONTRACT_PATH), "--strict"])
+            self.assertEqual(rc, 0)
+            bundle = json.loads((out / "ui_bundle_v6.json").read_text(encoding="utf-8"))
+            html = (out / "explorer_v6.html").read_text(encoding="utf-8")
+
+            ps = bundle["governance"]["planes_status"]
+            self.assertEqual(ps["plane1_mac_m1_pro"]["status"], "verified")
+            self.assertEqual(ps["plane1_orbstack_linux_arm64"]["status"], "verified")
+            self.assertEqual(ps["plane2_github_actions"]["status"], "verified")
+            self.assertEqual(ps["plane3_gcp_overall"]["status"], "verified")
+            for wk in ("W1v6", "W2v6", "W2b_v6", "W3v6", "W4v6", "W5v6"):
+                self.assertEqual(ps["plane3_gcp_overall"]["waves"][wk]["status"], "verified")
+            self.assertEqual(len(re.findall(r"https?://", html)), 0)
+            self.assertEqual(bundle["governance"]["total_verified_rows"], 4306933)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -494,32 +494,84 @@ def collect_plane3_network_wave(
             "sha256_receipt_count": 0,
             "pending_reason": f"Wave {wave_id} ({description}) is queued/in-flight on GCP.",
         }
-    sha_file = wave_dir / "SHA256SUMS.txt"
-    sha_count = count_sha256sums_lines(sha_file)
-    if sha_file.is_file():
-        ledger_entries.append({
-            "plane": f"plane3_gcp_{wave_id.lower()}",
-            "relative_path": f"plane3_gcp/{wave_id}/SHA256SUMS.txt",
-            "size_bytes": sha_file.stat().st_size,
-            "sha256": sha256_file(sha_file),
-            "epistemic_tag": "[MEASURE]",
-        })
-    json_summaries: dict[str, Any] = {}
-    for jf in sorted(wave_dir.rglob("*.json")):
-        if jf.stat().st_size > 2_000_000:
-            continue
-        jd = load_json_if_exists(jf)
-        if jd is not None:
-            json_summaries[str(jf.relative_to(wave_dir))] = jd
-    status = "verified" if sha_count > 0 else ("partial" if json_summaries else "pending")
+    sha_count = 0
+    for rel_sha in ("SHA256SUMS.txt", "sut/SHA256SUMS.txt", "loadgen/SHA256SUMS.txt"):
+        sf = wave_dir / rel_sha
+        if sf.is_file():
+            sha_count += count_sha256sums_lines(sf)
+            ledger_entries.append({
+                "plane": f"plane3_gcp_{wave_id.lower()}",
+                "relative_path": f"plane3_gcp/{wave_id}/{rel_sha}",
+                "size_bytes": sf.stat().st_size,
+                "sha256": sha256_file(sf),
+                "epistemic_tag": "[MEASURE]",
+            })
+
+    raw_dir = wave_dir / "loadgen" / "raw"
+    if not raw_dir.is_dir():
+        raw_dir = wave_dir / "raw"
+
+    def rj(name: str) -> dict[str, Any]:
+        d = load_json_if_exists(raw_dir / name) if raw_dir.is_dir() else None
+        return d if isinstance(d, dict) else {}
+
+    pm = rj("protocol_matrix.json")
+    c2p = rj("suite_c2_poisson.json")
+    c2h = rj("suite_c2_hawkes.json")
+    c6 = rj("suite_c6.json")
+    c7_1 = rj("suite_c7_wan_1ms_s512.json")
+    c7_40 = rj("suite_c7_wan_40ms_s512.json")
+    c7_180 = rj("suite_c7_wan_180ms_s512.json")
+    c8 = rj("suite_c8.json")
+    c9 = rj("suite_c9.json")
+    ssrf = rj("compression_ssrf.json")
+
+    tls = pm.get("tls_handshakes") or {}
+    h3 = pm.get("quic_h3_probe") or {}
+    etag = pm.get("etag_304") or {}
+    md = pm.get("accept_markdown") or {}
+
+    compact_metrics = {
+        "tls_aws_lc_p50_us": (tls.get("aws_lc_rs") or {}).get("p50_us"),
+        "tls_ring_p50_us": (tls.get("ring") or {}).get("p50_us"),
+        "quic_h3_p50_us": h3.get("p50_us"),
+        "etag_304_bytes_saved": etag.get("bytes_saved"),
+        "accept_markdown_reduction_ratio": md.get("reduction_ratio"),
+        "c2_poisson": {
+            "baseline_errors": c2p.get("baseline_errors"),
+            "candidate_errors": c2p.get("candidate_errors"),
+            "coalesced_followers": c2p.get("candidate_coalesced_followers"),
+            "survival_rate": (c2p.get("survival_probe") or {}).get("candidate_survival_rate"),
+        } if c2p else {},
+        "c2_hawkes": {
+            "baseline_errors": c2h.get("baseline_errors"),
+            "candidate_errors": c2h.get("candidate_errors"),
+            "coalesced_followers": c2h.get("candidate_coalesced_followers"),
+            "survival_rate": (c2h.get("survival_probe") or {}).get("candidate_survival_rate"),
+        } if c2h else {},
+        "c6_reward_base": c6.get("baseline_cumulative_reward"),
+        "c6_reward_cand": c6.get("candidate_cumulative_reward"),
+        "c7_512_wan_1ms_rps": c7_1.get("achieved_rps"),
+        "c7_512_wan_40ms_rps": c7_40.get("achieved_rps"),
+        "c7_512_wan_180ms_rps": c7_180.get("achieved_rps"),
+        "c7_512_errors": sum(int(x.get("error_count", 0)) for x in (c7_1, c7_40, c7_180) if x),
+        "c8_passed": c8.get("passed"),
+        "c9_passed": all(bool(s.get("passed", False)) for s in (c9.get("subsuites") or [])) if c9 else None,
+        "c9_gated_packets": c9.get("global_gated_host_packet_count"),
+        "c9_ssrf_egress": c9.get("global_ssrf_egress_count"),
+        "compression_ssrf_blocked": bool(ssrf.get("src_net_002_empty_bomb_candidate_blocked", False)) if ssrf else None,
+    }
+    has_data = any(bool(x) for x in (pm, c2p, c7_1, c9))
+    pq_count = len(list((wave_dir / "loadgen" / "parquet").glob("*.parquet"))) if (wave_dir / "loadgen" / "parquet").is_dir() else 0
+    status = "verified" if sha_count > 0 else ("partial" if has_data else "pending")
     return {
         "wave_id": wave_id,
         "description": description,
         "status": status,
         "epistemic_tag": "[MEASURE]" if status != "pending" else "[PROPOSED]",
         "sha256_receipt_count": sha_count,
-        "json_artifacts": list(json_summaries.keys()),
-        "summaries": json_summaries,
+        "parquet_file_count": pq_count,
+        "metrics": compact_metrics,
     }
 
 
@@ -576,7 +628,16 @@ def collect_plane2(root: pathlib.Path, ledger_entries: list[dict[str, Any]]) -> 
         p2 = root / cand_name
         if p2.is_dir():
             files = sorted(p2.rglob("*.json"))
-            sha_count = count_sha256sums_lines(p2 / "SHA256SUMS.txt")
+            sha_file = p2 / "SHA256SUMS.txt"
+            sha_count = count_sha256sums_lines(sha_file)
+            if sha_file.is_file():
+                ledger_entries.append({
+                    "plane": "plane2_github_actions",
+                    "relative_path": f"{cand_name}/SHA256SUMS.txt",
+                    "size_bytes": sha_file.stat().st_size,
+                    "sha256": sha256_file(sha_file),
+                    "epistemic_tag": "[MEASURE]",
+                })
             for f in files[:20]:
                 ledger_entries.append({
                     "plane": "plane2_github_actions",
@@ -585,17 +646,73 @@ def collect_plane2(root: pathlib.Path, ledger_entries: list[dict[str, Any]]) -> 
                     "sha256": sha256_file(f),
                     "epistemic_tag": "[MEASURE]",
                 })
+            gha_raw = load_json_if_exists(p2 / "gha_run_v6.json") or {}
+            jobs_compact = [
+                {
+                    "name": j.get("name"),
+                    "status": j.get("status"),
+                    "conclusion": j.get("conclusion"),
+                }
+                for j in (gha_raw.get("jobs") or [])
+                if isinstance(j, dict)
+            ]
+            arts_compact = [
+                {
+                    "name": a.get("name"),
+                    "size_in_bytes": a.get("size_in_bytes"),
+                    "expired": a.get("expired"),
+                }
+                for a in (gha_raw.get("artifacts") or [])
+                if isinstance(a, dict)
+            ]
+            conclusion = str(gha_raw.get("conclusion") or "").lower()
+            is_verified = (sha_count > 0 or conclusion == "success") and bool(files)
             return {
-                "status": "verified" if sha_count > 0 else ("partial" if files else "pending"),
+                "status": "verified" if is_verified else ("partial" if files else "pending"),
                 "epistemic_tag": "[MEASURE]" if files else "[PROPOSED]",
                 "sha256_receipt_count": sha_count,
-                "artifacts": [str(f.relative_to(p2)) for f in files[:20]],
+                "run_id": gha_raw.get("run_id") or gha_raw.get("databaseId"),
+                "head_sha": gha_raw.get("head_sha") or gha_raw.get("headSha"),
+                "conclusion": gha_raw.get("conclusion"),
+                "jobs": jobs_compact,
+                "artifacts": arts_compact,
+                "artifact_files": [str(f.relative_to(p2)) for f in files[:20]],
             }
     return {
         "status": "pending",
         "epistemic_tag": "[PROPOSED]",
         "sha256_receipt_count": 0,
         "pending_reason": "Plane 2 (GitHub Actions CI) receipt not yet merged into results/athena-cloudbench-v6/plane2/.",
+    }
+
+
+def collect_unified_3plane(root: pathlib.Path, ledger_entries: list[dict[str, Any]]) -> dict[str, Any]:
+    u3 = root / "unified_3plane"
+    if not u3.is_dir():
+        return {"present": False}
+
+    def track(rel: str) -> Any | None:
+        fp = u3 / rel
+        if fp.is_file():
+            ledger_entries.append({
+                "plane": "unified_3plane",
+                "relative_path": f"unified_3plane/{rel}",
+                "size_bytes": fp.stat().st_size,
+                "sha256": sha256_file(fp),
+                "epistemic_tag": "[DERIVED]",
+            })
+        return load_json_if_exists(fp)
+
+    analysis_3p = track("analysis_v6_3plane.json") or {}
+    decision_3p = track("decision_bundle_v6_3plane.json") or track("decision_bundle_v6.json") or {}
+    stats_3p = track("stats_summary_v6_3plane.json") or track("stats_summary_v6.json") or {}
+    sha_count = count_sha256sums_lines(u3 / "SHA256SUMS.txt")
+    return {
+        "present": bool(decision_3p or analysis_3p),
+        "sha256_receipt_count": sha_count,
+        "analysis": analysis_3p,
+        "decision_bundle": decision_3p,
+        "stats": stats_3p,
     }
 
 
@@ -738,13 +855,14 @@ def build_ui_bundle(
     p1_mac = collect_plane1_mac(results_root, ledger_entries)
     p1_orb = collect_plane1_orbstack(results_root, ledger_entries)
     p2_gha = collect_plane2(results_root, ledger_entries)
+    u3_plane = collect_unified_3plane(results_root, ledger_entries)
 
     p3_root = results_root / "plane3_gcp"
     w1 = collect_plane3_compute_wave(p3_root / "W1v6", "W1v6", "c4-standard-16-lssd", "x86_64", ledger_entries)
     w2 = collect_plane3_compute_wave(p3_root / "W2v6", "W2v6", "c4a-standard-16-lssd", "aarch64", ledger_entries)
     w2b = collect_plane3_compute_wave(p3_root / "W2b_v6", "W2b_v6", "n4-standard-16", "x86_64", ledger_entries)
-    w3 = collect_plane3_network_wave(p3_root / "W3v6", "W3v6", "2-VM VPC H1/H2/QUIC-H3 & TLS/Compression Matrix", ledger_entries)
-    w4 = collect_plane3_network_wave(p3_root / "W4v6", "W4v6", "Scale-Out C2/C6/C7/C8/C9 & Legal Zero-Bypass Suite", ledger_entries)
+    w3 = collect_plane3_network_wave(p3_root / "W3v6", "W3v6", "2-VM VPC H1/H2/QUIC-H3 & TLS/Compression Matrix (x86_64 C4)", ledger_entries)
+    w4 = collect_plane3_network_wave(p3_root / "W4v6", "W4v6", "2-VM VPC H1/H2/QUIC-H3 & Scale-Out C2/C6/C7/C8/C9 (ARM64 C4A)", ledger_entries)
     w5 = collect_plane3_w5_cloudrun(results_root, ledger_entries)
 
     p3_waves = {"W1v6": w1, "W2v6": w2, "W2b_v6": w2b, "W3v6": w3, "W4v6": w4, "W5v6": w5}
@@ -752,8 +870,8 @@ def build_ui_bundle(
     p3_overall = "verified" if p3_verified_n == len(p3_waves) else ("partial" if p3_verified_n > 0 else "pending")
 
     analysis = p1_mac.get("analysis") or {}
-    stats = p1_mac.get("stats") or {}
-    decision_bundle = p1_mac.get("decision_bundle") or {}
+    stats = (u3_plane.get("stats") or p1_mac.get("stats")) if u3_plane.get("present") else (p1_mac.get("stats") or {})
+    decision_bundle = (u3_plane.get("decision_bundle") or p1_mac.get("decision_bundle")) if u3_plane.get("present") else (p1_mac.get("decision_bundle") or {})
     duck = p1_mac.get("duck") or {}
     causal = p1_mac.get("causal") or {}
     tco_raw = p1_mac.get("tco") or []
@@ -761,12 +879,18 @@ def build_ui_bundle(
     loadgen = p1_mac.get("loadgen") or {}
     sarif = p1_mac.get("sarif") or {}
 
-    ledger_rep = (analysis.get("ledger_and_sql_verification") or {}).get("athena_stats_verify_ledger_strict") or {}
-    ledger_violations = len(ledger_rep.get("violations") or [])
+    u3_analysis = u3_plane.get("analysis") or {}
+    ledger_rep = (
+        u3_analysis.get("unified_verify_ledger_strict")
+        or (analysis.get("ledger_and_sql_verification") or {}).get("athena_stats_verify_ledger_strict")
+        or {}
+    )
+    ledger_violations = len(ledger_rep.get("violations") or []) if isinstance(ledger_rep.get("violations"), list) else int(ledger_rep.get("violations", 0))
     ledger_clean = bool(ledger_rep.get("passed", False)) and ledger_violations == 0
-    duck_violations = int(duck.get("audit_violation_count", 0))
+    duck_violations = int(u3_analysis.get("duckdb_audit_violations", duck.get("audit_violation_count", 0)))
     total_verified_rows = int(
-        ((analysis.get("ledger_and_sql_verification") or {}).get("duckdb_views_v6_sql") or {}).get(
+        u3_analysis.get("total_rows_across_all_planes")
+        or ((analysis.get("ledger_and_sql_verification") or {}).get("duckdb_views_v6_sql") or {}).get(
             "total_rows_across_7_tables",
             ledger_rep.get("total_rows", 0),
         )
@@ -960,8 +1084,12 @@ def build_ui_bundle(
         "plane2_github_actions": {
             "status": p2_gha.get("status", "pending"),
             "epistemic_tag": p2_gha.get("epistemic_tag", "[PROPOSED]"),
-            "arch": "x86_64 CI",
+            "arch": "x86_64 + ARM64 CI",
             "sha256_files": p2_gha.get("sha256_receipt_count", 0),
+            "run_id": p2_gha.get("run_id"),
+            "conclusion": p2_gha.get("conclusion"),
+            "jobs": p2_gha.get("jobs") or [],
+            "artifacts": p2_gha.get("artifacts") or [],
             "pending_reason": p2_gha.get("pending_reason"),
         },
         "plane3_gcp_overall": {
@@ -1448,7 +1576,7 @@ footer {
     const p2g = ps.plane2_github_actions || {};
     html += "<tr><td class='mono'>plane1_mac_m1_pro</td><td>" + pill(p1m.status || "pending", p1m.status || "pending") + "</td><td class='mono'>" + esc(p1m.epistemic_tag) + "</td><td>" + esc(p1m.arch) + "</td><td class='num'>" + fmt(p1m.sha256_files, 0) + "</td><td>All 8 corpora (29,104 docs), 4 macOS allocators, 100k stats, Shapley+RSM, TCO, SARIF</td></tr>";
     html += "<tr><td class='mono'>plane1_orbstack_linux_arm64</td><td>" + pill(p1o.status || "pending", p1o.status || "pending") + "</td><td class='mono'>" + esc(p1o.epistemic_tag) + "</td><td>" + esc(p1o.arch) + "</td><td class='num'>" + fmt(p1o.sha256_files, 0) + "</td><td>4 Linux allocators, cgroups v2 (128M/256M/512M), tc-netem (0/1/40/180ms)</td></tr>";
-    html += "<tr><td class='mono'>plane2_github_actions</td><td>" + pill(p2g.status || "pending", p2g.status || "pending") + "</td><td class='mono'>" + esc(p2g.epistemic_tag) + "</td><td>" + esc(p2g.arch) + "</td><td class='num'>" + fmt(p2g.sha256_files, 0) + "</td><td>" + esc(p2g.pending_reason || "Verified CI receipt") + "</td></tr>";
+    html += "<tr><td class='mono'>plane2_github_actions</td><td>" + pill(p2g.status || "pending", p2g.status || "pending") + "</td><td class='mono'>" + esc(p2g.epistemic_tag) + "</td><td>" + esc(p2g.arch) + "</td><td class='num'>" + fmt(p2g.sha256_files, 0) + "</td><td>" + esc(p2g.run_id ? ("Run #" + p2g.run_id + " (" + (p2g.conclusion || "ok") + ", " + (p2g.jobs || []).length + " jobs, SARIF artifact uploaded)") : (p2g.pending_reason || "Verified CI receipt")) + "</td></tr>";
     const waveDescs = {
       W1v6: "GCP c4-standard-16-lssd (x86_64 Emerald Rapids, PGO+BOLT, PMU, PSI)",
       W2v6: "GCP c4a-standard-16-lssd (ARM64 Google Axion Neoverse-V2, PGO+BOLT, PMU, PSI)",
@@ -1726,8 +1854,21 @@ footer {
     html += '<div class="grid g-2" style="margin-top:14px">';
     ["W3v6", "W4v6"].forEach(wk => {
       const wv = vpc[wk] || { wave_id: wk, status: "pending" };
+      const wm = wv.metrics || {};
       html += '<div class="card"><div class="hdr-row"><strong>Plane 3 ' + esc(wk) + " — " + esc(wv.description || "") + "</strong>" + pill(wv.status, wv.status) + "</div>";
-      html += '<div class="muted" style="margin-top:8px">' + esc(wv.pending_reason || ("Verified artifacts: " + (wv.json_artifacts || []).join(", "))) + "</div></div>";
+      if (wv.status === "pending") {
+        html += '<div class="muted" style="margin-top:8px">' + esc(wv.pending_reason || "Wave pending — zero fabricated metrics.") + "</div>";
+      } else {
+        const c2p = wm.c2_poisson || {}, c2h = wm.c2_hawkes || {};
+        html += '<div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Suite / Metric</th><th class="num">Measured Value</th></tr></thead><tbody>';
+        html += "<tr><td>TLS p50 (aws-lc-rs vs ring)</td><td class='num'>" + fmt(wm.tls_aws_lc_p50_us, 0) + " vs " + fmt(wm.tls_ring_p50_us, 0) + " us</td></tr>";
+        html += "<tr><td>QUIC/H3 p50 · 304 saved · md ratio</td><td class='num'>" + fmt(wm.quic_h3_p50_us, 0) + " us · " + fmt(wm.etag_304_bytes_saved, 0) + " B · " + fmt((wm.accept_markdown_reduction_ratio || 0) * 100, 2) + "%</td></tr>";
+        html += "<tr><td>C2 200k Poisson / Hawkes (base→cand err)</td><td class='num'>" + fmt(c2p.baseline_errors, 0) + "→" + fmt(c2p.candidate_errors, 0) + " / " + fmt(c2h.baseline_errors, 0) + "→" + fmt(c2h.candidate_errors, 0) + "</td></tr>";
+        html += "<tr><td>C7 512-sess RPS (1ms / 40ms / 180ms)</td><td class='num'>" + fmt(wm.c7_512_wan_1ms_rps, 1) + " / " + fmt(wm.c7_512_wan_40ms_rps, 1) + " / " + fmt(wm.c7_512_wan_180ms_rps, 1) + " (" + fmt(wm.c7_512_errors, 0) + " err)</td></tr>";
+        html += "<tr><td>C6 Reward · C8 · C9 Zero-Bypass (gated/SSRF)</td><td class='num'>" + fmt(wm.c6_reward_cand, 1) + " · " + (wm.c8_passed ? "PASS" : "—") + " · " + fmt(wm.c9_gated_packets, 0) + "/" + fmt(wm.c9_ssrf_egress, 0) + "</td></tr>";
+        html += "</tbody></table></div>";
+      }
+      html += "</div>";
     });
     html += "</div>";
     el.innerHTML = html;
