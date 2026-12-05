@@ -25,6 +25,7 @@ url = "2.5"
 loom = "0.7.3"
 
 [target.'cfg(not(loom))'.dev-dependencies]
+athena-core = { path = "../../../crates/athena-core", version = "=0.1.0" }
 criterion = "0.8.2"
 divan = "0.1.21"
 futures-util = "0.3"

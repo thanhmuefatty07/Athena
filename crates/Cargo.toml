@@ -24,12 +24,12 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # Internal workspace crates
-athena-core = { path = "athena-core" }
-athena-lexbor-ffi = { path = "athena-lexbor-ffi" }
-athena-rank = { path = "athena-rank" }
-athena-net = { path = "athena-net" }
-athena-legal = { path = "athena-legal" }
-athena-mcp = { path = "athena-mcp" }
+athena-core = { path = "athena-core", version = "=0.1.0" }
+athena-lexbor-ffi = { path = "athena-lexbor-ffi", version = "=0.1.0" }
+athena-rank = { path = "athena-rank", version = "=0.1.0" }
+athena-net = { path = "athena-net", version = "=0.1.0" }
+athena-legal = { path = "athena-legal", version = "=0.1.0" }
+athena-mcp = { path = "athena-mcp", version = "=0.1.0" }
 
 # Core data, hashing, parsing & text normalization
 url = { version = "2.5.9", features = ["serde"] }

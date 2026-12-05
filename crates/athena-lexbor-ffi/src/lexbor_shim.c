@@ -228,18 +228,18 @@ static void athena_lxb_install_hooks_once(void) {
     }
 }
 
-size_t athena_lxb_current_live_bytes(void) {
+size_t athena_vnext_lxb_current_live_bytes(void) {
     if (tl_lxb_tid != 0U) {
         athena_lxb_reconcile_remote_frees(tl_lxb_tid);
     }
     return tl_lxb_live_bytes;
 }
 
-void athena_lxb_set_growth_hook(void (*fn)(size_t c_live)) {
+void athena_vnext_lxb_set_growth_hook(void (*fn)(size_t c_live)) {
     tl_lxb_growth_hook = fn;
 }
 
-void athena_lexbor_reset_and_enable_metering(
+void athena_vnext_lexbor_reset_and_enable_metering(
     size_t *alloc_calls_out,
     size_t *live_bytes_out,
     size_t *peak_bytes_out)
@@ -260,7 +260,7 @@ void athena_lexbor_reset_and_enable_metering(
     }
 }
 
-void athena_lexbor_read_heap_counters(
+void athena_vnext_lexbor_read_heap_counters(
     size_t *alloc_calls_out,
     size_t *live_bytes_out,
     size_t *peak_bytes_out)
@@ -1289,11 +1289,11 @@ static int athena_append_codepoints_utf8(
     return ATHENA_TRANSCODE_OK;
 }
 
-void athena_lexbor_free_buffer(unsigned char *buf) {
+void athena_vnext_lexbor_free_buffer(unsigned char *buf) {
     athena_lxb_free(buf);
 }
 
-int athena_lexbor_transcode_whatwg_utf8(
+int athena_vnext_lexbor_transcode_whatwg_utf8(
     const unsigned char *raw,
     size_t raw_len,
     const unsigned char *headers,
@@ -1509,7 +1509,7 @@ static size_t athena_count_dom_nodes_up_to(const lxb_dom_node_t *root, size_t st
     return count;
 }
 
-int athena_lexbor_parse_with_profile_bounded(
+int athena_vnext_lexbor_parse_with_profile_bounded(
     const unsigned char *html,
     size_t html_len,
     uint8_t attr_profile,
@@ -1539,7 +1539,7 @@ int athena_lexbor_parse_with_profile_bounded(
         return (int) status;
     }
 
-    size_t base_live = athena_lxb_current_live_bytes();
+    size_t base_live = athena_vnext_lxb_current_live_bytes();
     size_t next_check_live = base_live;
     const size_t chunk_step = (max_nodes > 0U && max_nodes <= 64U) ? 256U : ((max_nodes > 0U && max_nodes <= 256U) ? 1024U : 4096U);
     size_t offset = 0U;
@@ -1556,7 +1556,7 @@ int athena_lexbor_parse_with_profile_bounded(
         }
         offset += take;
         if (max_nodes > 0U) {
-            size_t cur_live = athena_lxb_current_live_bytes();
+            size_t cur_live = athena_vnext_lxb_current_live_bytes();
             if (max_nodes <= 2048U || cur_live >= next_check_live) {
                 size_t observed = athena_count_dom_nodes_up_to(
                     &document->dom_document.node, max_nodes);
@@ -1623,7 +1623,7 @@ int athena_lexbor_parse_with_profile_bounded(
     return walk.stopped ? -3 : 0;
 }
 
-int athena_lexbor_parse_with_profile(
+int athena_vnext_lexbor_parse_with_profile(
     const unsigned char *html,
     size_t html_len,
     uint8_t attr_profile,
@@ -1633,7 +1633,7 @@ int athena_lexbor_parse_with_profile(
     size_t *tree_errors,
     size_t *tokenizer_errors)
 {
-    return athena_lexbor_parse_with_profile_bounded(
+    return athena_vnext_lexbor_parse_with_profile_bounded(
         html,
         html_len,
         attr_profile,
@@ -1645,7 +1645,7 @@ int athena_lexbor_parse_with_profile(
         tokenizer_errors);
 }
 
-int athena_lexbor_parse(
+int athena_vnext_lexbor_parse(
     const unsigned char *html,
     size_t html_len,
     athena_lexbor_node_callback callback,
@@ -1654,7 +1654,7 @@ int athena_lexbor_parse(
     size_t *tree_errors,
     size_t *tokenizer_errors)
 {
-    return athena_lexbor_parse_with_profile(
+    return athena_vnext_lexbor_parse_with_profile(
         html,
         html_len,
         ATHENA_LEXBOR_ATTR_MINIMAL,

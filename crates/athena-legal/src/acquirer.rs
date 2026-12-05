@@ -161,6 +161,22 @@ impl ZeroBypassAcquirer {
         }
     }
 
+    /// Creates a production fail-closed acquirer using a caller-supplied 32-byte Ed25519 seed.
+    #[must_use]
+    pub fn from_ed25519_seed(
+        transport: Arc<dyn EgressTransport>,
+        policy: LegalPolicyConfig,
+        ed25519_seed: [u8; 32],
+        budget: Option<RslBudgetGovernor>,
+    ) -> Self {
+        Self::new(
+            transport,
+            policy,
+            SigningKey::from_bytes(&ed25519_seed),
+            budget,
+        )
+    }
+
     #[must_use]
     pub fn new_with_seed_for_testing(
         transport: Arc<dyn EgressTransport>,

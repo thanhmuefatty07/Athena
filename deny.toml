@@ -18,7 +18,9 @@ allow = [
   "MIT-0",
   "MPL-2.0",
   "Unicode-3.0",
+  "CDLA-Permissive-2.0",
   "Unlicense",
+  "Zlib",
 ]
 confidence-threshold = 0.8
 include-dev = true
@@ -28,6 +30,7 @@ unused-allowed-license = "warn"
 # Keep version duplication visible; dependency consolidation requires evidence.
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
@@ -44,4 +47,6 @@ ignore = [
   { id = "RUSTSEC-2026-0462", reason = "rmcp 3.7.0 client buffering advisory; server-only transports enabled; pinned rmcp = =3.7.0" },
   # chrono 0.4.45 unmaintained, transitive via rmcp 3.7.0 & schemars 1.2.3; "No safe upgrade available"
   { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 unmaintained transitive via rmcp 3.7.0 & schemars 1.2.3; No safe upgrade available" },
+  # paste 1.0.15 unmaintained transitive via criterion/fastembed; zero vulnerability, no upstream upgrade
+  { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 unmaintained transitive via fastembed/criterion; no fixed upgrade available" },
 ]

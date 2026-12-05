@@ -94,7 +94,8 @@ fn cli_extract_markdown_and_aae_jsonl_from_stdin_and_file() {
     let lines: Vec<&str> = text.lines().collect();
     assert!(lines.len() >= 2);
     let meta: Value = serde_json::from_str(lines[0]).expect("meta jsonl");
-    assert_eq!(meta["type"].as_str(), Some("doc_meta"));
+    assert_eq!(meta["type"].as_str(), Some("meta"));
+    assert_eq!(meta["version"].as_str(), Some("aae/1"));
 }
 
 #[test]

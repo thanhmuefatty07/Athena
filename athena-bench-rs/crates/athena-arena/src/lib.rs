@@ -16,6 +16,7 @@ pub mod parsers;
 pub mod rankers;
 pub mod registry;
 pub mod structured;
+pub mod vnext;
 pub mod wire_aae;
 
 use serde::{Deserialize, Serialize};

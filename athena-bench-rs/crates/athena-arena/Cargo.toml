@@ -19,6 +19,9 @@ reranker-fastembed = ["dep:fastembed"]
 athena-schema = { path = "../athena-schema" }
 athena-core-v2 = { path = "../../..", version = "=0.1.0", features = ["research-probes"] }
 athena-lexbor-adapter-research = { path = "../../../cloud_experiments/lexbor_adapter", version = "=0.1.0" }
+athena-core = { path = "../../../crates/athena-core", version = "=0.1.0" }
+athena-rank = { path = "../../../crates/athena-rank", version = "=0.1.0" }
+athena-lexbor-ffi = { path = "../../../crates/athena-lexbor-ffi", version = "=0.1.0", features = ["parser-lexbor"] }
 blake3 = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }

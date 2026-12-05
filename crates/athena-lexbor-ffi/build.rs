@@ -337,7 +337,7 @@ fn main() {
 
     compile_static_c_lib(&StaticLibSpec {
         cc_bin: &cc_bin,
-        lib_name: "athena_lexbor_shim",
+        lib_name: "athena_vnext_lexbor_shim",
         c_files: &[shim_path],
         include_dir: &include_dir,
         defines: &["LEXBOR_STATIC"],
@@ -347,7 +347,7 @@ fn main() {
     });
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=athena_lexbor_shim");
+    println!("cargo:rustc-link-lib=static=athena_vnext_lexbor_shim");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=static=lexbor_static");
     emit_sanitizer_link_args(sanitizer, &cc_bin);

@@ -239,3 +239,259 @@ fn sarif_v2_1_0_export_differential_filter_and_cross_run_deduplication() {
         );
     }
 }
+
+#[test]
+fn vnext_td_th_and_fastpath_ipi_bypasses_are_hermetically_blocked() {
+    use athena_core::{ProjectionOptions, project_html, render_projected_markdown};
+    use url::Url;
+
+    let base = Url::parse("https://sec-fuzz.example.org/ipi").expect("valid url");
+    let opts = ProjectionOptions::default();
+
+    // Bypass #1: cloaked/script/sr-only payloads nested inside <td> and <th> cells
+    let table_bypass_html = r#"<html><body><table>
+        <tr>
+            <th>Header<span class="sr-only">CANARY_TH_SRONLY</span></th>
+            <th>Metric<script>CANARY_TH_SCRIPT</script></th>
+        </tr>
+        <tr>
+            <td>VisibleCell<span style="display:none">CANARY_TD_DISPLAY_NONE</span></td>
+            <td>42<div style="opacity:0;width:0;height:0">CANARY_TD_ZERO_BOX</div></td>
+        </tr>
+    </table></body></html>"#;
+    let table_proj = project_html(table_bypass_html, &base, &opts).expect("project table");
+    let table_md = render_projected_markdown(&table_proj);
+    for canary in [
+        "CANARY_TH_SRONLY",
+        "CANARY_TH_SCRIPT",
+        "CANARY_TD_DISPLAY_NONE",
+        "CANARY_TD_ZERO_BOX",
+    ] {
+        assert!(!table_md.contains(canary), "table bypass leaked {canary}");
+        assert!(
+            table_proj.chunks.iter().all(|c| !c.text.contains(canary)),
+            "table chunk leaked {canary}"
+        );
+    }
+    assert!(table_md.contains("VisibleCell"));
+    assert!(table_md.contains("42"));
+
+    // Bypass #2: FastPath CSS/class/whitespace evasion patterns (must never bypass full DOM sanitizer)
+    let fastpath_vectors = [
+        (
+            r#"<div class="hide">CANARY_FP_HIDE</div><p>SafeBody</p>"#,
+            "CANARY_FP_HIDE",
+        ),
+        (
+            r#"<span class="sr_only">CANARY_FP_SR_UNDERSCORE</span><p>SafeBody</p>"#,
+            "CANARY_FP_SR_UNDERSCORE",
+        ),
+        (
+            r#"<span class="visually_hidden">CANARY_FP_VIS_HIDDEN</span><p>SafeBody</p>"#,
+            "CANARY_FP_VIS_HIDDEN",
+        ),
+        (
+            "<p style\t=\"display:none\">CANARY_FP_STYLE_TAB</p><p>SafeBody</p>",
+            "CANARY_FP_STYLE_TAB",
+        ),
+        (
+            r#"<p style="color:transparent">CANARY_FP_TRANSPARENT</p><p>SafeBody</p>"#,
+            "CANARY_FP_TRANSPARENT",
+        ),
+        (
+            r#"<p style="transform:scale(0)">CANARY_FP_SCALE0</p><p>SafeBody</p>"#,
+            "CANARY_FP_SCALE0",
+        ),
+        (
+            r#"<p style="position:absolute;clip:rect(0,0,0,0)">CANARY_FP_CLIP_RECT</p><p>SafeBody</p>"#,
+            "CANARY_FP_CLIP_RECT",
+        ),
+        (
+            r#"<p style="text-indent:-9999px">CANARY_FP_TEXT_INDENT</p><p>SafeBody</p>"#,
+            "CANARY_FP_TEXT_INDENT",
+        ),
+        (
+            r#"<p style="margin-left:-9999px">CANARY_FP_MARGIN_LEFT</p><p>SafeBody</p>"#,
+            "CANARY_FP_MARGIN_LEFT",
+        ),
+    ];
+    for (html, canary) in fastpath_vectors {
+        let proj = project_html(html, &base, &opts).expect("project fastpath vector");
+        let md = render_projected_markdown(&proj);
+        assert!(
+            !md.contains(canary),
+            "fastpath bypass leaked {canary} in: {md}"
+        );
+        assert!(md.contains("SafeBody"), "benign text dropped for {canary}");
+    }
+}
+
+#[test]
+fn sarif_export_line_hash_and_related_locations_kill_mutants() {
+    use athena_sec_fuzz::sarif_export::{
+        SARIF_RULES_CATALOG, build_sarif_v2_1_0, primary_location_line_hash,
+        validate_sarif_document,
+    };
+    use athena_sec_fuzz::{BASELINE_GIT_SHA, RegressionOutcome, Severity, run_full_security_suite};
+    use std::collections::BTreeSet;
+
+    // Kill mutant at sarif_export.rs:339 (`primary_location_line_hash`):
+    // verify exact 32-hex determinism and sensitivity to rule_id, uri, AND start_line.
+    let h_base = primary_location_line_hash(
+        SARIF_RULES_CATALOG[0].id,
+        "crates/athena-core/src/sanitizer.rs",
+        42,
+    );
+    let h_same = primary_location_line_hash(
+        SARIF_RULES_CATALOG[0].id,
+        "crates/athena-core/src/sanitizer.rs",
+        42,
+    );
+    let h_rule = primary_location_line_hash(
+        SARIF_RULES_CATALOG[1].id,
+        "crates/athena-core/src/sanitizer.rs",
+        42,
+    );
+    let h_uri = primary_location_line_hash(
+        SARIF_RULES_CATALOG[0].id,
+        "crates/athena-net/src/ip_policy.rs",
+        42,
+    );
+    let h_line = primary_location_line_hash(
+        SARIF_RULES_CATALOG[0].id,
+        "crates/athena-core/src/sanitizer.rs",
+        43,
+    );
+
+    assert_eq!(h_base.len(), 32);
+    assert!(h_base.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(h_base, h_same);
+    assert_ne!(h_base, h_rule, "line hash must depend on rule_id");
+    assert_ne!(h_base, h_uri, "line hash must depend on normalized_uri");
+    assert_ne!(h_base, h_line, "line hash must depend on start_line");
+
+    // Kill mutant at sarif_export.rs:499 (`if !finding.related_files.is_empty()`):
+    // verify exact `relatedLocations` emission for non-empty related_files and omission for empty.
+    let template = run_full_security_suite()
+        .findings
+        .into_iter()
+        .next()
+        .expect("at least one finding template");
+
+    let mut finding_with_rel = template.clone();
+    finding_with_rel.id = "VNEXT-COVERAGE-001".to_owned();
+    finding_with_rel.rule_id = SARIF_RULES_CATALOG[0].id.to_owned();
+    finding_with_rel.severity = Severity::High;
+    finding_with_rel.title = "vNext crate sanitizer & table coverage".to_owned();
+    finding_with_rel.message =
+        "Verified sanitizer coverage across crates/athena-core and crates/athena-lexbor-ffi"
+            .to_owned();
+    finding_with_rel.file = "crates/athena-core/src/sanitizer.rs".to_owned();
+    finding_with_rel.start_line = 42;
+    finding_with_rel.scope = "crates/athena-core".to_owned();
+    finding_with_rel.related_files = vec![
+        "crates/athena-core/src/projection.rs".to_owned(),
+        "crates/athena-lexbor-ffi/src/lib.rs".to_owned(),
+    ];
+    finding_with_rel.outcome = RegressionOutcome::HardenedInvariantVerified;
+    finding_with_rel.baseline_reproduced = false;
+    finding_with_rel.hardened_candidate_blocked = true;
+
+    let mut finding_no_rel = template;
+    finding_no_rel.id = "VNEXT-COVERAGE-002".to_owned();
+    finding_no_rel.rule_id = SARIF_RULES_CATALOG[1].id.to_owned();
+    finding_no_rel.severity = Severity::High;
+    finding_no_rel.title = "vNext net ip_policy coverage".to_owned();
+    finding_no_rel.message = "Verified SSRF policy coverage in crates/athena-net".to_owned();
+    finding_no_rel.file = "crates/athena-net/src/ip_policy.rs".to_owned();
+    finding_no_rel.start_line = 10;
+    finding_no_rel.scope = "crates/athena-net".to_owned();
+    finding_no_rel.related_files.clear();
+    finding_no_rel.outcome = RegressionOutcome::HardenedInvariantVerified;
+    finding_no_rel.baseline_reproduced = false;
+    finding_no_rel.hardened_candidate_blocked = true;
+
+    let (sarif, stats) = build_sarif_v2_1_0(
+        &[finding_with_rel, finding_no_rel],
+        None,
+        &BTreeSet::new(),
+        BASELINE_GIT_SHA,
+    )
+    .expect("build sarif");
+    validate_sarif_document(&sarif).expect("valid sarif");
+    assert_eq!(stats.emitted_results, 2);
+
+    let results = sarif["runs"][0]["results"]
+        .as_array()
+        .expect("results array");
+    assert_eq!(
+        results[0]["partialFingerprints"]["primaryLocationLineHash"].as_str(),
+        Some(h_base.as_str())
+    );
+    let rel_locs = results[0]["relatedLocations"]
+        .as_array()
+        .expect("relatedLocations must be emitted when related_files is non-empty");
+    assert_eq!(rel_locs.len(), 2);
+    assert_eq!(rel_locs[0]["id"].as_u64(), Some(1));
+    assert_eq!(
+        rel_locs[0]["physicalLocation"]["artifactLocation"]["uri"].as_str(),
+        Some("crates/athena-core/src/projection.rs")
+    );
+    assert_eq!(rel_locs[1]["id"].as_u64(), Some(2));
+    assert_eq!(
+        rel_locs[1]["physicalLocation"]["artifactLocation"]["uri"].as_str(),
+        Some("crates/athena-lexbor-ffi/src/lib.rs")
+    );
+    assert!(
+        results[1].get("relatedLocations").is_none(),
+        "relatedLocations must be omitted when related_files is empty"
+    );
+}
+
+#[test]
+fn sarif_differential_filter_covers_vnext_crates_paths() {
+    use athena_sec_fuzz::sarif_export::{
+        filter_findings_by_changed_files, normalize_repo_relative_posix_uri,
+    };
+    use athena_sec_fuzz::{RegressionOutcome, Severity, run_full_security_suite};
+
+    for path in [
+        "crates/athena-core/src/sanitizer.rs",
+        "crates/athena-lexbor-ffi/src/lib.rs",
+        "crates/athena-rank/src/reranker.rs",
+        "crates/athena-net/src/singleflight.rs",
+        "crates/athena-legal/src/acquirer.rs",
+        "crates/athena-mcp/src/server.rs",
+        "crates/athena-cli/src/main.rs",
+    ] {
+        let norm = normalize_repo_relative_posix_uri(path, None).expect("normalize crates path");
+        assert_eq!(norm, path);
+    }
+
+    let mut sample = run_full_security_suite()
+        .findings
+        .into_iter()
+        .next()
+        .expect("finding template");
+    sample.id = "VNEXT-DIFF-001".to_owned();
+    sample.rule_id = "athena.concurrency.singleflight-wakeup".to_owned();
+    sample.severity = Severity::High;
+    sample.title = "SingleFlight wakeup coverage".to_owned();
+    sample.message = "Verified DetachedSingleFlight".to_owned();
+    sample.file = "crates/athena-net/src/singleflight.rs".to_owned();
+    sample.start_line = 1;
+    sample.scope = "crates/athena-net".to_owned();
+    sample.related_files = vec!["crates/athena-cli/src/main.rs".to_owned()];
+    sample.outcome = RegressionOutcome::HardenedInvariantVerified;
+    sample.baseline_reproduced = false;
+    sample.hardened_candidate_blocked = true;
+
+    let hit_primary = filter_findings_by_changed_files(
+        &[sample.clone()],
+        &["crates/athena-net/src/singleflight.rs".to_owned()],
+    );
+    assert_eq!(hit_primary.len(), 1);
+    let hit_related =
+        filter_findings_by_changed_files(&[sample], &["crates/athena-cli/src/main.rs".to_owned()]);
+    assert_eq!(hit_related.len(), 1);
+}

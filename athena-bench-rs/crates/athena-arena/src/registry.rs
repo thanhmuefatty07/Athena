@@ -16,6 +16,7 @@ use crate::parsers::{
 use crate::rankers::{
     L05LocalRerankerContender, LexicalRankerContender, LexicalRankerKind, TantivyRankerContender,
 };
+use crate::vnext::AthenaVNextContender;
 use crate::wire_aae::{WireSerializerContender, WireSerializerKind};
 use crate::{
     ArenaError, Contender, ContenderDescriptor, ContenderInput, ContenderResult, RuntimeKind,
@@ -48,6 +49,8 @@ impl ContenderRegistry {
         reg.register(Arc::new(FrozenLegacyContender::default()));
         reg.register(Arc::new(FrozenBreakthroughContender::default()));
         reg.register(Arc::new(CandidateV6Contender::full()));
+        reg.register(Arc::new(AthenaVNextContender::pure_rust()));
+        reg.register(Arc::new(AthenaVNextContender::lexbor()));
         reg.register(Arc::new(LolHtmlContender));
         reg.register(Arc::new(Html5GumContender));
         reg.register(Arc::new(DomSmoothieContender));

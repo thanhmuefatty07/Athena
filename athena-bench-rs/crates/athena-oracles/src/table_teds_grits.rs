@@ -1929,6 +1929,190 @@ pub fn extract_tables_from_html(html: &str) -> Vec<ExtractedHtmlTable> {
     out
 }
 
+/// Splits a single GFM pipe-Markdown table row into trimmed unescaped cell strings.
+fn parse_markdown_pipe_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let stripped = if stripped.ends_with('|') && !stripped.ends_with(r"\|") {
+        &stripped[..stripped.len() - 1]
+    } else {
+        stripped
+    };
+
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            cur.push('|');
+        } else if ch == '|' {
+            cells.push(normalize_ws(&cur));
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(normalize_ws(&cur));
+    if cells.is_empty() { None } else { Some(cells) }
+}
+
+/// Checks whether a parsed pipe row is a valid GFM alignment delimiter row (`| --- | :---: | ---: |`).
+fn is_markdown_separator_row(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            if t.is_empty() {
+                return false;
+            }
+            let inner = t.strip_prefix(':').unwrap_or(t);
+            let inner = inner.strip_suffix(':').unwrap_or(inner);
+            !inner.is_empty() && inner.bytes().all(|b| b == b'-')
+        })
+}
+
+/// Native GFM pipe-Markdown table extractor returning [`ExtractedHtmlTable`] structures
+/// directly scorable by Zhang-Shasha `TEDS`/`S-TEDS` and Smock et al. `GriTS_Top`/`GriTS_Cont`.
+#[must_use]
+pub fn extract_tables_from_markdown(text: &str) -> Vec<ExtractedHtmlTable> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut in_fence = false;
+    let mut fence_char = b'`';
+    let mut fence_len = 0usize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let ch = trimmed.as_bytes()[0];
+            let run = trimmed.bytes().take_while(|&b| b == ch).count();
+            if !in_fence {
+                in_fence = true;
+                fence_char = ch;
+                fence_len = run;
+            } else if ch == fence_char && run >= fence_len {
+                in_fence = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_fence {
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < lines.len()
+            && let Some(header_cells) = parse_markdown_pipe_row(lines[i])
+            && header_cells.len() >= 2
+            && let Some(sep_cells) = parse_markdown_pipe_row(lines[i + 1])
+            && is_markdown_separator_row(&sep_cells)
+        {
+            let mut max_cols = header_cells.len().max(sep_cells.len()).min(256);
+            let mut head_cells = header_cells;
+            head_cells.truncate(256);
+            let mut body_rows_raw: Vec<Vec<String>> = Vec::new();
+
+            let mut j = i + 2;
+            while j < lines.len() && body_rows_raw.len() < 511 {
+                let row_line = lines[j].trim();
+                if row_line.is_empty() || !row_line.contains('|') {
+                    break;
+                }
+                let Some(mut row_cells) = parse_markdown_pipe_row(row_line) else {
+                    break;
+                };
+                if is_markdown_separator_row(&row_cells) {
+                    break;
+                }
+                row_cells.truncate(256);
+                max_cols = max_cols.max(row_cells.len());
+                body_rows_raw.push(row_cells);
+                j += 1;
+            }
+
+            let mut grid_cells: Vec<GridCellSpec> = Vec::new();
+            let mut rel_headers = Vec::new();
+            let mut rel_body = Vec::new();
+
+            let mut h_padded = head_cells;
+            h_padded.resize(max_cols, String::new());
+            let mut h_tr_nodes = Vec::with_capacity(max_cols);
+            for (c_idx, text_val) in h_padded.iter().enumerate() {
+                h_tr_nodes.push(TableTreeNode::cell("th", 1, 1, text_val.clone()));
+                grid_cells.push(GridCellSpec {
+                    row: 0,
+                    col: c_idx,
+                    rowspan: 1,
+                    colspan: 1,
+                    is_header: true,
+                    text: text_val.clone(),
+                });
+            }
+            rel_headers.push(h_padded);
+            let head_rows = vec![TableTreeNode::new("tr").with_children(h_tr_nodes)];
+
+            let mut body_tr_nodes = Vec::with_capacity(body_rows_raw.len());
+            for (b_idx, mut row_cells) in body_rows_raw.into_iter().enumerate() {
+                row_cells.resize(max_cols, String::new());
+                let row_idx = b_idx + 1;
+                let mut tr_cells = Vec::with_capacity(max_cols);
+                for (c_idx, text_val) in row_cells.iter().enumerate() {
+                    tr_cells.push(TableTreeNode::cell("td", 1, 1, text_val.clone()));
+                    grid_cells.push(GridCellSpec {
+                        row: row_idx,
+                        col: c_idx,
+                        rowspan: 1,
+                        colspan: 1,
+                        is_header: false,
+                        text: text_val.clone(),
+                    });
+                }
+                body_tr_nodes.push(TableTreeNode::new("tr").with_children(tr_cells));
+                rel_body.push(row_cells);
+            }
+
+            let total_rows = 1 + body_tr_nodes.len();
+            let mut children = vec![TableTreeNode::new("thead").with_children(head_rows)];
+            if !body_tr_nodes.is_empty() {
+                children.push(TableTreeNode::new("tbody").with_children(body_tr_nodes));
+            }
+            let tree = TableTreeNode::new("table").with_children(children);
+            let grid = TableSlotGrid::from_cells(total_rows, max_cols, &grid_cells);
+            let rel_table = RelTable {
+                headers: rel_headers,
+                grid_2d: rel_body,
+                footer_rows: Vec::new(),
+                section_banners: Vec::new(),
+                units: HashMap::new(),
+            };
+            out.push(ExtractedHtmlTable {
+                tree,
+                grid,
+                rel_table,
+            });
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+
+    out
+}
+
+/// Extracts tables from either HTML `<table>` markup or GFM pipe-Markdown tables.
+#[must_use]
+pub fn extract_tables_from_html_or_markdown(text: &str) -> Vec<ExtractedHtmlTable> {
+    let html_tables = extract_tables_from_html(text);
+    if !html_tables.is_empty() {
+        return html_tables;
+    }
+    extract_tables_from_markdown(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1981,5 +2165,42 @@ mod tests {
         let g = compute_grits(&tables[0].grid, &tables[0].grid);
         assert!((g.grits_top - 1.0).abs() < 1e-12);
         assert!((g.grits_cont - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn markdown_pipe_tables_score_teds_and_grits_and_skip_code_fences() {
+        let gold_html = "<table><tr><th>Quarter</th><th>Revenue</th></tr><tr><td>Q1</td><td>120</td></tr><tr><td>Q2</td><td>145</td></tr></table>";
+        let pred_md = "\
+# Report
+
+```markdown
+| Fake | CodeTable |
+| --- | --- |
+| 0 | 0 |
+```
+
+| Quarter | Revenue |
+| --- | ---: |
+| Q1 | 120 |
+| Q2 | 145 |
+";
+        let gold = extract_tables_from_html(gold_html);
+        let pred = extract_tables_from_html_or_markdown(pred_md);
+        assert_eq!(gold.len(), 1);
+        assert_eq!(pred.len(), 1);
+        let teds = compute_bounded_teds(&pred[0].tree, &gold[0].tree, DEFAULT_MAX_TEDS_NODES);
+        let grits = compute_grits(&pred[0].grid, &gold[0].grid);
+        assert!((teds.teds - 1.0).abs() < 1e-12, "teds={}", teds.teds);
+        assert!((teds.s_teds - 1.0).abs() < 1e-12, "s_teds={}", teds.s_teds);
+        assert!(
+            (grits.grits_top - 1.0).abs() < 1e-12,
+            "grits_top={}",
+            grits.grits_top
+        );
+        assert!(
+            (grits.grits_cont - 1.0).abs() < 1e-12,
+            "grits_cont={}",
+            grits.grits_cont
+        );
     }
 }

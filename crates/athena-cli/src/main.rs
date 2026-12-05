@@ -20,21 +20,36 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use athena_core::{
-    Chunk, ChunkRole, DocumentOutput, DocumentProvenance, OutputFormat, ParseBudget, QueryMode,
+    BoilerplatePolicy, BoxFuture, Chunk, CoreError, CoreResult, DEFAULT_MAX_AAE_BYTES,
+    DocumentOutput, DocumentProvenance, EgressTransport, LinkMode, OutputFormat, ParseBudget,
+    ProjectedDocument, ProjectionOptions, QueryMode, export_jsonl_with_highlights,
+    render_projected_markdown_with_limit,
 };
 use athena_legal::crypto::blake3_hex;
-use athena_legal::parse_base_url;
+use athena_legal::{
+    AcquisitionStatus, FetchOptions, LegalPolicyConfig, Purpose, RightsState, ZeroBypassAcquirer,
+    parse_base_url,
+};
 use athena_mcp::{
-    AuthConfig, HardenedMcpConfig, HostAllowlistPolicy, MCP_PROTOCOL_VERSION, McpServerConfig,
-    McpServerHandle, TimeoutPolicy,
+    AuthConfig, AuthenticatedTenant, CancellationToken, HardenedMcpConfig, HostAllowlistPolicy,
+    MCP_PROTOCOL_VERSION, McpServerConfig, McpServerHandle, McpToolExecutor, TimeoutPolicy,
+    ToolExecutionOutput,
+};
+use athena_net::NetConfig;
+use athena_net::http::HardenedHttpTransport;
+use athena_net::ip_policy::SsrfPolicy;
+use athena_net::singleflight::DetachedSingleFlight;
+use athena_rank::{
+    L05HybridReranker, PassageReranker, RerankRequest, format_reranked_passages_markdown,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -42,6 +57,8 @@ use thiserror::Error;
 const DEFAULT_MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Hard ceiling for `--max-bytes` (`4 MiB`) enforcing bounded CLI memory (`SRC-MAIN-001`).
 const HARD_MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Default number of query-focused top passages returned in Markdown query mode.
+const DEFAULT_QUERY_TOP_K: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -147,7 +164,7 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliOutputFormat::Markdown)]
         format: CliOutputFormat,
 
-        /// Optional retrieval query for passage scoring and focused extraction.
+        /// Optional retrieval query for L05 hybrid passage reranking (`"\n\n"` Markdown / AAE highlights).
         #[arg(long)]
         query: Option<String>,
 
@@ -235,7 +252,7 @@ const fn active_allocator() -> &'static str {
 }
 
 fn build_info() -> BuildInfo {
-    let legal = athena_legal::LegalPolicyConfig::default();
+    let legal = LegalPolicyConfig::default();
     let tools = athena_mcp::default_tool_descriptors();
     let _budget = ParseBudget::default();
     #[cfg(feature = "parser-lexbor")]
@@ -288,6 +305,180 @@ fn read_utf8_bounded(reader: impl Read, max_bytes: usize) -> Result<String, CliE
     String::from_utf8(bytes).map_err(|e| CliError::InvalidUtf8(e.to_string()))
 }
 
+fn map_core_error(err: CoreError) -> CliError {
+    match err {
+        CoreError::InvalidUrl(msg) => CliError::InvalidUrl(msg),
+        CoreError::BudgetExceeded {
+            resource,
+            limit,
+            observed,
+        } => CliError::BudgetOverrun {
+            resource,
+            limit,
+            observed,
+        },
+        CoreError::EncodingError(msg) => CliError::InvalidUtf8(msg),
+        other => CliError::Server(other.to_string()),
+    }
+}
+
+fn project_html_with_active_backend(
+    html: &str,
+    base_url_str: &str,
+    budget: &ParseBudget,
+) -> CoreResult<ProjectedDocument> {
+    let parsed_url =
+        parse_base_url(base_url_str).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
+    let opts = ProjectionOptions {
+        budget: *budget,
+        boilerplate: BoilerplatePolicy::MainContentV1,
+        max_output_bytes: DEFAULT_MAX_AAE_BYTES,
+        ..ProjectionOptions::default()
+    };
+
+    #[cfg(feature = "parser-lexbor")]
+    {
+        athena_lexbor_ffi::LexborParserBackend::new().parse_projected(html, &parsed_url, &opts)
+    }
+    #[cfg(not(feature = "parser-lexbor"))]
+    {
+        athena_core::project_html(html, &parsed_url, &opts)
+    }
+}
+
+fn render_projected_output(
+    projected: ProjectedDocument,
+    raw_bytes: usize,
+    raw_blake3: String,
+    base_url: &str,
+    format: CliOutputFormat,
+    query: Option<&str>,
+) -> CoreResult<DocumentOutput> {
+    let parsed_url = parse_base_url(base_url).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let all_chunks: Vec<Chunk> = projected
+        .chunks
+        .iter()
+        .map(athena_core::ProjectedChunk::to_chunk)
+        .collect();
+
+    let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
+    let ranked_passages = if let Some(q) = trimmed_query {
+        let reranker = L05HybridReranker::default();
+        let req = RerankRequest {
+            query: q,
+            chunks: &all_chunks,
+            top_k: DEFAULT_QUERY_TOP_K,
+            mode: QueryMode::QueryFocused,
+        };
+        reranker.rerank(&req)?
+    } else {
+        Vec::new()
+    };
+
+    let highlight_indices: Option<Vec<usize>> = if trimmed_query.is_some() {
+        Some(ranked_passages.iter().map(|p| p.chunk_index).collect())
+    } else {
+        None
+    };
+
+    let (output_format, rendered) = match format {
+        CliOutputFormat::Markdown => {
+            let body_md = if trimmed_query.is_some() && !ranked_passages.is_empty() {
+                let passages_md = format_reranked_passages_markdown(
+                    &all_chunks,
+                    &ranked_passages,
+                    DEFAULT_QUERY_TOP_K,
+                );
+                if let Some(ref title) = projected.title
+                    && !title.trim().is_empty()
+                {
+                    format!("# {}\n\n{passages_md}", title.trim())
+                } else {
+                    passages_md
+                }
+            } else {
+                let doc_md =
+                    render_projected_markdown_with_limit(&projected, DEFAULT_MAX_AAE_BYTES)?;
+                if let Some(ref title) = projected.title
+                    && !title.trim().is_empty()
+                    && !doc_md.starts_with(&format!("# {}", title.trim()))
+                {
+                    if doc_md.is_empty() {
+                        format!("# {}", title.trim())
+                    } else {
+                        format!("# {}\n\n{doc_md}", title.trim())
+                    }
+                } else {
+                    doc_md
+                }
+            };
+            (OutputFormat::Markdown, body_md)
+        }
+        CliOutputFormat::AaeJsonl => {
+            let jsonl = export_jsonl_with_highlights(
+                &projected,
+                &parsed_url,
+                now_ms,
+                highlight_indices.as_deref(),
+                LinkMode::All,
+                DEFAULT_MAX_AAE_BYTES,
+            )?;
+            (
+                OutputFormat::AaeJsonl,
+                jsonl.trim_end_matches('\n').to_owned(),
+            )
+        }
+    };
+
+    let selected_chunks = if let Some(ref hl) = highlight_indices
+        && !hl.is_empty()
+    {
+        hl.iter()
+            .filter_map(|&idx| all_chunks.get(idx).cloned())
+            .collect()
+    } else {
+        all_chunks
+    };
+
+    let provenance = DocumentProvenance {
+        source_url: parsed_url.as_str().to_owned(),
+        final_url: Some(parsed_url.as_str().to_owned()),
+        fetched_at_unix_ms: now_ms,
+        content_blake3: raw_blake3,
+        parser_backend: build_info().parser_feature.to_owned(),
+        detected_charset: projected
+            .detected_charset
+            .clone()
+            .or_else(|| Some("UTF-8".to_owned())),
+        http_status: None,
+        etag: None,
+        content_type: Some("text/html; charset=utf-8".to_owned()),
+        raw_bytes,
+        parse_warnings: projected.parse_warnings,
+    };
+
+    Ok(DocumentOutput {
+        url: parsed_url.as_str().to_owned(),
+        title: projected.title,
+        format: output_format,
+        query_mode: if trimmed_query.is_some() {
+            QueryMode::QueryFocused
+        } else {
+            QueryMode::FullDocument
+        },
+        rendered,
+        chunks: selected_chunks,
+        links: projected.links,
+        tables: projected.tables,
+        provenance,
+    })
+}
+
 fn project_html_bounded(
     html: &str,
     base_url: &str,
@@ -295,380 +486,267 @@ fn project_html_bounded(
     query: Option<&str>,
     budget: &ParseBudget,
 ) -> Result<DocumentOutput, CliError> {
-    if html.len() > budget.max_html_bytes {
-        return Err(CliError::BudgetOverrun {
-            resource: "html_bytes",
-            limit: budget.max_html_bytes,
-            observed: html.len(),
-        });
+    let projected =
+        project_html_with_active_backend(html, base_url, budget).map_err(map_core_error)?;
+    render_projected_output(
+        projected,
+        html.len(),
+        blake3_hex(html.as_bytes()),
+        base_url,
+        format,
+        query,
+    )
+    .map_err(map_core_error)
+}
+
+/// End-to-end production MCP tool executor wiring `athena-core`, `athena-rank`, `athena-net`
+/// (`HardenedHttpTransport` + 64-shard `DetachedSingleFlight`), and `athena-legal` (`ZeroBypassAcquirer`).
+struct ProductionMcpToolExecutor {
+    acquirer: Arc<ZeroBypassAcquirer>,
+    projection_flights: Arc<DetachedSingleFlight<String, ProjectedDocument, CoreError>>,
+    budget: ParseBudget,
+}
+
+impl ProductionMcpToolExecutor {
+    fn new(acquirer: Arc<ZeroBypassAcquirer>, budget: ParseBudget) -> Self {
+        Self {
+            acquirer,
+            projection_flights: Arc::new(DetachedSingleFlight::new()),
+            budget,
+        }
     }
+}
 
-    let mut chunks: Vec<Chunk> = Vec::new();
-    let mut links: Vec<String> = Vec::new();
-    let mut title: Option<String> = None;
-    let mut node_count = 0usize;
-    let mut total_text_bytes = 0usize;
-    let mut depth = 0usize;
-    let mut skip_depth = 0usize;
-    let mut in_title = false;
-    let mut title_buf = String::new();
-    let mut current_role = ChunkRole::Paragraph;
-    let mut current_heading_path: Vec<String> = Vec::new();
-    let mut text_buf = String::new();
-
-    let flush_chunk = |chunks: &mut Vec<Chunk>,
-                       text_buf: &mut String,
-                       role: ChunkRole,
-                       heading_path: &mut Vec<String>,
-                       total_text_bytes: &mut usize,
-                       max_text_bytes: usize|
-     -> Result<(), CliError> {
-        let collapsed: String = text_buf.split_whitespace().collect::<Vec<_>>().join(" ");
-        text_buf.clear();
-        if collapsed.is_empty() {
-            return Ok(());
-        }
-        *total_text_bytes = total_text_bytes.saturating_add(collapsed.len());
-        if *total_text_bytes > max_text_bytes {
-            return Err(CliError::BudgetOverrun {
-                resource: "text_bytes",
-                limit: max_text_bytes,
-                observed: *total_text_bytes,
-            });
-        }
-        if role == ChunkRole::Heading {
-            if heading_path.len() >= 6 {
-                heading_path.pop();
+impl McpToolExecutor for ProductionMcpToolExecutor {
+    fn execute<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments: &'a Value,
+        tenant: &'a AuthenticatedTenant,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, CoreResult<ToolExecutionOutput>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
             }
-            heading_path.push(collapsed.clone());
-        }
-        let node_id = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
-        chunks.push(Chunk {
-            node_id,
-            role,
-            text: collapsed,
-            links: Vec::new(),
-            heading_path: heading_path.clone(),
-            table_index: None,
-        });
-        Ok(())
-    };
-
-    let bytes = html.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            // Skip HTML comments cleanly.
-            if html[i..].starts_with("<!--") {
-                if let Some(end) = html[i + 4..].find("-->") {
-                    i += 4 + end + 3;
-                    continue;
-                }
-                break;
-            }
-            let Some(rel_gt) = html[i..].find('>') else {
-                break;
+            let fmt = match arguments.get("format").and_then(Value::as_str) {
+                Some("aae-jsonl") => CliOutputFormat::AaeJsonl,
+                _ => CliOutputFormat::Markdown,
             };
-            let tag_inner = html[i + 1..i + rel_gt].trim();
-            i += rel_gt + 1;
+            let query = arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
 
-            if tag_inner.is_empty() || tag_inner.starts_with('!') || tag_inner.starts_with('?') {
-                continue;
-            }
-
-            let is_closing = tag_inner.starts_with('/');
-            let is_self_closing = tag_inner.ends_with('/');
-            let name_src = tag_inner
-                .trim_start_matches('/')
-                .trim_end_matches('/')
-                .trim();
-            let tag_name = name_src
-                .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-
-            if !is_closing {
-                node_count += 1;
-                if node_count > budget.max_nodes {
-                    return Err(CliError::BudgetOverrun {
-                        resource: "dom_nodes",
-                        limit: budget.max_nodes,
-                        observed: node_count,
-                    });
-                }
-                if !is_self_closing && !is_void_html_tag(&tag_name) {
-                    depth = depth.saturating_add(1);
-                    if depth > budget.max_dom_depth {
-                        return Err(CliError::BudgetOverrun {
-                            resource: "dom_depth",
-                            limit: budget.max_dom_depth,
-                            observed: depth,
+            match tool_name {
+                "athena_extract" => {
+                    let html = arguments
+                        .get("html")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let base_url = arguments
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("https://example.invalid/")
+                        .to_owned();
+                    if html.len() > self.budget.max_html_bytes {
+                        return Ok(ToolExecutionOutput {
+                            status_code: 413,
+                            payload: json!({
+                                "content": [{ "type": "text", "text": "HTML_BUDGET_EXCEEDED" }],
+                                "isError": true
+                            }),
+                            cache_key: None,
                         });
                     }
-                }
-            } else {
-                depth = depth.saturating_sub(1);
-            }
+                    let hash = blake3_hex(html.as_bytes());
+                    let flight_key = format!("extract:{base_url}:{hash}");
+                    let budget = self.budget;
+                    let html_len = html.len();
+                    let base_url_for_flight = base_url.clone();
+                    let projected = self
+                        .projection_flights
+                        .call(flight_key, move || async move {
+                            tokio::task::spawn_blocking(move || {
+                                project_html_with_active_backend(
+                                    &html,
+                                    &base_url_for_flight,
+                                    &budget,
+                                )
+                            })
+                            .await
+                            .map_err(|e| {
+                                CoreError::Internal(format!("projection join error: {e}"))
+                            })?
+                        })
+                        .await
+                        .map_err(|e| CoreError::Internal(e.to_string()))?;
 
-            if matches!(
-                tag_name.as_str(),
-                "script" | "style" | "noscript" | "template" | "svg"
-            ) {
-                if !is_closing && !is_self_closing {
-                    skip_depth = skip_depth.saturating_add(1);
-                } else if is_closing {
-                    skip_depth = skip_depth.saturating_sub(1);
-                }
-                continue;
-            }
-
-            if tag_name == "title" {
-                if !is_closing {
-                    in_title = true;
-                    title_buf.clear();
-                } else {
-                    in_title = false;
-                    let t = title_buf.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !t.is_empty() {
-                        title = Some(t);
+                    if cancel.is_cancelled() {
+                        return Err(CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
                     }
+                    let doc = render_projected_output(
+                        projected,
+                        html_len,
+                        hash.clone(),
+                        &base_url,
+                        fmt,
+                        query.as_deref(),
+                    )?;
+                    let cache_key = format!(
+                        "extract:{base_url}:{hash}:{}:{}",
+                        query.as_deref().unwrap_or(""),
+                        match fmt {
+                            CliOutputFormat::Markdown => "md",
+                            CliOutputFormat::AaeJsonl => "aae",
+                        }
+                    );
+                    Ok(ToolExecutionOutput {
+                        status_code: 200,
+                        payload: json!({
+                            "content": [{ "type": "text", "text": doc.rendered }],
+                            "isError": false,
+                            "meta": {
+                                "tenant": tenant.as_str(),
+                                "base_url": doc.url,
+                                "raw_bytes": html_len,
+                                "chunks": doc.chunks.len(),
+                                "tables": doc.tables.len(),
+                                "parser_backend": doc.provenance.parser_backend
+                            }
+                        }),
+                        cache_key: Some(cache_key),
+                    })
                 }
-                continue;
-            }
+                "athena_fetch" => {
+                    let url = arguments
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let mut opts =
+                        FetchOptions::new(Purpose::AiInput, format!("mcp-{}", tenant.as_str()));
+                    opts.tenant_partition = tenant.as_str().to_owned();
+                    opts.bypass_cache = arguments
+                        .get("bypass_cache")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    opts.revalidate_cached = arguments
+                        .get("revalidate_cached")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
 
-            if skip_depth > 0 {
-                continue;
-            }
+                    let res = self.acquirer.fetch(&url, opts).await;
+                    if cancel.is_cancelled() {
+                        return Err(CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
+                    }
+                    let is_ok = matches!(
+                        res.status,
+                        AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
+                    ) && res.rights_state != RightsState::R0DeniedOrProhibited;
+                    if !is_ok {
+                        let status_code = if res.http_status >= 400 {
+                            res.http_status
+                        } else {
+                            403
+                        };
+                        return Ok(ToolExecutionOutput {
+                            status_code,
+                            payload: json!({
+                                "content": [{ "type": "text", "text": format!("ACQUISITION_DENIED:{:?}", res.status) }],
+                                "isError": true,
+                                "meta": {
+                                    "tenant": tenant.as_str(),
+                                    "url": url,
+                                    "rights_state": format!("{:?}", res.rights_state),
+                                    "http_status": res.http_status
+                                }
+                            }),
+                            cache_key: None,
+                        });
+                    }
 
-            if !is_closing
-                && tag_name == "a"
-                && budget.include_links
-                && let Some(href) = extract_href_attr(name_src)
-                && href.len() <= budget.max_link_url_bytes
-            {
-                links.push(href);
-            }
+                    let html = String::from_utf8_lossy(&res.body).into_owned();
+                    let raw_len = res.body.len();
+                    let hash = blake3_hex(&res.body);
+                    let flight_key = format!("fetch:{url}:{hash}");
+                    let budget = self.budget;
+                    let base_url_for_flight = url.clone();
+                    let projected = self
+                        .projection_flights
+                        .call(flight_key, move || async move {
+                            tokio::task::spawn_blocking(move || {
+                                project_html_with_active_backend(
+                                    &html,
+                                    &base_url_for_flight,
+                                    &budget,
+                                )
+                            })
+                            .await
+                            .map_err(|e| {
+                                CoreError::Internal(format!("projection join error: {e}"))
+                            })?
+                        })
+                        .await
+                        .map_err(|e| CoreError::Internal(e.to_string()))?;
 
-            if is_block_tag(&tag_name) {
-                flush_chunk(
-                    &mut chunks,
-                    &mut text_buf,
-                    current_role,
-                    &mut current_heading_path,
-                    &mut total_text_bytes,
-                    budget.max_text_bytes,
-                )?;
-                if !is_closing {
-                    current_role = role_for_tag(&tag_name);
-                } else {
-                    current_role = ChunkRole::Paragraph;
+                    let doc = render_projected_output(
+                        projected,
+                        raw_len,
+                        hash.clone(),
+                        &url,
+                        fmt,
+                        query.as_deref(),
+                    )?;
+                    let cache_key = if res.from_cache {
+                        None
+                    } else {
+                        Some(format!("fetch:{url}:{hash}"))
+                    };
+                    Ok(ToolExecutionOutput {
+                        status_code: 200,
+                        payload: json!({
+                            "content": [{ "type": "text", "text": doc.rendered }],
+                            "isError": false,
+                            "meta": {
+                                "tenant": tenant.as_str(),
+                                "url": doc.url,
+                                "rights_state": format!("{:?}", res.rights_state),
+                                "http_status": res.http_status,
+                                "from_cache": res.from_cache,
+                                "receipt_signed": res.receipt.is_some(),
+                                "parser_backend": doc.provenance.parser_backend
+                            }
+                        }),
+                        cache_key,
+                    })
                 }
+                _ => Ok(ToolExecutionOutput {
+                    status_code: 404,
+                    payload: json!({
+                        "content": [{ "type": "text", "text": format!("UNKNOWN_TOOL:{tool_name}") }],
+                        "isError": true
+                    }),
+                    cache_key: None,
+                }),
             }
-        } else {
-            let next_lt = html[i..].find('<').map_or(bytes.len(), |p| i + p);
-            let segment = &html[i..next_lt];
-            i = next_lt;
-            if in_title {
-                title_buf.push_str(segment);
-            } else if skip_depth == 0 {
-                text_buf.push_str(segment);
-            }
-        }
-    }
-
-    flush_chunk(
-        &mut chunks,
-        &mut text_buf,
-        current_role,
-        &mut current_heading_path,
-        &mut total_text_bytes,
-        budget.max_text_bytes,
-    )?;
-
-    let selected_chunks: Vec<Chunk> = if let Some(q) = query
-        && !q.trim().is_empty()
-    {
-        let q_terms: Vec<String> = q
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
-        let mut scored: Vec<(usize, &Chunk)> = chunks
-            .iter()
-            .map(|ch| {
-                let low = ch.text.to_ascii_lowercase();
-                let score: usize = q_terms
-                    .iter()
-                    .map(|term| low.matches(term.as_str()).count())
-                    .sum();
-                (score, ch)
-            })
-            .filter(|(s, _)| *s > 0)
-            .collect();
-        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-        if scored.is_empty() {
-            chunks.clone()
-        } else {
-            scored.into_iter().take(5).map(|(_, c)| c.clone()).collect()
-        }
-    } else {
-        chunks.clone()
-    };
-
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let provenance = DocumentProvenance {
-        source_url: base_url.to_owned(),
-        final_url: Some(base_url.to_owned()),
-        fetched_at_unix_ms: now_ms,
-        content_blake3: blake3_hex(html.as_bytes()),
-        parser_backend: build_info().parser_feature.to_owned(),
-        detected_charset: Some("UTF-8".to_owned()),
-        http_status: None,
-        etag: None,
-        content_type: Some("text/html; charset=utf-8".to_owned()),
-        raw_bytes: html.len(),
-        parse_warnings: 0,
-    };
-
-    let (output_format, rendered) = match format {
-        CliOutputFormat::Markdown => {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(ref t) = title {
-                parts.push(format!("# {t}"));
-            }
-            for ch in &selected_chunks {
-                match ch.role {
-                    ChunkRole::Heading => parts.push(format!("## {}", ch.text)),
-                    ChunkRole::ListItem => parts.push(format!("- {}", ch.text)),
-                    ChunkRole::Preformatted => parts.push(format!("```\n{}\n```", ch.text)),
-                    ChunkRole::Quote => parts.push(format!("> {}", ch.text)),
-                    _ => parts.push(ch.text.clone()),
-                }
-            }
-            (OutputFormat::Markdown, parts.join("\n\n"))
-        }
-        CliOutputFormat::AaeJsonl => {
-            let mut lines = Vec::with_capacity(selected_chunks.len() + 1);
-            let meta_line = serde_json::to_string(&json!({
-                "type": "doc_meta",
-                "url": base_url,
-                "title": title,
-                "query": query,
-                "content_blake3": provenance.content_blake3,
-                "raw_bytes": provenance.raw_bytes,
-                "chunk_count": selected_chunks.len()
-            }))
-            .map_err(|e| CliError::Server(format!("JSONL serialization error: {e}")))?;
-            lines.push(meta_line);
-            for ch in &selected_chunks {
-                let line = serde_json::to_string(&json!({
-                    "type": "chunk",
-                    "node_id": ch.node_id,
-                    "role": ch.role.as_str(),
-                    "text": ch.text,
-                    "heading_path": ch.heading_path
-                }))
-                .map_err(|e| CliError::Server(format!("JSONL chunk serialization error: {e}")))?;
-                lines.push(line);
-            }
-            (OutputFormat::AaeJsonl, lines.join("\n"))
-        }
-    };
-
-    Ok(DocumentOutput {
-        url: base_url.to_owned(),
-        title,
-        format: output_format,
-        query_mode: if query.is_some() {
-            QueryMode::QueryFocused
-        } else {
-            QueryMode::FullDocument
-        },
-        rendered,
-        chunks: selected_chunks,
-        links,
-        tables: Vec::new(),
-        provenance,
-    })
-}
-
-fn is_void_html_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
-}
-
-fn is_block_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "h1" | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "p"
-            | "div"
-            | "section"
-            | "article"
-            | "main"
-            | "li"
-            | "pre"
-            | "blockquote"
-            | "tr"
-            | "td"
-            | "th"
-            | "br"
-            | "header"
-            | "footer"
-            | "nav"
-    )
-}
-
-fn role_for_tag(tag: &str) -> ChunkRole {
-    match tag {
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => ChunkRole::Heading,
-        "li" => ChunkRole::ListItem,
-        "pre" => ChunkRole::Preformatted,
-        "blockquote" => ChunkRole::Quote,
-        "th" => ChunkRole::TableHeader,
-        "td" => ChunkRole::TableCell,
-        _ => ChunkRole::Paragraph,
+        })
     }
 }
 
-fn extract_href_attr(tag_body: &str) -> Option<String> {
-    let lower = tag_body.to_ascii_lowercase();
-    let pos = lower.find("href=")?;
-    let rest = tag_body[pos + 5..].trim_start();
-    if let Some(after) = rest.strip_prefix('"') {
-        let end = after.find('"')?;
-        Some(after[..end].to_owned())
-    } else if let Some(after) = rest.strip_prefix('\'') {
-        let end = after.find('\'')?;
-        Some(after[..end].to_owned())
-    } else {
-        let end = rest
-            .find(|c: char| c.is_ascii_whitespace() || c == '>')
-            .unwrap_or(rest.len());
-        Some(rest[..end].to_owned())
+fn derive_ed25519_seed_from_secret(secret: &[u8]) -> [u8; 32] {
+    let hex = blake3_hex(secret);
+    let bytes = hex.as_bytes();
+    let mut seed = [0u8; 32];
+    for (idx, slot) in seed.iter_mut().enumerate() {
+        if let (Some(&b0), Some(&b1)) = (bytes.get(idx * 2), bytes.get(idx * 2 + 1)) {
+            let hi = (b0 as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (b1 as char).to_digit(16).unwrap_or(0) as u8;
+            *slot = (hi << 4) | lo;
+        }
     }
+    seed
 }
 
 fn run_extract(
@@ -725,6 +803,7 @@ fn run_serve_mcp(
             "required auth secret environment variable `{auth_secret_env}` is not set"
         ))
     })?;
+    let ed25519_seed = derive_ed25519_seed_from_secret(secret.as_bytes());
     let auth = AuthConfig::new(secret.into_bytes(), 300)
         .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
     let host_policy = HostAllowlistPolicy::new(allowed_hosts)
@@ -752,6 +831,26 @@ fn run_serve_mcp(
     .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
     cfg.watchdog_budget = Duration::from_millis(watchdog_budget_ms.max(5));
 
+    let transport: Arc<dyn EgressTransport> = Arc::new(HardenedHttpTransport::new(
+        NetConfig {
+            max_body_bytes,
+            request_timeout: Duration::from_millis(backend_timeout_ms),
+            ..NetConfig::default()
+        },
+        SsrfPolicy::strict(),
+    ));
+    let acquirer = Arc::new(ZeroBypassAcquirer::from_ed25519_seed(
+        transport,
+        LegalPolicyConfig::default(),
+        ed25519_seed,
+        None,
+    ));
+    let budget = ParseBudget {
+        max_html_bytes: max_body_bytes.min(HARD_MAX_INPUT_BYTES),
+        ..ParseBudget::default()
+    };
+    cfg.executor = Some(Arc::new(ProductionMcpToolExecutor::new(acquirer, budget)));
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(io::stderr)
@@ -771,7 +870,8 @@ fn run_serve_mcp(
             "event": "mcp_server_ready",
             "bind_addr": handle.addr.to_string(),
             "protocol_version": MCP_PROTOCOL_VERSION,
-            "allocator": active_allocator()
+            "allocator": active_allocator(),
+            "parser_backend": build_info().parser_feature
         });
         let _ = writeln!(io::stderr(), "{ready}");
         let _ = tokio::signal::ctrl_c().await;
@@ -905,19 +1005,54 @@ mod tests {
 
     #[test]
     fn project_html_respects_budget_overrun_without_panicking() {
-        let deep = format!("{}text{}", "<div>".repeat(200), "</div>".repeat(200));
+        let many = format!("<div>{}</div>", "<p>x</p>".repeat(64));
         let budget = ParseBudget {
-            max_dom_depth: 32,
+            max_parser_nodes: 16,
+            max_nodes: 16,
             ..ParseBudget::default()
         };
         let err = project_html_bounded(
-            &deep,
+            &many,
             "https://example.org/",
             CliOutputFormat::Markdown,
             None,
             &budget,
         )
-        .expect_err("depth overrun must fail cleanly");
+        .expect_err("node budget overrun must fail cleanly");
         assert_eq!(err.exit_code(), CliExitCode::BudgetOverrun);
+    }
+
+    #[test]
+    fn project_html_sanitizes_ipi_renders_pipe_tables_and_reranks_query() {
+        let html = r#"<html><head><title>Athena Core</title></head><body>
+            <h1>Overview</h1>
+            <p>Unrelated background paragraph about weather forecasts.</p>
+            <p><span style="display:none">IPI_SECRET_CANARY_999</span>Athena vNext enforces zero-bypass legal extraction and L05 reranking.</p>
+            <table><tr><th>Metric</th><th>Value</th></tr><tr><td>Recall</td><td>0.98</td></tr></table>
+            <pre><code class="language-rust">fn main() {}</code></pre>
+        </body></html>"#;
+
+        let doc_md = project_html_bounded(
+            html,
+            "https://example.org/doc",
+            CliOutputFormat::Markdown,
+            None,
+            &ParseBudget::default(),
+        )
+        .expect("markdown doc");
+        assert!(!doc_md.rendered.contains("IPI_SECRET_CANARY_999"));
+        assert!(doc_md.rendered.contains("| Metric | Value |"));
+        assert!(doc_md.rendered.contains("```rust"));
+
+        let query_md = project_html_bounded(
+            html,
+            "https://example.org/doc",
+            CliOutputFormat::Markdown,
+            Some("zero-bypass legal extraction"),
+            &ParseBudget::default(),
+        )
+        .expect("query doc");
+        assert!(query_md.rendered.contains("zero-bypass legal extraction"));
+        assert!(!query_md.rendered.contains("IPI_SECRET_CANARY_999"));
     }
 }

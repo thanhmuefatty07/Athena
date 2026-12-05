@@ -412,6 +412,7 @@ impl HardenedHttpTransport {
         } else {
             self.config.request_timeout
         };
+        let deadline = tokio::time::Instant::now() + timeout;
         let max_body = req.max_body_bytes.min(self.config.max_body_bytes).max(1);
 
         let quic_client_cfg = self.build_quinn_client_config()?;
@@ -424,7 +425,7 @@ impl HardenedHttpTransport {
             .map_err(|e| TransportError::Http3(format!("quinn client endpoint: {e}")))?;
         endpoint.set_default_client_config(quic_client_cfg);
 
-        let conn = tokio::time::timeout(timeout, async {
+        let conn = tokio::time::timeout_at(deadline, async {
             endpoint
                 .connect(dial_addr, &target.host)
                 .map_err(|e| TransportError::Http3(format!("quic connect: {e}")))?
@@ -435,13 +436,16 @@ impl HardenedHttpTransport {
         .map_err(|_| TransportError::Timeout(timeout))??;
 
         let h3_conn = h3_quinn::Connection::new(conn.clone());
-        let (mut driver, mut send_request) = h3::client::new(h3_conn)
-            .await
-            .map_err(|e| TransportError::Http3(format!("h3 client init: {e}")))?;
+        let (mut driver, mut send_request) =
+            tokio::time::timeout_at(deadline, h3::client::new(h3_conn))
+                .await
+                .map_err(|_| TransportError::Timeout(timeout))?
+                .map_err(|e| TransportError::Http3(format!("h3 client init: {e}")))?;
 
         let driver_task = tokio::spawn(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
+        let driver_guard = H3DriverGuard::new(conn, driver_task);
 
         let method = reqwest::Method::from_bytes(req.method.trim().as_bytes())
             .map_err(|_| TransportError::InvalidMethod(req.method.clone()))?;
@@ -487,19 +491,19 @@ impl HardenedHttpTransport {
             .url
             .as_str()
             .parse()
-            .map_err(|e| TransportError::Http3(format!("invalid h3 URI: {e}")))?;
+            .map_err(|e| TransportError::Http3(format!("invalid h3 uri: {e}")))?;
         *http_req.headers_mut() = h;
 
-        let mut req_stream = tokio::time::timeout(timeout, send_request.send_request(http_req))
+        let mut req_stream = tokio::time::timeout_at(deadline, send_request.send_request(http_req))
             .await
             .map_err(|_| TransportError::Timeout(timeout))?
             .map_err(|e| TransportError::Http3(format!("h3 send_request: {e}")))?;
-        req_stream
-            .finish()
+        tokio::time::timeout_at(deadline, req_stream.finish())
             .await
+            .map_err(|_| TransportError::Timeout(timeout))?
             .map_err(|e| TransportError::Http3(format!("h3 finish: {e}")))?;
 
-        let resp = tokio::time::timeout(timeout, req_stream.recv_response())
+        let resp = tokio::time::timeout_at(deadline, req_stream.recv_response())
             .await
             .map_err(|_| TransportError::Timeout(timeout))?
             .map_err(|e| TransportError::Http3(format!("h3 recv_response: {e}")))?;
@@ -513,8 +517,7 @@ impl HardenedHttpTransport {
         let flat_headers = flatten_headers(&resp_headers);
 
         if status == 304 {
-            conn.close(0u32.into(), b"done");
-            driver_task.abort();
+            driver_guard.finish(b"done");
             let revalidated_304 =
                 strong_etag_matches_for_304(req.conditional_etag.as_deref(), etag.as_deref());
             return Ok(EgressResponse {
@@ -532,15 +535,14 @@ impl HardenedHttpTransport {
         }
 
         let mut wire = BytesMut::new();
-        while let Some(mut chunk) = tokio::time::timeout(timeout, req_stream.recv_data())
+        while let Some(mut chunk) = tokio::time::timeout_at(deadline, req_stream.recv_data())
             .await
             .map_err(|_| TransportError::Timeout(timeout))?
             .map_err(|e| TransportError::Http3(format!("h3 recv_data: {e}")))?
         {
             let remaining = chunk.remaining();
             if wire.len().saturating_add(remaining) > max_body {
-                conn.close(0u32.into(), b"body_too_large");
-                driver_task.abort();
+                driver_guard.finish(b"body_too_large");
                 return Err(TransportError::BodyTooLarge { limit: max_body });
             }
             while chunk.has_remaining() {
@@ -551,8 +553,7 @@ impl HardenedHttpTransport {
             }
         }
 
-        conn.close(0u32.into(), b"done");
-        driver_task.abort();
+        driver_guard.finish(b"done");
 
         let budget = DecompressionBudget {
             max_output_bytes: max_body,
@@ -645,6 +646,38 @@ fn format_http_version(version: reqwest::Version) -> String {
         reqwest::Version::HTTP_2 => "h2".to_owned(),
         reqwest::Version::HTTP_3 => "h3".to_owned(),
         _ => "http/unknown".to_owned(),
+    }
+}
+
+struct H3DriverGuard {
+    conn: quinn::Connection,
+    driver_task: tokio::task::JoinHandle<()>,
+    closed: bool,
+}
+
+impl H3DriverGuard {
+    fn new(conn: quinn::Connection, driver_task: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            conn,
+            driver_task,
+            closed: false,
+        }
+    }
+
+    fn finish(mut self, reason: &'static [u8]) {
+        self.conn.close(0u32.into(), reason);
+        self.driver_task.abort();
+        self.closed = true;
+    }
+}
+
+impl Drop for H3DriverGuard {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.conn.close(0u32.into(), b"aborted");
+            self.driver_task.abort();
+            self.closed = true;
+        }
     }
 }
 

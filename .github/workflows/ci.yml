@@ -39,6 +39,7 @@ jobs:
           key: audit-1.99.1
           workspaces: |
             .
+            crates
             athena-bench-rs
             cloud_experiments/lexbor_adapter
             cloud_experiments/mcp_sdk/rust
@@ -185,6 +186,8 @@ jobs:
           set -euo pipefail
           for manifest in \
             Cargo.toml \
+            crates/Cargo.toml \
+            crates/Cargo.toml \
             athena-bench-rs/Cargo.toml \
             athena-bench-rs/crates/athena-sec-fuzz/fuzz/Cargo.toml \
             cloud_experiments/lexbor_adapter/Cargo.toml \
@@ -223,6 +226,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --locked --all-targets --features research-probes -- -D warnings
+          cargo clippy --manifest-path crates/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/Cargo.toml --locked -p athena-lexbor-ffi -p athena-cli --features parser-lexbor --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/Cargo.toml --locked -p athena-net --no-default-features --features tls-ring --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/Cargo.toml --locked -p athena-cli --no-default-features --features alloc-mimalloc --all-targets -- -D warnings
           cargo clippy --manifest-path athena-bench-rs/Cargo.toml --locked --all-targets -- -D warnings
           cargo clippy --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml --locked --all-targets -- -D warnings
           cargo clippy --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --locked --all-targets -- -D warnings
@@ -234,6 +241,7 @@ jobs:
           set -euo pipefail
           for manifest in \
             Cargo.toml \
+            crates/Cargo.toml \
             cloud_experiments/lexbor_adapter/Cargo.toml \
             cloud_experiments/mcp_sdk/rust/Cargo.toml \
             cloud_experiments/athena_cloudbench/Cargo.toml \
@@ -264,7 +272,9 @@ jobs:
           # v6 workspace & fuzz lockfiles: 0 vulnerabilities allowed (url >= 2.5.9);
           # ignore only pre-acknowledged transitive unmaintained advisories:
           # chrono 0.4.45 (RUSTSEC-2026-0543) & paste 1.0.15 (RUSTSEC-2024-0436).
-          cargo audit --file athena-bench-rs/Cargo.lock \
+          cargo audit --file crates/Cargo.lock \
+            --ignore RUSTSEC-2024-0436
+          cargo audit --no-fetch --file athena-bench-rs/Cargo.lock \
             --ignore RUSTSEC-2026-0543 \
             --ignore RUSTSEC-2024-0436
           cargo audit --no-fetch --file athena-bench-rs/crates/athena-sec-fuzz/fuzz/Cargo.lock \
@@ -308,6 +318,7 @@ jobs:
           key: linux-x86_64-${{ matrix.toolchain }}
           workspaces: |
             .
+            crates
             athena-bench-rs
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
@@ -343,6 +354,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --locked --no-fail-fast --all-targets --features research-probes
+      - name: Run fast cargo-nextest on crates/ production workspace (x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-lexbor-ffi -p athena-cli --features parser-lexbor
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-cli --no-default-features --features alloc-mimalloc
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-net --no-default-features --features tls-ring
       - name: Run fast cargo-nextest on athena-bench-rs workspace (x86_64)
         shell: bash
         run: |
@@ -401,6 +420,7 @@ jobs:
           key: linux-arm64-1.99.1
           workspaces: |
             .
+            crates
             athena-bench-rs
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
@@ -437,6 +457,13 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --locked --no-fail-fast --all-targets --features research-probes
+      - name: Run fast cargo-nextest on crates/ production workspace (ARM64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-lexbor-ffi -p athena-cli --features parser-lexbor
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-cli --no-default-features --features alloc-mimalloc
       - name: Run fast cargo-nextest on athena-bench-rs core crates (ARM64)
         shell: bash
         run: |
@@ -471,6 +498,7 @@ jobs:
           key: nightly-sanitizers-loom-fuzz
           workspaces: |
             .
+            crates
             athena-bench-rs
             athena-bench-rs/crates/athena-sec-fuzz/fuzz
             cloud_experiments/lexbor_adapter
@@ -534,6 +562,9 @@ jobs:
               exit "${rc}"
             fi
           }
+          run_asan_step athena_lexbor_ffi cargo test --locked --target x86_64-unknown-linux-gnu \
+            --manifest-path crates/Cargo.toml -p athena-lexbor-ffi --features parser-lexbor \
+            --all-targets
           run_asan_step lexbor_adapter cargo test --locked --target x86_64-unknown-linux-gnu \
             --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml \
             --all-targets
@@ -574,6 +605,8 @@ jobs:
           RUSTFLAGS: '--cfg loom'
         run: |
           set -euo pipefail
+          cargo test --manifest-path crates/Cargo.toml \
+            --locked -p athena-net --test loom_singleflight_cache --release
           cargo test --manifest-path athena-bench-rs/Cargo.toml \
             --locked -p athena-sec-fuzz --test loom_concurrency --release
       - name: Run deterministic fuzz seed corpus replay across all 5 athena-sec-fuzz targets under ASan

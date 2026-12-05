@@ -80,7 +80,7 @@ mod native {
 
     #[allow(unsafe_code)]
     unsafe extern "C" {
-        fn athena_lexbor_parse_with_profile_bounded(
+        fn athena_vnext_lexbor_parse_with_profile_bounded(
             html: *const u8,
             html_len: usize,
             attr_profile: u8,
@@ -92,32 +92,32 @@ mod native {
             tokenizer_errors: *mut usize,
         ) -> c_int;
 
-        fn athena_lexbor_reset_and_enable_metering(
+        fn athena_vnext_lexbor_reset_and_enable_metering(
             alloc_calls_out: *mut usize,
             live_bytes_out: *mut usize,
             peak_bytes_out: *mut usize,
         );
 
-        fn athena_lexbor_read_heap_counters(
+        fn athena_vnext_lexbor_read_heap_counters(
             alloc_calls_out: *mut usize,
             live_bytes_out: *mut usize,
             peak_bytes_out: *mut usize,
         );
 
-        fn athena_lxb_current_live_bytes() -> usize;
+        fn athena_vnext_lxb_current_live_bytes() -> usize;
 
-        fn athena_lxb_set_growth_hook(hook: Option<LexborGrowthHook>);
+        fn athena_vnext_lxb_set_growth_hook(hook: Option<LexborGrowthHook>);
     }
 
     #[allow(unsafe_code)]
     pub fn lexbor_current_live_bytes() -> usize {
-        unsafe { athena_lxb_current_live_bytes() }
+        unsafe { athena_vnext_lxb_current_live_bytes() }
     }
 
     #[allow(unsafe_code)]
     pub fn lexbor_set_growth_hook(hook: Option<LexborGrowthHook>) {
         unsafe {
-            athena_lxb_set_growth_hook(hook);
+            athena_vnext_lxb_set_growth_hook(hook);
         }
     }
 
@@ -127,7 +127,7 @@ mod native {
         let mut live_bytes = 0usize;
         let mut peak_bytes = 0usize;
         unsafe {
-            athena_lexbor_reset_and_enable_metering(
+            athena_vnext_lexbor_reset_and_enable_metering(
                 ptr::addr_of_mut!(alloc_calls),
                 ptr::addr_of_mut!(live_bytes),
                 ptr::addr_of_mut!(peak_bytes),
@@ -146,7 +146,7 @@ mod native {
         let mut live_bytes = 0usize;
         let mut peak_bytes = 0usize;
         unsafe {
-            athena_lexbor_read_heap_counters(
+            athena_vnext_lexbor_read_heap_counters(
                 ptr::addr_of_mut!(alloc_calls),
                 ptr::addr_of_mut!(live_bytes),
                 ptr::addr_of_mut!(peak_bytes),
@@ -374,7 +374,7 @@ mod native {
         let mut tokenizer_errors = 0usize;
 
         let status = unsafe {
-            athena_lexbor_parse_with_profile_bounded(
+            athena_vnext_lexbor_parse_with_profile_bounded(
                 html.as_ptr(),
                 html.len(),
                 profile as u8,

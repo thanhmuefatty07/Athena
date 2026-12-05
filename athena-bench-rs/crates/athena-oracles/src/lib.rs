@@ -295,7 +295,8 @@ fn score_single_pair(
         && (corpus_low.contains("table") || gold.to_ascii_lowercase().contains("<table"))
     {
         let gold_tables = table_teds_grits::extract_tables_from_html(gold);
-        let pred_tables = table_teds_grits::extract_tables_from_html(&out.extracted_text);
+        let pred_tables =
+            table_teds_grits::extract_tables_from_html_or_markdown(&out.extracted_text);
         if let Some(gt) = gold_tables.first() {
             if let Some(pt) = pred_tables.first() {
                 let teds = table_teds_grits::compute_bounded_teds(
