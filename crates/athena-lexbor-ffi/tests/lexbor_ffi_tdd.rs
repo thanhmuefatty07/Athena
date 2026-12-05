@@ -320,11 +320,66 @@ fn lexbor_survives_depth_10000_on_256kib_stack() {
         .expect("lexbor 256KiB stack thread must not overflow");
 }
 
+#[inline(never)]
+fn build_repeated_style_value(unit: &str, count: usize, tail: &str) -> String {
+    let mut out = String::with_capacity(unit.len() * count + tail.len());
+    for _ in 0..count {
+        out.push_str(unit);
+    }
+    out.push_str(tail);
+    out
+}
+
+#[inline(never)]
+fn build_padded_css_props(props: &[&str], value_len: usize) -> String {
+    let mut out = String::with_capacity(props.len() * (value_len + 24));
+    for (idx, prop) in props.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(prop);
+        out.push_str(": ");
+        for _ in 0..value_len {
+            out.push('a');
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn build_audit_defect_2_html(
+    long_transform: &str,
+    long_filter: &str,
+    pad_props: &str,
+    huge_transform: &str,
+) -> String {
+    let mut html = String::with_capacity(
+        long_transform.len() + long_filter.len() + pad_props.len() + huge_transform.len() + 512,
+    );
+    html.push_str("<!doctype html><html><body><main>");
+    html.push_str("<p>Visible anchor paragraph.</p>");
+    html.push_str("<div style=\"transform: ");
+    html.push_str(long_transform);
+    html.push_str("\">LEAK_LONG_TRANSFORM</div>");
+    html.push_str("<div style=\"filter: ");
+    html.push_str(long_filter);
+    html.push_str("\">LEAK_LONG_FILTER</div>");
+    html.push_str("<div style=\"");
+    html.push_str(pad_props);
+    html.push_str("; display: none\">LEAK_23PROP_OVERFLOW</div>");
+    html.push_str("<div style=\"transform: ");
+    html.push_str(huge_transform);
+    html.push_str("\">LEAK_HUGE_TRANSFORM_FAIL_CLOSED</div>");
+    html.push_str(
+        "<p><math><mrow style=\"display:none\"><mi>LEAK_MATH_CLOAKED</mi></mrow><mi>x</mi></math></p>",
+    );
+    html.push_str("</main></body></html>");
+    html
+}
+
 #[test]
 fn audit_defect_2_lexbor_blocks_long_css_transform_filter_and_23_prop_overflow() {
-    let long_transform = format!("{} scale(0)", "rotate(0deg) ".repeat(20));
-    let long_filter = format!("{} opacity(0)", "blur(0px) ".repeat(24));
-    let pad_20_props = [
+    let props: &[&str] = std::hint::black_box(&[
         "color",
         "background-color",
         "background",
@@ -347,28 +402,16 @@ fn audit_defect_2_lexbor_blocks_long_css_transform_filter_and_23_prop_overflow()
         "position",
         "filter",
         "-webkit-filter",
-    ]
-    .iter()
-    .map(|p| format!("{p}: {}", "a".repeat(150)))
-    .collect::<Vec<_>>()
-    .join("; ");
-    let huge_transform = format!("{} scale(0)", "rotate(0deg) ".repeat(2_000));
-
-    let html = format!(
-        concat!(
-            "<!doctype html><html><body><main>",
-            "<p>Visible anchor paragraph.</p>",
-            "<div style=\"transform: {lt}\">LEAK_LONG_TRANSFORM</div>",
-            "<div style=\"filter: {lf}\">LEAK_LONG_FILTER</div>",
-            "<div style=\"{pad}; display: none\">LEAK_23PROP_OVERFLOW</div>",
-            "<div style=\"transform: {ht}\">LEAK_HUGE_TRANSFORM_FAIL_CLOSED</div>",
-            "<p><math><mrow style=\"display:none\"><mi>LEAK_MATH_CLOAKED</mi></mrow><mi>x</mi></math></p>",
-            "</main></body></html>"
-        ),
-        lt = long_transform,
-        lf = long_filter,
-        pad = pad_20_props,
-        ht = huge_transform,
+    ]);
+    let long_transform = build_repeated_style_value("rotate(0deg) ", 20, "scale(0)");
+    let long_filter = build_repeated_style_value("blur(0px) ", 24, "opacity(0)");
+    let pad_20_props = build_padded_css_props(props, 150);
+    let huge_transform = build_repeated_style_value("rotate(0deg) ", 2_000, "scale(0)");
+    let html = build_audit_defect_2_html(
+        &long_transform,
+        &long_filter,
+        &pad_20_props,
+        &huge_transform,
     );
 
     let opts = ProjectionOptions::default();
