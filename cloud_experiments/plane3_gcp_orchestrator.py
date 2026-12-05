@@ -4905,20 +4905,25 @@ EOF
 
   nohup "${{H2_BIN}}" \\
     --bind "${{SUT_BIND_IP}}:${{SUT_PORT}}" \\
-    --cert "${{TLS_DIR}}/sut_cert.pem" \\
-    --key "${{TLS_DIR}}/sut_key.pem" \\
-    --metrics-out "${{ARTIFACTS_DIR}}/raw/h2_origin_metrics.json" \\
-    > "${{ARTIFACTS_DIR}}/raw/h2_origin.log" 2>&1 < /dev/null &
+    --ca-pem "${{TLS_DIR}}/sut_ca.pem" \\
+    --cert-pem "${{TLS_DIR}}/sut_cert.pem" \\
+    --key-pem "${{TLS_DIR}}/sut_key.pem" \\
+    --alpn "h2,http/1.1" --wire-mode auto \\
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/h2_origin.log" \\
+    2> "${{ARTIFACTS_DIR}}/raw/h2_origin.err.log" &
   echo $! > "${{H2_PID_FILE}}"
 
-  ATHENA_L03_AUTH_TOKEN="${{MCP_AUTH_TOKEN}}" \\
-  ATHENA_MCP_BIND_IP="127.0.0.1" \\
-  ATHENA_MCP_PORT="${{MCP_INNER_PORT}}" \\
-  ATHENA_MCP_ALLOWED_HOSTS="${{SUT_BIND_IP}},127.0.0.1,localhost" \\
-  ATHENA_MCP_ALLOWED_ORIGINS="https://${{SUT_BIND_IP}}:${{MCP_PORT}},https://origin.athena.test:${{MCP_PORT}}" \\
-  ATHENA_MCP_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}" \\
-  ATHENA_MCP_LOG_PATH="${{ARTIFACTS_DIR}}/raw/mcp_rust_fixture.jsonl" \\
-    nohup "${{MCP_BIN}}" > "${{ARTIFACTS_DIR}}/raw/mcp_rust_fixture.log" 2>&1 < /dev/null &
+  nohup env \\
+    ATHENA_MCP_BIND_HOST="127.0.0.1" \\
+    ATHENA_MCP_ALLOWED_ORIGINS="https://${{SUT_BIND_IP}}:${{MCP_PORT}},http://${{SUT_BIND_IP}}:${{MCP_PORT}},http://127.0.0.1:${{MCP_INNER_PORT}}" \\
+    ATHENA_MCP_PERSISTENT_MAX_CONCURRENCY="512" \\
+    ATHENA_MCP_MAX_INFLIGHT="64" \\
+    ATHENA_MCP_HEADER_TIMEOUT_MS="15000" \\
+    ATHENA_L03_AUTH_TOKEN="${{MCP_AUTH_TOKEN}}" \\
+    ATHENA_CORE_PROBE_BIN="${{CORE_PROBE_BIN}}" \\
+    "${{MCP_BIN}}" http-persistent "${{MCP_INNER_PORT}}" \\
+    </dev/null > "${{ARTIFACTS_DIR}}/raw/mcp_rust_fixture.log" \\
+    2> "${{ARTIFACTS_DIR}}/raw/mcp_rust_fixture.err.log" &
   echo $! > "${{MCP_PID_FILE}}"
 
   cat > /var/tmp/athena_v6_mcp_tls_proxy.py <<'__PY_V6_TLS_PROXY__'
@@ -5070,27 +5075,52 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
         if rpc_method == "notifications/cancelled":
             req_id = str(params.get("requestId", ""))
-            tenant_id = str(params.get("tenant_id", ""))
+            tenant_id = str(params.get("tenant_id", "tenant-default"))
             key = (sid or "", req_id)
             entry = inflight.get(key)
             if entry is not None:
                 owner_tenant, ev = entry
                 if owner_tenant != tenant_id:
                     stats["cross_tenant_cancel_rejections"] += 1
-                    writer.write(_build_http_response(403, "Forbidden", {{"error": "cross_tenant_cancel_denied"}}))
+                    writer.write(
+                        _build_http_response(
+                            403,
+                            "Forbidden",
+                            {{"jsonrpc": "2.0", "error": {{"code": -32003, "message": "CROSS_TENANT_CANCEL_FORBIDDEN"}}}},
+                            extra_headers={{"mcp-session-id": sid}} if sid else None,
+                        )
+                    )
                     await writer.drain()
                     return
                 ev.set()
                 stats["cancelled_rpcs"] += 1
-            writer.write(_build_http_response(200, "OK", {{"ok": True}}))
+                writer.write(
+                    _build_http_response(
+                        202,
+                        "Accepted",
+                        {{"status": "cancelled"}},
+                        extra_headers={{"mcp-session-id": sid}} if sid else None,
+                    )
+                )
+                await writer.drain()
+                return
+            writer.write(
+                _build_http_response(
+                    202,
+                    "Accepted",
+                    {{"status": "not_found_or_completed"}},
+                    extra_headers={{"mcp-session-id": sid}} if sid else None,
+                )
+            )
             await writer.drain()
             return
 
         if rpc_method == "tools/call":
             stats["total_calls"] += 1
             args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {{}}
-            fixture_case = str(args.get("fixture_case", "fast"))
-            tenant_id = str(args.get("tenant_id", "default"))
+            fixture_case = str(args.get("fixture_case", "short"))
+            tenant_id = str(args.get("tenant_id", "tenant-default"))
+            extra = {{"mcp-session-id": sid}} if sid else None
             if fixture_case == "slow_cancel":
                 key = (sid or "", str(rpc_id))
                 ev = asyncio.Event()
@@ -5103,17 +5133,11 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                     cancelled = False
                 finally:
                     inflight.pop(key, None)
-                writer.write(
-                    _build_http_response(
-                        200,
-                        "OK",
-                        {{
-                            "jsonrpc": "2.0",
-                            "id": rpc_id,
-                            "result": {{"cancelled": cancelled, "fixture_case": "slow_cancel"}},
-                        }},
-                    )
-                )
+                if cancelled:
+                    payload = {{"jsonrpc": "2.0", "id": rpc_id, "error": {{"code": -32800, "message": "REQUEST_CANCELLED"}}}}
+                else:
+                    payload = {{"jsonrpc": "2.0", "id": rpc_id, "result": {{"content": [{{"type": "text", "text": f"ok:{{fixture_case}}"}}], "isError": False}}}}
+                writer.write(_build_http_response(200, "OK", payload, extra_headers=extra))
                 await writer.drain()
                 return
 
@@ -5121,11 +5145,8 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 _build_http_response(
                     200,
                     "OK",
-                    {{
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "result": {{"ok": True, "fixture_case": fixture_case, "tenant_id": tenant_id}},
-                    }},
+                    {{"jsonrpc": "2.0", "id": rpc_id, "result": {{"content": [{{"type": "text", "text": f"ok:{{fixture_case}}"}}], "isError": False}}}},
+                    extra_headers=extra,
                 )
             )
             await writer.drain()
@@ -5169,7 +5190,11 @@ __PY_V6_MCP_HTTP__
     fi
     sleep 1
   done
-  [[ "${{READY}}" -eq 1 ]] || {{ echo "FATAL: v6 SUT daemons failed readiness check" >&2; exit 1; }}
+  if [[ "${{READY}}" -ne 1 ]]; then
+    echo "FATAL: v6 SUT daemons failed readiness check" >&2
+    tail -n 25 "${{ARTIFACTS_DIR}}/raw/h2_origin.err.log" "${{ARTIFACTS_DIR}}/raw/mcp_rust_fixture.err.log" "${{ARTIFACTS_DIR}}/raw/mcp_tls_proxy.log" "${{ARTIFACTS_DIR}}/raw/mcp_v6_http_target.log" >&2 || true
+    exit 1
+  fi
   echo "[${{WAVE_ID}}] v6 SUT daemons ready on ${{SUT_BIND_IP}}:${{SUT_PORT}},:${{MCP_PORT}},:${{MCP_V6_HTTP_PORT}}" >> "${{ARTIFACTS_DIR}}/raw/sut_steps.log"
 }}
 
