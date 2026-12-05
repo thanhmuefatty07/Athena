@@ -781,31 +781,33 @@ fn check_src_orch_003() -> RegressionCheckResult {
             let sem = Arc::new(tokio::sync::Semaphore::new(1));
             let sf_clone = Arc::clone(&sf);
             let sem_clone = Arc::clone(&sem);
-            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
-            let timed = tokio::time::timeout(Duration::from_millis(25), async move {
-                sf_clone
-                    .call(1, || async move {
-                        let permit =
-                            Arc::new(sem_clone.try_acquire_owned().map_err(|_| "overloaded")?);
-                        let _ = started_tx.send(());
-                        tokio::task::spawn_blocking(move || {
-                            let _held = permit;
-                            let _ = release_rx.recv_timeout(Duration::from_millis(120));
-                            7u32
-                        })
-                        .await
-                        .map_err(|_| "join")
+            // Cancel leader deterministically right after the detached blocking worker
+            // owns the semaphore permit (avoids wall-clock flakes under ASan/debug).
+            let timed_out = tokio::select! {
+                biased;
+                _ = entered_rx => true,
+                _ = sf_clone.call(1, || async move {
+                    let permit =
+                        Arc::new(sem_clone.try_acquire_owned().map_err(|_| "overloaded")?);
+                    tokio::task::spawn_blocking(move || {
+                        let _held = permit;
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        drop(_held);
+                        let _ = done_tx.send(());
+                        7u32
                     })
                     .await
-            })
-            .await;
+                    .map_err(|_| "join")
+                }) => false,
+            };
 
-            let _ = started_rx.await;
-            let timed_out = timed.is_err();
-            // After leader timeout, SingleFlight key was dropped while detached blocking worker
-            // still holds the semaphore permit -> retry bypasses coalescing & hits Overloaded!
+            // After leader cancellation, SingleFlight key was dropped while detached blocking
+            // worker still holds the semaphore permit -> retry bypasses coalescing & hits Overloaded!
             let permit_exhausted = sem.available_permits() == 0;
             let retry_res = sf
                 .call(1, || async {
@@ -815,6 +817,7 @@ fn check_src_orch_003() -> RegressionCheckResult {
                 .await;
             let retry_overloaded = retry_res.is_err();
             let _ = release_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await;
             timed_out && permit_exhausted && retry_overloaded
         })
     })

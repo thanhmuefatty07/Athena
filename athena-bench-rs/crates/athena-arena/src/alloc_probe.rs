@@ -397,15 +397,15 @@ pub fn read_os_memory_snapshot() -> OsMemorySnapshot {
                 snap.rss_bytes
             };
         }
-        if let Ok(raw_max) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
-            if let Ok(v) = raw_max.trim().parse::<u64>() {
-                snap.cgroup_limit_bytes = v;
-            }
+        if let Ok(raw_max) = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            && let Ok(v) = raw_max.trim().parse::<u64>()
+        {
+            snap.cgroup_limit_bytes = v;
         }
-        if let Ok(raw_peak) = std::fs::read_to_string("/sys/fs/cgroup/memory.peak") {
-            if let Ok(v) = raw_peak.trim().parse::<u64>() {
-                snap.cgroup_memory_peak_bytes = v;
-            }
+        if let Ok(raw_peak) = std::fs::read_to_string("/sys/fs/cgroup/memory.peak")
+            && let Ok(v) = raw_peak.trim().parse::<u64>()
+        {
+            snap.cgroup_memory_peak_bytes = v;
         }
         if let Ok(raw_events) = std::fs::read_to_string("/sys/fs/cgroup/memory.events") {
             for line in raw_events.lines() {

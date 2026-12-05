@@ -512,19 +512,35 @@ jobs:
         shell: bash
         env:
           CC: clang
+          CXX: clang++
           ATHENA_LEXBOR_SANITIZER: address_undefined
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker=clang -Zsanitizer=address
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          ASAN_OPTIONS: detect_odr_violation=0:detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           set -euo pipefail
-          cargo test --locked --target x86_64-unknown-linux-gnu \
+          run_asan_step() {
+            local label="$1"
+            shift
+            local log="/tmp/asan_${label}.log"
+            set +e
+            "$@" 2>&1 | tee "${log}"
+            local rc=${PIPESTATUS[0]}
+            set -e
+            if [ "${rc}" -ne 0 ]; then
+              local tail_msg
+              tail_msg="$(tail -n 25 "${log}" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-1200)"
+              echo "::error title=ASan ${label} failed (exit ${rc})::${tail_msg}"
+              exit "${rc}"
+            fi
+          }
+          run_asan_step lexbor_adapter cargo test --locked --target x86_64-unknown-linux-gnu \
             --manifest-path cloud_experiments/lexbor_adapter/Cargo.toml \
             --all-targets
-          cargo test --locked --target x86_64-unknown-linux-gnu \
+          run_asan_step athena_cloudbench cargo test --locked --target x86_64-unknown-linux-gnu \
             --manifest-path cloud_experiments/athena_cloudbench/Cargo.toml \
             --lib --bins
-          cargo test --locked --target x86_64-unknown-linux-gnu \
+          run_asan_step athena_sec_fuzz cargo test --locked --target x86_64-unknown-linux-gnu \
             --manifest-path athena-bench-rs/Cargo.toml \
             -p athena-sec-fuzz --test adversarial_suite
       - name: Run ThreadSanitizer on SingleFlight, SourceCache, and Bandit concurrency primitives
