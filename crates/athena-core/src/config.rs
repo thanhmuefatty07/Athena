@@ -39,6 +39,92 @@ impl Default for ParseBudget {
     }
 }
 
+/// Boilerplate pruning policy governing chrome/nav removal and CETD density gating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoilerplatePolicy {
+    FullDom,
+    #[default]
+    MainContentV1,
+    CetdSinglePass,
+    CetdEntropyV1,
+    CjkCharEntropy,
+}
+
+impl BoilerplatePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullDom => "full_dom",
+            Self::MainContentV1 => "main_content_v1",
+            Self::CetdSinglePass => "cetd_single_pass",
+            Self::CetdEntropyV1 => "cetd_entropy_v1",
+            Self::CjkCharEntropy => "cjk_char_entropy",
+        }
+    }
+
+    pub const fn uses_cetd(self) -> bool {
+        matches!(
+            self,
+            Self::CetdSinglePass | Self::CetdEntropyV1 | Self::CjkCharEntropy
+        )
+    }
+}
+
+/// HTML5-stateful comment unwrapping policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentUnwrapPolicy {
+    #[default]
+    None,
+    AnnasArchiveScrollCards,
+}
+
+/// Full projection options for single-pass DOM extraction and sanitization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionOptions {
+    pub budget: ParseBudget,
+    pub boilerplate: BoilerplatePolicy,
+    pub comment_unwrap: CommentUnwrapPolicy,
+    pub strip_cloaked_ipi: bool,
+    pub normalize_nfc: bool,
+    pub enable_code_gutter_guard: bool,
+    pub max_grounded_table_bytes: usize,
+    pub max_headers_per_axis: usize,
+    pub max_output_bytes: usize,
+}
+
+impl Default for ProjectionOptions {
+    fn default() -> Self {
+        Self {
+            budget: ParseBudget::default(),
+            boilerplate: BoilerplatePolicy::MainContentV1,
+            comment_unwrap: CommentUnwrapPolicy::None,
+            strip_cloaked_ipi: true,
+            normalize_nfc: true,
+            enable_code_gutter_guard: true,
+            max_grounded_table_bytes: 2 * 1024 * 1024,
+            max_headers_per_axis: 8,
+            max_output_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+impl From<&ExtractionConfig> for ProjectionOptions {
+    fn from(cfg: &ExtractionConfig) -> Self {
+        Self {
+            budget: cfg.budget,
+            boilerplate: BoilerplatePolicy::MainContentV1,
+            comment_unwrap: CommentUnwrapPolicy::None,
+            strip_cloaked_ipi: cfg.strip_cloaked_ipi,
+            normalize_nfc: cfg.normalize_unicode_nfkc,
+            enable_code_gutter_guard: true,
+            max_grounded_table_bytes: 2 * 1024 * 1024,
+            max_headers_per_axis: 8,
+            max_output_bytes: cfg.budget.max_text_bytes,
+        }
+    }
+}
+
 /// High-level extraction configuration shared across core projection and CLI/MCP layers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractionConfig {
