@@ -338,7 +338,9 @@ static int athena_ascii_case_equal(
 }
 
 #define ATHENA_STAGE_IR_CSS_PROPS 23
-#define ATHENA_MAX_CSS_VAL_LEN 160
+#define ATHENA_MAX_CSS_VAL_LEN 256
+#define ATHENA_DISTILLED_STYLE_BUF_LEN 8192
+#define ATHENA_RAW_STYLE_FORWARD_MAX_BYTES 16384
 
 static const char *const k_stage_ir_css_props[ATHENA_STAGE_IR_CSS_PROPS] = {
     "color",
@@ -557,9 +559,11 @@ static size_t athena_normalize_css_decl_value(
     const unsigned char *raw_start,
     const unsigned char *raw_end,
     int *out_important,
+    int *out_overflowed,
     unsigned char out_val[ATHENA_MAX_CSS_VAL_LEN + 1])
 {
     *out_important = 0;
+    *out_overflowed = 0;
     unsigned char cleaned[ATHENA_MAX_CSS_VAL_LEN + 32];
     size_t clen = 0;
     const unsigned char *p = raw_start;
@@ -574,6 +578,7 @@ static size_t athena_normalize_css_decl_value(
             p = ((raw_end - p) >= 2) ? (p + 2) : raw_end;
             if (clen > 0 && cleaned[clen - 1] != ' ') {
                 if (clen >= sizeof(cleaned)) {
+                    *out_overflowed = 1;
                     return 0;
                 }
                 cleaned[clen++] = ' ';
@@ -605,6 +610,7 @@ static size_t athena_normalize_css_decl_value(
             unsigned char dec[4];
             size_t dlen = athena_decode_css_escape(&p, raw_end, dec, sizeof(dec));
             if (dlen == SIZE_MAX || clen + dlen > sizeof(cleaned)) {
+                *out_overflowed = 1;
                 return 0;
             }
             if (dlen > 0) {
@@ -616,11 +622,13 @@ static size_t athena_normalize_css_decl_value(
         unsigned char ch = *p++;
         if (quote != 0) {
             if (clen >= sizeof(cleaned)) {
+                *out_overflowed = 1;
                 return 0;
             }
             cleaned[clen++] = ch;
             if (ch == '\\' && p < raw_end) {
                 if (clen >= sizeof(cleaned)) {
+                    *out_overflowed = 1;
                     return 0;
                 }
                 cleaned[clen++] = *p++;
@@ -633,6 +641,7 @@ static size_t athena_normalize_css_decl_value(
         if (ch == '\'' || ch == '"') {
             quote = ch;
             if (clen >= sizeof(cleaned)) {
+                *out_overflowed = 1;
                 return 0;
             }
             cleaned[clen++] = ch;
@@ -644,6 +653,7 @@ static size_t athena_normalize_css_decl_value(
                 && cleaned[clen - 1] != '(' && cleaned[clen - 1] != ',')
             {
                 if (clen >= sizeof(cleaned)) {
+                    *out_overflowed = 1;
                     return 0;
                 }
                 cleaned[clen++] = ' ';
@@ -655,6 +665,7 @@ static size_t athena_normalize_css_decl_value(
             clen--;
         }
         if (clen >= sizeof(cleaned)) {
+            *out_overflowed = 1;
             return 0;
         }
         cleaned[clen++] = athena_ascii_lower(ch);
@@ -678,7 +689,11 @@ static size_t athena_normalize_css_decl_value(
         }
     }
 
-    if (clen == 0 || clen > ATHENA_MAX_CSS_VAL_LEN) {
+    if (clen == 0) {
+        return 0;
+    }
+    if (clen > ATHENA_MAX_CSS_VAL_LEN) {
+        *out_overflowed = 1;
         return 0;
     }
 
@@ -731,8 +746,10 @@ static size_t athena_distill_style_tokens(
     const unsigned char *style,
     size_t style_len,
     unsigned char *out_buf,
-    size_t out_cap)
+    size_t out_cap,
+    int *out_overflowed)
 {
+    *out_overflowed = 0;
     if (style == NULL || style_len == 0 || out_cap == 0) {
         return 0;
     }
@@ -803,8 +820,13 @@ static size_t athena_distill_style_tokens(
 
         unsigned char norm_val[ATHENA_MAX_CSS_VAL_LEN + 1];
         int is_important = 0;
+        int val_overflowed = 0;
         size_t norm_len = athena_normalize_css_decl_value(
-            prop_idx, colon + 1, decl_end, &is_important, norm_val);
+            prop_idx, colon + 1, decl_end, &is_important, &val_overflowed, norm_val);
+        if (val_overflowed) {
+            *out_overflowed = 1;
+            return 0;
+        }
         if (norm_len == 0) {
             continue;
         }
@@ -838,7 +860,8 @@ static size_t athena_distill_style_tokens(
         size_t plen = strlen(pname);
         size_t need = (written > 0 ? 1U : 0U) + plen + 1U + entries[i].val_len;
         if (written + need > out_cap) {
-            break;
+            *out_overflowed = 1;
+            return 0;
         }
         if (written > 0) {
             out_buf[written++] = ';';
@@ -939,22 +962,31 @@ static lexbor_action_t athena_walk_node(lxb_dom_node_t *node, void *opaque) {
             const lxb_char_t *attribute_value =
                 lxb_dom_attr_value(attribute, &attribute_value_len);
 
-            unsigned char distilled_style[3072];
+            unsigned char distilled_style[ATHENA_DISTILLED_STYLE_BUF_LEN];
+            static const lxb_char_t k_fail_closed_style[] = "display:none";
             if (context->attr_profile == ATHENA_LEXBOR_ATTR_STAGE_IR) {
                 if (!athena_stage_ir_attribute(attribute_name, attribute_name_len)) {
                     continue;
                 }
                 if (athena_ascii_case_equal(attribute_name, attribute_name_len, "style", 5)) {
+                    int distill_overflowed = 0;
                     size_t distilled_len = athena_distill_style_tokens(
                         attribute_value,
                         attribute_value_len,
                         distilled_style,
-                        sizeof(distilled_style));
-                    if (distilled_len == 0) {
+                        sizeof(distilled_style),
+                        &distill_overflowed);
+                    if (distill_overflowed) {
+                        if (attribute_value_len > ATHENA_RAW_STYLE_FORWARD_MAX_BYTES) {
+                            attribute_value = k_fail_closed_style;
+                            attribute_value_len = sizeof(k_fail_closed_style) - 1U;
+                        }
+                    } else if (distilled_len == 0) {
                         continue;
+                    } else {
+                        attribute_value = distilled_style;
+                        attribute_value_len = distilled_len;
                     }
-                    attribute_value = distilled_style;
-                    attribute_value_len = distilled_len;
                 }
             } else {
                 if (!athena_minimal_attribute(attribute_name, attribute_name_len)) {

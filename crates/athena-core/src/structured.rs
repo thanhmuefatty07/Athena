@@ -288,6 +288,59 @@ fn map_math_symbol_to_latex(sym: &str) -> Cow<'_, str> {
     }
 }
 
+fn collect_math_leaf_text_iterative<D: DomAdapter>(
+    dom: &D,
+    root: D::NodeId,
+    max_depth: usize,
+    strip_cloaked_ipi: bool,
+) -> String {
+    let mut out = String::new();
+    let mut stack: Vec<(D::NodeId, usize)> = Vec::new();
+    let mut c = dom.last_child(root);
+    while let Some(child) = c {
+        stack.push((child, 0));
+        c = dom.prev_sibling(child);
+    }
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            continue;
+        }
+        match dom.kind(node) {
+            DomNodeKind::Text => {
+                if let Some(t) = dom.text(node) {
+                    let s = t.trim();
+                    if !s.is_empty() {
+                        if !out.is_empty() && !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                        out.push_str(s);
+                    }
+                }
+            }
+            DomNodeKind::Element => {
+                let name = dom.element_name(node).unwrap_or("");
+                if name == "script" || is_skipped_subtree_tag(name) {
+                    continue;
+                }
+                if strip_cloaked_ipi && is_cloaked_or_hidden_element(dom, node) {
+                    continue;
+                }
+                if name == "br" {
+                    out.push(' ');
+                    continue;
+                }
+                let mut ch = dom.last_child(node);
+                while let Some(child) = ch {
+                    stack.push((child, depth + 1));
+                    ch = dom.prev_sibling(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Iterative depth-bounded Presentation MathML-to-LaTeX converter (`D2` + `SRC-PROJ-001`).
 ///
 /// Prefers validated `<annotation encoding="...tex...">` inside `<semantics>`, rejecting
@@ -321,6 +374,15 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
                 visited_nodes += 1;
                 let tag = dom.element_name(node).unwrap_or("");
 
+                if strip_cloaked_ipi {
+                    if tag == "script" || is_skipped_subtree_tag(tag) {
+                        continue;
+                    }
+                    if node != math_id && is_cloaked_or_hidden_element(dom, node) {
+                        continue;
+                    }
+                }
+
                 if tag == "semantics" && preserve_annotations {
                     let mut tex_ann: Option<String> = None;
                     let mut ch = dom.first_child(node);
@@ -332,7 +394,12 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
                                 || enc_low.contains("tex")
                                 || enc_low.is_empty()
                             {
-                                let raw_txt = collect_plain_text_iterative(dom, child, max_depth);
+                                let raw_txt = collect_math_leaf_text_iterative(
+                                    dom,
+                                    child,
+                                    max_depth,
+                                    strip_cloaked_ipi,
+                                );
                                 let cleaned = if strip_cloaked_ipi {
                                     strip_invisible_unicode_ipi(&raw_txt)
                                 } else {
@@ -366,12 +433,20 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
 
                 match tag {
                     "mi" | "mn" | "mo" => {
-                        let raw = collect_plain_text_iterative(dom, node, max_depth);
+                        let raw = collect_math_leaf_text_iterative(
+                            dom,
+                            node,
+                            max_depth,
+                            strip_cloaked_ipi,
+                        );
                         let cleaned = if strip_cloaked_ipi {
                             strip_invisible_unicode_ipi(&raw)
                         } else {
                             raw
                         };
+                        if strip_cloaked_ipi && !is_valid_math_tex_annotation(&cleaned) {
+                            continue;
+                        }
                         let mapped = map_math_symbol_to_latex(&cleaned);
                         if !mapped.is_empty() {
                             if !out.is_empty()
@@ -384,7 +459,12 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
                         }
                     }
                     "mtext" => {
-                        let raw = collect_plain_text_iterative(dom, node, max_depth);
+                        let raw = collect_math_leaf_text_iterative(
+                            dom,
+                            node,
+                            max_depth,
+                            strip_cloaked_ipi,
+                        );
                         let cleaned = if strip_cloaked_ipi {
                             strip_invisible_unicode_ipi(&raw)
                         } else {
@@ -481,7 +561,10 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
                                             t.to_owned()
                                         };
                                         let trimmed = cleaned.trim();
-                                        if !trimmed.is_empty() {
+                                        if !trimmed.is_empty()
+                                            && (!strip_cloaked_ipi
+                                                || is_valid_math_tex_annotation(trimmed))
+                                        {
                                             stack.push(Frame::EmitOwned(
                                                 map_math_symbol_to_latex(trimmed).into_owned(),
                                             ));
@@ -500,6 +583,9 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
 
     let trimmed = out.trim();
     if trimmed.is_empty() {
+        return String::new();
+    }
+    if strip_cloaked_ipi && !is_valid_math_tex_annotation(trimmed) {
         return String::new();
     }
     if trimmed.starts_with('$') {

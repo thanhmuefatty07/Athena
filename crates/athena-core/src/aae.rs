@@ -482,7 +482,8 @@ pub fn export_contrastive_training_records_with_scores(
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut selected_positives: Vec<(usize, f64)> = Vec::with_capacity(max_positives);
+    let mut selected_positives: Vec<(usize, f64)> =
+        Vec::with_capacity(max_positives.min(ranked.len()));
     for (idx, sc) in ranked {
         if doc.chunks[idx].role == ChunkRole::Heading && doc.chunks.len() > 1 {
             continue;

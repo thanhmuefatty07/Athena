@@ -319,3 +319,78 @@ fn lexbor_survives_depth_10000_on_256kib_stack() {
         .join()
         .expect("lexbor 256KiB stack thread must not overflow");
 }
+
+#[test]
+fn audit_defect_2_lexbor_blocks_long_css_transform_filter_and_23_prop_overflow() {
+    let long_transform = format!("{} scale(0)", "rotate(0deg) ".repeat(20));
+    let long_filter = format!("{} opacity(0)", "blur(0px) ".repeat(24));
+    let pad_20_props = [
+        "color",
+        "background-color",
+        "background",
+        "left",
+        "top",
+        "right",
+        "text-indent",
+        "margin-left",
+        "width",
+        "max-width",
+        "height",
+        "max-height",
+        "overflow",
+        "opacity",
+        "font-size",
+        "visibility",
+        "clip",
+        "clip-path",
+        "transform",
+        "position",
+        "filter",
+        "-webkit-filter",
+    ]
+    .iter()
+    .map(|p| format!("{p}: {}", "a".repeat(150)))
+    .collect::<Vec<_>>()
+    .join("; ");
+    let huge_transform = format!("{} scale(0)", "rotate(0deg) ".repeat(2_000));
+
+    let html = format!(
+        concat!(
+            "<!doctype html><html><body><main>",
+            "<p>Visible anchor paragraph.</p>",
+            "<div style=\"transform: {lt}\">LEAK_LONG_TRANSFORM</div>",
+            "<div style=\"filter: {lf}\">LEAK_LONG_FILTER</div>",
+            "<div style=\"{pad}; display: none\">LEAK_23PROP_OVERFLOW</div>",
+            "<div style=\"transform: {ht}\">LEAK_HUGE_TRANSFORM_FAIL_CLOSED</div>",
+            "<p><math><mrow style=\"display:none\"><mi>LEAK_MATH_CLOAKED</mi></mrow><mi>x</mi></math></p>",
+            "</main></body></html>"
+        ),
+        lt = long_transform,
+        lf = long_filter,
+        pad = pad_20_props,
+        ht = huge_transform,
+    );
+
+    let opts = ProjectionOptions::default();
+    let lexbor = LexborParserBackend::new();
+    let lex_doc = lexbor.parse_projected(&html, &base(), &opts).unwrap();
+    let h5_doc = projection::project_html(&html, &base(), &opts).unwrap();
+    let lex_md = markdown::render_projected_markdown(&lex_doc);
+    let h5_md = markdown::render_projected_markdown(&h5_doc);
+
+    assert_eq!(lex_md, h5_md, "Lexbor CSS overflow diverged from html5ever");
+    assert!(
+        lex_md.contains("Visible anchor paragraph."),
+        "md:\n{lex_md}"
+    );
+    assert!(lex_md.contains("$x$"), "md:\n{lex_md}");
+    for leak in [
+        "LEAK_LONG_TRANSFORM",
+        "LEAK_LONG_FILTER",
+        "LEAK_23PROP_OVERFLOW",
+        "LEAK_HUGE_TRANSFORM_FAIL_CLOSED",
+        "LEAK_MATH_CLOAKED",
+    ] {
+        assert!(!lex_md.contains(leak), "Lexbor leaked {leak} in:\n{lex_md}");
+    }
+}
