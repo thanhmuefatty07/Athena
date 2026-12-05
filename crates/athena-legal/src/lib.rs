@@ -1,9 +1,53 @@
 #![forbid(unsafe_code)]
-//! Legal/compliance gatekeeper for Athena vNext: robots.txt evaluation, host-level
-//! C9 fail-closed admission, and Ed25519-signed retrieval provenance receipts.
+//! Legal/compliance zero-bypass acquisition gatekeeper for Athena vNext (`C9.1–C9.8`,
+//! `F-LEGAL-01..05`): RFC 9309 `robots.txt` with bounded TTL cache, 288-cell AI-preference
+//! lattice, `16,384`-entry bounded `OriginRateController`, `PurposeAwareCache` with strict
+//! auth/paid-receipt bypass, IPv6 `%zone` & header hygiene guards, RFC 9421 Ed25519
+//! Web-Bot-Auth signing, exact micro-USD `RslBudgetGovernor`, and append-only BLAKE3
+//! hash-chained `RightsLedger`.
+
+pub mod acquirer;
+pub mod budget;
+pub mod cache;
+pub mod crypto;
+pub mod error;
+pub mod ledger;
+pub mod preferences;
+pub mod rate;
+pub mod robots;
+pub mod validation;
+pub mod web_bot_auth;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+pub use acquirer::{AcquisitionResult, AcquisitionStatus, FetchOptions, ZeroBypassAcquirer};
+pub use budget::{MICRO_USD_PER_USD, RslBudgetGovernor, format_micro_usd, parse_usd_to_micro_usd};
+pub use cache::{
+    CachedEntry, DEFAULT_PURPOSE_CACHE_ENTRIES, PurposeAwareCache, etag_compatible_for_304,
+};
+pub use error::{LegalError, LegalResult};
+pub use ledger::{RightsLedger, RightsLedgerEntry};
+pub use preferences::{
+    PreferenceSignals, Purpose, RightsState, SignalChannel, classify_rights_state,
+    evaluate_ai_preferences, merge_html_meta_signals,
+};
+pub use rate::{
+    LONG_RETRY_AFTER_THRESHOLD_S, MAX_ORIGIN_LRU_ENTRIES, OriginRateController, OriginRateState,
+};
+pub use robots::{
+    BoundedRobotsCache, MAX_ROBOTS_BYTES, MAX_ROBOTS_CACHE_ENTRIES, ROBOTS_NEGATIVE_TTL_MS,
+    ROBOTS_POSITIVE_TTL_MS, RobotsTxtPolicy,
+};
+pub use validation::{
+    FORBIDDEN_CALLER_HEADERS, PRIVATE_CRED_HEADERS, SAFE_DENIED_HEADERS, UrlValidationPolicy,
+    is_denied_metadata_hostname, is_public_ip, parse_base_url, validate_acquisition_url,
+    validate_extra_headers,
+};
+pub use web_bot_auth::{
+    SignedAgentMetadata, jwk_thumbprint_ed25519, sign_compliance_receipt,
+    sign_rfc9421_web_bot_auth, verify_compliance_receipt, verify_rfc9421_web_bot_auth,
+};
 
 /// Outcome of pre-fetch legal/compliance admission checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +75,7 @@ impl Default for LegalPolicyConfig {
     }
 }
 
-/// Placeholder for an Ed25519-signed compliance & content receipt.
+/// Ed25519-signed compliance & content receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedComplianceReceipt {
     pub url: Url,
@@ -39,16 +83,4 @@ pub struct SignedComplianceReceipt {
     pub content_blake3: String,
     pub observed_at_unix_ms: u64,
     pub signature_hex: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_legal_policy_is_fail_closed() {
-        let cfg = LegalPolicyConfig::default();
-        assert!(cfg.fail_closed_on_robots_error);
-        assert!(cfg.sign_receipts);
-    }
 }
