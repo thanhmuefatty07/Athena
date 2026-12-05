@@ -1,0 +1,1 @@
+athena-stats verify-ledger PASS: files_scanned=151 total_rows=3484277 planes={"plane1_mac_m1_pro", "plane1_orbstack_linux_arm64", "plane3_gcp_c4_x86_64", "plane3_gcp_c4a_arm64", "plane3_gcp_n4_x86_64"} violations=0

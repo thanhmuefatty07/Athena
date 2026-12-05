@@ -1,0 +1,27 @@
+[package]
+name = "athena-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Model Context Protocol (MCP) server and HTTP/stdio transport for Athena vNext"
+
+[dependencies]
+athena-core = { workspace = true }
+athena-rank = { workspace = true }
+athena-net = { workspace = true }
+athena-legal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

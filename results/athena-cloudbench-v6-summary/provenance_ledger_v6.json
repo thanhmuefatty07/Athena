@@ -1,0 +1,269 @@
+{
+  "schema_version": "athena-cloudbench-provenance-ledger-v6/1",
+  "generated_at_utc": "2026-12-05T04:35:58.805336+00:00",
+  "contract_version": "6.0.0",
+  "contract_sha256": "c69a30d63c7ab8772827e1dd0a02a93b11736b64927b9500e0ae2915a7ac6468",
+  "bundle_digest_sha256": "f26c0c0028d78710b1ff526510e46d67c8875fe18937730ce6c54fca1c9ee83b",
+  "planes_seen": [
+    "plane1_mac_m1_pro",
+    "plane1_orbstack_linux_arm64",
+    "plane2_github_actions",
+    "plane3_gcp_w1v6",
+    "plane3_gcp_w2b_v6",
+    "plane3_gcp_w2v6",
+    "plane3_gcp_w3v6",
+    "plane3_gcp_w4v6",
+    "plane3_gcp_w5v6"
+  ],
+  "git_shas_seen": [
+    "d3b2caec05253dfd5cec412ac79bb76e2e468398"
+  ],
+  "arches_seen": [
+    "aarch64",
+    "arm64",
+    "x86_64"
+  ],
+  "sha256_receipt_counts": {
+    "plane1_mac": 121,
+    "plane1_orbstack_linux": 98,
+    "plane2_gha": 1,
+    "plane3_W1v6": 133,
+    "plane3_W2v6": 113,
+    "plane3_W2b_v6": 133,
+    "plane3_W3v6": 88,
+    "plane3_W4v6": 88,
+    "plane3_W5v6": 1
+  },
+  "anti_fabrication_assertions": {
+    "cross_plane_separation_preserved": true,
+    "pending_waves_marked_honestly": true,
+    "verdict_derived_from_decision_bundle": true,
+    "zero_external_cdn_assets": true
+  },
+  "files": [
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/analysis_v6.json",
+      "size_bytes": 508194,
+      "sha256": "5540774e5fa4d338b13fb76e01d3aa6432e3b3ebfe57fadd48aafd49c265b516",
+      "epistemic_tag": "[DERIVED]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/stats_summary_v6.json",
+      "size_bytes": 862166,
+      "sha256": "8be43336f6afe249d0c520aed31ad2ebb3c0dfded7aa1fab4180cf01d4721567",
+      "epistemic_tag": "[DERIVED]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/decision_bundle_v6.json",
+      "size_bytes": 43368,
+      "sha256": "9ccd46ee3a381fba0632e16988ab5958496ceb02719f6b7e4d7dc0999bcb51b5",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/tco_v6.json",
+      "size_bytes": 379177,
+      "sha256": "42b1965bbd8db3ee42f8ab1daefcfe22313531f2933775e037b5a3df913038f3",
+      "epistemic_tag": "[DERIVED]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/causal_shapley_rsm_v6.json",
+      "size_bytes": 80128,
+      "sha256": "42b1217d1303abebc67932248a38c218e040c653af5e43bb440ce0eb2eae2ded",
+      "epistemic_tag": "[DERIVED]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/rsm_fits_v6.json",
+      "size_bytes": 7455,
+      "sha256": "1f3931485a20eee889eeedd0f8a6b25330e1f1ae5a67207df3a20fc596e85fc4",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/duckdb_views_summary_v6.json",
+      "size_bytes": 53889,
+      "sha256": "2f859fbedf2904c2f8e4927a73493f76fe294d02315215dadbced4c1149dbcfe",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/structured_oracles_wikimedia_wmb_v6.json",
+      "size_bytes": 23689,
+      "sha256": "455c367d86ae36de166c88257666237ee352b8c7f15f5e6dd6dc2c499a1ab2e2",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/loadgen_run_all_v6.json",
+      "size_bytes": 11995,
+      "sha256": "3e713d723af9312ed4bbb7c5bb4e02e8de516e0c06b59069f58d721fdbd7388f",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/security/criterion_summary.json",
+      "size_bytes": 1101,
+      "sha256": "2d99268de1ecef4b01384136e7a55251816377709c02ae5d31e111c25e7bb9a7",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/security/results.sarif",
+      "size_bytes": 220213,
+      "sha256": "3c126f41ccc46e4ee7b26c5dc8a29de76197fa3512c49c4b4b17a48e17b49a3a",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_mac_m1_pro",
+      "relative_path": "plane1_mac/SHA256SUMS.txt",
+      "size_bytes": 14579,
+      "sha256": "de0943db776cdae75042a1ecb740bd518ce1854556cbe87cd34da7bc2cfb1219",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_orbstack_linux_arm64",
+      "relative_path": "plane1_orbstack_linux/plane1_orbstack_linux_receipt.json",
+      "size_bytes": 1883,
+      "sha256": "791f26e920e66fcee2404981e318402362613c224b6fa3d517f0f81bc7133b22",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_orbstack_linux_arm64",
+      "relative_path": "plane1_orbstack_linux/build_receipt.json",
+      "size_bytes": 7825,
+      "sha256": "9bfbe774cd6d20eab69649ed0137ee3a954223d0fe16a58598824a5c84d3a72b",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_orbstack_linux_arm64",
+      "relative_path": "plane1_orbstack_linux/allocator_soak/allocator_soak_summary.json",
+      "size_bytes": 21271,
+      "sha256": "fbf29f1f8c7b2c3b83803e63bf64995e8fdadaa1a397eeed7a83d7028dbbc918",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_orbstack_linux_arm64",
+      "relative_path": "plane1_orbstack_linux/cgroup_sweep/cgroup_sweep_summary.json",
+      "size_bytes": 15966,
+      "sha256": "07bacf79e489d1fd26478f96c9c49b7b519aed6ce892cb67cda06e8cc4bc0ce5",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_orbstack_linux_arm64",
+      "relative_path": "plane1_orbstack_linux/tc_netem/tc_netem_summary.json",
+      "size_bytes": 11929,
+      "sha256": "5fd8f9e0a4a37f8e01a0dd360ef9b6d321df56bad05786e29ff6da56749d1aeb",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane1_orbstack_linux_arm64",
+      "relative_path": "plane1_orbstack_linux/SHA256SUMS.txt",
+      "size_bytes": 10269,
+      "sha256": "e9522111c55a01047b4a466ab329b57647bd78c3d7c3ab0658c9e7e35d2f7b43",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane2_github_actions",
+      "relative_path": "plane2/SHA256SUMS.txt",
+      "size_bytes": 82,
+      "sha256": "f8a8a1527afd72212bb2058729e73ad1a5de96f368827e38c117277ec86449fb",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane2_github_actions",
+      "relative_path": "plane2/gha_run_v6.json",
+      "size_bytes": 3521,
+      "sha256": "e6a9d558e0f790de88c8639280cc24b53f469e1f5279637854f6297ed265c239",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "unified_3plane",
+      "relative_path": "unified_3plane/analysis_v6_3plane.json",
+      "size_bytes": 10183,
+      "sha256": "836d6b924a7d6ebf2c96e41c15526fb6d6e906652dbf48e5d4f286148955fa2a",
+      "epistemic_tag": "[DERIVED]"
+    },
+    {
+      "plane": "unified_3plane",
+      "relative_path": "unified_3plane/decision_bundle_v6_3plane.json",
+      "size_bytes": 43349,
+      "sha256": "2a374cca1bdd3c93da37fce87388133398e86d667d08ee997b104f88f842ec74",
+      "epistemic_tag": "[DERIVED]"
+    },
+    {
+      "plane": "unified_3plane",
+      "relative_path": "unified_3plane/stats_summary_v6_3plane.json",
+      "size_bytes": 995651,
+      "sha256": "2346664fcca26d486f7bfb8bf3455f2fc6207b0a808017e8d6841ac114780874",
+      "epistemic_tag": "[DERIVED]"
+    },
+    {
+      "plane": "plane3_gcp_w1v6",
+      "relative_path": "plane3_gcp/W1v6/SHA256SUMS.txt",
+      "size_bytes": 14240,
+      "sha256": "328619d43126297b7f0a42d8956049ce4a5fb0f87c2d83f677ec48dded9ea06b",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane3_gcp_w2v6",
+      "relative_path": "plane3_gcp/W2v6/SHA256SUMS.txt",
+      "size_bytes": 12042,
+      "sha256": "3542f261c44753493598b5af4a4c3cceb493a4bf58e11c8bfe4a709ff591bbd4",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane3_gcp_w2b_v6",
+      "relative_path": "plane3_gcp/W2b_v6/SHA256SUMS.txt",
+      "size_bytes": 14244,
+      "sha256": "e8d45845b5fbb6c68d550b9f39c809209356fb3f7ef81f72687288406fd8d217",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane3_gcp_w3v6",
+      "relative_path": "plane3_gcp/W3v6/sut/SHA256SUMS.txt",
+      "size_bytes": 1160,
+      "sha256": "13d3bccbe520c6c076b6abb4ab6074e90cf610a486f5ab7d5411a77adf2fa620",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane3_gcp_w3v6",
+      "relative_path": "plane3_gcp/W3v6/loadgen/SHA256SUMS.txt",
+      "size_bytes": 7631,
+      "sha256": "caf095a428e688f6969ee5ffc6bd79bdd3f0fdaccf4752058ae449c4e90948be",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane3_gcp_w4v6",
+      "relative_path": "plane3_gcp/W4v6/sut/SHA256SUMS.txt",
+      "size_bytes": 1160,
+      "sha256": "31d2a886545e0d886c8d438137a598d068ae19a581856ba6f26e5961e92e5c39",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane3_gcp_w4v6",
+      "relative_path": "plane3_gcp/W4v6/loadgen/SHA256SUMS.txt",
+      "size_bytes": 7631,
+      "sha256": "9573c7dfc11fcee29453fddf4da5985303aec758b873b3b81a5140abce4416ee",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane3_gcp_w5v6",
+      "relative_path": "plane3_gcp/W5v6/w5v6_cloudrun_telemetry.json",
+      "size_bytes": 7977,
+      "sha256": "2f84c5d40cacb4f864d8fb89a3374ba0e6961c42fd3ea0107d96eb627579dc90",
+      "epistemic_tag": "[MEASURE]"
+    },
+    {
+      "plane": "plane3_gcp_w5v6",
+      "relative_path": "plane3_gcp/W5v6/SHA256SUMS.txt",
+      "size_bytes": 95,
+      "sha256": "3cebe8d5d07977aa729d64b97259ad508b216a7f6bba25c53d63c927ece480e7",
+      "epistemic_tag": "[MEASURE]"
+    }
+  ]
+}

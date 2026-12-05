@@ -1,0 +1,91 @@
+[workspace]
+resolver = "2"
+members = [
+    "athena-core",
+    "athena-lexbor-ffi",
+    "athena-rank",
+    "athena-net",
+    "athena-legal",
+    "athena-mcp",
+    "athena-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal workspace crates
+athena-core = { path = "athena-core" }
+athena-lexbor-ffi = { path = "athena-lexbor-ffi" }
+athena-rank = { path = "athena-rank" }
+athena-net = { path = "athena-net" }
+athena-legal = { path = "athena-legal" }
+athena-mcp = { path = "athena-mcp" }
+
+# Core data, hashing, parsing & text normalization
+url = { version = "2.5.9", features = ["serde"] }
+bytes = "1.12"
+blake3 = "1.8"
+memchr = "2.8"
+ahash = "0.8"
+smallvec = { version = "1.16", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+html5ever = "=0.39.0"
+scraper = "=0.27.0"
+encoding_rs = "0.8"
+unicode-normalization = "0.1"
+
+# Compression
+flate2 = "1.1"
+brotli = "8.0"
+zstd = "0.14"
+
+# Async runtime, HTTP/1.1, HTTP/2, HTTP/3 (QUIC), TLS & servers
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+futures-util = "0.3"
+reqwest = { version = "=0.13.5", default-features = false, features = ["http2", "stream"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio", "query"] }
+tower = { version = "0.5", features = ["limit", "timeout", "util"] }
+
+# Cryptography, randomness, allocators, errors, observability & CLI
+ed25519-dalek = "3.0"
+rand = "0.9"
+rand_distr = "0.5"
+tikv-jemallocator = "0.7"
+mimalloc = "0.1"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4.6", features = ["derive"] }
+
+# Optional neural reranking
+fastembed = "7.8.0"
+
+# Dev / verification / benchmarking dependencies
+loom = "0.7"
+proptest = "1.12"
+criterion = "0.8"
+tempfile = "3.27"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+panic = "unwind"
+
+[profile.bench]
+inherits = "release"

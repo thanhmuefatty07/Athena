@@ -1,0 +1,29 @@
+[package]
+name = "athena-rank"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lexical BM25F/RRF ranking and optional ONNX passage reranker for Athena vNext"
+
+[dependencies]
+athena-core = { workspace = true }
+ahash = { workspace = true }
+smallvec = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+unicode-normalization = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+fastembed = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[features]
+default = []
+reranker-onnx = ["dep:fastembed"]
+
+[lints]
+workspace = true

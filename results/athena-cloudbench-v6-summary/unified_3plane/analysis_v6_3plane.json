@@ -1,0 +1,320 @@
+{
+  "schema_version": "athena_unified_3plane_analysis_v6_1",
+  "generated_at_utc": "2026-12-05T03:17:24.323186+00:00",
+  "git_sha": "821a68e",
+  "epistemic_tag": "[DERIVED]",
+  "unified_verify_ledger_strict": {
+    "passed": true,
+    "files_scanned": 151,
+    "total_rows": 3484277,
+    "planes_seen": [
+      "plane1_mac_m1_pro",
+      "plane1_orbstack_linux_arm64",
+      "plane3_gcp_c4_x86_64",
+      "plane3_gcp_c4a_arm64",
+      "plane3_gcp_n4_x86_64"
+    ],
+    "arches_seen": [
+      "arm64",
+      "x86_64"
+    ],
+    "violations": []
+  },
+  "duckdb_audit_violations": 0,
+  "duckdb_provenance_summary": [
+    {
+      "plane_tier": "plane1",
+      "plane_id": "plane1_mac_m1_pro",
+      "host_arch": "arm64",
+      "git_sha": "d3b2caec05253dfd5cec412ac79bb76e2e468398",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "contender_outputs",
+      "row_count": 729660,
+      "distinct_runs": 33,
+      "first_recorded_at_utc": "2026-12-04T18:34:47Z",
+      "last_recorded_at_utc": "2026-12-04T19:46:34Z"
+    },
+    {
+      "plane_tier": "plane1",
+      "plane_id": "plane1_mac_m1_pro",
+      "host_arch": "arm64",
+      "git_sha": "d3b2caec05253dfd5cec412ac79bb76e2e468398",
+      "epistemic_tag": "[DERIVED]",
+      "table_name": "cost_projection_rows",
+      "row_count": 96,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T00:00:00Z",
+      "last_recorded_at_utc": "2026-12-04T00:00:00Z"
+    },
+    {
+      "plane_tier": "plane1",
+      "plane_id": "plane1_mac_m1_pro",
+      "host_arch": "arm64",
+      "git_sha": "ce3c656b01878522e1d83f9add8b7d9c78a01145",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "doc_records",
+      "row_count": 29104,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T16:54:04Z",
+      "last_recorded_at_utc": "2026-12-04T16:54:04Z"
+    },
+    {
+      "plane_tier": "plane1",
+      "plane_id": "plane1_mac_m1_pro",
+      "host_arch": "arm64",
+      "git_sha": "d3b2caec05253dfd5cec412ac79bb76e2e468398",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "memory_samples",
+      "row_count": 28000,
+      "distinct_runs": 4,
+      "first_recorded_at_utc": "2026-12-04T20:16:30Z",
+      "last_recorded_at_utc": "2026-12-04T20:20:51Z"
+    },
+    {
+      "plane_tier": "plane1",
+      "plane_id": "plane1_mac_m1_pro",
+      "host_arch": "arm64",
+      "git_sha": "d3b2caec05253dfd5cec412ac79bb76e2e468398",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "network_samples",
+      "row_count": 7,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T18:34:36Z",
+      "last_recorded_at_utc": "2026-12-04T18:34:36Z"
+    },
+    {
+      "plane_tier": "plane1",
+      "plane_id": "plane1_mac_m1_pro",
+      "host_arch": "arm64",
+      "git_sha": "d3b2caec05253dfd5cec412ac79bb76e2e468398",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "oracle_score_rows",
+      "row_count": 3307112,
+      "distinct_runs": 33,
+      "first_recorded_at_utc": "2026-12-04T18:34:47Z",
+      "last_recorded_at_utc": "2026-12-04T19:46:34Z"
+    },
+    {
+      "plane_tier": "plane1",
+      "plane_id": "plane1_mac_m1_pro",
+      "host_arch": "arm64",
+      "git_sha": "d3b2caec05253dfd5cec412ac79bb76e2e468398",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "timing_samples",
+      "row_count": 296,
+      "distinct_runs": 6,
+      "first_recorded_at_utc": "2026-12-04T19:54:23Z",
+      "last_recorded_at_utc": "2026-12-04T20:23:28Z"
+    },
+    {
+      "plane_tier": "plane1",
+      "plane_id": "plane1_orbstack_linux_arm64",
+      "host_arch": "arm64",
+      "git_sha": "d3b2caec05253dfd5cec412ac79bb76e2e468398",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "memory_samples",
+      "row_count": 6000,
+      "distinct_runs": 4,
+      "first_recorded_at_utc": "2026-12-04T18:51:33Z",
+      "last_recorded_at_utc": "2026-12-04T18:55:51Z"
+    },
+    {
+      "plane_tier": "plane1",
+      "plane_id": "plane1_orbstack_linux_arm64",
+      "host_arch": "arm64",
+      "git_sha": "d3b2caec05253dfd5cec412ac79bb76e2e468398",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "timing_samples",
+      "row_count": 80,
+      "distinct_runs": 4,
+      "first_recorded_at_utc": "2026-12-04T18:51:45Z",
+      "last_recorded_at_utc": "2026-12-04T18:56:01Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_c4_x86_64",
+      "host_arch": "x86_64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "contender_outputs",
+      "row_count": 28000,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T23:24:01Z",
+      "last_recorded_at_utc": "2026-12-05T00:58:29Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_c4_x86_64",
+      "host_arch": "x86_64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "memory_samples",
+      "row_count": 24000,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-05T01:01:48Z",
+      "last_recorded_at_utc": "2026-12-05T01:12:48Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_c4_x86_64",
+      "host_arch": "x86_64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "oracle_score_rows",
+      "row_count": 28000,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T23:24:01Z",
+      "last_recorded_at_utc": "2026-12-05T00:58:29Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_c4_x86_64",
+      "host_arch": "x86_64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "timing_samples",
+      "row_count": 230,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T23:18:57Z",
+      "last_recorded_at_utc": "2026-12-05T01:13:12Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_c4a_arm64",
+      "host_arch": "arm64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "contender_outputs",
+      "row_count": 14000,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T20:38:47Z",
+      "last_recorded_at_utc": "2026-12-04T21:09:08Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_c4a_arm64",
+      "host_arch": "arm64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "memory_samples",
+      "row_count": 24000,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T21:12:06Z",
+      "last_recorded_at_utc": "2026-12-04T21:21:56Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_c4a_arm64",
+      "host_arch": "arm64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "oracle_score_rows",
+      "row_count": 14000,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T20:38:47Z",
+      "last_recorded_at_utc": "2026-12-04T21:09:08Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_c4a_arm64",
+      "host_arch": "arm64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "timing_samples",
+      "row_count": 130,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T20:33:53Z",
+      "last_recorded_at_utc": "2026-12-04T21:22:20Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_n4_x86_64",
+      "host_arch": "x86_64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "contender_outputs",
+      "row_count": 28000,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T22:16:26Z",
+      "last_recorded_at_utc": "2026-12-05T00:16:17Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_n4_x86_64",
+      "host_arch": "x86_64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "memory_samples",
+      "row_count": 24000,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-05T00:20:37Z",
+      "last_recorded_at_utc": "2026-12-05T00:34:25Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_n4_x86_64",
+      "host_arch": "x86_64",
+      "git_sha": "1925cf687397a8f17c307b7ceece3e15487a5874",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "network_samples",
+      "row_count": 68,
+      "distinct_runs": 2,
+      "first_recorded_at_utc": "2026-12-05T01:55:28Z",
+      "last_recorded_at_utc": "2026-12-05T02:35:07Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_n4_x86_64",
+      "host_arch": "x86_64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "oracle_score_rows",
+      "row_count": 28000,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T22:16:26Z",
+      "last_recorded_at_utc": "2026-12-05T00:16:17Z"
+    },
+    {
+      "plane_tier": "plane3",
+      "plane_id": "plane3_gcp_n4_x86_64",
+      "host_arch": "x86_64",
+      "git_sha": "19c4df17d9ffa27ad0fe01929703b6866525c659",
+      "epistemic_tag": "[MEASURE]",
+      "table_name": "timing_samples",
+      "row_count": 230,
+      "distinct_runs": 1,
+      "first_recorded_at_utc": "2026-12-04T22:10:27Z",
+      "last_recorded_at_utc": "2026-12-05T00:35:02Z"
+    }
+  ],
+  "total_rows_across_all_planes": 4313013,
+  "decision_counts": {
+    "core_decisions": {
+      "total": 14,
+      "by_status": {
+        "HOLD": 14
+      }
+    },
+    "language_panels": {
+      "total": 6,
+      "by_status": {
+        "HOLD": 6
+      }
+    },
+    "interactions": {
+      "total": 24,
+      "by_status": {
+        "HOLD": 24
+      }
+    },
+    "libraries": {
+      "total": 13,
+      "by_status": {
+        "HOLD": 13
+      }
+    }
+  },
+  "candidate_v6_full_overall_decision": "REJECT",
+  "candidate_v6_full_has_any_reject": true,
+  "pareto_6d_winners": []
+}

@@ -1,0 +1,31 @@
+[package]
+name = "athena-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared core types, grounded tables, parser backend interface, and outer-layer traits for Athena vNext"
+
+[dependencies]
+url = { workspace = true }
+bytes = { workspace = true }
+blake3 = { workspace = true }
+memchr = { workspace = true }
+ahash = { workspace = true }
+smallvec = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+html5ever = { workspace = true }
+scraper = { workspace = true }
+encoding_rs = { workspace = true }
+unicode-normalization = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

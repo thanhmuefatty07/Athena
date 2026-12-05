@@ -1,0 +1,40 @@
+[package]
+name = "athena-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Athena vNext production CLI binary"
+
+[[bin]]
+name = "athena"
+path = "src/main.rs"
+
+[dependencies]
+athena-core = { workspace = true }
+athena-rank = { workspace = true }
+athena-net = { workspace = true }
+athena-legal = { workspace = true }
+athena-mcp = { workspace = true }
+athena-lexbor-ffi = { workspace = true, optional = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+mimalloc = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
+
+[features]
+default = ["alloc-jemalloc"]
+parser-lexbor = ["dep:athena-lexbor-ffi", "athena-lexbor-ffi/parser-lexbor"]
+alloc-jemalloc = ["dep:tikv-jemallocator"]
+alloc-mimalloc = ["dep:mimalloc"]
+reranker-onnx = ["athena-rank/reranker-onnx"]
+
+[lints]
+workspace = true

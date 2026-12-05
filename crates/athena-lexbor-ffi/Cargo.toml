@@ -1,0 +1,22 @@
+[package]
+name = "athena-lexbor-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Opt-in Lexbor HTML5 FFI parser backend crate stub for Athena vNext"
+
+[dependencies]
+athena-core = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+
+[features]
+default = []
+parser-lexbor = []
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
