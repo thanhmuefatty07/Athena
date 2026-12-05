@@ -135,6 +135,17 @@ impl AsyncRead for BoundedTimeoutStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // F-MCP-03: Check deadline BEFORE reading from the socket so a Slowloris client
+        // dripping 1 byte every few milliseconds cannot extend past `header_read_timeout`.
+        if let Some(deadline) = self.deadline.as_mut()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                self.timeout_message(),
+            )));
+        }
+
         let before = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
@@ -167,15 +178,23 @@ impl AsyncRead for BoundedTimeoutStream {
                 if let Some(deadline) = self.deadline.as_mut()
                     && deadline.as_mut().poll(cx).is_ready()
                 {
-                    let msg = match self.phase {
-                        StreamReadPhase::ReadingHeaders => "http header read timeout (F-MCP-03)",
-                        StreamReadPhase::KeepAliveIdle => "http keep-alive idle timeout (F-MCP-03)",
-                        StreamReadPhase::HeadersComplete => "http stream timeout (F-MCP-03)",
-                    };
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, msg)));
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        self.timeout_message(),
+                    )));
                 }
                 Poll::Pending
             }
+        }
+    }
+}
+
+impl BoundedTimeoutStream {
+    const fn timeout_message(&self) -> &'static str {
+        match self.phase {
+            StreamReadPhase::ReadingHeaders => "http header read timeout (F-MCP-03)",
+            StreamReadPhase::KeepAliveIdle => "http keep-alive idle timeout (F-MCP-03)",
+            StreamReadPhase::HeadersComplete => "http stream timeout (F-MCP-03)",
         }
     }
 }

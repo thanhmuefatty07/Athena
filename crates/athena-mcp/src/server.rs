@@ -16,7 +16,7 @@ use crate::watchdog::{
 };
 use crate::{McpServerConfig, default_tool_descriptors};
 use athena_core::{BoxFuture, CoreResult, ParseBudget};
-use athena_legal::{FetchOptions, Purpose, ZeroBypassAcquirer};
+use athena_legal::{AcquisitionStatus, FetchOptions, Purpose, RightsState, ZeroBypassAcquirer};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -153,21 +153,51 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                     let mut opts =
                         FetchOptions::new(Purpose::AiInput, format!("mcp-{}", tenant.as_str()));
                     opts.tenant_partition = tenant.as_str().to_owned();
+                    opts.bypass_cache = arguments
+                        .get("bypass_cache")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    opts.revalidate_cached = arguments
+                        .get("revalidate_cached")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let res = acq.fetch(url, opts).await;
-                    let text = String::from_utf8_lossy(&res.body).into_owned();
-                    let is_ok = (200..300).contains(&res.http_status);
+                    let is_ok = matches!(
+                        res.status,
+                        AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
+                    ) && res.rights_state != RightsState::R0DeniedOrProhibited;
+                    let text = if is_ok {
+                        String::from_utf8_lossy(&res.body).into_owned()
+                    } else {
+                        String::new()
+                    };
+                    let status_code = if is_ok {
+                        200
+                    } else if res.http_status >= 400 {
+                        res.http_status
+                    } else {
+                        403
+                    };
+                    let cacheable = is_ok
+                        && res.cost_micro_usd == 0
+                        && !res.headers.contains_key("set-cookie")
+                        && !res.headers.get("cache-control").is_some_and(|cc| {
+                            let low = cc.to_ascii_lowercase();
+                            low.contains("private") || low.contains("no-store")
+                        });
                     Ok(ToolExecutionOutput {
-                        status_code: res.http_status,
+                        status_code,
                         payload: json!({
                             "content": [{ "type": "text", "text": text }],
                             "isError": !is_ok,
                             "meta": {
                                 "status": res.status,
                                 "http_status": res.http_status,
-                                "rights_state": res.rights_state
+                                "rights_state": res.rights_state,
+                                "cost_micro_usd": res.cost_micro_usd
                             }
                         }),
-                        cache_key: if is_ok {
+                        cache_key: if cacheable {
                             Some(format!("fetch:{url}"))
                         } else {
                             None
@@ -354,9 +384,42 @@ impl HardenedMcpConfig {
 }
 
 #[derive(Clone)]
-struct InflightEntry {
-    tenant_id: String,
+struct InflightSlot {
+    seq: u64,
     token: CancellationToken,
+}
+
+type InflightTable = HashMap<(String, String), HashMap<String, InflightSlot>>;
+
+struct InflightDropGuard {
+    state: Arc<McpRuntimeState>,
+    key: (String, String),
+    tenant_id: String,
+    seq: u64,
+    token: CancellationToken,
+}
+
+impl Drop for InflightDropGuard {
+    fn drop(&mut self) {
+        // Cancel backend execution immediately if caller disconnected or task was dropped.
+        self.token.cancel();
+        let mut map = self
+            .state
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(by_tenant) = map.get_mut(&self.key) {
+            let is_mine = by_tenant
+                .get(&self.tenant_id)
+                .is_some_and(|slot| slot.seq == self.seq);
+            if is_mine {
+                by_tenant.remove(&self.tenant_id);
+            }
+            if by_tenant.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Shared runtime state inspected by handlers, diagnostics, and tests.
@@ -368,7 +431,7 @@ pub struct McpRuntimeState {
     pub cache: ResponseCache,
     executor: Arc<dyn McpToolExecutor>,
     concurrency_sem: Arc<Semaphore>,
-    inflight: Mutex<HashMap<(String, String), InflightEntry>>,
+    inflight: Mutex<InflightTable>,
     pub total_calls: AtomicU64,
     pub cancelled_rpcs: AtomicU64,
     pub cross_tenant_cancel_rejections: AtomicU64,
@@ -377,6 +440,7 @@ pub struct McpRuntimeState {
     pub auth_rejections: AtomicU64,
     pub cache_hits: AtomicU64,
     next_session_seq: AtomicU64,
+    next_inflight_seq: AtomicU64,
 }
 
 impl McpRuntimeState {
@@ -407,7 +471,29 @@ impl McpRuntimeState {
             auth_rejections: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             next_session_seq: AtomicU64::new(0),
+            next_inflight_seq: AtomicU64::new(1),
         }))
+    }
+
+    /// Returns total active in-flight RPC slots across all tenants.
+    #[must_use]
+    pub fn active_inflight_count(&self) -> usize {
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(HashMap::len)
+            .sum()
+    }
+}
+
+fn validate_body_tenant_claim(auth_tenant: &str, raw: Option<&Value>) -> Result<(), &'static str> {
+    match raw {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(s)) => {
+            enforce_transport_tenant(auth_tenant, Some(s.as_str())).map(|_| ())
+        }
+        Some(_) => Err("TENANT_OVERRIDE_MISMATCH"),
     }
 }
 
@@ -557,11 +643,7 @@ async fn handle_diagnostics(
     State(state): State<Arc<McpRuntimeState>>,
     Extension(tenant): Extension<AuthenticatedTenant>,
 ) -> Json<Value> {
-    let active_inflight = state
-        .inflight
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len();
+    let active_inflight = state.active_inflight_count();
     let cache_snap = state.cache.snapshot();
     let wd = state.watchdog.metrics();
     Json(json!({
@@ -734,12 +816,13 @@ async fn handle_mcp_rpc(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            // F-MCP-02: NEVER trust body tenant_id; reject conflicting override with HTTP 403!
-            let body_tenant = args
-                .get("tenant_id")
-                .and_then(Value::as_str)
-                .or_else(|| params.get("tenant_id").and_then(Value::as_str));
-            if let Err(code) = enforce_transport_tenant(auth_tenant.as_str(), body_tenant) {
+            // F-MCP-02: NEVER trust body tenant_id; validate BOTH arguments.tenant_id and
+            // params.tenant_id independently and reject non-string/non-null or mismatched values!
+            if let Err(code) =
+                validate_body_tenant_claim(auth_tenant.as_str(), args.get("tenant_id")).and_then(
+                    |()| validate_body_tenant_claim(auth_tenant.as_str(), params.get("tenant_id")),
+                )
+            {
                 state
                     .tenant_override_rejections
                     .fetch_add(1, Ordering::AcqRel);
@@ -788,19 +871,28 @@ async fn handle_mcp_rpc(
 
             let token = CancellationToken::new();
             let inflight_key = (session_id.clone(), req_id_str.clone());
+            let inflight_seq = state.next_inflight_seq.fetch_add(1, Ordering::Relaxed);
             {
                 let mut map = state
                     .inflight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.insert(
-                    inflight_key.clone(),
-                    InflightEntry {
-                        tenant_id: auth_tenant.as_str().to_owned(),
+                let by_tenant = map.entry(inflight_key.clone()).or_default();
+                by_tenant.insert(
+                    auth_tenant.as_str().to_owned(),
+                    InflightSlot {
+                        seq: inflight_seq,
                         token: token.clone(),
                     },
                 );
             }
+            let _inflight_guard = InflightDropGuard {
+                state: Arc::clone(&state),
+                key: inflight_key,
+                tenant_id: auth_tenant.as_str().to_owned(),
+                seq: inflight_seq,
+                token: token.clone(),
+            };
 
             // Determine watchdog lane & whether C8 50 ms watchdog applies.
             let use_watchdog = tool_name == "athena_extract"
@@ -851,13 +943,7 @@ async fn handle_mcp_rpc(
                 }
             };
 
-            {
-                let mut map = state
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.remove(&inflight_key);
-            }
+            drop(_inflight_guard);
 
             match exec_result {
                 Err(McpError::Cancelled) => (
@@ -961,9 +1047,10 @@ async fn handle_mcp_rpc(
                 })
                 .unwrap_or_default();
 
-            // F-MCP-02: NEVER trust body `params.tenant_id`! Reject conflicting override immediately.
-            let body_tenant = params.get("tenant_id").and_then(Value::as_str);
-            if let Err(code) = enforce_transport_tenant(auth_tenant.as_str(), body_tenant) {
+            // F-MCP-02: NEVER trust body `params.tenant_id`! Reject non-string/mismatched overrides.
+            if let Err(code) =
+                validate_body_tenant_claim(auth_tenant.as_str(), params.get("tenant_id"))
+            {
                 state
                     .tenant_override_rejections
                     .fetch_add(1, Ordering::AcqRel);
@@ -978,16 +1065,32 @@ async fn handle_mcp_rpc(
             }
 
             let key = (session_id, target_req_id);
-            let entry = {
+            enum CancelLookup {
+                Own(CancellationToken),
+                CrossTenant,
+                NotFound,
+            }
+            let lookup = {
                 let map = state
                     .inflight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.get(&key).cloned()
+                match map.get(&key) {
+                    Some(by_tenant) => {
+                        if let Some(slot) = by_tenant.get(auth_tenant.as_str()) {
+                            CancelLookup::Own(slot.token.clone())
+                        } else if !by_tenant.is_empty() {
+                            CancelLookup::CrossTenant
+                        } else {
+                            CancelLookup::NotFound
+                        }
+                    }
+                    None => CancelLookup::NotFound,
+                }
             };
 
-            match entry {
-                Some(e) if e.tenant_id != auth_tenant.as_str() => {
+            match lookup {
+                CancelLookup::CrossTenant => {
                     state
                         .cross_tenant_cancel_rejections
                         .fetch_add(1, Ordering::AcqRel);
@@ -1000,8 +1103,8 @@ async fn handle_mcp_rpc(
                         })),
                     )
                 }
-                Some(e) => {
-                    e.token.cancel();
+                CancelLookup::Own(tok) => {
+                    tok.cancel();
                     state.cancelled_rpcs.fetch_add(1, Ordering::AcqRel);
                     (
                         StatusCode::ACCEPTED,
@@ -1009,7 +1112,7 @@ async fn handle_mcp_rpc(
                         Json(json!({ "status": "cancelled" })),
                     )
                 }
-                None => (
+                CancelLookup::NotFound => (
                     StatusCode::ACCEPTED,
                     resp_headers,
                     Json(json!({ "status": "not_found_or_completed" })),

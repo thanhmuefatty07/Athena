@@ -33,6 +33,8 @@ fn cli_info_reports_allocator_features_and_rustc() {
     assert_eq!(alloc, "mimalloc");
     #[cfg(all(unix, feature = "alloc-jemalloc", not(feature = "alloc-mimalloc")))]
     assert_eq!(alloc, "jemalloc");
+    #[cfg(not(any(feature = "alloc-mimalloc", all(unix, feature = "alloc-jemalloc"))))]
+    assert_eq!(alloc, "system");
 }
 
 #[test]

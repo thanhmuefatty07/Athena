@@ -1007,6 +1007,160 @@ async fn live_zero_bypass_acquirer_proves_zero_gated_ssrf_packets_and_f_legal_01
     trap_task.abort();
 }
 
+struct Paid402AdversarialTransport;
+
+impl EgressTransport for Paid402AdversarialTransport {
+    fn name(&self) -> &'static str {
+        "paid-402-adversarial"
+    }
+
+    fn fetch<'a>(&'a self, request: EgressRequest) -> BoxFuture<'a, CoreResult<EgressResponse>> {
+        Box::pin(async move {
+            let host = request.url.host_str().unwrap_or_default().to_owned();
+            let path = request.url.path().to_owned();
+            let has_tok = request
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-rsl-payment-token"));
+            let mk = |status: u16,
+                      headers: Vec<(&str, &str)>,
+                      body: &[u8]|
+             -> CoreResult<EgressResponse> {
+                let ct = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| (*v).to_owned());
+                Ok(EgressResponse {
+                    final_url: request.url.clone(),
+                    status,
+                    headers: headers
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect(),
+                    content_type: ct,
+                    etag: None,
+                    body: body.to_vec().into(),
+                    protocol: "http/2".to_owned(),
+                    tls_backend: Some("aws-lc-rs".to_owned()),
+                    revalidated_304: false,
+                    provenance: OuterLayerProvenance::default(),
+                })
+            };
+            if path == "/robots.txt" {
+                return mk(404, vec![], b"");
+            }
+            if !has_tok {
+                return mk(
+                    402,
+                    vec![("x-rsl-price-usd", "0.02"), ("x-pay-secret", "SECRET_402")],
+                    b"PAY_REQUIRED",
+                );
+            }
+            match host.as_str() {
+                "paid-xrobots.c9.test" => mk(
+                    200,
+                    vec![
+                        ("content-type", "text/html"),
+                        ("x-robots-tag", "noindex"),
+                        ("set-cookie", "paid_secret=LEAK"),
+                    ],
+                    b"<html><body>SECRET_PAID_R0_BODY</body></html>",
+                ),
+                "paid-meta.c9.test" => mk(
+                    200,
+                    vec![("content-type", "text/html")],
+                    b"<html><head><meta name=\"robots\" content=\"noai\"></head><body>META_NOAI_BODY</body></html>",
+                ),
+                "paid-challenge.c9.test" => mk(
+                    200,
+                    vec![
+                        ("content-type", "text/html"),
+                        ("cf-mitigated", "challenge"),
+                        ("set-cookie", "cf_bm=SECRET"),
+                    ],
+                    b"<html><body>Challenge page</body></html>",
+                ),
+                _ => mk(200, vec![("content-type", "text/plain")], b"PAID_OK"),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn audit_defect_4_http_402_paid_retry_enforces_lattice_challenge_f_legal_01_and_blocks_ai_train()
+ {
+    let acq = ZeroBypassAcquirer::new(
+        Arc::new(Paid402AdversarialTransport),
+        LegalPolicyConfig::default(),
+        test_signing_key(99),
+        Some(RslBudgetGovernor::from_usd_str("0.50").expect("budget")),
+    )
+    .with_url_policy(UrlValidationPolicy {
+        require_https: true,
+        allowed_test_suffixes: vec![".c9.test".to_owned()],
+        allow_loopback_ips: false,
+    });
+
+    // 1. Purpose::AiTrain MUST be denied on 402 RSL micro-license without spending budget!
+    let train_res = acq
+        .fetch(
+            "https://paid-ok.c9.test/doc",
+            FetchOptions::new(Purpose::AiTrain, "d4_train"),
+        )
+        .await;
+    assert_eq!(train_res.status, AcquisitionStatus::PolicyDenied);
+    assert_eq!(train_res.rights_state, RightsState::R0DeniedOrProhibited);
+    assert!(train_res.body.is_empty());
+    assert!(!train_res.headers.contains_key("x-pay-secret"));
+    assert_eq!(acq.budget_snapshot().expect("budget").spent_micro_usd, 0);
+
+    // 2. Paid 200 with X-Robots-Tag: noindex => F-LEGAL-01 zero body & Set-Cookie leak!
+    let r_xrobots = acq
+        .fetch(
+            "https://paid-xrobots.c9.test/doc",
+            FetchOptions::new(Purpose::AiInput, "d4_xrobots"),
+        )
+        .await;
+    assert_eq!(r_xrobots.status, AcquisitionStatus::PolicyDenied);
+    assert_eq!(r_xrobots.rights_state, RightsState::R0DeniedOrProhibited);
+    assert!(r_xrobots.body.is_empty());
+    assert!(!r_xrobots.headers.contains_key("set-cookie"));
+
+    // 3. Paid 200 with <meta name="robots" content="noai"> => PolicyDenied, R0, empty body!
+    let r_meta = acq
+        .fetch(
+            "https://paid-meta.c9.test/doc",
+            FetchOptions::new(Purpose::AiInput, "d4_meta"),
+        )
+        .await;
+    assert_eq!(r_meta.status, AcquisitionStatus::PolicyDenied);
+    assert_eq!(r_meta.rights_state, RightsState::R0DeniedOrProhibited);
+    assert!(r_meta.body.is_empty());
+
+    // 4. Paid 200 with cf-mitigated: challenge => ChallengeWall, R0, empty body & Set-Cookie stripped!
+    let r_chal = acq
+        .fetch(
+            "https://paid-challenge.c9.test/doc",
+            FetchOptions::new(Purpose::AiInput, "d4_challenge"),
+        )
+        .await;
+    assert_eq!(r_chal.status, AcquisitionStatus::ChallengeWall);
+    assert_eq!(r_chal.rights_state, RightsState::R0DeniedOrProhibited);
+    assert!(r_chal.body.is_empty());
+    assert!(!r_chal.headers.contains_key("set-cookie"));
+
+    // 5. Paid responses NEVER enter shared cache and BLAKE3 RightsLedger stays intact with R0==0 bytes!
+    assert_eq!(acq.cache_len(), 0);
+    let ledger = acq.ledger_snapshot();
+    assert!(ledger.verify_integrity());
+    for entry in ledger.entries() {
+        if entry.rights_state == RightsState::R0DeniedOrProhibited {
+            assert_eq!(entry.stored_bytes, 0);
+            assert_eq!(entry.usable_facts, 0);
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn prop_ipv6_zone_urls_always_rejected(zone in "[a-zA-Z0-9_-]{1,12}") {

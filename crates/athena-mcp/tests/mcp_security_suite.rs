@@ -1,10 +1,15 @@
 #![forbid(unsafe_code)]
 
+use athena_core::{
+    BoxFuture, CoreResult, EgressRequest, EgressResponse, EgressTransport, OuterLayerProvenance,
+    ParseBudget,
+};
+use athena_legal::{LegalPolicyConfig, RslBudgetGovernor, UrlValidationPolicy, ZeroBypassAcquirer};
 use athena_mcp::{
-    AuthConfig, CacheInsertOutcome, CancellationToken, HardenedMcpConfig, HostAllowlistPolicy,
-    MCP_PROTOCOL_VERSION, McpServerConfig, McpServerHandle, ResponseCache, TimeoutPolicy,
-    canonicalize_host_port, current_unix_secs, enforce_transport_tenant, issue_hmac_bearer_token,
-    sign_tenant_header,
+    AuthConfig, CacheInsertOutcome, CancellationToken, DefaultMcpToolExecutor, HardenedMcpConfig,
+    HostAllowlistPolicy, MCP_PROTOCOL_VERSION, McpServerConfig, McpServerHandle, ResponseCache,
+    TimeoutPolicy, canonicalize_host_port, current_unix_secs, enforce_transport_tenant,
+    issue_hmac_bearer_token, sign_tenant_header,
 };
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -640,6 +645,489 @@ async fn live_suite_c8_50ms_poison_pill_watchdog_and_f_service_01_2xx_cache() {
     }
     assert_eq!(benign_ok, 16);
     assert_eq!(srv.state.watchdog.metrics().quarantined, 4);
+
+    srv.shutdown().await;
+}
+
+struct AuditMockFetchTransport;
+
+impl EgressTransport for AuditMockFetchTransport {
+    fn name(&self) -> &'static str {
+        "audit-mock-fetch"
+    }
+
+    fn fetch<'a>(&'a self, request: EgressRequest) -> BoxFuture<'a, CoreResult<EgressResponse>> {
+        Box::pin(async move {
+            let host = request.url.host_str().unwrap_or_default().to_owned();
+            let path = request.url.path().to_owned();
+            let mk = |status: u16,
+                      headers: Vec<(&str, &str)>,
+                      body: &[u8]|
+             -> CoreResult<EgressResponse> {
+                let ct = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| (*v).to_owned());
+                let etag = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+                    .map(|(_, v)| (*v).to_owned());
+                Ok(EgressResponse {
+                    final_url: request.url.clone(),
+                    status,
+                    headers: headers
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect(),
+                    content_type: ct,
+                    etag,
+                    body: body.to_vec().into(),
+                    protocol: "http/2".to_owned(),
+                    tls_backend: Some("aws-lc-rs".to_owned()),
+                    revalidated_304: status == 304,
+                    provenance: OuterLayerProvenance::default(),
+                })
+            };
+
+            if path == "/robots.txt" {
+                return mk(404, vec![], b"");
+            }
+            match host.as_str() {
+                "r0-denied.c9.test" => mk(
+                    200,
+                    vec![
+                        ("content-type", "text/html"),
+                        ("x-robots-tag", "noindex, noai"),
+                        ("set-cookie", "secret=canary"),
+                    ],
+                    b"<html><body>RESTRICTED_R0_BODY</body></html>",
+                ),
+                "paid-402.c9.test" => {
+                    let has_tok = request
+                        .headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("x-rsl-payment-token"));
+                    if has_tok {
+                        mk(200, vec![("content-type", "text/plain")], b"PAID_BODY")
+                    } else {
+                        mk(402, vec![("x-rsl-price-usd", "0.05")], b"PAY")
+                    }
+                }
+                "reval-304.c9.test" => {
+                    if request.conditional_etag.as_deref() == Some("\"v1\"") {
+                        mk(304, vec![("etag", "\"v1\"")], b"")
+                    } else {
+                        mk(
+                            200,
+                            vec![("content-type", "text/plain"), ("etag", "\"v1\"")],
+                            b"REVALIDATED_CONTENT",
+                        )
+                    }
+                }
+                _ => mk(404, vec![], b""),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn audit_defect_1_athena_fetch_blocks_r0_and_paid_caching_and_accepts_304() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let host_policy = HostAllowlistPolicy::new([addr.to_string()]).expect("host policy");
+    let auth = AuthConfig::new(TEST_SECRET, 300).expect("auth");
+
+    // Note: construct signing key deterministically via athena_legal without direct ed25519 dep
+    // by using a ZeroBypassAcquirer built via SigningKey — wait: use RslBudgetGovernor & test key helper.
+    let acq = Arc::new(
+        ZeroBypassAcquirer::new_with_seed_for_testing(
+            Arc::new(AuditMockFetchTransport),
+            LegalPolicyConfig::default(),
+            [9u8; 32],
+            Some(RslBudgetGovernor::from_usd_str("0.20").expect("budget")),
+        )
+        .with_url_policy(UrlValidationPolicy {
+            require_https: true,
+            allowed_test_suffixes: vec![".c9.test".to_owned()],
+            allow_loopback_ips: false,
+        }),
+    );
+
+    let mut cfg = HardenedMcpConfig::new(
+        McpServerConfig {
+            bind_addr: addr.to_string(),
+            max_concurrent_requests: 16,
+        },
+        host_policy,
+        auth,
+        TimeoutPolicy::default(),
+    )
+    .expect("cfg");
+    cfg.executor = Some(Arc::new(DefaultMcpToolExecutor::new(
+        Some(Arc::clone(&acq)),
+        ParseBudget::default(),
+        false,
+    )));
+    let srv = McpServerHandle::start_with_listener(listener, cfg).expect("start");
+    let host = addr.to_string();
+
+    // 1. Denied HTTP 200 R0 response MUST return isError: true, empty text, and NEVER enter ResponseCache!
+    let (st_r0, body_r0) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-a",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "fetch-r0",
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fetch",
+                "arguments": { "url": "https://r0-denied.c9.test/secret" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_r0, 200);
+    assert_eq!(
+        body_r0.pointer("/result/isError").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        body_r0
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str),
+        Some("")
+    );
+    assert_eq!(srv.state.cache.snapshot().entries, 0);
+
+    // 2. Paid 402 -> 200 response MUST succeed (isError: false) and NEVER enter ResponseCache (F-LEGAL-02)!
+    let (st_paid, body_paid) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-a",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "fetch-paid",
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fetch",
+                "arguments": { "url": "https://paid-402.c9.test/article" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_paid, 200);
+    assert_eq!(
+        body_paid
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        body_paid
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str),
+        Some("PAID_BODY")
+    );
+    assert_eq!(srv.state.cache.snapshot().entries, 0);
+
+    // 3. Valid Revalidated304 MUST return isError: false with revalidated content!
+    let (st_fill, body_fill) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-a",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "fetch-fill",
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fetch",
+                "arguments": { "url": "https://reval-304.c9.test/doc" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_fill, 200);
+    assert_eq!(
+        body_fill
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    let (st_304, body_304) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-a",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "fetch-304",
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fetch",
+                "arguments": {
+                    "url": "https://reval-304.c9.test/doc",
+                    "revalidate_cached": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_304, 200);
+    assert_eq!(
+        body_304.pointer("/result/isError").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        body_304
+            .pointer("/result/meta/status")
+            .and_then(Value::as_str),
+        Some("REVALIDATED304")
+    );
+    assert_eq!(
+        body_304
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str),
+        Some("REVALIDATED_CONTENT")
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_defect_2_inflight_no_cross_tenant_overwrite_drop_guard_and_strict_tenant_claims() {
+    let srv = start_test_server(TimeoutPolicy::default(), 50, None).await;
+    let addr = srv.addr;
+    let host = addr.to_string();
+
+    // (a) Conflicting params.tenant_id even when arguments.tenant_id matches => 403!
+    let (st_dual, body_dual) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-attacker",
+        Some("sess-dual"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "dual-1",
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fixture",
+                "tenant_id": "tenant-victim",
+                "arguments": {
+                    "fixture_case": "fast",
+                    "tenant_id": "tenant-attacker"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_dual, 403);
+    assert_eq!(
+        body_dual.pointer("/error/message").and_then(Value::as_str),
+        Some("TENANT_OVERRIDE_MISMATCH")
+    );
+
+    // (b) Non-string tenant_id on tools/call AND notifications/cancelled => 403!
+    let (st_num, _) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-attacker",
+        Some("sess-num"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "num-1",
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fixture",
+                "arguments": { "fixture_case": "fast", "tenant_id": 123 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_num, 403);
+
+    let (st_arr, _) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-attacker",
+        Some("sess-num"),
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "num-1", "tenant_id": ["tenant-owner"] }
+        }),
+    )
+    .await;
+    assert_eq!(st_arr, 403);
+
+    // (c) Cross-tenant (session_id, id) collision MUST NOT overwrite or remove victim's InflightSlot!
+    let sid = "sess-collision";
+    let req_id = "shared-id-1";
+    let host_cl = host.clone();
+    let victim_task = tokio::spawn(async move {
+        post_mcp_bearer(
+            addr,
+            &host_cl,
+            "tenant-victim",
+            Some(sid),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_fixture",
+                    "arguments": { "fixture_case": "slow_cancel" }
+                }
+            }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Attacker sends a fast tools/call using victim's exact (session_id, id) and completes!
+    let (st_atk, _) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-attacker",
+        Some(sid),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fixture",
+                "arguments": { "fixture_case": "fast" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_atk, 200);
+    // Victim's entry MUST still be present (active_inflight == 1)!
+    assert_eq!(srv.state.active_inflight_count(), 1);
+
+    // Attacker trying to cancel victim's slot MUST STILL get HTTP 403!
+    let (st_atk_cancel, _) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-attacker",
+        Some(sid),
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": req_id }
+        }),
+    )
+    .await;
+    assert_eq!(st_atk_cancel, 403);
+
+    // Victim's own cancel MUST STILL succeed and cancel victim's slow RPC!
+    let (st_vic_cancel, _) = post_mcp_bearer(
+        addr,
+        &host,
+        "tenant-victim",
+        Some(sid),
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": req_id }
+        }),
+    )
+    .await;
+    assert_eq!(st_vic_cancel, 202);
+    let (_, vic_body) = victim_task.await.expect("victim join");
+    assert_eq!(
+        vic_body.pointer("/error/message").and_then(Value::as_str),
+        Some("REQUEST_CANCELLED")
+    );
+    assert_eq!(srv.state.active_inflight_count(), 0);
+
+    // (d) Abrupt client TCP disconnect mid-RPC triggers InflightDropGuard -> zero leaked entries!
+    let token = issue_hmac_bearer_token(TEST_SECRET, "tenant-drop", current_unix_secs());
+    let slow_payload = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": "drop-1",
+        "method": "tools/call",
+        "params": {
+            "name": "athena_fixture",
+            "arguments": { "fixture_case": "slow_cancel" }
+        }
+    }))
+    .expect("json");
+    let raw_drop_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: sess-drop\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{slow_payload}",
+        slow_payload.len()
+    );
+    let mut sock = TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(raw_drop_req.as_bytes())
+        .await
+        .expect("write");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(srv.state.active_inflight_count(), 1);
+    drop(sock); // abruptly close client socket
+    let mut cleaned = false;
+    for _ in 0..40 {
+        if srv.state.active_inflight_count() == 0 {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        cleaned,
+        "InflightDropGuard must clean up leaked entry on client disconnect"
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_defect_3_slowloris_one_byte_drip_killed_by_header_timeout() {
+    let timeouts = TimeoutPolicy {
+        header_read_timeout: Duration::from_millis(120),
+        body_read_timeout: Duration::from_millis(150),
+        keep_alive_timeout: Duration::from_millis(200),
+        backend_execution_timeout: Duration::from_millis(500),
+        max_request_body_bytes: 4096,
+    };
+    let srv = start_test_server(timeouts, 50, None).await;
+    let addr = srv.addr;
+    let host = addr.to_string();
+
+    let mut drip = TcpStream::connect(addr).await.expect("connect");
+    drip.write_all(format!("GET /mcp/diagnostics HTTP/1.1\r\nHost: {host}\r\nX-Drip: ").as_bytes())
+        .await
+        .expect("write initial");
+
+    let t0 = Instant::now();
+    let mut closed = false;
+    let mut buf = [0u8; 32];
+    for _ in 0..35 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if drip.write_all(b"a").await.is_err() {
+            closed = true;
+            break;
+        }
+        // Also check non-blocking/short read for server-side FIN/EOF
+        if let Ok(Ok(0) | Err(_)) =
+            tokio::time::timeout(Duration::from_millis(2), drip.read(&mut buf)).await
+        {
+            closed = true;
+            break;
+        }
+    }
+    assert!(
+        closed,
+        "Slowloris 1-byte header dripper MUST be closed once header_read_timeout (120ms) elapses"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "Slowloris 1-byte dripper took too long to terminate: {:?}",
+        t0.elapsed()
+    );
 
     srv.shutdown().await;
 }

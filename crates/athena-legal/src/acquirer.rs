@@ -162,6 +162,21 @@ impl ZeroBypassAcquirer {
     }
 
     #[must_use]
+    pub fn new_with_seed_for_testing(
+        transport: Arc<dyn EgressTransport>,
+        policy: LegalPolicyConfig,
+        ed25519_seed: [u8; 32],
+        budget: Option<RslBudgetGovernor>,
+    ) -> Self {
+        Self::new(
+            transport,
+            policy,
+            SigningKey::from_bytes(&ed25519_seed),
+            budget,
+        )
+    }
+
+    #[must_use]
     pub fn with_url_policy(mut self, url_policy: UrlValidationPolicy) -> Self {
         self.url_policy = url_policy;
         self
@@ -753,6 +768,18 @@ impl ZeroBypassAcquirer {
 
         // 13. HTTP 402 / RSL 1.0 micro-license payment flow (C9.6 + F-LEGAL-01/02).
         if code == 402 {
+            // RSL 1.0 micro-license grants R2 (Search + AiInput RAG) at most; reject AiTrain fail-closed
+            // BEFORE spending micro-USD budget.
+            if !RightsLedger::can_use_for_downstream(RightsState::R2AiInputRagOnly, opts.purpose) {
+                return self.finalize_denied(
+                    &norm_url,
+                    Some(&parsed_url),
+                    &opts,
+                    AcquisitionStatus::PolicyDenied,
+                    402,
+                    &resp_headers,
+                );
+            }
             let price_micro = resp_headers
                 .get("x-rsl-price-usd")
                 .and_then(|s| parse_usd_to_micro_usd(s).ok())
@@ -821,8 +848,46 @@ impl ZeroBypassAcquirer {
                     &paid_hdrs,
                 );
             }
-            let now_ms = self.now_ms();
+            // Enforce challenge wall, AI-preference lattice (headers + HTML <meta>), and downstream
+            // purpose check on the paid 200 response too so R0/challenge/AiTrain NEVER leak (F-LEGAL-01)!
+            if is_challenge_wall(&paid_hdrs) {
+                return self.finalize_denied(
+                    &norm_url,
+                    Some(&parsed_url),
+                    &opts,
+                    AcquisitionStatus::ChallengeWall,
+                    200,
+                    &paid_hdrs,
+                );
+            }
             let paid_body = paid_resp.body.to_vec();
+            let paid_html_for_meta = paid_hdrs
+                .get("content-type")
+                .is_none_or(|ct| ct.to_ascii_lowercase().contains("html"))
+                .then(|| std::str::from_utf8(&paid_body).ok())
+                .flatten();
+            let paid_sigs =
+                PreferenceSignals::from_headers_and_html(true, &paid_hdrs, paid_html_for_meta);
+            let (paid_allowed, _) = evaluate_ai_preferences(&paid_sigs, opts.purpose);
+            let paid_rights = match classify_rights_state(&paid_sigs) {
+                RightsState::R3AiTrainAndRagPermitted => RightsState::R2AiInputRagOnly,
+                other => other,
+            };
+            if !paid_allowed
+                || paid_rights == RightsState::R0DeniedOrProhibited
+                || !RightsLedger::can_use_for_downstream(paid_rights, opts.purpose)
+            {
+                return self.finalize_denied(
+                    &norm_url,
+                    Some(&parsed_url),
+                    &opts,
+                    AcquisitionStatus::PolicyDenied,
+                    200,
+                    &paid_hdrs,
+                );
+            }
+
+            let now_ms = self.now_ms();
             let _ = self
                 .ledger
                 .lock()
@@ -831,7 +896,7 @@ impl ZeroBypassAcquirer {
                     &opts.task_id,
                     &norm_url,
                     opts.purpose,
-                    RightsState::R2AiInputRagOnly,
+                    paid_rights,
                     AcquisitionStatus::Ok,
                     paid_body.len(),
                     1,
@@ -841,7 +906,7 @@ impl ZeroBypassAcquirer {
             return AcquisitionResult {
                 status: AcquisitionStatus::Ok,
                 http_status: 200,
-                rights_state: RightsState::R2AiInputRagOnly,
+                rights_state: paid_rights,
                 content_type: paid_hdrs.get("content-type").cloned().unwrap_or_default(),
                 body: paid_body,
                 headers: paid_hdrs,
