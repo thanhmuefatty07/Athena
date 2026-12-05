@@ -1,90 +1,47 @@
 #![forbid(unsafe_code)]
-//! Passage ranking and reranking contracts for Athena vNext.
+//! Zero-OOM sparse lexical ranking (`BM25F`, `BM25+`, `BM25L`, `QL-Dirichlet`, `RRF`, `MSLP`),
+//! `D11` level-aware `H1..H6` heading inheritance, `PreparedRank` retained-byte accounting,
+//! Stage-1 + Stage-2 Pure-Rust `L05HybridReranker`, and optional `fastembed` ONNX reranking.
 
-use athena_core::{Chunk, CoreResult, QueryMode};
-use serde::{Deserialize, Serialize};
+pub mod heading;
+pub mod lexical;
+#[cfg(feature = "reranker-onnx")]
+pub mod onnx;
+pub mod prepared;
+pub mod reranker;
+pub mod sketch;
+pub mod text;
 
-/// Scored passage reference pointing into the input `Chunk` slice.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RankedPassage {
-    pub chunk_index: usize,
-    pub score: f64,
-    pub lexical_score: Option<f64>,
-    pub neural_score: Option<f64>,
-}
-
-/// Typed input to a [`PassageReranker`].
-#[derive(Debug, Clone, Copy)]
-pub struct RerankRequest<'a> {
-    pub query: &'a str,
-    pub chunks: &'a [Chunk],
-    pub top_k: usize,
-    pub mode: QueryMode,
-}
-
-/// Pluggable lexical or neural passage reranker (addresses `GAP-NQ-RERANK-ROUTING`).
-pub trait PassageReranker: Send + Sync {
-    fn name(&self) -> &'static str;
-
-    fn rerank(&self, request: &RerankRequest<'_>) -> CoreResult<Vec<RankedPassage>>;
-}
+pub use heading::{
+    H1_H6_BOOST_SCALE, H1_H6_DECAY, compute_hierarchical_heading_boosts,
+    compute_hierarchical_heading_boosts_with_levels, infer_heading_level,
+};
+pub use lexical::{
+    Bm25fSparseConfig, bm25, bm25_plus, bm25f, bm25f_guarded_dual_channel_highlight_indices,
+    bm25f_highlight_indices, bm25f_plus_mslp, bm25f_plus_mslp_simhash_highlight_indices,
+    bm25f_simhash_highlight_indices, bm25f_sparse, bm25f_sparse_with_config, bm25l,
+    highlight_indices, hybrid_rrf_simhash_highlight_indices, mslp_min_window_span,
+    multi_query_rrf_simhash_highlight_indices, ql_dirichlet, reciprocal_rank_fusion,
+};
+pub use prepared::PreparedRank;
+pub use reranker::{
+    L05HybridConfig, L05HybridReranker, PASSAGE_MARKDOWN_DELIMITER, PassageReranker, RankedPassage,
+    RerankOutcome, RerankRequest, format_reranked_passages_markdown,
+    format_reranked_passages_markdown_with_headings,
+};
+pub use sketch::{
+    cosine_128, fnv1a_64, hamming_distance_64, hashed_trigram_vector_128, minhash_128_signature,
+    minhash_128_similarity, simhash_64, simhash_64_idf_numeric,
+};
+pub use text::{
+    DEFAULT_MAX_QUERY_TERMS, QueryFilter, blended_background_idf, extract_query_terms,
+    is_combining_mark_char, is_common_web_stopword, lowercase, lowercase_into, role_weight,
+    role_weight_str, saturate_stem_tf, split_compound_identifier, stem_token_guarded, words,
+};
 
 /// Returns whether the optional ONNX (`fastembed`) reranker feature is compiled in.
 pub const fn onnx_reranker_compiled() -> bool {
     cfg!(feature = "reranker-onnx")
-}
-
-#[cfg(feature = "reranker-onnx")]
-pub mod onnx {
-    //! Optional ONNX reranker integration hook backed by `fastembed`.
-
-    use super::{PassageReranker, RankedPassage, RerankRequest};
-    use athena_core::{CoreError, CoreResult};
-
-    /// Placeholder configuration for ONNX cross-encoder reranking.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct OnnxRerankerConfig {
-        pub model_name: String,
-        pub max_candidates: usize,
-    }
-
-    impl Default for OnnxRerankerConfig {
-        fn default() -> Self {
-            Self {
-                model_name: "BAAI/bge-reranker-base".to_owned(),
-                max_candidates: 32,
-            }
-        }
-    }
-
-    /// Stage-0 placeholder for the `fastembed`-backed `PassageReranker`.
-    #[derive(Debug, Clone)]
-    pub struct OnnxPassageReranker {
-        config: OnnxRerankerConfig,
-    }
-
-    impl OnnxPassageReranker {
-        pub fn new(config: OnnxRerankerConfig) -> Self {
-            Self { config }
-        }
-
-        pub fn config(&self) -> &OnnxRerankerConfig {
-            &self.config
-        }
-    }
-
-    impl PassageReranker for OnnxPassageReranker {
-        fn name(&self) -> &'static str {
-            "fastembed-onnx"
-        }
-
-        fn rerank(&self, _request: &RerankRequest<'_>) -> CoreResult<Vec<RankedPassage>> {
-            Err(CoreError::BackendUnavailable(format!(
-                "ONNX reranker model '{}' not initialized in Stage 0 scaffold",
-                self.config.model_name
-            )))
-        }
-    }
 }
 
 #[cfg(test)]
@@ -94,6 +51,9 @@ mod tests {
     #[test]
     fn passage_reranker_trait_is_dyn_compatible() {
         fn _assert_dyn_safe(_: &dyn PassageReranker) {}
+        let hybrid = L05HybridReranker::default();
+        _assert_dyn_safe(&hybrid);
+        assert_eq!(hybrid.name(), "l05-hybrid-reranker");
         assert_eq!(onnx_reranker_compiled(), cfg!(feature = "reranker-onnx"));
     }
 }
