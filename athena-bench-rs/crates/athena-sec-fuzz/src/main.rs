@@ -70,7 +70,17 @@ mod cli {
         let mut previous_sarif_path: Option<PathBuf> = None;
         let mut summary_json_path: Option<PathBuf> = None;
         let mut git_sha = BASELINE_GIT_SHA.to_owned();
-        let mut plane_id = "plane1_mac_m1_pro".to_owned();
+        let default_arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let mut plane_id = if std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true") {
+            format!("plane2_gha_{default_arch}")
+        } else if std::env::consts::OS == "macos" {
+            "plane1_mac_m1_pro".to_owned()
+        } else {
+            format!("plane1_linux_{default_arch}")
+        };
 
         let mut i = 0usize;
         while i < args.len() {
