@@ -1,0 +1,1 @@
+athena-stats verify-ledger PASS: files_scanned=20 total_rows=449438 planes={"plane1_mac_m1_pro"} violations=0

@@ -1,0 +1,21 @@
+{
+  "label": "lexbor_512m",
+  "binary": "athena_lexbor",
+  "memory_limit": "512m",
+  "concurrency": 4,
+  "docs_attempted": 240,
+  "docs_ok": 240,
+  "docs_failed": 0,
+  "cgroup_oom_kill": 0,
+  "cgroup_memory_peak_bytes": 28139520,
+  "cgroup_memory_max": "536870912",
+  "cgroup_memory_events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0",
+  "cgroup_memory_pressure": null,
+  "wall_s": 0.162,
+  "docs_per_sec": 1481.52,
+  "total_out_bytes": 2443500,
+  "p50_us": 2540.42,
+  "p95_us": 4192.05,
+  "p99_us": 5587.47,
+  "max_us": 6094.64
+}

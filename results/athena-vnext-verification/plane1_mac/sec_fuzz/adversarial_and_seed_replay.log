@@ -1,0 +1,46 @@
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 7 tests
+test vnext_td_th_and_fastpath_ipi_bypasses_are_hermetically_blocked ... ok
+LIBFUZZER_SEED_CORPUS_REPLAY_PASS: targets=5 seeds_replayed=12 crashes=0
+test libfuzzer_seed_corpus_replay_all_five_targets_zero_crashes ... ok
+test cloudflare_regressions_cover_15_src_20_harness_and_3_rejected ... ok
+test sarif_export_line_hash_and_related_locations_kill_mutants ... ok
+test sarif_differential_filter_covers_vnext_crates_paths ... ok
+test sarif_v2_1_0_export_differential_filter_and_cross_run_deduplication ... ok
+test claude_bughunter_covers_all_8_classes_56_vectors_and_asi01_to_asi10 ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+running 1 test
+test standard_sanity::non_loom_sanity_detached_singleflight_and_tracked_cache ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 7 tests
+test prop_ipv4_mapped_ipv6_matches_ipv4_policy_and_private_ranges_denied ... ok
+test prop_decompression_never_panics_and_enforces_byte_and_empty_block_caps ... ok
+test prop_multi_member_gzip_cumulative_empty_blocks_above_cap_rejected ... ok
+test prop_ipv6_zone_id_urls_always_rejected ... ok
+test prop_cache_key_normalization_and_isolation ... ok
+test prop_html_sanitizer_strips_cloaked_canaries_and_invisible_unicode ... ok
+test prop_table_expansion_and_bounded_grounding_never_exceed_limits ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

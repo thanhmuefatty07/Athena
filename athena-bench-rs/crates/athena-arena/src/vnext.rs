@@ -53,7 +53,7 @@ impl AthenaVNextContender {
         Self {
             id: "athena_vnext".to_owned(),
             parser: VNextParserMode::PureRust,
-            boilerplate: BoilerplatePolicy::MainContentV1,
+            boilerplate: BoilerplatePolicy::CetdSinglePass,
         }
     }
 
@@ -62,7 +62,7 @@ impl AthenaVNextContender {
         Self {
             id: "athena_vnext_lexbor".to_owned(),
             parser: VNextParserMode::LexborFfi,
-            boilerplate: BoilerplatePolicy::MainContentV1,
+            boilerplate: BoilerplatePolicy::CetdSinglePass,
         }
     }
 

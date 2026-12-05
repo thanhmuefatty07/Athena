@@ -1,0 +1,385 @@
+{
+  "libraries": {
+    "blake3": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "blake3",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "bytes": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "bytes",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "futures-util": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "futures-util",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "html5ever": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "html5ever",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "rand": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "rand",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "rand_distr": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "rand_distr",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "reqwest": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "reqwest",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "rustls": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "rustls",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "scraper": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "scraper",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "serde": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "serde",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "serde_json": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "serde_json",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "tokio": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "tokio",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    },
+    "url": {
+      "v6_decision": "HOLD",
+      "v6_resolution": {
+        "candidate_verdict": "HOLD",
+        "failed_gates": [
+          "insufficient_observations(0<30)",
+          "missing_required_plane(plane1)",
+          "stationarity_gate_failed",
+          "primary_metric_not_confirmed"
+        ],
+        "item_id": "url",
+        "ledger_clean": true,
+        "n_obs": 0,
+        "notes": [
+          "no real measured telemetry rows matched this decision item"
+        ],
+        "p_westfall_young": null,
+        "passed_gates": [
+          "cross_plane_ledger_clean",
+          "legal_c9_zero_bypass_and_ssrf_clean"
+        ],
+        "planes_verified": [],
+        "q_by_fdr": null,
+        "regret_delta": null,
+        "rsm_cv_r2_adj": null,
+        "status": "HOLD",
+        "winning_contender": null
+      }
+    }
+  },
+  "schema": "athena-library-research/1",
+  "status": "RESEARCH_NOT_ADOPTION",
+  "v6_ledger_clean": true,
+  "v6_resolved_at_utc": "2026-12-05T22:47:58Z"
+}

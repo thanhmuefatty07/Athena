@@ -495,3 +495,100 @@ fn sarif_differential_filter_covers_vnext_crates_paths() {
         filter_findings_by_changed_files(&[sample], &["crates/athena-cli/src/main.rs".to_owned()]);
     assert_eq!(hit_related.len(), 1);
 }
+
+#[test]
+fn libfuzzer_seed_corpus_replay_all_five_targets_zero_crashes() {
+    let corpus_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");
+    let targets = [
+        "fuzz_compression",
+        "fuzz_html_proj",
+        "fuzz_ip_ssrf",
+        "fuzz_math_ast",
+        "fuzz_table_grid",
+    ];
+    let base = url::Url::parse("https://example.org/fuzz").expect("valid base url");
+    let mut total_replayed = 0usize;
+
+    for target in targets {
+        let dir = corpus_root.join(target);
+        let mut seeds: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("seed dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        seeds.sort();
+        assert!(!seeds.is_empty(), "target {target} must have seed files");
+
+        for seed in seeds {
+            let bytes = std::fs::read(&seed).expect("read seed");
+            let text = String::from_utf8_lossy(&bytes);
+            match target {
+                "fuzz_compression" => {
+                    let _ =
+                        athena_sec_fuzz::claude_bughunter::decode_deflate_d8_safe(&bytes, 8_192);
+                    let _ = athena_sec_fuzz::claude_bughunter::decode_gzip_cumulative_budget(
+                        &bytes, 8_192, 1_024, 64,
+                    );
+                }
+                "fuzz_html_proj" => {
+                    let sanitized =
+                        athena_sec_fuzz::claude_bughunter::sanitize_html_for_rag(&text, &base);
+                    assert!(
+                        !sanitized
+                            .visible_text
+                            .chars()
+                            .any(|c| (0xE0000..=0xE007F).contains(&u32::from(c))),
+                        "Unicode Tag code point survived RAG sanitization in {}",
+                        seed.display()
+                    );
+                    let opts = athena_core::ProjectionOptions::default();
+                    let _ =
+                        athena_core::project_bytes(&bytes, Some("text/html"), None, &base, &opts);
+                }
+                "fuzz_ip_ssrf" => {
+                    let _ = athena_sec_fuzz::claude_bughunter::validate_url_and_pinned_ip(
+                        &text,
+                        &[std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                            93, 184, 216, 34,
+                        ))],
+                    );
+                    let _ = athena_sec_fuzz::claude_bughunter::validate_gateway_host_and_headers(
+                        &[("Host", text.as_ref())],
+                        "127.0.0.1:8080",
+                        Some(&["trusted.example.com:443"]),
+                    );
+                }
+                "fuzz_math_ast" => {
+                    let _ = athena_sec_fuzz::cloudflare_regressions::iterative_mathml_to_latex(
+                        &text, 64, 4_096,
+                    );
+                    let _ = athena_sec_fuzz::cloudflare_regressions::iterative_latex_depth_check(
+                        &text, 64,
+                    );
+                    if text.to_ascii_lowercase().contains("\\input")
+                        || text.to_ascii_lowercase().contains("\\openin")
+                    {
+                        assert!(!athena_sec_fuzz::claude_bughunter::is_safe_tex_formula(
+                            &text
+                        ));
+                    }
+                }
+                "fuzz_table_grid" => {
+                    let opts = athena_core::ProjectionOptions::default();
+                    let _ =
+                        athena_core::project_bytes(&bytes, Some("text/html"), None, &base, &opts);
+                }
+                _ => unreachable!(),
+            }
+            total_replayed += 1;
+        }
+    }
+    assert!(
+        total_replayed >= 12,
+        "expected >=12 seeds replayed, got {total_replayed}"
+    );
+    println!(
+        "LIBFUZZER_SEED_CORPUS_REPLAY_PASS: targets=5 seeds_replayed={total_replayed} crashes=0"
+    );
+}

@@ -97,7 +97,7 @@ impl Default for ProjectionOptions {
     fn default() -> Self {
         Self {
             budget: ParseBudget::default(),
-            boilerplate: BoilerplatePolicy::MainContentV1,
+            boilerplate: BoilerplatePolicy::CetdSinglePass,
             comment_unwrap: CommentUnwrapPolicy::None,
             strip_cloaked_ipi: true,
             normalize_nfc: true,
@@ -113,7 +113,7 @@ impl From<&ExtractionConfig> for ProjectionOptions {
     fn from(cfg: &ExtractionConfig) -> Self {
         Self {
             budget: cfg.budget,
-            boilerplate: BoilerplatePolicy::MainContentV1,
+            boilerplate: BoilerplatePolicy::CetdSinglePass,
             comment_unwrap: CommentUnwrapPolicy::None,
             strip_cloaked_ipi: cfg.strip_cloaked_ipi,
             normalize_nfc: cfg.normalize_unicode_nfkc,

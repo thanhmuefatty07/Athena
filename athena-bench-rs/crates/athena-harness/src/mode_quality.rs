@@ -32,6 +32,26 @@ pub struct ModeQualitySummary {
     pub error_rows: usize,
 }
 
+/// Extracts the input user `question` field from `doc.metadata_json` (e.g. `nq_full`) when no
+/// global CLI `--query` override was supplied. Never reads gold answers or target labels.
+fn extract_doc_query(doc: &DocRecord, global_query: Option<&str>) -> Option<String> {
+    if let Some(q) = global_query
+        && !q.trim().is_empty()
+    {
+        return Some(q.to_owned());
+    }
+    if doc.metadata_json.is_empty() || !doc.metadata_json.contains("\"question\"") {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&doc.metadata_json).ok()?;
+    let q = val.get("question")?.as_str()?.trim();
+    if q.is_empty() {
+        None
+    } else {
+        Some(q.to_owned())
+    }
+}
+
 /// Execute `config.contenders` over every `DocRecord` and write validated `ContenderOutput` Parquet.
 pub fn run_mode_quality(
     registry: &ContenderRegistry,
@@ -65,7 +85,8 @@ pub fn run_mode_quality(
                 docs.iter()
                     .map(|doc| {
                         let start = Instant::now();
-                        let input = doc_to_contender_input(doc, config.query.as_deref());
+                        let doc_q = extract_doc_query(doc, config.query.as_deref());
+                        let input = doc_to_contender_input(doc, doc_q.as_deref());
                         match contender.run(&input) {
                             Ok(res) => (true, res.to_schema_output(provenance.clone(), doc)),
                             Err(err) => (
@@ -87,7 +108,8 @@ pub fn run_mode_quality(
                 docs.par_iter()
                     .map(|doc| {
                         let start = Instant::now();
-                        let input = doc_to_contender_input(doc, config.query.as_deref());
+                        let doc_q = extract_doc_query(doc, config.query.as_deref());
+                        let input = doc_to_contender_input(doc, doc_q.as_deref());
                         match contender.run(&input) {
                             Ok(res) => (true, res.to_schema_output(provenance.clone(), doc)),
                             Err(err) => (

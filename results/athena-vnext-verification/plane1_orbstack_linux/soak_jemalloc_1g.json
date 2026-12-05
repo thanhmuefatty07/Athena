@@ -1,0 +1,21 @@
+{
+  "label": "jemalloc_1g",
+  "binary": "athena_jemalloc",
+  "memory_limit": "1g",
+  "concurrency": 4,
+  "docs_attempted": 240,
+  "docs_ok": 240,
+  "docs_failed": 0,
+  "cgroup_oom_kill": 0,
+  "cgroup_memory_peak_bytes": 25300992,
+  "cgroup_memory_max": "1073741824",
+  "cgroup_memory_events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0",
+  "cgroup_memory_pressure": null,
+  "wall_s": 0.182,
+  "docs_per_sec": 1320.96,
+  "total_out_bytes": 2443500,
+  "p50_us": 2863.88,
+  "p95_us": 5098.93,
+  "p99_us": 5872.8,
+  "max_us": 6645.01
+}

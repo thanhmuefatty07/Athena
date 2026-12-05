@@ -1,0 +1,48 @@
+Linux uname: Linux 70bd1bfeaed8 7.2.12-orbstack-00394-gbecdd6130068 #1 SMP PREEMPT Thu Oct 22 22:17:17 UTC 2026 aarch64 GNU/Linux
+rustc: rustc 1.99.1 (58cf8f9c3 2026-10-13)
+--- athena_jemalloc info ---
+{
+  "version": "0.1.0",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "allocator": "jemalloc",
+  "tls_backend": "aws-lc-rs",
+  "parser_feature": "html5ever",
+  "parser_lexbor": false,
+  "reranker_feature": "lexical-l05",
+  "reranker_onnx": false,
+  "mcp_protocol_version": "2026-07-28",
+  "mcp_tools": 2,
+  "legal_fail_closed": true
+}
+--- athena_mimalloc info ---
+{
+  "version": "0.1.0",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "allocator": "mimalloc",
+  "tls_backend": "aws-lc-rs",
+  "parser_feature": "html5ever",
+  "parser_lexbor": false,
+  "reranker_feature": "lexical-l05",
+  "reranker_onnx": false,
+  "mcp_protocol_version": "2026-07-28",
+  "mcp_tools": 2,
+  "legal_fail_closed": true
+}
+--- athena_lexbor info ---
+{
+  "version": "0.1.0",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "allocator": "jemalloc",
+  "tls_backend": "aws-lc-rs",
+  "parser_feature": "parser-lexbor",
+  "parser_lexbor": true,
+  "reranker_feature": "lexical-l05",
+  "reranker_onnx": false,
+  "mcp_protocol_version": "2026-07-28",
+  "mcp_tools": 2,
+  "legal_fail_closed": true
+}
+total 33M
+-rwxr-xr-x 1 root root 11M Dec  5 23:00 athena_jemalloc
+-rwxr-xr-x 1 root root 12M Dec  5 23:00 athena_lexbor
+-rwxr-xr-x 1 root root 11M Dec  5 23:00 athena_mimalloc

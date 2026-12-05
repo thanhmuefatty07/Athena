@@ -1,0 +1,27 @@
+{
+  "baseline_git_sha": "61a9cad911a05cdaf593db87ddbfdf2161d37481",
+  "claude_bughunter_passed": 56,
+  "claude_bughunter_vectors": 56,
+  "harness_c9_regressions_confirmed": 20,
+  "owasp_agentic_controls": 10,
+  "owasp_agentic_verified": 10,
+  "provenance": {
+    "epistemic_tag": "[MEASURE]",
+    "git_sha": "90d3bad29b17e92493de666dcd095d793d414590",
+    "host_arch": "arm64",
+    "plane_id": "plane1_mac_m1_pro",
+    "recorded_at_utc": "2026-12-04T00:00:00Z",
+    "run_id": "athena-sec-fuzz-scan"
+  },
+  "rejected_reconciliations": 3,
+  "sarif_export_stats": {
+    "after_diff_filter": 91,
+    "emitted_results": 91,
+    "input_findings": 91,
+    "rule_count": 29,
+    "suppressed_duplicates": 0
+  },
+  "sarif_output": "/Users/ngohuy/worktrees/athena-vnext-main/results/athena-vnext-verification/plane1_mac/sec_fuzz/results.sarif",
+  "schema_version": "athena.sec_fuzz.summary.v6.0",
+  "src_regressions_active": 15
+}
