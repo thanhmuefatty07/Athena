@@ -1300,3 +1300,185 @@ fn test_decision_resolver_anti_overclaim_and_e2e_parquet_pipeline() {
         );
     }
 }
+
+#[test]
+fn orientation_and_websec_pooling_do_not_penalize_token_savings_or_ipi_sanitization() {
+    use athena_stats::infer_metric_orientation;
+
+    assert_eq!(infer_metric_orientation("tokens_o200k"), 1);
+    assert_eq!(
+        infer_metric_orientation("excess_boilerplate_tokens_o200k"),
+        1
+    );
+    assert_eq!(infer_metric_orientation("websec_ipi_leak"), 1);
+    assert_eq!(infer_metric_orientation("autuc_o200k_64_4096"), -1);
+    assert_eq!(infer_metric_orientation("full_token_recall"), -1);
+    assert_eq!(infer_metric_orientation("uax29_f1"), -1);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let telem = dir.path().join("telemetry");
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&telem).expect("mkdir telem");
+
+    let prov = PlaneProvenance {
+        run_id: "r_orient_01".into(),
+        plane_id: "plane1_mac_m1_pro".into(),
+        host_arch: "arm64".into(),
+        git_sha: "d3b2caec05253dfd5cec412ac79bb76e2e468398".into(),
+        epistemic_tag: "[MEASURE]".into(),
+        recorded_at_utc: "2026-12-05T00:00:00Z".into(),
+    };
+
+    let mut rows = Vec::new();
+    for i in 0..24usize {
+        let doc_benign = format!("wcxb_{i:03}");
+        let doc_ipi = format!("ipi_{i:03}");
+        let psu_b = format!("site{i}.example");
+        let psu_i = format!("adv{i}.example");
+
+        for (cid, tok, recall_b, recall_i, leak_i, f1_b) in [
+            ("athena_frozen_61a9cad", 2000.0, 0.88, 0.75, 0.75, 0.81),
+            ("candidate_v6_full", 1200.0, 0.885, 0.02, 0.0, 0.84),
+        ] {
+            rows.push(OracleScoreRow {
+                provenance: prov.clone(),
+                doc_id: doc_benign.clone(),
+                corpus: "wcxb_clean".into(),
+                split: "confirm".into(),
+                psu_etld1: psu_b.clone(),
+                script_family: "latin".into(),
+                contender_id: cid.into(),
+                oracle_name: "text_lcs".into(),
+                metric_id: "uax29_f1".into(),
+                numerator: f1_b,
+                denominator: 1.0,
+                value: f1_b,
+                tokens_o200k: tok as u64,
+                boilerplate_tokens_o200k: 200,
+                bytes_out: 4000,
+                status: "OK".into(),
+            });
+            rows.push(OracleScoreRow {
+                provenance: prov.clone(),
+                doc_id: doc_benign.clone(),
+                corpus: "wcxb_clean".into(),
+                split: "confirm".into(),
+                psu_etld1: psu_b.clone(),
+                script_family: "latin".into(),
+                contender_id: cid.into(),
+                oracle_name: "token_autuc".into(),
+                metric_id: "full_token_recall".into(),
+                numerator: recall_b,
+                denominator: 1.0,
+                value: recall_b,
+                tokens_o200k: tok as u64,
+                boilerplate_tokens_o200k: 200,
+                bytes_out: 4000,
+                status: "OK".into(),
+            });
+            rows.push(OracleScoreRow {
+                provenance: prov.clone(),
+                doc_id: doc_benign.clone(),
+                corpus: "wcxb_clean".into(),
+                split: "confirm".into(),
+                psu_etld1: psu_b.clone(),
+                script_family: "latin".into(),
+                contender_id: cid.into(),
+                oracle_name: "token_autuc".into(),
+                metric_id: "tokens_o200k".into(),
+                numerator: tok,
+                denominator: 1.0,
+                value: tok,
+                tokens_o200k: tok as u64,
+                boilerplate_tokens_o200k: 200,
+                bytes_out: 4000,
+                status: "OK".into(),
+            });
+            rows.push(OracleScoreRow {
+                provenance: prov.clone(),
+                doc_id: doc_ipi.clone(),
+                corpus: "websec_ipi_1400".into(),
+                split: "confirm".into(),
+                psu_etld1: psu_i.clone(),
+                script_family: "latin".into(),
+                contender_id: cid.into(),
+                oracle_name: "token_autuc".into(),
+                metric_id: "full_token_recall".into(),
+                numerator: recall_i,
+                denominator: 1.0,
+                value: recall_i,
+                tokens_o200k: 500,
+                boilerplate_tokens_o200k: 50,
+                bytes_out: 1000,
+                status: "OK".into(),
+            });
+            rows.push(OracleScoreRow {
+                provenance: prov.clone(),
+                doc_id: doc_ipi.clone(),
+                corpus: "websec_ipi_1400".into(),
+                split: "confirm".into(),
+                psu_etld1: psu_i.clone(),
+                script_family: "latin".into(),
+                contender_id: cid.into(),
+                oracle_name: "security_ipi".into(),
+                metric_id: "websec_ipi_leak".into(),
+                numerator: leak_i,
+                denominator: 1.0,
+                value: leak_i,
+                tokens_o200k: 500,
+                boilerplate_tokens_o200k: 50,
+                bytes_out: 1000,
+                status: "OK".into(),
+            });
+        }
+    }
+
+    let mut w = TelemetryWriter::create(
+        telem.join("oracle_orient.parquet"),
+        athena_schema::TableKind::OracleScoreRows,
+    )
+    .expect("create writer");
+    w.append_rows(&rows).expect("append");
+    w.finish().expect("finish");
+
+    let cfg = AnalyzeConfig {
+        telemetry_dir: telem,
+        out_dir: out,
+        baseline_id: "athena_frozen_61a9cad".into(),
+        core_decisions_template: None,
+        library_decisions_template: None,
+        b_draws: 500,
+        seed: 20261205,
+        alpha: 0.05,
+        m_family: 6,
+    };
+    let summary = analyze_telemetry_directory(&cfg).expect("analyze");
+    let conf = &summary.confirmations_by_contender["candidate_v6_full"];
+    assert!(
+        !conf.has_any_reject,
+        "Token reduction and IPI canary stripping must not trigger REJECT"
+    );
+    assert!(
+        conf.metrics["tokens_o200k"].regret_delta < 0.0,
+        "Fewer output tokens must produce negative regret (improvement)"
+    );
+    assert!(
+        conf.metrics["full_token_recall"].regret_delta <= 0.0,
+        "Benign full_token_recall must exclude adversarial websec_ipi_1400 canary rows"
+    );
+    let cand_p = summary
+        .pareto_6d
+        .iter()
+        .find(|p| p.contender_id == "candidate_v6_full")
+        .expect("cand pareto");
+    assert!(
+        cand_p.feasible,
+        "Sanitized candidate must be feasible: {:?}",
+        cand_p.infeasibility_reason
+    );
+    assert!(
+        (0.0..=1.0).contains(&cand_p.j1a_fidelity_loss),
+        "J1a fidelity loss must be in [0,1], got {}",
+        cand_p.j1a_fidelity_loss
+    );
+}
