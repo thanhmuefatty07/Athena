@@ -45,9 +45,10 @@ All Plane 1 Mac receipts are sealed under `results/athena-vnext-verification/pla
   - `excess_boilerplate_tokens_o200k`: `702.13 -> 506.78` (`-27.8%`)
   - `full_token_recall`: `0.8961 -> 0.8892` (`+0.0286` above `candidate_v6_full`'s `0.8606`, comfortably above the `0.8730` floor)
 - **Multilingual (`uniscript12_full`, `n=155`):** `uax29_f1` `0.1356 -> 0.1492` (`+10.0%`), `full_token_recall` `0.9925`.
-- **Bounded DoS Guard Verification (2 expected guard rejections across 29,104 docs):**
+- **Bounded DoS Guard Verification (3 expected guard rejections across 29,104 docs):**
   - `websec_ipi_1400` doc `dos_src_table_001_512x128` (`512x128 = 65,536` spanned table slots): cleanly rejected by `GridError::TooManySlots` (`0` panic, `0` OOM, `0` IPI leak).
   - `cc_warc_10k` (1 doc with a `28,997`-byte `href` URL > `8,192`-byte `link_url_bytes` DoS cap): cleanly rejected (compared to 2 error docs on `61a9cad`).
+  - `wikimedia_full` (1 shared `FAILED_ERROR` doc identical across `61a9cad`, `athena_vnext`, and `athena_vnext_lexbor`: `4,563` OK + `1` max-DOM-nodes budget rejection).
 
 ### 2.2 Honest Accounting of `athena-stats` Formal Gate Caveats
 

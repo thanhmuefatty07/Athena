@@ -161,6 +161,7 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                         .get("revalidate_cached")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let bypass_or_revalidate = opts.bypass_cache || opts.revalidate_cached;
                     let res = acq.fetch(url, opts).await;
                     let is_ok = matches!(
                         res.status,
@@ -179,11 +180,17 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                         403
                     };
                     let cacheable = is_ok
+                        && !bypass_or_revalidate
                         && res.cost_micro_usd == 0
-                        && !res.headers.contains_key("set-cookie")
-                        && !res.headers.get("cache-control").is_some_and(|cc| {
-                            let low = cc.to_ascii_lowercase();
-                            low.contains("private") || low.contains("no-store")
+                        && !res
+                            .headers
+                            .keys()
+                            .any(|k| k.eq_ignore_ascii_case("set-cookie"))
+                        && !res.headers.iter().any(|(k, cc)| {
+                            k.eq_ignore_ascii_case("cache-control") && {
+                                let low = cc.to_ascii_lowercase();
+                                low.contains("private") || low.contains("no-store")
+                            }
                         });
                     Ok(ToolExecutionOutput {
                         status_code,
@@ -838,11 +845,20 @@ async fn handle_mcp_rpc(
             }
 
             // Optional tenant-partitioned cache lookup before spawning tool execution.
+            let skip_response_cache = args
+                .get("bypass_cache")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || args
+                    .get("revalidate_cached")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let pre_cache_key = args
                 .get("cache_key")
                 .and_then(Value::as_str)
                 .map(|k| format!("{tool_name}:{k}"));
-            if let Some(ref ck) = pre_cache_key
+            if !skip_response_cache
+                && let Some(ref ck) = pre_cache_key
                 && let Some(cached) = state.cache.get(auth_tenant.as_str(), ck)
             {
                 state.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -1012,7 +1028,7 @@ async fn handle_mcp_rpc(
                 }
                 Ok(Ok(out)) => {
                     // F-SERVICE-01: Cache ONLY HTTP 2xx responses inside authenticated tenant partition!
-                    if let Some(ck) = out.cache_key {
+                    if !skip_response_cache && let Some(ck) = out.cache_key {
                         let full_key = format!("{tool_name}:{ck}");
                         let approx_bytes = serde_json::to_vec(&out.payload)
                             .map(|v| v.len())

@@ -1131,3 +1131,110 @@ async fn audit_defect_3_slowloris_one_byte_drip_killed_by_header_timeout() {
 
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn audit_defect_2_bypass_cache_and_revalidate_cached_skip_response_cache() {
+    let srv = start_test_server(TimeoutPolicy::default(), 200, None).await;
+    let host = srv.addr.to_string();
+
+    let get_hits = |addr: SocketAddr, host_hdr: String| async move {
+        let token = issue_hmac_bearer_token(TEST_SECRET, "tenant-bypass", current_unix_secs());
+        let req = format!(
+            "GET /mcp/diagnostics HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        let (st, _, body) = send_raw_http(addr, &req).await;
+        assert_eq!(st, 200);
+        let v: Value = serde_json::from_str(&body).expect("diag json");
+        v["cache_hits"].as_u64().expect("cache_hits u64")
+    };
+
+    // 1. Prime cache for key "k_bypass"
+    let (s1, _) = post_mcp_bearer(
+        srv.addr,
+        &host,
+        "tenant-bypass",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fixture",
+                "arguments": { "fixture_case": "fast", "cache_key": "k_bypass" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s1, 200);
+    assert_eq!(get_hits(srv.addr, host.clone()).await, 0);
+
+    // 2. Normal call with same cache_key hits response cache
+    let (s2, _) = post_mcp_bearer(
+        srv.addr,
+        &host,
+        "tenant-bypass",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fixture",
+                "arguments": { "fixture_case": "fast", "cache_key": "k_bypass" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s2, 200);
+    assert_eq!(get_hits(srv.addr, host.clone()).await, 1);
+
+    // 3. bypass_cache: true MUST skip state.cache lookup (cache_hits remains 1)
+    let (s3, _) = post_mcp_bearer(
+        srv.addr,
+        &host,
+        "tenant-bypass",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fixture",
+                "arguments": { "fixture_case": "fast", "cache_key": "k_bypass", "bypass_cache": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s3, 200);
+    assert_eq!(
+        get_hits(srv.addr, host.clone()).await,
+        1,
+        "bypass_cache: true must skip pre_cache_key lookup"
+    );
+
+    // 4. revalidate_cached: true MUST also skip state.cache lookup (cache_hits remains 1)
+    let (s4, _) = post_mcp_bearer(
+        srv.addr,
+        &host,
+        "tenant-bypass",
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "athena_fixture",
+                "arguments": { "fixture_case": "fast", "cache_key": "k_bypass", "revalidate_cached": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s4, 200);
+    assert_eq!(
+        get_hits(srv.addr, host.clone()).await,
+        1,
+        "revalidate_cached: true must skip pre_cache_key lookup"
+    );
+
+    srv.shutdown().await;
+}

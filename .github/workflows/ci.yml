@@ -187,7 +187,6 @@ jobs:
           for manifest in \
             Cargo.toml \
             crates/Cargo.toml \
-            crates/Cargo.toml \
             athena-bench-rs/Cargo.toml \
             athena-bench-rs/crates/athena-sec-fuzz/fuzz/Cargo.toml \
             cloud_experiments/lexbor_adapter/Cargo.toml \

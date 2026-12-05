@@ -20,15 +20,15 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use athena_core::{
-    BoilerplatePolicy, BoxFuture, Chunk, CoreError, CoreResult, DEFAULT_MAX_AAE_BYTES,
-    DocumentOutput, DocumentProvenance, EgressTransport, LinkMode, OutputFormat, ParseBudget,
-    ProjectedDocument, ProjectionOptions, QueryMode, export_jsonl_with_highlights,
+    BoxFuture, Chunk, CoreError, CoreResult, DEFAULT_MAX_AAE_BYTES, DocumentOutput,
+    DocumentProvenance, EgressTransport, LinkMode, OutputFormat, ParseBudget, ProjectedDocument,
+    ProjectionOptions, QueryMode, export_jsonl_with_highlights,
     render_projected_markdown_with_limit,
 };
 use athena_legal::crypto::blake3_hex;
 use athena_legal::{
-    AcquisitionStatus, FetchOptions, LegalPolicyConfig, Purpose, RightsState, ZeroBypassAcquirer,
-    parse_base_url,
+    AcquisitionResult, AcquisitionStatus, FetchOptions, LegalPolicyConfig, Purpose, RightsState,
+    ZeroBypassAcquirer, parse_base_url,
 };
 use athena_mcp::{
     AuthConfig, AuthenticatedTenant, CancellationToken, HardenedMcpConfig, HostAllowlistPolicy,
@@ -136,6 +136,15 @@ enum CliOutputFormat {
     Markdown,
     #[value(name = "aae-jsonl")]
     AaeJsonl,
+}
+
+impl CliOutputFormat {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::AaeJsonl => "aae-jsonl",
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -331,7 +340,6 @@ fn project_html_with_active_backend(
         parse_base_url(base_url_str).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
     let opts = ProjectionOptions {
         budget: *budget,
-        boilerplate: BoilerplatePolicy::MainContentV1,
         max_output_bytes: DEFAULT_MAX_AAE_BYTES,
         ..ProjectionOptions::default()
     };
@@ -501,6 +509,37 @@ fn project_html_bounded(
 
 /// End-to-end production MCP tool executor wiring `athena-core`, `athena-rank`, `athena-net`
 /// (`HardenedHttpTransport` + 64-shard `DetachedSingleFlight`), and `athena-legal` (`ZeroBypassAcquirer`).
+fn compute_fetch_response_cache_key(
+    url: &str,
+    body_hash: &str,
+    fmt: CliOutputFormat,
+    query: Option<&str>,
+    bypass_or_revalidate: bool,
+    res: &AcquisitionResult,
+) -> Option<String> {
+    if res.from_cache || bypass_or_revalidate || res.cost_micro_usd > 0 {
+        return None;
+    }
+    let has_set_cookie = res
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("set-cookie"));
+    if has_set_cookie {
+        return None;
+    }
+    let has_forbidden_cache_control = res.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("cache-control") && {
+            let low = v.to_ascii_lowercase();
+            low.contains("private") || low.contains("no-store")
+        }
+    });
+    if has_forbidden_cache_control {
+        return None;
+    }
+    let q_hash = query.map(|q| blake3_hex(q.as_bytes())).unwrap_or_default();
+    Some(format!("fetch:{url}:{body_hash}:{}:{q_hash}", fmt.as_str()))
+}
+
 struct ProductionMcpToolExecutor {
     acquirer: Arc<ZeroBypassAcquirer>,
     projection_flights: Arc<DetachedSingleFlight<String, ProjectedDocument, CoreError>>,
@@ -636,6 +675,7 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                         .get("revalidate_cached")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let bypass_or_revalidate = opts.bypass_cache || opts.revalidate_cached;
 
                     let res = self.acquirer.fetch(&url, opts).await;
                     if cancel.is_cancelled() {
@@ -699,11 +739,14 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                         fmt,
                         query.as_deref(),
                     )?;
-                    let cache_key = if res.from_cache {
-                        None
-                    } else {
-                        Some(format!("fetch:{url}:{hash}"))
-                    };
+                    let cache_key = compute_fetch_response_cache_key(
+                        &url,
+                        &hash,
+                        fmt,
+                        query.as_deref(),
+                        bypass_or_revalidate,
+                        &res,
+                    );
                     Ok(ToolExecutionOutput {
                         status_code: 200,
                         payload: json!({
@@ -1054,5 +1097,167 @@ mod tests {
         .expect("query doc");
         assert!(query_md.rendered.contains("zero-bypass legal extraction"));
         assert!(!query_md.rendered.contains("IPI_SECRET_CANARY_999"));
+    }
+
+    #[test]
+    fn project_html_prunes_cetd_boilerplate_by_default() {
+        let html = r#"<html><body>
+            <p><a href="/login">Sign In</a> <a href="/privacy">Privacy Policy</a></p>
+            <main><p>Substantive technical documentation explaining Athena vNext CETD pruning.</p></main>
+        </body></html>"#;
+
+        let doc = project_html_bounded(
+            html,
+            "https://example.org/docs",
+            CliOutputFormat::Markdown,
+            None,
+            &ParseBudget::default(),
+        )
+        .expect("cetd default projection");
+        assert!(
+            doc.rendered.contains(
+                "Substantive technical documentation explaining Athena vNext CETD pruning."
+            )
+        );
+        assert!(
+            !doc.rendered.contains("Privacy Policy"),
+            "CLI/MCP default must inherit BoilerplatePolicy::CetdSinglePass and prune short link-dense boilerplate outside <main>: {}",
+            doc.rendered
+        );
+    }
+
+    #[test]
+    fn production_fetch_cache_key_enforces_headers_paid_bypass_and_variant_keys() {
+        use std::collections::HashMap;
+
+        let make_res =
+            |headers: HashMap<String, String>, cost: u64, from_cache: bool| AcquisitionResult {
+                status: AcquisitionStatus::Ok,
+                http_status: 200,
+                rights_state: RightsState::R2AiInputRagOnly,
+                content_type: "text/html".to_owned(),
+                body: b"<html><body>ok</body></html>".to_vec(),
+                headers,
+                from_cache,
+                revalidated_304: false,
+                bytes_saved: 0,
+                observed_at_ms: 0,
+                cost_micro_usd: cost,
+                receipt: None,
+            };
+
+        // Clean free public response emits a cache key that separates query and format.
+        let clean = make_res(HashMap::new(), 0, false);
+        let k_md = compute_fetch_response_cache_key(
+            "https://example.org/a",
+            "h1",
+            CliOutputFormat::Markdown,
+            None,
+            false,
+            &clean,
+        )
+        .expect("clean public free response must be cacheable");
+        let k_md_q = compute_fetch_response_cache_key(
+            "https://example.org/a",
+            "h1",
+            CliOutputFormat::Markdown,
+            Some("quantum"),
+            false,
+            &clean,
+        )
+        .expect("query variant must be cacheable");
+        let k_aae = compute_fetch_response_cache_key(
+            "https://example.org/a",
+            "h1",
+            CliOutputFormat::AaeJsonl,
+            None,
+            false,
+            &clean,
+        )
+        .expect("aae variant must be cacheable");
+        assert_ne!(k_md, k_md_q);
+        assert_ne!(k_md, k_aae);
+
+        // Forbidden cases must all return None.
+        let mut h_nostore = HashMap::new();
+        h_nostore.insert("Cache-Control".to_owned(), "public, NO-STORE".to_owned());
+        assert!(
+            compute_fetch_response_cache_key(
+                "https://example.org/a",
+                "h1",
+                CliOutputFormat::Markdown,
+                None,
+                false,
+                &make_res(h_nostore, 0, false),
+            )
+            .is_none()
+        );
+
+        let mut h_private = HashMap::new();
+        h_private.insert("CACHE-CONTROL".to_owned(), "Private, max-age=60".to_owned());
+        assert!(
+            compute_fetch_response_cache_key(
+                "https://example.org/a",
+                "h1",
+                CliOutputFormat::Markdown,
+                None,
+                false,
+                &make_res(h_private, 0, false),
+            )
+            .is_none()
+        );
+
+        let mut h_cookie = HashMap::new();
+        h_cookie.insert("Set-Cookie".to_owned(), "sid=secret; HttpOnly".to_owned());
+        assert!(
+            compute_fetch_response_cache_key(
+                "https://example.org/a",
+                "h1",
+                CliOutputFormat::Markdown,
+                None,
+                false,
+                &make_res(h_cookie, 0, false),
+            )
+            .is_none()
+        );
+
+        // Paid RSL (cost_micro_usd > 0)
+        assert!(
+            compute_fetch_response_cache_key(
+                "https://example.org/a",
+                "h1",
+                CliOutputFormat::Markdown,
+                None,
+                false,
+                &make_res(HashMap::new(), 500, false),
+            )
+            .is_none()
+        );
+
+        // from_cache == true
+        assert!(
+            compute_fetch_response_cache_key(
+                "https://example.org/a",
+                "h1",
+                CliOutputFormat::Markdown,
+                None,
+                false,
+                &make_res(HashMap::new(), 0, true),
+            )
+            .is_none()
+        );
+
+        // bypass_cache / revalidate_cached == true
+        assert!(
+            compute_fetch_response_cache_key(
+                "https://example.org/a",
+                "h1",
+                CliOutputFormat::Markdown,
+                None,
+                true,
+                &clean,
+            )
+            .is_none()
+        );
     }
 }
