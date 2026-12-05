@@ -88,15 +88,55 @@ Executed in `athena-v6-orbstack-dev:debian13` (`Linux 7.2.12-orbstack aarch64`, 
 
 ## 4. Plane 3 Bare-Silicon GCP Cross-Check (`C4A` ARM64 Axion & `C4` x86_64 Xeon)
 
-Independent Stage-3 bare-silicon validation (`vnext-gcp-spot`, receipts under `results/athena-vnext-verification/plane3_gcp_spot/`, `shasum -a 256 -c` 64/64 OK, `zero_orphan_receipt.json` clean) independently corroborates Plane 1:
-- **Throughput & Hardware PMU (`n=1,000` real CC+Wikimedia HTML docs):**
-  - C4A ARM64 Axion (`-Ctarget-cpu=neoverse-v2`): `athena_vnext` `20.59 us/KiB` (**`1.449x`**, IPC `3.486`), `athena_vnext_lexbor` `15.30 us/KiB` (**`1.950x`**, branch miss `0.753%`).
-  - C4 x86_64 Xeon (`-Ctarget-cpu=x86-64-v4`): `athena_vnext` `19.16 us/KiB` (**`1.419x`**, IPC `2.859`), `athena_vnext_lexbor` `14.55 us/KiB` (**`1.870x`**, branch miss `0.655%`).
-- **16-Worker Production `athena serve-mcp` `cgroups v2` PSI (`memory.swap.max=0`, 500 real docs):**
-  - `jemalloc` (default) @ `512M`: **`0` OOM, `0/0 us` PSI, `500/500 OK`** on BOTH C4A (`489.17 MiB` peak) and C4 (`259.15 MiB` peak).
-  - `alloc-mimalloc` @ `512M`: **`1` OOM kill** on BOTH C4A (`248` err) and C4 (`177` err); at `1G`: **`0` OOM, `0/0 us` PSI, `-8.5%` p99 tail** on C4A (`21.91 ms` vs `23.95 ms`) & **`-5.3%` p99 tail** on C4 (`29.36 ms` vs `30.99 ms`) — empirically proving the default `alloc-jemalloc` (for `<= 512M` Cloud Run/containers) + opt-in `alloc-mimalloc` (for `>= 1G` latency-sensitive services) policy!
-- **64-Shard `DetachedSingleFlight` (`200k` arrivals, `--release`):** C4A **`3,297,521 RPS` (`p50=4.09 us`, `0` err)**; C4 **`2,264,798 RPS` (`p50=7.04 us`, `0` err)**.
-- **Audit Gap #4 Closure (`n=1,000` Warm `aws-lc-rs` vs `ring` TLS 1.3 Loopback):** Warm `aws-lc-rs` eliminates the one-time cold 1st-handshake init (`22.2–30.9 ms`) and dominates `ring` by **`4.27x–4.28x` on C4A (`0.362–0.363 ms` vs `1.550 ms`)** and **`3.28x–3.29x` on C4 (`0.389–0.391 ms` vs `1.281 ms`)** even with session resumption disabled.
+Independent Stage-3 bare-silicon validation (`vnext-gcp-spot`, audited `BLOCKING_DEFECT_COUNT=0` in `#141`, receipts sealed under `results/athena-vnext-verification/plane3_gcp_spot/{c4a_arm64,c4_x86_64,zero_orphan_receipt.json}` against read-only `git archive 90d3bad29b17e92493de666dcd095d793d414590`, `rustc 1.99.1`, Local SSD `/mnt/lssd`, `shasum -a 256 -c` **64/64 OK** on both VMs) independently corroborates Plane 1 across both server ISAs:
+
+### 4.1 Paired ABBA/BAAB Throughput & Hardware PMU (`n=1,000` real CC+Wikimedia HTML docs, `171,184,915` bytes)
+
+| Silicon | Contender | Mean `us/KiB` | Speedup vs `61a9cad` | IPC | L1d Miss % | Branch Miss % | dTLB Miss % |
+|---|---|---:|---:|---:|---:|---:|---:|
+| C4A ARM64 Axion (`-Ctarget-cpu=neoverse-v2`) | `athena_breakthrough_61a9cad` | `29.82` | `1.000x` | `3.307` | `0.722%` | `0.997%` | `0.253%` |
+| C4A ARM64 Axion | `athena_vnext` (Pure-Rust) | **`20.59`** | **`1.449x`** | **`3.486`** | `0.906%` | **`0.849%`** | `0.318%` |
+| C4A ARM64 Axion | `athena_vnext_lexbor` | **`15.30`** | **`1.950x`** | **`3.364`** | `1.669%` | **`0.753%`** | `0.632%` |
+| C4 x86_64 Xeon (`-Ctarget-cpu=x86-64-v4`) | `athena_breakthrough_61a9cad` | `27.20` | `1.000x` | `2.839` | `0.885%` | `0.809%` | `0.006%` |
+| C4 x86_64 Xeon | `athena_vnext` (Pure-Rust) | **`19.16`** | **`1.419x`** | **`2.859`** | `1.054%` | **`0.725%`** | `0.004%` |
+| C4 x86_64 Xeon | `athena_vnext_lexbor` | **`14.55`** | **`1.870x`** | **`2.798`** | `1.648%` | **`0.655%`** | `0.008%` |
+
+### 4.2 Direct Kernel `cgroups v2` PSI (`memory.swap.max=0`) at `512M` & `1G` — 16-Worker Production `athena serve-mcp` (`500` real docs)
+
+| Silicon | Allocator | Limit | OOM Kills | PSI `some`/`full` (us) | `memory.peak` | OK / 500 | RPS | p50 / p95 / p99 (`ms`) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| C4A ARM64 | `jemalloc` (default) | `512M` | **`0`** | **`0 / 0`** | `489.17 MiB` | **`500`** | `1,661.5` | `6.33 / 17.32 / 23.30` |
+| C4A ARM64 | `jemalloc` (default) | `1G` | **`0`** | **`0 / 0`** | `412.45 MiB` | **`500`** | `1,661.3` | `6.28 / 17.46 / 23.95` |
+| C4A ARM64 | `alloc-mimalloc` | `512M` | **`1` (OOM)** | `180 / 174` | `512.25 MiB` | `252` (`248` err) | `752.6` | `6.80 / 16.17 / 20.52` |
+| C4A ARM64 | `alloc-mimalloc` | `1G` | **`0`** | **`0 / 0`** | `531.36 MiB` | **`500`** | `1,668.7` | `6.56 / 18.00 / 21.91` (`-8.5%` p99 vs jemalloc) |
+| C4 x86_64 | `jemalloc` (default) | `512M` | **`0`** | **`0 / 0`** | `259.15 MiB` | **`500`** | `1,278.5` | `8.69 / 23.37 / 33.07` |
+| C4 x86_64 | `jemalloc` (default) | `1G` | **`0`** | **`0 / 0`** | `244.90 MiB` | **`500`** | `1,334.1` | `8.21 / 22.44 / 30.99` |
+| C4 x86_64 | `alloc-mimalloc` | `512M` | **`1` (OOM)** | `762 / 571` | `512.44 MiB` | `323` (`177` err) | `360.4` | `9.55 / 25.74 / 38.95` |
+| C4 x86_64 | `alloc-mimalloc` | `1G` | **`0`** | **`0 / 0`** | `524.59 MiB` | **`500`** | `1,292.6` | `8.50 / 22.39 / 29.36` (`-5.3%` p99 vs jemalloc) |
+
+*Empirically validates the production allocator policy: default `alloc-jemalloc` for memory-bounded (`<= 512M`) containers (`0` OOM, `0 us` PSI), opt-in `alloc-mimalloc` for `>= 1G` latency-sensitive services (`-5.3%` to `-8.5%` p99).*
+
+### 4.3 64-Shard `DetachedSingleFlight` 200k-Arrival Release Benchmark (16-vCPU Linux, Median of 3 Runs)
+
+| Silicon | Median RPS | Wall (`ms`) | p50 (`us`) | p99 (`us`) | Upstream | Coalesced | Timeouts | Errors | Survival |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| C4A ARM64 (16c) | **`3,297,521`** | `60.65` | **`4.09`** | **`204.73`** | `138,511` | **`61,489`** | `123` | **`0`** | **`100.0%`** |
+| C4 x86_64 (8p SMT-off) | **`2,264,798`** | `88.31` | **`7.04`** | **`272.53`** | `135,376` | **`64,624`** | `173` | **`0`** | **`100.0%`** |
+
+### 4.4 Audit Gap #4 Closure — Warm `n=1,000` `aws-lc-rs` vs `ring` TLS 1.3 Loopback Handshakes (50 Warm-Up Discarded)
+
+| Silicon | Mode | Backend | Cold 1st (`ms`) | Warm p50 (`ms`) | Warm p95 (`ms`) | Warm p99 (`ms`) | Speedup vs `ring` |
+|---|---|---|---:|---:|---:|---:|---|
+| C4A ARM64 | Default session | `aws-lc-rs` | `30.924` | **`0.363`** | **`0.372`** | **`0.377`** | **`4.27x` p50 (`4.15x` p99)** |
+| C4A ARM64 | Default session | `ring` | `1.649` | `1.550` | `1.562` | `1.566` | `1.00x` |
+| C4A ARM64 | No resumption (full) | `aws-lc-rs` | `0.406` | **`0.362`** | **`0.371`** | **`0.374`** | **`4.28x` p50 (`4.18x` p99)** |
+| C4A ARM64 | No resumption (full) | `ring` | `1.549` | `1.550` | `1.561` | `1.564` | `1.00x` |
+| C4 x86_64 | Default session | `aws-lc-rs` | `22.227` | **`0.391`** | **`0.426`** | **`0.498`** | **`3.28x` p50 (`2.71x` p99)** |
+| C4 x86_64 | Default session | `ring` | `1.361` | `1.281` | `1.314` | `1.349` | `1.00x` |
+| C4 x86_64 | No resumption (full) | `aws-lc-rs` | `0.466` | **`0.389`** | **`0.422`** | **`0.450`** | **`3.29x` p50 (`2.98x` p99)** |
+| C4 x86_64 | No resumption (full) | `ring` | `1.320` | `1.281` | `1.308` | `1.341` | `1.00x` |
+
+- **Cloud Zero-Orphan Proof (`plane3_gcp_spot/zero_orphan_receipt.json`):** `zero_orphans_verified=true` (`GCP_INSTANCES=[]`, `GCP_DISKS=[]`, `CLOUD_RUN_SERVICES=[]`, `AR_REPOS=[]`, `GCS_STAGING=[]`).
 
 ---
 

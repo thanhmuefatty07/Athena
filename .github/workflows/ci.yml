@@ -477,7 +477,7 @@ jobs:
     if: >-
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_nightly_sanitizers != false) ||
-      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/wip/')))
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/wip/') || startsWith(github.ref, 'refs/heads/feat/')))
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-10-24
     steps:
