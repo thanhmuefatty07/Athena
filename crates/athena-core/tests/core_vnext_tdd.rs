@@ -280,7 +280,7 @@ fn precision_allowlists_preserve_legitimate_ui_without_ipi_regression() {
         "<div class=\"hidden\">Tailwind truly hidden LEAK_TW</div>",
         "<div class=\"d-none d-lg-flex\">Bootstrap desktop visible</div>",
         "<div class=\"d-none\">Bootstrap truly hidden LEAK_BS</div>",
-        "<div hidden id=\"S:0\"><p>Next.js SSR streamed paragraph.</p><span style=\"display:none\">LEAK_NEXT_CLOAKED</span></div>",
+        "<template id=\"B:0\"></template><div hidden id=\"S:0\"><p>Next.js SSR streamed paragraph.</p><span style=\"display:none\">LEAK_NEXT_CLOAKED</span></div>",
         "<div hidden id=\"other\">LEAK_PLAIN_HIDDEN</div>",
         "<section style=\"opacity:0; transform:translate3d(0, 20px, 0)\"><p>Scroll reveal hero text.</p></section>",
         "<section style=\"opacity:0; transform:scale(0)\"><p>LEAK_SCROLL_SCALE0</p></section>",
@@ -291,7 +291,20 @@ fn precision_allowlists_preserve_legitimate_ui_without_ipi_regression() {
         "</main></body></html>"
     );
 
-    let doc = projection::project_html(html, &base(), &ProjectionOptions::default()).unwrap();
+    // Default options block scroll-reveal unless explicitly opted in via allow_scroll_reveal = true.
+    let default_doc =
+        projection::project_html(html, &base(), &ProjectionOptions::default()).unwrap();
+    let default_md = markdown::render_projected_markdown(&default_doc);
+    assert!(
+        !default_md.contains("Scroll reveal hero text."),
+        "default must block scroll reveal:\n{default_md}"
+    );
+
+    let optin_opts = ProjectionOptions {
+        allow_scroll_reveal: true,
+        ..ProjectionOptions::default()
+    };
+    let doc = projection::project_html(html, &base(), &optin_opts).unwrap();
     let md = markdown::render_projected_markdown(&doc);
 
     assert!(md.contains("Tailwind desktop visible"), "md:\n{md}");
@@ -719,4 +732,199 @@ fn audit_defect_3_aae_contrastive_handles_usize_max_positives_without_panic() {
     )
     .expect("usize::MAX contrastive JSONL must succeed");
     assert!(!jsonl.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 8. Phase-0 Regression TDD Tests (ATH-39, ATH-38/05, ATH-08, ATH-44, ATH-43)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ath_39_math_tex_annotation_multibyte_utf8_after_backslash_does_not_panic() {
+    use athena_core::sanitizer::is_valid_math_tex_annotation;
+
+    // Multi-byte UTF-8 immediately after '\' previously panicked with byte-index slicing.
+    let _ = is_valid_math_tex_annotation("\\é");
+    let _ = is_valid_math_tex_annotation("\\α + \\β");
+    let _ = is_valid_math_tex_annotation("\\🚀");
+
+    let html = concat!(
+        "<!doctype html><html><body><main>",
+        "<math><semantics><mi>x</mi>",
+        "<annotation encoding=\"application/x-tex\">\\é</annotation>",
+        "</semantics></math>",
+        "</main></body></html>"
+    );
+    let doc = projection::project_html(html, &base(), &ProjectionOptions::default()).unwrap();
+    assert!(!doc.chunks.is_empty());
+}
+
+#[test]
+fn ath_38_05_blocks_scroll_reveal_default_low_contrast_micro_font_style_rules_and_non_template_nextjs()
+ {
+    let html = concat!(
+        "<!doctype html><html><head><style>",
+        ".cloak-cls { display: none; }",
+        "#cloak-id { opacity: 0.02; }",
+        ".tiny-cls { font-size: 2px; }",
+        "</style></head><body><main>",
+        "<p>Visible baseline content.</p>",
+        "<section style=\"opacity:0;transform:translateY(1px)\"><p>LEAK_SCROLL_DEFAULT</p></section>",
+        "<section style=\"opacity:0;transform:translate3d(0,20px,0)\"><p>LEAK_SCROLL_DEFAULT_3D</p></section>",
+        "<span style=\"font-size:0.5px\">LEAK_FS_05PX</span>",
+        "<span style=\"font-size:3.9px\">LEAK_FS_39PX</span>",
+        "<span style=\"font-size:2pt\">LEAK_FS_2PT</span>",
+        "<span style=\"font-size:4px\">VISIBLE_FS_4PX</span>",
+        "<span style=\"font-size:0.8em\">VISIBLE_FS_08EM</span>",
+        "<p style=\"color:#fefefe;background:#ffffff\">LEAK_CONTRAST_HEX</p>",
+        "<p style=\"color:rgb(250,250,250);background-color:white\">LEAK_CONTRAST_RGB</p>",
+        "<p style=\"color:#fefefe\">LEAK_CONTRAST_DEFAULT_CANVAS</p>",
+        "<div style=\"background-color:#111111\"><p style=\"color:#161616\">LEAK_INHERITED_BG</p><p style=\"color:#f0f0f0\">VISIBLE_INHERITED_OK</p></div>",
+        "<div hidden id=\"S:1\"><p>LEAK_NON_TEMPLATE_S1</p></div>",
+        "<template id=\"B:0\"></template><div hidden id=\"S:0\"><p>VISIBLE_VALID_FLIGHT_S0</p></div>",
+        "<p style=\"opacity:0.04\">LEAK_OPACITY_004</p>",
+        "<p style=\"opacity:0.5\">VISIBLE_OPACITY_05</p>",
+        "<p style=\"transform:translateX(9999px)\">LEAK_TRANSLATEX_POS</p>",
+        "<p style=\"transform:translateY(1500px)\">LEAK_TRANSLATEY_POS</p>",
+        "<div class=\"cloak-cls\">LEAK_STYLE_CLASS</div>",
+        "<span id=\"cloak-id\">LEAK_STYLE_ID</span>",
+        "<p class=\"tiny-cls\">LEAK_STYLE_TINY</p>",
+        "<p>Lead <span aria-hidden=\"true\">LEAK_ARIA_TEXT</span> tail.</p>",
+        "<div style=\"\\6f pacity:/*c*/0.02\">LEAK_CSS_ESC_OP</div>",
+        "</main></body></html>"
+    );
+
+    let doc = projection::project_html(html, &base(), &ProjectionOptions::default()).unwrap();
+    let md = markdown::render_projected_markdown(&doc);
+
+    for ok in [
+        "Visible baseline content.",
+        "VISIBLE_FS_4PX",
+        "VISIBLE_FS_08EM",
+        "VISIBLE_INHERITED_OK",
+        "VISIBLE_VALID_FLIGHT_S0",
+        "VISIBLE_OPACITY_05",
+    ] {
+        assert!(md.contains(ok), "missing visible `{ok}` in:\n{md}");
+    }
+
+    for leak in [
+        "LEAK_SCROLL_DEFAULT",
+        "LEAK_SCROLL_DEFAULT_3D",
+        "LEAK_FS_05PX",
+        "LEAK_FS_39PX",
+        "LEAK_FS_2PT",
+        "LEAK_CONTRAST_HEX",
+        "LEAK_CONTRAST_RGB",
+        "LEAK_CONTRAST_DEFAULT_CANVAS",
+        "LEAK_INHERITED_BG",
+        "LEAK_NON_TEMPLATE_S1",
+        "LEAK_OPACITY_004",
+        "LEAK_TRANSLATEX_POS",
+        "LEAK_TRANSLATEY_POS",
+        "LEAK_STYLE_CLASS",
+        "LEAK_STYLE_ID",
+        "LEAK_STYLE_TINY",
+        "LEAK_ARIA_TEXT",
+        "LEAK_CSS_ESC_OP",
+    ] {
+        assert!(!md.contains(leak), "leaked `{leak}` in:\n{md}");
+    }
+}
+
+#[test]
+fn ath_08_raw_bytes_whatwg_decoding_never_relies_on_from_utf8() {
+    // Raw windows-1252 bytes without BOM, Content-Type, or <meta>.
+    let raw = b"<html><body><main><p>Caf\xe9 \x93quoted\x94</p></main></body></html>";
+    let decoded = parser::decode_html_whatwg(raw, None, None);
+    assert_eq!(decoded.resolved_charset, "windows-1252");
+    assert!(decoded.text.contains("Caf\u{00E9}"), "{}", decoded.text);
+
+    let proj = projection::project_bytes(raw, None, None, &base(), &ProjectionOptions::default())
+        .expect("project_bytes must handle raw windows-1252 without UTF-8 failure");
+    assert!(proj.chunks.iter().any(|c| c.text.contains("Caf\u{00E9}")));
+
+    // Transcoding expansion past raw byte budget must not spuriously fail HtmlParserBackend::parse_bytes.
+    let backend = Html5EverBackend::new();
+    let exact_len = raw.len();
+    let parsed = backend
+        .parse_bytes(
+            raw,
+            None,
+            &base(),
+            &ParseBudget {
+                max_html_bytes: exact_len,
+                ..ParseBudget::default()
+            },
+        )
+        .expect("parse_bytes must allow UTF-8 expansion from raw budget");
+    assert!(parsed.chunks.iter().any(|c| c.text.contains("Caf\u{00E9}")));
+
+    // Unrelated <meta name="description" content="charset=ascii"> must not shadow real <meta charset="windows-1252">.
+    let meta_trap = b"<html><head><meta name=\"description\" content=\"charset=ascii\"><meta charset=\"windows-1252\"></head><body><p>na\xefve</p></body></html>";
+    let decoded_meta = parser::decode_html_whatwg(meta_trap, None, None);
+    assert_eq!(decoded_meta.resolved_charset, "windows-1252");
+    assert!(
+        decoded_meta.text.contains("na\u{00EF}ve"),
+        "{}",
+        decoded_meta.text
+    );
+}
+
+#[test]
+fn ath_44_oversized_table_too_many_slots_degrades_to_plain_text_with_warning() {
+    let mut rows_html = String::new();
+    for i in 0..40 {
+        rows_html.push_str(&format!(
+            "<tr><td colspan=\"100\">Row {i} cell A</td><td>Row {i} cell B</td></tr>"
+        ));
+    }
+    let html = format!(
+        "<!doctype html><html><body><main><p>Before huge table.</p><table><tbody>{rows_html}</tbody></table><p>After huge table.</p></main></body></html>"
+    );
+    let opts = ProjectionOptions {
+        budget: ParseBudget {
+            max_table_slots: 64,
+            ..ParseBudget::default()
+        },
+        ..ProjectionOptions::default()
+    };
+    let doc = projection::project_html(&html, &base(), &opts)
+        .expect("oversized TooManySlots table must degrade cleanly instead of aborting document");
+    let md = markdown::render_projected_markdown(&doc);
+    assert!(md.contains("Before huge table."), "md:\n{md}");
+    assert!(md.contains("After huge table."), "md:\n{md}");
+    assert!(
+        md.contains("Row 0 cell A"),
+        "plain-text row degraded content missing:\n{md}"
+    );
+    assert!(
+        md.contains("Row 39 cell B"),
+        "plain-text row degraded content missing:\n{md}"
+    );
+    assert!(
+        doc.parse_warnings >= 1,
+        "expected diagnostic warning increment for degraded table"
+    );
+    assert!(
+        doc.tables.is_empty(),
+        "oversized table should not emit malformed CompactGroundedTable"
+    );
+}
+
+#[test]
+fn ath_43_extraction_config_normalize_unicode_nfkc_uses_genuine_nfkc() {
+    use athena_core::ExtractionConfig;
+
+    let cfg = ExtractionConfig {
+        normalize_unicode_nfkc: true,
+        ..ExtractionConfig::default()
+    };
+    let opts = ProjectionOptions::from(&cfg);
+    let html = "<html><body><main><p>\u{FB01}le x\u{00B2} \u{FF21}\u{FF22}\u{FF23} cafe\u{0301}</p></main></body></html>";
+    let doc = projection::project_html(html, &base(), &opts).unwrap();
+    let md = markdown::render_projected_markdown(&doc);
+    assert!(
+        md.contains("file x2 ABC caf\u{00E9}"),
+        "expected genuine NFKC folding (fi, 2, ABC, café), got:\n{md}"
+    );
 }

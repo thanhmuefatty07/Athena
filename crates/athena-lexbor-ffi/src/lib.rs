@@ -107,6 +107,91 @@ mod native {
         fn athena_vnext_lxb_current_live_bytes() -> usize;
 
         fn athena_vnext_lxb_set_growth_hook(hook: Option<LexborGrowthHook>);
+
+        fn athena_vnext_lexbor_transcode_whatwg_utf8(
+            raw: *const u8,
+            raw_len: usize,
+            content_type: *const u8,
+            content_type_len: usize,
+            max_output_bytes: usize,
+            utf8_out: *mut *mut u8,
+            utf8_len_out: *mut usize,
+        ) -> c_int;
+
+        fn athena_vnext_lexbor_free_buffer(buf: *mut u8);
+    }
+
+    /// Safe `Send` RAII wrapper over a C buffer allocated by Lexbor's tracked allocator.
+    pub struct LexborOwnedBytes {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    #[allow(unsafe_code)]
+    unsafe impl Send for LexborOwnedBytes {}
+
+    impl LexborOwnedBytes {
+        pub fn as_bytes(&self) -> &[u8] {
+            if self.ptr.is_null() || self.len == 0 {
+                &[]
+            } else {
+                #[allow(unsafe_code)]
+                unsafe {
+                    slice::from_raw_parts(self.ptr, self.len)
+                }
+            }
+        }
+    }
+
+    impl Drop for LexborOwnedBytes {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                #[allow(unsafe_code)]
+                unsafe {
+                    athena_vnext_lexbor_free_buffer(self.ptr);
+                }
+                self.ptr = ptr::null_mut();
+                self.len = 0;
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub fn lexbor_transcode_whatwg_alloc(
+        raw: &[u8],
+        content_type: Option<&str>,
+        max_output_bytes: usize,
+    ) -> CoreResult<LexborOwnedBytes> {
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        let (ct_ptr, ct_len) = match content_type {
+            Some(ct) => (ct.as_ptr(), ct.len()),
+            None => (ptr::null(), 0),
+        };
+        let rc = unsafe {
+            athena_vnext_lexbor_transcode_whatwg_utf8(
+                if raw.is_empty() {
+                    ptr::NonNull::<u8>::dangling().as_ptr()
+                } else {
+                    raw.as_ptr()
+                },
+                raw.len(),
+                ct_ptr,
+                ct_len,
+                max_output_bytes,
+                ptr::addr_of_mut!(out_ptr),
+                ptr::addr_of_mut!(out_len),
+            )
+        };
+        if rc != 0 {
+            return Err(CoreError::EncodingError(format!(
+                "lexbor transcode error {rc}"
+            )));
+        }
+        Ok(LexborOwnedBytes {
+            ptr: out_ptr,
+            len: out_len,
+        })
     }
 
     #[allow(unsafe_code)]
@@ -482,8 +567,9 @@ mod native {
 
 #[cfg(feature = "parser-lexbor")]
 pub use native::{
-    LexborGrowthHook, lexbor_current_live_bytes, lexbor_set_growth_hook, lexbor_shim_heap_counters,
-    lexbor_shim_reset_and_enable_metering, parse_tree_str_with_profile, parse_tree_with_profile,
+    LexborGrowthHook, LexborOwnedBytes, lexbor_current_live_bytes, lexbor_set_growth_hook,
+    lexbor_shim_heap_counters, lexbor_shim_reset_and_enable_metering,
+    lexbor_transcode_whatwg_alloc, parse_tree_str_with_profile, parse_tree_with_profile,
 };
 
 /// Opt-in Lexbor HTML5 parser backend wired to `athena-core`'s unified sanitizer & projection core.

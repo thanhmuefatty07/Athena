@@ -33,7 +33,7 @@ pub use markdown::{
 };
 pub use parser::{
     DecodedHtml, Html5EverBackend, HtmlParserBackend, ParsedDocument, decode_html_bytes,
-    decode_html_whatwg, normalize_nfc_full,
+    decode_html_whatwg, normalize_nfc_full, normalize_nfkc_full,
 };
 pub use projection::{
     AnnasArchiveRecord, ProjectedChunk, ProjectedDocument, extract_annas_archive_records,
