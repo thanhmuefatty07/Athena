@@ -3,16 +3,17 @@ use crate::dom::{
     DomAdapter, DomNodeKind, ScraperDom, parse_html_document_bounded, unwrap_comments_stateful,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::parser::{ParsedDocument, decode_html_whatwg, normalize_nfc_full};
+use crate::parser::{ParsedDocument, decode_html_whatwg, normalize_nfc_full, normalize_nfkc_full};
 use crate::sanitizer::{
-    is_canonical_mathml_a11y_wrapper, is_cloaked_or_hidden_element, is_visual_math_duplicate,
-    strip_invisible_unicode_ipi,
+    CssColor, SanitizerContext, SanitizerOptions, is_canonical_mathml_a11y_wrapper,
+    is_visual_math_duplicate, strip_invisible_unicode_ipi,
 };
 use crate::structured::{
-    InlineExtractOptions, LinkRegistry, collect_plain_text_iterative, convert_mathml_iterative,
-    extract_code_block_with_prose_guard, extract_compact_table, extract_math_from_a11y_wrapper,
-    extract_math_script_payload, extract_rich_inline_children, extract_rich_inline_from_nodes,
-    is_block_tag, is_skipped_subtree_tag,
+    InlineExtractOptions, LinkRegistry, TableExtractionOutcome, collect_plain_text_iterative,
+    convert_mathml_iterative_with_sanitizer, extract_code_block_with_prose_guard_with_sanitizer,
+    extract_math_from_a11y_wrapper_with_sanitizer, extract_math_script_payload,
+    extract_rich_inline_children_with_sanitizer, extract_rich_inline_from_nodes_with_sanitizer,
+    extract_table_or_degrade_with_sanitizer, is_block_tag, is_skipped_subtree_tag,
 };
 use crate::table::CompactGroundedTable;
 use crate::types::{Chunk, ChunkRole};
@@ -178,18 +179,108 @@ pub fn is_cetd_boilerplate(
     words <= 3 && link_density >= 0.55 && entropy < 3.0
 }
 
-/// Memoized `O(N)` bottom-up navigation layout table classifier (`D5`).
-fn precompute_nav_tables_linear<D: DomAdapter>(dom: &D, max_depth: usize) -> AHashSet<D::NodeId> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NormalizeMode {
+    None,
+    Nfc,
+    Nfkc,
+}
+
+impl NormalizeMode {
+    #[inline]
+    fn from_options(options: &ProjectionOptions) -> Self {
+        if options.normalize_nfkc {
+            Self::Nfkc
+        } else if options.normalize_nfc {
+            Self::Nfc
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    fn apply(self, text: &str) -> String {
+        match self {
+            Self::None => text.to_owned(),
+            Self::Nfc => normalize_nfc_full(text).into_owned(),
+            Self::Nfkc => normalize_nfkc_full(text).into_owned(),
+        }
+    }
+}
+
+struct PrecomputedDocContext<N: Eq + std::hash::Hash> {
+    title: Option<String>,
+    nav_tables: Option<AHashSet<N>>,
+    sanitizer: SanitizerContext,
+}
+
+fn is_unconditional_screen_media(media_attr: Option<&str>) -> bool {
+    let Some(m) = media_attr else {
+        return true;
+    };
+    let low = m.trim().to_ascii_lowercase();
+    low.is_empty() || low == "all" || low == "screen"
+}
+
+/// Consolidated single `O(N)` iterative pre-pass extracting `<title>`, `<style>` cloaking rules,
+/// React Flight `<template id="B:...">` markers, and bottom-up nav layout tables (`ATH-20`).
+fn precompute_doc_context<D: DomAdapter>(
+    dom: &D,
+    max_depth: usize,
+    compute_nav_tables: bool,
+    strip_ipi: bool,
+    norm_mode: NormalizeMode,
+    allow_scroll_reveal: bool,
+) -> PrecomputedDocContext<D::NodeId> {
     let hint = dom.node_count_hint();
-    let mut order: Vec<(D::NodeId, bool)> = Vec::with_capacity(hint);
+    let mut order: Vec<(D::NodeId, bool)> = if compute_nav_tables {
+        Vec::with_capacity(hint)
+    } else {
+        Vec::new()
+    };
+    let mut sanitizer = SanitizerContext::new(SanitizerOptions {
+        allow_scroll_reveal,
+    });
+    let mut title: Option<String> = None;
     let mut stack = vec![(dom.root(), false, 0usize)];
 
     while let Some((node, in_main, depth)) = stack.pop() {
         if depth > max_depth {
             continue;
         }
-        let next_in_main = in_main || matches!(dom.element_name(node), Some("main" | "article"));
-        order.push((node, next_in_main));
+        let name = dom.element_name(node).unwrap_or("");
+        let next_in_main = in_main || matches!(name, "main" | "article");
+        if compute_nav_tables {
+            order.push((node, next_in_main));
+        }
+
+        if title.is_none() && name == "title" {
+            let raw = collect_plain_text_iterative(dom, node, 16);
+            let cleaned = if strip_ipi {
+                strip_invisible_unicode_ipi(&raw)
+            } else {
+                raw
+            };
+            let normalized = norm_mode.apply(&cleaned);
+            let trimmed = normalized.trim();
+            if !trimmed.is_empty() {
+                title = Some(trimmed.to_owned());
+            }
+        } else if strip_ipi
+            && name == "style"
+            && is_unconditional_screen_media(dom.attr(node, "media"))
+        {
+            let css = collect_plain_text_iterative(dom, node, 8);
+            if !css.is_empty() {
+                sanitizer.ingest_stylesheet(&css);
+            }
+        } else if strip_ipi
+            && name == "template"
+            && let Some(id_attr) = dom.attr(node, "id")
+        {
+            sanitizer.register_flight_template_id(id_attr);
+        }
+
         let mut ch = dom.last_child(node);
         while let Some(child) = ch {
             stack.push((child, next_in_main, depth + 1));
@@ -197,107 +288,75 @@ fn precompute_nav_tables_linear<D: DomAdapter>(dom: &D, max_depth: usize) -> AHa
         }
     }
 
-    #[derive(Clone, Copy, Default)]
-    struct NodeStats {
-        links: u32,
-        words: u32,
-        has_th_or_caption: bool,
-        total_td: u32,
-        single_link_td: u32,
-    }
+    let nav_tables = if compute_nav_tables {
+        #[derive(Clone, Copy, Default)]
+        struct NodeStats {
+            links: u32,
+            words: u32,
+            has_th_or_caption: bool,
+            total_td: u32,
+            single_link_td: u32,
+        }
 
-    let mut stats = AHashMap::<D::NodeId, NodeStats>::with_capacity(order.len());
-    let mut nav_tables = AHashSet::<D::NodeId>::new();
+        let mut stats = AHashMap::<D::NodeId, NodeStats>::with_capacity(order.len());
+        let mut tables = AHashSet::<D::NodeId>::new();
 
-    for &(nid, in_main) in order.iter().rev() {
-        let mut cur = NodeStats::default();
-        match dom.kind(nid) {
-            DomNodeKind::Text => {
-                if let Some(t) = dom.text(nid) {
-                    cur.words = t.split_whitespace().count() as u32;
-                }
-            }
-            DomNodeKind::Element => {
-                let name = dom.element_name(nid).unwrap_or("");
-                if name == "a" {
-                    cur.links = 1;
-                }
-                if name == "th" || name == "caption" {
-                    cur.has_th_or_caption = true;
-                }
-                let mut ch = dom.first_child(nid);
-                while let Some(child) = ch {
-                    if dom.element_name(child) != Some("table")
-                        && let Some(&cs) = stats.get(&child)
-                    {
-                        cur.links = cur.links.saturating_add(cs.links);
-                        cur.words = cur.words.saturating_add(cs.words);
-                        cur.has_th_or_caption |= cs.has_th_or_caption;
-                        cur.total_td = cur.total_td.saturating_add(cs.total_td);
-                        cur.single_link_td = cur.single_link_td.saturating_add(cs.single_link_td);
+        for &(nid, in_main) in order.iter().rev() {
+            let mut cur = NodeStats::default();
+            match dom.kind(nid) {
+                DomNodeKind::Text => {
+                    if let Some(t) = dom.text(nid) {
+                        cur.words = t.split_whitespace().count() as u32;
                     }
-                    ch = dom.next_sibling(child);
                 }
-                if name == "td" {
-                    cur.total_td = 1;
-                    cur.single_link_td = u32::from(cur.links >= 1 && cur.words <= 4);
-                } else if name == "table"
-                    && !in_main
-                    && !cur.has_th_or_caption
-                    && cur.total_td > 0
-                    && cur.single_link_td == cur.total_td
-                {
-                    nav_tables.insert(nid);
+                DomNodeKind::Element => {
+                    let name = dom.element_name(nid).unwrap_or("");
+                    if name == "a" {
+                        cur.links = 1;
+                    }
+                    if name == "th" || name == "caption" {
+                        cur.has_th_or_caption = true;
+                    }
+                    let mut ch = dom.first_child(nid);
+                    while let Some(child) = ch {
+                        if dom.element_name(child) != Some("table")
+                            && let Some(&cs) = stats.get(&child)
+                        {
+                            cur.links = cur.links.saturating_add(cs.links);
+                            cur.words = cur.words.saturating_add(cs.words);
+                            cur.has_th_or_caption |= cs.has_th_or_caption;
+                            cur.total_td = cur.total_td.saturating_add(cs.total_td);
+                            cur.single_link_td =
+                                cur.single_link_td.saturating_add(cs.single_link_td);
+                        }
+                        ch = dom.next_sibling(child);
+                    }
+                    if name == "td" {
+                        cur.total_td = 1;
+                        cur.single_link_td = u32::from(cur.links >= 1 && cur.words <= 4);
+                    } else if name == "table"
+                        && !in_main
+                        && !cur.has_th_or_caption
+                        && cur.total_td > 0
+                        && cur.single_link_td == cur.total_td
+                    {
+                        tables.insert(nid);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+            stats.insert(nid, cur);
         }
-        stats.insert(nid, cur);
-    }
+        Some(tables)
+    } else {
+        None
+    };
 
-    nav_tables
-}
-
-fn extract_document_title<D: DomAdapter>(
-    dom: &D,
-    max_depth: usize,
-    strip_ipi: bool,
-    normalize_nfc: bool,
-) -> Option<String> {
-    let mut stack = vec![(dom.root(), 0usize)];
-    let mut visited = 0usize;
-    while let Some((node, depth)) = stack.pop() {
-        if depth > max_depth || visited >= 4_096 {
-            continue;
-        }
-        visited += 1;
-        if dom.element_name(node) == Some("title") {
-            let raw = collect_plain_text_iterative(dom, node, 16);
-            let cleaned = if strip_ipi {
-                strip_invisible_unicode_ipi(&raw)
-            } else {
-                raw
-            };
-            let normalized = if normalize_nfc {
-                normalize_nfc_full(&cleaned).into_owned()
-            } else {
-                cleaned
-            };
-            let trimmed = normalized.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-            return None;
-        }
-        let mut ch = dom.last_child(node);
-        while let Some(child) = ch {
-            if dom.kind(child) == DomNodeKind::Element {
-                stack.push((child, depth + 1));
-            }
-            ch = dom.prev_sibling(child);
-        }
+    PrecomputedDocContext {
+        title,
+        nav_tables,
+        sanitizer,
     }
-    None
 }
 
 fn fnv1a_exact_hash64(text: &str) -> u64 {
@@ -371,7 +430,7 @@ pub fn project_dom<D: DomAdapter>(
     dom: &D,
     base_url: &Url,
     options: &ProjectionOptions,
-    parse_warnings: usize,
+    mut parse_warnings: usize,
 ) -> CoreResult<ProjectedDocument> {
     let budget = &options.budget;
     if budget.max_nodes == 0 || budget.max_parser_nodes == 0 || budget.max_words_per_chunk == 0 {
@@ -384,16 +443,21 @@ pub fn project_dom<D: DomAdapter>(
 
     let max_depth = budget.max_dom_depth;
     let strip_ipi = options.strip_cloaked_ipi;
-    let normalize_nfc = options.normalize_nfc;
+    let norm_mode = NormalizeMode::from_options(options);
     let effective_text_cap = budget.max_text_bytes.min(options.max_output_bytes);
     let cjk_bp = options.boilerplate == BoilerplatePolicy::CjkCharEntropy;
 
-    let title = extract_document_title(dom, max_depth, strip_ipi, normalize_nfc);
-    let nav_tables = if options.boilerplate != BoilerplatePolicy::FullDom {
-        Some(precompute_nav_tables_linear(dom, max_depth))
-    } else {
-        None
-    };
+    let pre = precompute_doc_context(
+        dom,
+        max_depth,
+        options.boilerplate != BoilerplatePolicy::FullDom,
+        strip_ipi,
+        norm_mode,
+        options.allow_scroll_reveal,
+    );
+    let title = pre.title;
+    let nav_tables = pre.nav_tables;
+    let sanitizer = pre.sanitizer;
 
     let mut link_reg = LinkRegistry::new(
         base_url,
@@ -435,16 +499,14 @@ pub fn project_dom<D: DomAdapter>(
         table_index: Option<u32>,
         dom_path_slug: String,
         strip_ipi: bool,
-        normalize_nfc: bool,
+        norm_mode: NormalizeMode,
     ) -> CoreResult<()> {
         let mut text = if strip_ipi {
             strip_invisible_unicode_ipi(&raw_text)
         } else {
             raw_text
         };
-        if normalize_nfc {
-            text = normalize_nfc_full(&text).into_owned();
-        }
+        text = norm_mode.apply(&text);
         let final_text = if role == ChunkRole::Preformatted {
             text.trim_matches('\n').to_owned()
         } else {
@@ -510,12 +572,19 @@ pub fn project_dom<D: DomAdapter>(
     }
 
     enum WalkOp<N> {
-        VisitNode(N, u32, bool, bool, usize),
-        EmitOrphanInline(Vec<N>, u32, String, bool),
+        VisitNode(N, u32, bool, bool, usize, CssColor),
+        EmitOrphanInline(Vec<N>, u32, String, bool, CssColor),
         ResetHeadingStack,
     }
 
-    let mut stack = vec![WalkOp::VisitNode(dom.root(), 0, false, false, 0)];
+    let mut stack = vec![WalkOp::VisitNode(
+        dom.root(),
+        0,
+        false,
+        false,
+        0,
+        CssColor::WHITE,
+    )];
 
     while let Some(op) = stack.pop() {
         match op {
@@ -523,15 +592,17 @@ pub fn project_dom<D: DomAdapter>(
                 heading_stack = [None, None, None, None, None, None];
                 active_lead_in = None;
             }
-            WalkOp::EmitOrphanInline(inline_nodes, dom_id, slug, now_in_main) => {
+            WalkOp::EmitOrphanInline(inline_nodes, dom_id, slug, now_in_main, cur_bg) => {
                 let mut orphan_links = Vec::new();
-                let res = extract_rich_inline_from_nodes(
+                let res = extract_rich_inline_from_nodes_with_sanitizer(
                     dom,
                     &inline_nodes,
                     false,
                     inline_opts,
                     dom_id,
                     Some((&mut link_reg, &mut orphan_links)),
+                    &sanitizer,
+                    cur_bg,
                 )?;
                 ipi_elements_blocked += res.ipi_blocked;
                 let keep = if options.boilerplate.uses_cetd() {
@@ -555,11 +626,11 @@ pub fn project_dom<D: DomAdapter>(
                         None,
                         slug,
                         strip_ipi,
-                        normalize_nfc,
+                        norm_mode,
                     )?;
                 }
             }
-            WalkOp::VisitNode(node_id, parent_slot_id, in_main, in_bp, depth) => {
+            WalkOp::VisitNode(node_id, parent_slot_id, in_main, in_bp, depth, parent_bg) => {
                 if depth > max_depth {
                     depth_clipped_nodes += 1;
                     continue;
@@ -583,6 +654,7 @@ pub fn project_dom<D: DomAdapter>(
                                 in_main,
                                 in_bp,
                                 depth + 1,
+                                parent_bg,
                             ));
                         }
                         ch = dom.prev_sibling(child);
@@ -600,12 +672,14 @@ pub fn project_dom<D: DomAdapter>(
                 let cur_slug = format!("{name}[{cur_dom_id}]");
 
                 if is_canonical_mathml_a11y_wrapper(dom, node_id) {
-                    let math_txt = extract_math_from_a11y_wrapper(
+                    let math_txt = extract_math_from_a11y_wrapper_with_sanitizer(
                         dom,
                         node_id,
                         max_depth.saturating_sub(depth),
                         budget.preserve_mathml_annotations,
                         strip_ipi,
+                        &sanitizer,
+                        parent_bg,
                     );
                     if !math_txt.is_empty() {
                         push_projected_chunk(
@@ -623,16 +697,22 @@ pub fn project_dom<D: DomAdapter>(
                             None,
                             cur_slug,
                             strip_ipi,
-                            normalize_nfc,
+                            norm_mode,
                         )?;
                     }
                     continue;
                 }
 
-                if strip_ipi && is_cloaked_or_hidden_element(dom, node_id) {
-                    ipi_elements_blocked += 1;
-                    continue;
-                }
+                let cur_bg = if strip_ipi {
+                    let san = sanitizer.inspect_element(dom, node_id, parent_bg);
+                    if san.hidden {
+                        ipi_elements_blocked += 1;
+                        continue;
+                    }
+                    san.child_bg
+                } else {
+                    parent_bg
+                };
 
                 if name == "script" {
                     if let Some(tex) = extract_math_script_payload(dom, node_id, strip_ipi) {
@@ -651,7 +731,7 @@ pub fn project_dom<D: DomAdapter>(
                             None,
                             cur_slug,
                             strip_ipi,
-                            normalize_nfc,
+                            norm_mode,
                         )?;
                     }
                     continue;
@@ -679,12 +759,14 @@ pub fn project_dom<D: DomAdapter>(
                 }
 
                 if name == "math" {
-                    let math_txt = convert_mathml_iterative(
+                    let math_txt = convert_mathml_iterative_with_sanitizer(
                         dom,
                         node_id,
                         max_depth.saturating_sub(depth),
                         budget.preserve_mathml_annotations,
                         strip_ipi,
+                        &sanitizer,
+                        cur_bg,
                     );
                     if !math_txt.is_empty() {
                         push_projected_chunk(
@@ -702,7 +784,7 @@ pub fn project_dom<D: DomAdapter>(
                             None,
                             cur_slug,
                             strip_ipi,
-                            normalize_nfc,
+                            norm_mode,
                         )?;
                     }
                     continue;
@@ -715,7 +797,7 @@ pub fn project_dom<D: DomAdapter>(
                         continue;
                     }
                     let tbl_id = u32::try_from(tables.len()).unwrap_or(u32::MAX);
-                    if let Some(extracted_tbl) = extract_compact_table(
+                    match extract_table_or_degrade_with_sanitizer(
                         dom,
                         tbl_id,
                         node_id,
@@ -730,55 +812,130 @@ pub fn project_dom<D: DomAdapter>(
                         },
                         Some(&mut link_reg),
                         cur_dom_id,
+                        &sanitizer,
+                        cur_bg,
                     )? {
-                        let compact = extracted_tbl.table;
-                        let tbl_links = extracted_tbl.links;
-                        ipi_elements_blocked += extracted_tbl.ipi_blocked;
-                        for (c_idx, cell) in compact.cells.iter().enumerate() {
-                            let role = if cell.is_header {
-                                ChunkRole::TableHeader
-                            } else {
-                                ChunkRole::TableCell
-                            };
-                            let cell_dom_id = next_dom_id;
-                            next_dom_id = next_dom_id.saturating_add(1);
-                            let cell_text = compact.format_grounded_cell(cell);
-                            let links_for_cell = if c_idx == 0 {
-                                tbl_links.clone()
-                            } else {
-                                Vec::new()
-                            };
-                            push_projected_chunk(
-                                &mut chunks,
-                                &mut total_text_bytes,
-                                effective_text_cap,
-                                &mut heading_stack,
-                                &mut active_lead_in,
-                                cell_dom_id,
-                                role,
-                                cell_text,
-                                links_for_cell,
-                                None,
-                                None,
-                                Some(tbl_id),
-                                format!("{cur_slug}/cell[{}]", cell.cell_id),
-                                strip_ipi,
-                                normalize_nfc,
-                            )?;
+                        TableExtractionOutcome::Empty => {}
+                        TableExtractionOutcome::Grounded(extracted_tbl) => {
+                            let compact = extracted_tbl.table;
+                            let tbl_links = extracted_tbl.links;
+                            ipi_elements_blocked += extracted_tbl.ipi_blocked;
+                            for (c_idx, cell) in compact.cells.iter().enumerate() {
+                                let role = if cell.is_header {
+                                    ChunkRole::TableHeader
+                                } else {
+                                    ChunkRole::TableCell
+                                };
+                                let cell_dom_id = next_dom_id;
+                                next_dom_id = next_dom_id.saturating_add(1);
+                                let cell_text = compact.format_grounded_cell(cell);
+                                let links_for_cell = if c_idx == 0 {
+                                    tbl_links.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                push_projected_chunk(
+                                    &mut chunks,
+                                    &mut total_text_bytes,
+                                    effective_text_cap,
+                                    &mut heading_stack,
+                                    &mut active_lead_in,
+                                    cell_dom_id,
+                                    role,
+                                    cell_text,
+                                    links_for_cell,
+                                    None,
+                                    None,
+                                    Some(tbl_id),
+                                    format!("{cur_slug}/cell[{}]", cell.cell_id),
+                                    strip_ipi,
+                                    norm_mode,
+                                )?;
+                            }
+                            tables.push(compact);
                         }
-                        tables.push(compact);
+                        TableExtractionOutcome::DegradedPlainText {
+                            caption,
+                            rows,
+                            links: tbl_links,
+                            ipi_blocked,
+                            reason,
+                        } => {
+                            parse_warnings = parse_warnings.saturating_add(1);
+                            ipi_elements_blocked += ipi_blocked;
+                            tracing::warn!(
+                                table_id = tbl_id,
+                                rows = rows.len(),
+                                reason = ?reason,
+                                "degrading oversized spanned table to plain-text rows"
+                            );
+                            if let Some(cap) = caption {
+                                let cap_dom_id = next_dom_id;
+                                next_dom_id = next_dom_id.saturating_add(1);
+                                push_projected_chunk(
+                                    &mut chunks,
+                                    &mut total_text_bytes,
+                                    effective_text_cap,
+                                    &mut heading_stack,
+                                    &mut active_lead_in,
+                                    cap_dom_id,
+                                    ChunkRole::Caption,
+                                    cap,
+                                    Vec::new(),
+                                    None,
+                                    None,
+                                    None,
+                                    format!("{cur_slug}/degraded_caption"),
+                                    strip_ipi,
+                                    norm_mode,
+                                )?;
+                            }
+                            for (r_idx, row_cells) in rows.into_iter().enumerate() {
+                                let row_text = row_cells.join(" | ");
+                                if row_text.trim().is_empty() {
+                                    continue;
+                                }
+                                let row_dom_id = next_dom_id;
+                                next_dom_id = next_dom_id.saturating_add(1);
+                                let links_for_row = if r_idx == 0 {
+                                    tbl_links.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                push_projected_chunk(
+                                    &mut chunks,
+                                    &mut total_text_bytes,
+                                    effective_text_cap,
+                                    &mut heading_stack,
+                                    &mut active_lead_in,
+                                    row_dom_id,
+                                    ChunkRole::Paragraph,
+                                    row_text,
+                                    links_for_row,
+                                    None,
+                                    None,
+                                    None,
+                                    format!("{cur_slug}/degraded_row[{r_idx}]"),
+                                    strip_ipi,
+                                    norm_mode,
+                                )?;
+                            }
+                        }
                     }
                     continue;
                 }
 
                 if name == "pre" {
-                    let (code_lang, code_text, blocked) = extract_code_block_with_prose_guard(
-                        dom,
-                        node_id,
-                        options.enable_code_gutter_guard,
-                        max_depth.saturating_sub(depth),
-                        strip_ipi,
-                    );
+                    let (code_lang, code_text, blocked) =
+                        extract_code_block_with_prose_guard_with_sanitizer(
+                            dom,
+                            node_id,
+                            options.enable_code_gutter_guard,
+                            max_depth.saturating_sub(depth),
+                            strip_ipi,
+                            &sanitizer,
+                            cur_bg,
+                        );
                     ipi_elements_blocked += blocked;
                     if !code_text.is_empty() {
                         push_projected_chunk(
@@ -796,7 +953,7 @@ pub fn project_dom<D: DomAdapter>(
                             None,
                             cur_slug,
                             strip_ipi,
-                            normalize_nfc,
+                            norm_mode,
                         )?;
                     }
                     continue;
@@ -816,7 +973,7 @@ pub fn project_dom<D: DomAdapter>(
                     _ => None,
                 } {
                     let mut block_links = Vec::new();
-                    let res = extract_rich_inline_children(
+                    let res = extract_rich_inline_children_with_sanitizer(
                         dom,
                         node_id,
                         InlineExtractOptions {
@@ -825,6 +982,8 @@ pub fn project_dom<D: DomAdapter>(
                         },
                         cur_dom_id,
                         Some((&mut link_reg, &mut block_links)),
+                        &sanitizer,
+                        cur_bg,
                     )?;
                     ipi_elements_blocked += res.ipi_blocked;
                     let keep = if h_level.is_some() || !options.boilerplate.uses_cetd() {
@@ -848,7 +1007,7 @@ pub fn project_dom<D: DomAdapter>(
                             None,
                             cur_slug,
                             strip_ipi,
-                            normalize_nfc,
+                            norm_mode,
                         )?;
                     }
 
@@ -869,6 +1028,7 @@ pub fn project_dom<D: DomAdapter>(
                             now_in_main,
                             now_in_bp,
                             depth + 1,
+                            cur_bg,
                         ));
                     }
                     continue;
@@ -895,6 +1055,7 @@ pub fn project_dom<D: DomAdapter>(
                                 orphan_id,
                                 format!("{cur_slug}/orphan[{orphan_id}]"),
                                 now_in_main,
+                                cur_bg,
                             ));
                         } else {
                             inline_run.clear();
@@ -905,6 +1066,7 @@ pub fn project_dom<D: DomAdapter>(
                             now_in_main,
                             now_in_bp,
                             depth + 1,
+                            cur_bg,
                         ));
                     } else if emit_orphans {
                         inline_run.push(child);
@@ -915,6 +1077,7 @@ pub fn project_dom<D: DomAdapter>(
                             now_in_main,
                             now_in_bp,
                             depth + 1,
+                            cur_bg,
                         ));
                     }
                     ch = dom.next_sibling(child);
@@ -928,6 +1091,7 @@ pub fn project_dom<D: DomAdapter>(
                         orphan_id,
                         format!("{cur_slug}/orphan[{orphan_id}]"),
                         now_in_main,
+                        cur_bg,
                     ));
                 }
 

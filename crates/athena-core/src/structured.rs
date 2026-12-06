@@ -1,12 +1,12 @@
 use crate::dom::{DomAdapter, DomNodeKind};
 use crate::error::{CoreError, CoreResult};
 use crate::sanitizer::{
-    is_canonical_mathml_a11y_wrapper, is_cloaked_or_hidden_element, is_valid_math_tex_annotation,
-    is_visual_math_duplicate, strip_invisible_unicode_ipi,
+    CssColor, SanitizerContext, SanitizerOptions, is_canonical_mathml_a11y_wrapper,
+    is_valid_math_tex_annotation, is_visual_math_duplicate, strip_invisible_unicode_ipi,
 };
 use crate::table::{
-    Cell, CompactGroundedTable, Row, TableGroundingStats, expand_tolerant_with_slot_limit,
-    ground_grid_cells_compact,
+    Cell, CompactGroundedTable, GridError, Row, TableGroundingStats,
+    expand_tolerant_with_slot_limit, ground_grid_cells_compact,
 };
 use ahash::AHashMap;
 use std::borrow::Cow;
@@ -293,15 +293,17 @@ fn collect_math_leaf_text_iterative<D: DomAdapter>(
     root: D::NodeId,
     max_depth: usize,
     strip_cloaked_ipi: bool,
+    sanitizer: &SanitizerContext,
+    parent_bg: CssColor,
 ) -> String {
     let mut out = String::new();
-    let mut stack: Vec<(D::NodeId, usize)> = Vec::new();
+    let mut stack: Vec<(D::NodeId, usize, CssColor)> = Vec::new();
     let mut c = dom.last_child(root);
     while let Some(child) = c {
-        stack.push((child, 0));
+        stack.push((child, 0, parent_bg));
         c = dom.prev_sibling(child);
     }
-    while let Some((node, depth)) = stack.pop() {
+    while let Some((node, depth, cur_bg)) = stack.pop() {
         if depth > max_depth {
             continue;
         }
@@ -322,16 +324,22 @@ fn collect_math_leaf_text_iterative<D: DomAdapter>(
                 if name == "script" || is_skipped_subtree_tag(name) {
                     continue;
                 }
-                if strip_cloaked_ipi && is_cloaked_or_hidden_element(dom, node) {
-                    continue;
-                }
+                let next_bg = if strip_cloaked_ipi {
+                    let san = sanitizer.inspect_element(dom, node, cur_bg);
+                    if san.hidden {
+                        continue;
+                    }
+                    san.child_bg
+                } else {
+                    cur_bg
+                };
                 if name == "br" {
                     out.push(' ');
                     continue;
                 }
                 let mut ch = dom.last_child(node);
                 while let Some(child) = ch {
-                    stack.push((child, depth + 1));
+                    stack.push((child, depth + 1, next_bg));
                     ch = dom.prev_sibling(child);
                 }
             }
@@ -352,6 +360,27 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
     max_depth: usize,
     preserve_annotations: bool,
     strip_cloaked_ipi: bool,
+) -> String {
+    let default_san = SanitizerContext::new(SanitizerOptions::default());
+    convert_mathml_iterative_with_sanitizer(
+        dom,
+        math_id,
+        max_depth,
+        preserve_annotations,
+        strip_cloaked_ipi,
+        &default_san,
+        CssColor::WHITE,
+    )
+}
+
+pub fn convert_mathml_iterative_with_sanitizer<D: DomAdapter>(
+    dom: &D,
+    math_id: D::NodeId,
+    max_depth: usize,
+    preserve_annotations: bool,
+    strip_cloaked_ipi: bool,
+    sanitizer: &SanitizerContext,
+    parent_bg: CssColor,
 ) -> String {
     enum Frame<N> {
         Enter(N, usize),
@@ -378,7 +407,7 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
                     if tag == "script" || is_skipped_subtree_tag(tag) {
                         continue;
                     }
-                    if node != math_id && is_cloaked_or_hidden_element(dom, node) {
+                    if node != math_id && sanitizer.inspect_element(dom, node, parent_bg).hidden {
                         continue;
                     }
                 }
@@ -399,6 +428,8 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
                                     child,
                                     max_depth,
                                     strip_cloaked_ipi,
+                                    sanitizer,
+                                    parent_bg,
                                 );
                                 let cleaned = if strip_cloaked_ipi {
                                     strip_invisible_unicode_ipi(&raw_txt)
@@ -438,6 +469,8 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
                             node,
                             max_depth,
                             strip_cloaked_ipi,
+                            sanitizer,
+                            parent_bg,
                         );
                         let cleaned = if strip_cloaked_ipi {
                             strip_invisible_unicode_ipi(&raw)
@@ -464,6 +497,8 @@ pub fn convert_mathml_iterative<D: DomAdapter>(
                             node,
                             max_depth,
                             strip_cloaked_ipi,
+                            sanitizer,
+                            parent_bg,
                         );
                         let cleaned = if strip_cloaked_ipi {
                             strip_invisible_unicode_ipi(&raw)
@@ -607,6 +642,27 @@ pub fn extract_math_from_a11y_wrapper<D: DomAdapter>(
     preserve_annotations: bool,
     strip_cloaked_ipi: bool,
 ) -> String {
+    let default_san = SanitizerContext::new(SanitizerOptions::default());
+    extract_math_from_a11y_wrapper_with_sanitizer(
+        dom,
+        wrapper_id,
+        max_depth,
+        preserve_annotations,
+        strip_cloaked_ipi,
+        &default_san,
+        CssColor::WHITE,
+    )
+}
+
+pub fn extract_math_from_a11y_wrapper_with_sanitizer<D: DomAdapter>(
+    dom: &D,
+    wrapper_id: D::NodeId,
+    max_depth: usize,
+    preserve_annotations: bool,
+    strip_cloaked_ipi: bool,
+    sanitizer: &SanitizerContext,
+    parent_bg: CssColor,
+) -> String {
     let mut out = String::new();
     let mut stack = vec![(wrapper_id, 0usize)];
     let mut visited = 0usize;
@@ -617,12 +673,14 @@ pub fn extract_math_from_a11y_wrapper<D: DomAdapter>(
         }
         visited += 1;
         if cur != wrapper_id && dom.element_name(cur) == Some("math") {
-            let rendered = convert_mathml_iterative(
+            let rendered = convert_mathml_iterative_with_sanitizer(
                 dom,
                 cur,
                 max_depth.saturating_sub(depth),
                 preserve_annotations,
                 strip_cloaked_ipi,
+                sanitizer,
+                parent_bg,
             );
             if !rendered.is_empty() {
                 if !out.is_empty() {
@@ -705,16 +763,37 @@ pub fn render_sup_or_sub_iterative<D: DomAdapter>(
     max_depth: usize,
     strip_cloaked_ipi: bool,
 ) -> String {
+    let default_san = SanitizerContext::new(SanitizerOptions::default());
+    render_sup_or_sub_iterative_with_sanitizer(
+        dom,
+        id,
+        prev_char,
+        max_depth,
+        strip_cloaked_ipi,
+        &default_san,
+        CssColor::WHITE,
+    )
+}
+
+pub fn render_sup_or_sub_iterative_with_sanitizer<D: DomAdapter>(
+    dom: &D,
+    id: D::NodeId,
+    prev_char: Option<char>,
+    max_depth: usize,
+    strip_cloaked_ipi: bool,
+    sanitizer: &SanitizerContext,
+    parent_bg: CssColor,
+) -> String {
     let tag_name = dom.element_name(id).unwrap_or("");
     let mut raw = String::new();
     let mut has_citation_link = false;
-    let mut stack: Vec<(D::NodeId, usize)> = Vec::new();
+    let mut stack: Vec<(D::NodeId, usize, CssColor)> = Vec::new();
     let mut ch = dom.last_child(id);
     while let Some(child) = ch {
-        stack.push((child, 0));
+        stack.push((child, 0, parent_bg));
         ch = dom.prev_sibling(child);
     }
-    while let Some((node, depth)) = stack.pop() {
+    while let Some((node, depth, cur_bg)) = stack.pop() {
         if depth > max_depth {
             continue;
         }
@@ -734,9 +813,15 @@ pub fn render_sup_or_sub_iterative<D: DomAdapter>(
                 if name == "script" || is_skipped_subtree_tag(name) {
                     continue;
                 }
-                if strip_cloaked_ipi && is_cloaked_or_hidden_element(dom, node) {
-                    continue;
-                }
+                let next_bg = if strip_cloaked_ipi {
+                    let san = sanitizer.inspect_element(dom, node, cur_bg);
+                    if san.hidden {
+                        continue;
+                    }
+                    san.child_bg
+                } else {
+                    cur_bg
+                };
                 if name == "a"
                     && dom.attr(node, "href").is_some_and(|h| {
                         h.starts_with('#')
@@ -750,7 +835,7 @@ pub fn render_sup_or_sub_iterative<D: DomAdapter>(
                 }
                 let mut child = dom.last_child(node);
                 while let Some(c) = child {
-                    stack.push((c, depth + 1));
+                    stack.push((c, depth + 1, next_bg));
                     child = dom.prev_sibling(c);
                 }
             }
@@ -810,18 +895,43 @@ pub fn extract_rich_inline_from_nodes<D: DomAdapter>(
     initial_in_link: bool,
     opts: InlineExtractOptions,
     owner_dom_id: u32,
+    link_reg: Option<(&mut LinkRegistry<'_>, &mut Vec<u32>)>,
+) -> CoreResult<RichInlineOutput> {
+    let default_san = SanitizerContext::new(SanitizerOptions::default());
+    extract_rich_inline_from_nodes_with_sanitizer(
+        dom,
+        start_nodes,
+        initial_in_link,
+        opts,
+        owner_dom_id,
+        link_reg,
+        &default_san,
+        CssColor::WHITE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_rich_inline_from_nodes_with_sanitizer<D: DomAdapter>(
+    dom: &D,
+    start_nodes: &[D::NodeId],
+    initial_in_link: bool,
+    opts: InlineExtractOptions,
+    owner_dom_id: u32,
     mut link_reg: Option<(&mut LinkRegistry<'_>, &mut Vec<u32>)>,
+    sanitizer: &SanitizerContext,
+    parent_bg: CssColor,
 ) -> CoreResult<RichInlineOutput> {
     let mut out = String::new();
     let mut link_chars = 0usize;
     let mut ipi_blocked = 0usize;
-    let mut stack: Vec<(D::NodeId, usize, bool)> = Vec::with_capacity(start_nodes.len() * 2);
+    let mut stack: Vec<(D::NodeId, usize, bool, CssColor)> =
+        Vec::with_capacity(start_nodes.len() * 2);
 
     for &node in start_nodes.iter().rev() {
-        stack.push((node, 0, initial_in_link));
+        stack.push((node, 0, initial_in_link, parent_bg));
     }
 
-    while let Some((node, depth, in_link)) = stack.pop() {
+    while let Some((node, depth, in_link, cur_bg)) = stack.pop() {
         if depth > opts.max_depth {
             continue;
         }
@@ -864,12 +974,14 @@ pub fn extract_rich_inline_from_nodes<D: DomAdapter>(
                 }
 
                 if is_canonical_mathml_a11y_wrapper(dom, node) {
-                    let math_txt = extract_math_from_a11y_wrapper(
+                    let math_txt = extract_math_from_a11y_wrapper_with_sanitizer(
                         dom,
                         node,
                         opts.max_depth.saturating_sub(depth),
                         opts.preserve_mathml_annotations,
                         opts.strip_cloaked_ipi,
+                        sanitizer,
+                        cur_bg,
                     );
                     if !math_txt.is_empty() {
                         if !out.is_empty() && !out.ends_with([' ', '\n', '(', '[']) {
@@ -880,10 +992,16 @@ pub fn extract_rich_inline_from_nodes<D: DomAdapter>(
                     continue;
                 }
 
-                if opts.strip_cloaked_ipi && is_cloaked_or_hidden_element(dom, node) {
-                    ipi_blocked += 1;
-                    continue;
-                }
+                let child_bg = if opts.strip_cloaked_ipi {
+                    let san = sanitizer.inspect_element(dom, node, cur_bg);
+                    if san.hidden {
+                        ipi_blocked += 1;
+                        continue;
+                    }
+                    san.child_bg
+                } else {
+                    cur_bg
+                };
 
                 if name == "script" {
                     if let Some(tex) =
@@ -913,12 +1031,14 @@ pub fn extract_rich_inline_from_nodes<D: DomAdapter>(
                 }
 
                 if name == "math" {
-                    let math_txt = convert_mathml_iterative(
+                    let math_txt = convert_mathml_iterative_with_sanitizer(
                         dom,
                         node,
                         opts.max_depth.saturating_sub(depth),
                         opts.preserve_mathml_annotations,
                         opts.strip_cloaked_ipi,
+                        sanitizer,
+                        child_bg,
                     );
                     if !math_txt.is_empty() {
                         if !out.is_empty() && !out.ends_with([' ', '\n', '(', '[']) {
@@ -931,12 +1051,14 @@ pub fn extract_rich_inline_from_nodes<D: DomAdapter>(
 
                 if name == "sup" || name == "sub" {
                     let prev = out.chars().last();
-                    let rendered = render_sup_or_sub_iterative(
+                    let rendered = render_sup_or_sub_iterative_with_sanitizer(
                         dom,
                         node,
                         prev,
                         opts.max_depth.saturating_sub(depth),
                         opts.strip_cloaked_ipi,
+                        sanitizer,
+                        child_bg,
                     );
                     out.push_str(&rendered);
                     continue;
@@ -971,7 +1093,7 @@ pub fn extract_rich_inline_from_nodes<D: DomAdapter>(
                 let next_in_link = in_link || name == "a";
                 let mut ch = dom.last_child(node);
                 while let Some(child) = ch {
-                    stack.push((child, depth + 1, next_in_link));
+                    stack.push((child, depth + 1, next_in_link, child_bg));
                     ch = dom.prev_sibling(child);
                 }
             }
@@ -994,6 +1116,27 @@ pub fn extract_rich_inline_children<D: DomAdapter>(
     owner_dom_id: u32,
     link_reg: Option<(&mut LinkRegistry<'_>, &mut Vec<u32>)>,
 ) -> CoreResult<RichInlineOutput> {
+    let default_san = SanitizerContext::new(SanitizerOptions::default());
+    extract_rich_inline_children_with_sanitizer(
+        dom,
+        element_id,
+        opts,
+        owner_dom_id,
+        link_reg,
+        &default_san,
+        CssColor::WHITE,
+    )
+}
+
+pub fn extract_rich_inline_children_with_sanitizer<D: DomAdapter>(
+    dom: &D,
+    element_id: D::NodeId,
+    opts: InlineExtractOptions,
+    owner_dom_id: u32,
+    link_reg: Option<(&mut LinkRegistry<'_>, &mut Vec<u32>)>,
+    sanitizer: &SanitizerContext,
+    parent_bg: CssColor,
+) -> CoreResult<RichInlineOutput> {
     let mut children = Vec::new();
     let mut ch = dom.first_child(element_id);
     while let Some(child) = ch {
@@ -1001,7 +1144,16 @@ pub fn extract_rich_inline_children<D: DomAdapter>(
         ch = dom.next_sibling(child);
     }
     let in_link = dom.element_name(element_id) == Some("a");
-    extract_rich_inline_from_nodes(dom, &children, in_link, opts, owner_dom_id, link_reg)
+    extract_rich_inline_from_nodes_with_sanitizer(
+        dom,
+        &children,
+        in_link,
+        opts,
+        owner_dom_id,
+        link_reg,
+        sanitizer,
+        parent_bg,
+    )
 }
 
 fn normalize_inline_whitespace(raw: &str) -> String {
@@ -1033,6 +1185,20 @@ pub struct ExtractedTable {
     pub ipi_blocked: usize,
 }
 
+/// Outcome of table extraction allowing clean plain-text fallback on `TooManySlots`/`TooLarge` (`ATH-44`).
+#[derive(Debug, Clone)]
+pub enum TableExtractionOutcome {
+    Empty,
+    Grounded(ExtractedTable),
+    DegradedPlainText {
+        caption: Option<String>,
+        rows: Vec<Vec<String>>,
+        links: Vec<u32>,
+        ipi_blocked: usize,
+        reason: GridError,
+    },
+}
+
 /// Extracts a bounded `CompactGroundedTable` from a `<table>` element, routing ALL cell and
 /// caption text through the sanitized rich-inline extractor (closing Bypass #1).
 #[allow(clippy::too_many_arguments)]
@@ -1046,36 +1212,89 @@ pub fn extract_compact_table<D: DomAdapter>(
     max_grounded_bytes: usize,
     max_headers_per_axis: usize,
     inline_opts: InlineExtractOptions,
-    mut link_reg: Option<&mut LinkRegistry<'_>>,
+    link_reg: Option<&mut LinkRegistry<'_>>,
     owner_dom_id: u32,
 ) -> CoreResult<Option<ExtractedTable>> {
-    let mut stack = vec![(table_node, 1usize, true, 0usize)];
-    let mut tr_nodes: Vec<(D::NodeId, usize)> = Vec::new();
-    let mut caption_node: Option<D::NodeId> = None;
+    let default_san = SanitizerContext::new(SanitizerOptions::default());
+    match extract_table_or_degrade_with_sanitizer(
+        dom,
+        table_id,
+        table_node,
+        max_rows,
+        max_cols,
+        max_slots,
+        max_grounded_bytes,
+        max_headers_per_axis,
+        inline_opts,
+        link_reg,
+        owner_dom_id,
+        &default_san,
+        CssColor::WHITE,
+    )? {
+        TableExtractionOutcome::Empty => Ok(None),
+        TableExtractionOutcome::Grounded(tbl) => Ok(Some(tbl)),
+        TableExtractionOutcome::DegradedPlainText { reason, .. } => {
+            Err(CoreError::TableGridError(reason.to_string()))
+        }
+    }
+}
+
+/// Extracts a bounded `CompactGroundedTable` or degrades oversized spanned tables (`TooManySlots` /
+/// `TooLarge`) into plain-text row lists without aborting document projection (`ATH-44`).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_table_or_degrade_with_sanitizer<D: DomAdapter>(
+    dom: &D,
+    table_id: u32,
+    table_node: D::NodeId,
+    max_rows: usize,
+    max_cols: usize,
+    max_slots: usize,
+    max_grounded_bytes: usize,
+    max_headers_per_axis: usize,
+    inline_opts: InlineExtractOptions,
+    mut link_reg: Option<&mut LinkRegistry<'_>>,
+    owner_dom_id: u32,
+    sanitizer: &SanitizerContext,
+    parent_bg: CssColor,
+) -> CoreResult<TableExtractionOutcome> {
+    let mut stack = vec![(table_node, 1usize, true, 0usize, parent_bg)];
+    let mut tr_nodes: Vec<(D::NodeId, usize, CssColor)> = Vec::new();
+    let mut caption_node: Option<(D::NodeId, CssColor)> = None;
     let mut total_ipi_blocked = 0usize;
 
-    while let Some((cur, grp, is_root, depth)) = stack.pop() {
+    while let Some((cur, grp, is_root, depth, cur_bg)) = stack.pop() {
         if depth > inline_opts.max_depth {
             continue;
         }
         let name = dom.element_name(cur).unwrap_or("");
-        if !is_root {
-            if inline_opts.strip_cloaked_ipi && is_cloaked_or_hidden_element(dom, cur) {
-                total_ipi_blocked += 1;
-                continue;
+        let next_bg = if !is_root {
+            if inline_opts.strip_cloaked_ipi {
+                let san = sanitizer.inspect_element(dom, cur, cur_bg);
+                if san.hidden {
+                    total_ipi_blocked += 1;
+                    continue;
+                }
+                san.child_bg
+            } else {
+                cur_bg
             }
+        } else {
+            cur_bg
+        };
+
+        if !is_root {
             if name == "table" || name == "script" || is_skipped_subtree_tag(name) {
                 continue;
             }
             if name == "caption" {
                 if caption_node.is_none() {
-                    caption_node = Some(cur);
+                    caption_node = Some((cur, next_bg));
                 }
                 continue;
             }
             if name == "tr" {
                 if tr_nodes.len() < max_rows {
-                    tr_nodes.push((cur, grp));
+                    tr_nodes.push((cur, grp, next_bg));
                 }
                 continue;
             }
@@ -1089,7 +1308,7 @@ pub fn extract_compact_table<D: DomAdapter>(
                     "tfoot" => 2,
                     _ => grp,
                 };
-                stack.push((child, next_grp, false, depth + 1));
+                stack.push((child, next_grp, false, depth + 1, next_bg));
             }
             ch = dom.prev_sibling(child);
         }
@@ -1102,18 +1321,26 @@ pub fn extract_compact_table<D: DomAdapter>(
     };
 
     let mut table_links = Vec::new();
-    let caption = if let Some(cap_node) = caption_node {
+    let caption = if let Some((cap_node, cap_bg)) = caption_node {
         let cap_res = match link_reg.as_deref_mut() {
-            Some(reg) => extract_rich_inline_children(
+            Some(reg) => extract_rich_inline_children_with_sanitizer(
                 dom,
                 cap_node,
                 cell_inline_opts,
                 owner_dom_id,
                 Some((reg, &mut table_links)),
+                sanitizer,
+                cap_bg,
             )?,
-            None => {
-                extract_rich_inline_children(dom, cap_node, cell_inline_opts, owner_dom_id, None)?
-            }
+            None => extract_rich_inline_children_with_sanitizer(
+                dom,
+                cap_node,
+                cell_inline_opts,
+                owner_dom_id,
+                None,
+                sanitizer,
+                cap_bg,
+            )?,
         };
         total_ipi_blocked += cap_res.ipi_blocked;
         let trimmed = cap_res.text.trim();
@@ -1123,18 +1350,24 @@ pub fn extract_compact_table<D: DomAdapter>(
     };
 
     let mut rows = Vec::<Row>::with_capacity(tr_nodes.len());
-    for (tr_node, group) in tr_nodes {
+    for (tr_node, group, tr_bg) in tr_nodes {
         let mut cells = Vec::<Cell>::new();
         let mut ch = dom.first_child(tr_node);
         while let Some(child) = ch {
             if dom.kind(child) == DomNodeKind::Element {
                 let cname = dom.element_name(child).unwrap_or("");
                 if cname == "th" || cname == "td" {
-                    if inline_opts.strip_cloaked_ipi && is_cloaked_or_hidden_element(dom, child) {
-                        total_ipi_blocked += 1;
-                        ch = dom.next_sibling(child);
-                        continue;
-                    }
+                    let cell_bg = if inline_opts.strip_cloaked_ipi {
+                        let san = sanitizer.inspect_element(dom, child, tr_bg);
+                        if san.hidden {
+                            total_ipi_blocked += 1;
+                            ch = dom.next_sibling(child);
+                            continue;
+                        }
+                        san.child_bg
+                    } else {
+                        tr_bg
+                    };
                     if cells.len() >= max_cols {
                         break;
                     }
@@ -1148,19 +1381,23 @@ pub fn extract_compact_table<D: DomAdapter>(
                         .unwrap_or(1)
                         .max(1);
                     let extracted = match link_reg.as_deref_mut() {
-                        Some(reg) => extract_rich_inline_children(
+                        Some(reg) => extract_rich_inline_children_with_sanitizer(
                             dom,
                             child,
                             cell_inline_opts,
                             owner_dom_id,
                             Some((reg, &mut table_links)),
+                            sanitizer,
+                            cell_bg,
                         )?,
-                        None => extract_rich_inline_children(
+                        None => extract_rich_inline_children_with_sanitizer(
                             dom,
                             child,
                             cell_inline_opts,
                             owner_dom_id,
                             None,
+                            sanitizer,
+                            cell_bg,
                         )?,
                     };
                     total_ipi_blocked += extracted.ipi_blocked;
@@ -1180,25 +1417,48 @@ pub fn extract_compact_table<D: DomAdapter>(
     }
 
     if rows.is_empty() {
-        return Ok(None);
+        return Ok(TableExtractionOutcome::Empty);
     }
 
     let eff_slots = max_slots.min(max_rows.saturating_mul(max_cols));
-    let grid = expand_tolerant_with_slot_limit(&rows, max_rows, max_cols, eff_slots)
-        .map_err(|e| CoreError::TableGridError(e.to_string()))?;
-    let (compact, stats) = ground_grid_cells_compact(
-        table_id,
-        caption,
-        &grid,
-        max_grounded_bytes,
-        max_headers_per_axis,
-    );
-    Ok(Some(ExtractedTable {
-        table: compact,
-        stats,
-        links: table_links,
-        ipi_blocked: total_ipi_blocked,
-    }))
+    match expand_tolerant_with_slot_limit(&rows, max_rows, max_cols, eff_slots) {
+        Ok(grid) => {
+            let (compact, stats) = ground_grid_cells_compact(
+                table_id,
+                caption,
+                &grid,
+                max_grounded_bytes,
+                max_headers_per_axis,
+            );
+            Ok(TableExtractionOutcome::Grounded(ExtractedTable {
+                table: compact,
+                stats,
+                links: table_links,
+                ipi_blocked: total_ipi_blocked,
+            }))
+        }
+        Err(reason @ (GridError::TooManySlots | GridError::TooLarge)) => {
+            let plain_rows = rows
+                .into_iter()
+                .map(|r| {
+                    r.cells
+                        .into_iter()
+                        .map(|c| c.text.trim().to_owned())
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<String>>()
+                })
+                .filter(|r| !r.is_empty())
+                .collect();
+            Ok(TableExtractionOutcome::DegradedPlainText {
+                caption,
+                rows: plain_rows,
+                links: table_links,
+                ipi_blocked: total_ipi_blocked,
+                reason,
+            })
+        }
+        Err(other) => Err(CoreError::TableGridError(other.to_string())),
+    }
 }
 
 fn sanitize_code_language(raw: &str) -> Option<String> {
@@ -1220,6 +1480,27 @@ pub fn extract_code_block_with_prose_guard<D: DomAdapter>(
     enable_d1_guard: bool,
     max_depth: usize,
     strip_cloaked_ipi: bool,
+) -> (Option<String>, String, usize) {
+    let default_san = SanitizerContext::new(SanitizerOptions::default());
+    extract_code_block_with_prose_guard_with_sanitizer(
+        dom,
+        pre_node,
+        enable_d1_guard,
+        max_depth,
+        strip_cloaked_ipi,
+        &default_san,
+        CssColor::WHITE,
+    )
+}
+
+pub fn extract_code_block_with_prose_guard_with_sanitizer<D: DomAdapter>(
+    dom: &D,
+    pre_node: D::NodeId,
+    enable_d1_guard: bool,
+    max_depth: usize,
+    strip_cloaked_ipi: bool,
+    sanitizer: &SanitizerContext,
+    parent_bg: CssColor,
 ) -> (Option<String>, String, usize) {
     let mut lang: Option<String> = None;
     let mut has_code_child = false;
@@ -1263,14 +1544,14 @@ pub fn extract_code_block_with_prose_guard<D: DomAdapter>(
 
     let mut raw = String::new();
     let mut ipi_blocked = 0usize;
-    let mut walk: Vec<(D::NodeId, usize)> = Vec::new();
+    let mut walk: Vec<(D::NodeId, usize, CssColor)> = Vec::new();
     let mut ch = dom.last_child(pre_node);
     while let Some(child) = ch {
-        walk.push((child, 0));
+        walk.push((child, 0, parent_bg));
         ch = dom.prev_sibling(child);
     }
 
-    while let Some((node, depth)) = walk.pop() {
+    while let Some((node, depth, cur_bg)) = walk.pop() {
         if depth > max_depth {
             continue;
         }
@@ -1289,10 +1570,16 @@ pub fn extract_code_block_with_prose_guard<D: DomAdapter>(
                 if name == "button" || name == "script" || is_skipped_subtree_tag(name) {
                     continue;
                 }
-                if strip_cloaked_ipi && is_cloaked_or_hidden_element(dom, node) {
-                    ipi_blocked += 1;
-                    continue;
-                }
+                let next_bg = if strip_cloaked_ipi {
+                    let san = sanitizer.inspect_element(dom, node, cur_bg);
+                    if san.hidden {
+                        ipi_blocked += 1;
+                        continue;
+                    }
+                    san.child_bg
+                } else {
+                    cur_bg
+                };
                 let cls = dom.attr(node, "class").unwrap_or("").to_ascii_lowercase();
                 if cls.contains("lineno")
                     || cls.contains("hljs-ln-numbers")
@@ -1310,7 +1597,7 @@ pub fn extract_code_block_with_prose_guard<D: DomAdapter>(
                 }
                 let mut child = dom.last_child(node);
                 while let Some(c) = child {
-                    walk.push((c, depth + 1));
+                    walk.push((c, depth + 1, next_bg));
                     child = dom.prev_sibling(c);
                 }
             }

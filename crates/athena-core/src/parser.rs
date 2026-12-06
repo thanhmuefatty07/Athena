@@ -50,7 +50,9 @@ pub trait HtmlParserBackend: Send + Sync {
             });
         }
         let (decoded, charset_label) = decode_html_bytes(bytes, content_type);
-        let mut parsed = self.parse_html(&decoded, base_url, budget)?;
+        let mut eff_budget = *budget;
+        eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(decoded.len());
+        let mut parsed = self.parse_html(&decoded, base_url, &eff_budget)?;
         parsed.detected_charset = Some(charset_label);
         Ok(parsed)
     }
@@ -101,6 +103,15 @@ pub fn normalize_nfc_full(text: &str) -> Cow<'_, str> {
         Cow::Borrowed(text)
     } else {
         Cow::Owned(text.nfc().collect())
+    }
+}
+
+/// Full Unicode NFKC normalization (`ATH-43`) with zero-copy ASCII fast path.
+pub fn normalize_nfkc_full(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfkc().collect())
     }
 }
 
@@ -163,24 +174,100 @@ pub fn prescan_meta_charset(raw: &[u8]) -> Option<String> {
             }
             let tag_slice = &head[tag_start..j.min(len)];
             let tag_str = String::from_utf8_lossy(tag_slice);
-            let lower = tag_str.to_ascii_lowercase();
-            if let Some(pos) = lower.find("charset") {
-                let after = lower[pos + 7..].trim_start();
-                if let Some(eq_rest) = after.strip_prefix('=') {
-                    let trimmed = eq_rest.trim_start_matches([' ', '\t', '\r', '\n', '"', '\'']);
-                    let label: String = trimmed
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
-                        .collect();
-                    if !label.is_empty() {
-                        return Some(label);
-                    }
-                }
+            if let Some(label) = extract_meta_tag_charset(&tag_str) {
+                return Some(label);
             }
             i = (j + 1).min(len);
             continue;
         }
         i += 1;
+    }
+    None
+}
+
+fn extract_meta_tag_charset(tag_attrs: &str) -> Option<String> {
+    let bytes = tag_attrs.as_bytes();
+    let mut i = 0usize;
+    let mut http_equiv_ct = false;
+    let mut content_val: Option<&str> = None;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &tag_attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut attr_val = "";
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                attr_val = &tag_attrs[v_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                attr_val = &tag_attrs[v_start..i];
+            }
+        }
+        if attr_name.eq_ignore_ascii_case("charset") {
+            let label: String = attr_val
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+                .collect();
+            if !label.is_empty() {
+                return Some(label);
+            }
+        } else if attr_name.eq_ignore_ascii_case("http-equiv")
+            && attr_val.trim().eq_ignore_ascii_case("content-type")
+        {
+            http_equiv_ct = true;
+        } else if attr_name.eq_ignore_ascii_case("content") {
+            content_val = Some(attr_val);
+        }
+    }
+
+    if http_equiv_ct && let Some(ct) = content_val {
+        let lower = ct.to_ascii_lowercase();
+        if let Some(pos) = lower.find("charset") {
+            let after = lower[pos + 7..].trim_start();
+            if let Some(eq_rest) = after.strip_prefix('=') {
+                let trimmed = eq_rest.trim_start_matches([' ', '\t', '\r', '\n', '"', '\'']);
+                let label: String = trimmed
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+                    .collect();
+                if !label.is_empty() {
+                    return Some(label);
+                }
+            }
+        }
     }
     None
 }

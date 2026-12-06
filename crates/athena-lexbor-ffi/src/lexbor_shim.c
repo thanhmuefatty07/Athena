@@ -46,7 +46,6 @@ enum {
 };
 
 #define ATHENA_LXB_HEADER_MAGIC32 ((uint32_t) 0xA74E4A1EU)
-#define ATHENA_LXB_MAX_TRACKED_THREADS 4096U
 
 typedef struct __attribute__((aligned(16))) AthenaAllocHeader {
     size_t byte_size;
@@ -61,9 +60,20 @@ _Static_assert(sizeof(AthenaAllocHeader) == 16,
 _Static_assert(_Alignof(AthenaAllocHeader) == 16,
                "Lexbor allocation header must preserve 16-byte alignment");
 
+typedef struct AthenaRemoteFreeEntry {
+    uint32_t tid;
+    uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
+    size_t pending_bytes;
+} AthenaRemoteFreeEntry;
+
 static pthread_once_t g_lxb_mem_once = PTHREAD_ONCE_INIT;
 static atomic_uint_fast32_t g_next_lxb_tid = 1U;
-static atomic_size_t g_remote_freed_bytes[ATHENA_LXB_MAX_TRACKED_THREADS];
+static pthread_mutex_t g_remote_free_mutex = PTHREAD_MUTEX_INITIALIZER;
+static atomic_size_t g_remote_pending_entries = 0U;
+static AthenaRemoteFreeEntry *g_remote_entries = NULL;
+static size_t g_remote_cap = 0U;
+static size_t g_remote_len = 0U;
+static size_t g_remote_tombstones = 0U;
 
 static _Thread_local uint32_t tl_lxb_tid = 0U;
 static _Thread_local size_t tl_lxb_alloc_calls = 0U;
@@ -75,24 +85,118 @@ static uint32_t athena_lxb_get_tid(void) {
     if (tl_lxb_tid == 0U) {
         uint32_t assigned = (uint32_t) atomic_fetch_add_explicit(
             &g_next_lxb_tid, 1U, memory_order_relaxed);
-        if (assigned == 0U) {
-            assigned = 1U;
+        while (assigned == 0U) {
+            assigned = (uint32_t) atomic_fetch_add_explicit(
+                &g_next_lxb_tid, 1U, memory_order_relaxed);
         }
         tl_lxb_tid = assigned;
     }
     return tl_lxb_tid;
 }
 
-static void athena_lxb_reconcile_remote_frees(uint32_t tid) {
-    if (tid > 0U && tid < ATHENA_LXB_MAX_TRACKED_THREADS) {
-        size_t pending = atomic_load_explicit(
-            &g_remote_freed_bytes[tid], memory_order_relaxed);
-        if (pending != 0U) {
-            pending = atomic_exchange_explicit(
-                &g_remote_freed_bytes[tid], 0U, memory_order_acq_rel);
-            tl_lxb_live_bytes =
-                (tl_lxb_live_bytes > pending) ? (tl_lxb_live_bytes - pending) : 0U;
+static inline size_t athena_hash_tid(uint32_t tid) {
+    return (size_t) ((uint32_t) (tid * 2654435761U));
+}
+
+static bool athena_remote_rehash_locked(size_t new_cap) {
+    AthenaRemoteFreeEntry *next =
+        (AthenaRemoteFreeEntry *) calloc(new_cap, sizeof(AthenaRemoteFreeEntry));
+    if (next == NULL) {
+        return false;
+    }
+    size_t mask = new_cap - 1U;
+    for (size_t i = 0U; i < g_remote_cap; i++) {
+        if (g_remote_entries[i].state == 1U) {
+            size_t slot = athena_hash_tid(g_remote_entries[i].tid) & mask;
+            while (next[slot].state == 1U) {
+                slot = (slot + 1U) & mask;
+            }
+            next[slot] = g_remote_entries[i];
         }
+    }
+    free(g_remote_entries);
+    g_remote_entries = next;
+    g_remote_cap = new_cap;
+    g_remote_tombstones = 0U;
+    return true;
+}
+
+static void athena_lxb_record_remote_free(uint32_t owner_tid, size_t sz) {
+    if (owner_tid == 0U || sz == 0U) {
+        return;
+    }
+    pthread_mutex_lock(&g_remote_free_mutex);
+    if ((g_remote_len + g_remote_tombstones + 1U) * 10U >= g_remote_cap * 7U) {
+        size_t next_cap = (g_remote_cap == 0U)
+            ? 256U
+            : ((g_remote_len * 2U >= g_remote_cap) ? (g_remote_cap * 2U) : g_remote_cap);
+        if (!athena_remote_rehash_locked(next_cap)) {
+            pthread_mutex_unlock(&g_remote_free_mutex);
+            return;
+        }
+    }
+    size_t mask = g_remote_cap - 1U;
+    size_t slot = athena_hash_tid(owner_tid) & mask;
+    size_t first_tombstone = SIZE_MAX;
+    while (g_remote_entries[slot].state != 0U) {
+        if (g_remote_entries[slot].state == 1U && g_remote_entries[slot].tid == owner_tid) {
+            g_remote_entries[slot].pending_bytes += sz;
+            pthread_mutex_unlock(&g_remote_free_mutex);
+            return;
+        }
+        if (g_remote_entries[slot].state == 2U && first_tombstone == SIZE_MAX) {
+            first_tombstone = slot;
+        }
+        slot = (slot + 1U) & mask;
+    }
+    size_t dst_slot = (first_tombstone != SIZE_MAX) ? first_tombstone : slot;
+    if (g_remote_entries[dst_slot].state == 2U && g_remote_tombstones > 0U) {
+        g_remote_tombstones -= 1U;
+    }
+    g_remote_entries[dst_slot].tid = owner_tid;
+    g_remote_entries[dst_slot].state = 1U;
+    g_remote_entries[dst_slot].pending_bytes = sz;
+    g_remote_len += 1U;
+    atomic_fetch_add_explicit(&g_remote_pending_entries, 1U, memory_order_release);
+    pthread_mutex_unlock(&g_remote_free_mutex);
+}
+
+static void athena_lxb_reconcile_remote_frees(uint32_t tid) {
+    if (tid == 0U) {
+        return;
+    }
+    if (atomic_load_explicit(&g_remote_pending_entries, memory_order_acquire) == 0U) {
+        return;
+    }
+    size_t pending = 0U;
+    pthread_mutex_lock(&g_remote_free_mutex);
+    if (g_remote_cap > 0U && g_remote_len > 0U) {
+        size_t mask = g_remote_cap - 1U;
+        size_t slot = athena_hash_tid(tid) & mask;
+        while (g_remote_entries[slot].state != 0U) {
+            if (g_remote_entries[slot].state == 1U && g_remote_entries[slot].tid == tid) {
+                pending = g_remote_entries[slot].pending_bytes;
+                g_remote_entries[slot].pending_bytes = 0U;
+                g_remote_entries[slot].tid = 0U;
+                g_remote_entries[slot].state = 2U;
+                g_remote_len -= 1U;
+                g_remote_tombstones += 1U;
+                atomic_fetch_sub_explicit(&g_remote_pending_entries, 1U, memory_order_release);
+                if (g_remote_len == 0U) {
+                    free(g_remote_entries);
+                    g_remote_entries = NULL;
+                    g_remote_cap = 0U;
+                    g_remote_tombstones = 0U;
+                }
+                break;
+            }
+            slot = (slot + 1U) & mask;
+        }
+    }
+    pthread_mutex_unlock(&g_remote_free_mutex);
+    if (pending != 0U) {
+        tl_lxb_live_bytes =
+            (tl_lxb_live_bytes > pending) ? (tl_lxb_live_bytes - pending) : 0U;
     }
 }
 
@@ -165,8 +269,8 @@ static void athena_lxb_free(void *dst) {
     if (tl_lxb_tid != 0U && owner == tl_lxb_tid) {
         athena_lxb_reconcile_remote_frees(tl_lxb_tid);
         tl_lxb_live_bytes = (tl_lxb_live_bytes > sz) ? (tl_lxb_live_bytes - sz) : 0U;
-    } else if (owner > 0U && owner < ATHENA_LXB_MAX_TRACKED_THREADS) {
-        atomic_fetch_add_explicit(&g_remote_freed_bytes[owner], sz, memory_order_release);
+    } else if (owner > 0U) {
+        athena_lxb_record_remote_free(owner, sz);
     }
 }
 
@@ -208,9 +312,8 @@ static void *athena_lxb_realloc(void *dst, size_t size) {
                 (tl_lxb_live_bytes > shrink) ? (tl_lxb_live_bytes - shrink) : 0U;
         }
     } else {
-        if (old_owner > 0U && old_owner < ATHENA_LXB_MAX_TRACKED_THREADS) {
-            atomic_fetch_add_explicit(
-                &g_remote_freed_bytes[old_owner], old_size, memory_order_release);
+        if (old_owner > 0U) {
+            athena_lxb_record_remote_free(old_owner, old_size);
         }
         athena_lxb_record_growth(tid, size);
     }
@@ -1539,8 +1642,7 @@ int athena_vnext_lexbor_parse_with_profile_bounded(
         return (int) status;
     }
 
-    size_t base_live = athena_vnext_lxb_current_live_bytes();
-    size_t next_check_live = base_live;
+    size_t next_check_offset = 0U;
     const size_t chunk_step = (max_nodes > 0U && max_nodes <= 64U) ? 256U : ((max_nodes > 0U && max_nodes <= 256U) ? 1024U : 4096U);
     size_t offset = 0U;
     while (offset < html_len) {
@@ -1555,19 +1657,16 @@ int athena_vnext_lexbor_parse_with_profile_bounded(
             return (int) status;
         }
         offset += take;
-        if (max_nodes > 0U) {
-            size_t cur_live = athena_vnext_lxb_current_live_bytes();
-            if (max_nodes <= 2048U || cur_live >= next_check_live) {
-                size_t observed = athena_count_dom_nodes_up_to(
-                    &document->dom_document.node, max_nodes);
-                if (observed >= max_nodes) {
-                    lxb_html_document_destroy(document);
-                    return -5;
-                }
-                size_t rem = max_nodes - observed;
-                size_t min_delta = (rem > 16U) ? ((rem / 4U) * 64U) : 0U;
-                next_check_live = cur_live + min_delta;
+        if (max_nodes > 0U && (max_nodes <= 2048U || offset >= next_check_offset)) {
+            size_t observed = athena_count_dom_nodes_up_to(
+                &document->dom_document.node, max_nodes);
+            if (observed >= max_nodes) {
+                lxb_html_document_destroy(document);
+                return -5;
             }
+            size_t rem = max_nodes - observed;
+            size_t min_byte_delta = (rem > 16U) ? (rem / 2U) : 0U;
+            next_check_offset = offset + min_byte_delta;
         }
     }
 
