@@ -9,7 +9,10 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
+athena-core = { path = "../../../../crates/athena-core", version = "=0.1.0" }
 athena-core-v2 = { path = "../../../..", features = ["research-probes"] }
+athena-legal = { path = "../../../../crates/athena-legal", version = "=0.1.0" }
+athena-net = { path = "../../../../crates/athena-net", version = "=0.1.0" }
 athena-sec-fuzz = { path = ".." }
 libfuzzer-sys = "0.4"
 scraper = "=0.27.0"
