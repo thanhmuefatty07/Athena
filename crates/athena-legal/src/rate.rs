@@ -1,4 +1,5 @@
-//! Per-origin AIMD + Little's Law bounded LRU rate controller (`<= 16,384` origins, `C9.4`).
+//! Per-origin AIMD + Little's Law bounded LRU rate controller (`<= 16,384` origins, `C9.4`,
+//! `ATH-28` cwnd semaphore permits + `Crawl-delay` pacing).
 
 use std::collections::{HashMap, VecDeque};
 
@@ -14,11 +15,12 @@ pub struct OriginRateState {
     pub ewma_rtt_s: f64,
     pub inflight: usize,
     pub paused_until_ms: u64,
+    pub last_request_ms: u64,
     last_tick: u64,
 }
 
-/// Bounded LRU rate controller enforcing per-origin AIMD cwnd, EWMA RTT, Little's Law RPS,
-/// and `Retry-After` pause windows without unbounded memory growth.
+/// Bounded LRU rate controller enforcing per-origin AIMD cwnd permits, `Crawl-delay` pacing,
+/// EWMA RTT, Little's Law RPS, and `Retry-After` pause windows without unbounded memory growth.
 #[derive(Debug)]
 pub struct OriginRateController {
     max_entries: usize,
@@ -79,6 +81,7 @@ impl OriginRateController {
                     ewma_rtt_s: 0.025,
                     inflight: 0,
                     paused_until_ms: 0,
+                    last_request_ms: 0,
                     last_tick: t,
                 },
             );
@@ -106,8 +109,47 @@ impl OriginRateController {
                 ewma_rtt_s: 0.025,
                 inflight: 0,
                 paused_until_ms: 0,
+                last_request_ms: 0,
                 last_tick: t,
             })
+    }
+
+    /// Attempts to acquire an AIMD `cwnd` concurrency permit and satisfy `crawl_delay_ms` pacing
+    /// (`ATH-28`). Returns `Ok(())` on grant, `Err(0)` when saturated on `cwnd`, or `Err(wait_ms)`
+    /// when pacing/pause requires waiting `wait_ms`.
+    pub fn try_acquire_permit(
+        &mut self,
+        origin: &str,
+        now_ms: u64,
+        crawl_delay_ms: Option<u64>,
+    ) -> Result<(), u64> {
+        let st = self.touch_or_insert(origin);
+        if st.paused_until_ms > now_ms {
+            return Err(st.paused_until_ms - now_ms);
+        }
+        if let Some(delay) = crawl_delay_ms
+            && delay > 0
+            && st.last_request_ms > 0
+        {
+            let ready_at = st.last_request_ms.saturating_add(delay);
+            if now_ms < ready_at {
+                return Err(ready_at - now_ms);
+            }
+        }
+        let max_inflight = st.cwnd.floor().max(1.0) as usize;
+        if st.inflight >= max_inflight {
+            return Err(0);
+        }
+        st.inflight = st.inflight.saturating_add(1);
+        st.last_request_ms = now_ms;
+        Ok(())
+    }
+
+    /// Releases a previously acquired AIMD `cwnd` permit for `origin`.
+    pub fn release_permit(&mut self, origin: &str) {
+        if let Some(st) = self.table.get_mut(origin) {
+            st.inflight = st.inflight.saturating_sub(1);
+        }
     }
 
     /// Updates per-origin EWMA RTT, AIMD `cwnd`, and optional `Retry-After` pause deadline.
@@ -175,13 +217,13 @@ impl OriginRateController {
     }
 
     #[must_use]
-    pub fn contains(&self, origin: &str) -> bool {
-        self.table.contains_key(origin)
+    pub fn len(&self) -> usize {
+        self.table.len()
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.table.len()
+    pub fn contains(&self, origin: &str) -> bool {
+        self.table.contains_key(origin)
     }
 
     #[must_use]

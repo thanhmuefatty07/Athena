@@ -450,6 +450,9 @@ impl SoftBlockDetector {
 
         match status_code {
             301 | 302 | 303 | 307 | 308 => FetchOutcomeKind::Redirect(status_code),
+            403 | 503 if Self::contains_challenge_signature(body) => {
+                FetchOutcomeKind::SoftBlockChallenge
+            }
             401 | 403 | 407 | 451 | 503 => FetchOutcomeKind::HardBlockWaf,
             400..=499 => FetchOutcomeKind::OriginClientError(status_code),
             502 | 504 => FetchOutcomeKind::TimeoutOrReset,

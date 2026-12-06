@@ -1,10 +1,24 @@
-//! Append-only cryptographic `RightsLedger` chained via BLAKE3 (`C9.8`).
+//! Append-only cryptographic `RightsLedger` chained via BLAKE3 (`C9.8`, `ATH-07`).
+//!
+//! Supports:
+//! - Bounded in-memory ring buffer (`DEFAULT_MAX_MEMORY_ENTRIES = 4_096`)
+//! - Atomic file-locked append-only JSONL WAL (`std::fs::File::lock()`) + periodic `fsync`
+//! - Full end-to-end BLAKE3 hash-chain verification from `GENESIS` on WAL load & audit.
 
 use crate::acquirer::AcquisitionStatus;
 use crate::budget::format_micro_usd;
 use crate::error::{LegalError, LegalResult};
 use crate::preferences::{Purpose, RightsState};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Default bounded in-memory ring buffer capacity for [`RightsLedger`].
+pub const DEFAULT_MAX_MEMORY_ENTRIES: usize = 4_096;
+/// Default periodic `fsync` cadence (every `16` WAL appends).
+pub const DEFAULT_WAL_FSYNC_EVERY: u64 = 16;
 
 /// Single append-only entry in the BLAKE3 hash-chained [`RightsLedger`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,17 +37,218 @@ pub struct RightsLedgerEntry {
     pub entry_hash: String,
 }
 
-/// Append-only cryptographic rights ledger with BLAKE3 hash chaining and strict `R0`
-/// zero-storage invariant enforcement.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug)]
+struct WalSink {
+    path: PathBuf,
+    file: File,
+    fsync_every: u64,
+    since_fsync: u64,
+}
+
+impl WalSink {
+    fn append_entry(&mut self, entry: &RightsLedgerEntry) -> LegalResult<()> {
+        let mut line = serde_json::to_string(entry)
+            .map_err(|e| LegalError::Ledger(format!("serialize WAL entry: {e}")))?;
+        line.push('\n');
+
+        self.file
+            .lock()
+            .map_err(|e| LegalError::Ledger(format!("lock WAL file: {e}")))?;
+        let write_res = (|| -> std::io::Result<()> {
+            self.file.seek(SeekFrom::End(0))?;
+            self.file.write_all(line.as_bytes())?;
+            self.file.flush()?;
+            self.since_fsync = self.since_fsync.saturating_add(1);
+            if self.since_fsync >= self.fsync_every.max(1) {
+                self.file.sync_data()?;
+                self.since_fsync = 0;
+            }
+            Ok(())
+        })();
+        let unlock_res = self.file.unlock();
+        write_res.map_err(|e| {
+            LegalError::Ledger(format!("write WAL `{}`: {e}", self.path.display()))
+        })?;
+        unlock_res.map_err(|e| {
+            LegalError::Ledger(format!("unlock WAL `{}`: {e}", self.path.display()))
+        })?;
+        Ok(())
+    }
+
+    fn flush_fsync(&mut self) -> LegalResult<()> {
+        self.file
+            .lock()
+            .map_err(|e| LegalError::Ledger(format!("lock WAL file: {e}")))?;
+        let sync_res = self.file.flush().and_then(|()| self.file.sync_data());
+        let unlock_res = self.file.unlock();
+        sync_res.map_err(|e| LegalError::Ledger(format!("fsync WAL: {e}")))?;
+        unlock_res.map_err(|e| LegalError::Ledger(format!("unlock WAL: {e}")))?;
+        self.since_fsync = 0;
+        Ok(())
+    }
+}
+
+/// Append-only cryptographic rights ledger with BLAKE3 hash chaining, bounded ring buffer,
+/// optional atomic file-locked WAL/JSONL persistence, and strict `R0` zero-storage enforcement.
+#[derive(Debug, Clone)]
 pub struct RightsLedger {
     entries: Vec<RightsLedgerEntry>,
+    max_memory_entries: usize,
+    anchor_seq: u64,
+    anchor_prev_hash: String,
+    next_seq: u64,
+    last_hash: String,
+    wal: Option<Arc<Mutex<WalSink>>>,
+}
+
+impl Default for RightsLedger {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_MEMORY_ENTRIES)
+    }
 }
 
 impl RightsLedger {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_capacity(max_memory_entries: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_memory_entries: max_memory_entries.max(1),
+            anchor_seq: 0,
+            anchor_prev_hash: "GENESIS".to_owned(),
+            next_seq: 0,
+            last_hash: "GENESIS".to_owned(),
+            wal: None,
+        }
+    }
+
+    /// Opens or creates an atomic file-locked JSONL WAL at `path`, verifies any existing
+    /// entries from `GENESIS` using BLAKE3 hash chaining, and retains the latest
+    /// `max_memory_entries` in the bounded in-memory ring buffer (`ATH-07`).
+    pub fn open_wal(
+        path: impl AsRef<Path>,
+        max_memory_entries: usize,
+        fsync_every: u64,
+    ) -> LegalResult<Self> {
+        let path_buf = path.as_ref().to_path_buf();
+        if let Some(parent) = path_buf.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| LegalError::Ledger(format!("create WAL dir: {e}")))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path_buf)
+            .map_err(|e| {
+                LegalError::Ledger(format!("open WAL `{}`: {e}", path_buf.display()))
+            })?;
+
+        file.lock()
+            .map_err(|e| LegalError::Ledger(format!("lock WAL on open: {e}")))?;
+        let load_res = Self::load_and_verify_from_file(&file, max_memory_entries.max(1));
+        let unlock_res = file.unlock();
+        let mut ledger = load_res?;
+        unlock_res.map_err(|e| LegalError::Ledger(format!("unlock WAL on open: {e}")))?;
+
+        ledger.wal = Some(Arc::new(Mutex::new(WalSink {
+            path: path_buf,
+            file,
+            fsync_every: fsync_every.max(1),
+            since_fsync: 0,
+        })));
+        Ok(ledger)
+    }
+
+    fn load_and_verify_from_file(file: &File, max_memory_entries: usize) -> LegalResult<Self> {
+        let mut reader = BufReader::new(file);
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| LegalError::Ledger(format!("seek WAL: {e}")))?;
+
+        let mut ledger = Self::with_capacity(max_memory_entries);
+        let mut expected_seq = 0u64;
+        let mut expected_prev = "GENESIS".to_owned();
+
+        for (line_no, line_res) in reader.lines().enumerate() {
+            let line = line_res
+                .map_err(|e| LegalError::Ledger(format!("read WAL line {}: {e}", line_no + 1)))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry: RightsLedgerEntry = serde_json::from_str(trimmed).map_err(|e| {
+                LegalError::Ledger(format!("corrupt WAL JSON at line {}: {e}", line_no + 1))
+            })?;
+            if entry.seq != expected_seq || entry.prev_hash != expected_prev {
+                return Err(LegalError::Ledger(format!(
+                    "WAL chain break at line {} (seq={}, expected={})",
+                    line_no + 1,
+                    entry.seq,
+                    expected_seq
+                )));
+            }
+            if Self::compute_hash(&entry) != entry.entry_hash {
+                return Err(LegalError::Ledger(format!(
+                    "WAL BLAKE3 hash mismatch at seq {}",
+                    entry.seq
+                )));
+            }
+            if entry.rights_state == RightsState::R0DeniedOrProhibited
+                && (entry.stored_bytes != 0 || entry.usable_facts != 0)
+            {
+                return Err(LegalError::Ledger(format!(
+                    "WAL R0 zero-storage violation at seq {}",
+                    entry.seq
+                )));
+            }
+            expected_prev = entry.entry_hash.clone();
+            expected_seq = expected_seq.saturating_add(1);
+            ledger.push_to_ring(entry);
+        }
+        Ok(ledger)
+    }
+
+    /// Independently verifies an entire on-disk WAL JSONL file from `GENESIS` (`seq == 0`).
+    /// Returns the total verified record count.
+    pub fn verify_wal_file(path: impl AsRef<Path>) -> LegalResult<usize> {
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path.as_ref())
+            .map_err(|e| LegalError::Ledger(format!("open WAL for audit: {e}")))?;
+        file.lock_shared()
+            .map_err(|e| LegalError::Ledger(format!("shared lock WAL: {e}")))?;
+        let res = Self::load_and_verify_from_file(&file, 1);
+        let _ = file.unlock();
+        res.map(|l| l.total_recorded() as usize)
+    }
+
+    /// Forces an immediate `fsync` on the backing WAL file if attached.
+    pub fn sync_wal(&self) -> LegalResult<()> {
+        if let Some(wal) = &self.wal {
+            wal.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flush_fsync()?;
+        }
+        Ok(())
+    }
+
+    fn push_to_ring(&mut self, entry: RightsLedgerEntry) {
+        if self.entries.len() >= self.max_memory_entries {
+            let evicted = self.entries.remove(0);
+            self.anchor_seq = evicted.seq.saturating_add(1);
+            self.anchor_prev_hash = evicted.entry_hash;
+        }
+        self.next_seq = entry.seq.saturating_add(1);
+        self.last_hash = entry.entry_hash.clone();
+        self.entries.push(entry);
     }
 
     #[must_use]
@@ -44,6 +259,11 @@ impl RightsLedger {
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[must_use]
+    pub fn total_recorded(&self) -> u64 {
+        self.next_seq
     }
 
     #[must_use]
@@ -75,8 +295,8 @@ impl RightsLedger {
         blake3::hash(payload.as_bytes()).to_hex().to_string()
     }
 
-    /// Appends a new rights entry to the hash chain. Rejects any `R0` entry attempting to
-    /// record non-zero `stored_bytes` or `usable_facts` (`F-LEGAL-01` / `C9.8`).
+    /// Appends a new rights entry to the hash chain (and atomic WAL if attached). Rejects any
+    /// `R0` entry attempting to record non-zero `stored_bytes` or `usable_facts` (`F-LEGAL-01`).
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
@@ -97,11 +317,8 @@ impl RightsLedger {
                     .to_owned(),
             ));
         }
-        let seq = self.entries.len() as u64;
-        let prev_hash = self
-            .entries
-            .last()
-            .map_or_else(|| "GENESIS".to_owned(), |e| e.entry_hash.clone());
+        let seq = self.next_seq;
+        let prev_hash = self.last_hash.clone();
         let mut entry = RightsLedgerEntry {
             seq,
             task_id: task_id.to_owned(),
@@ -117,7 +334,14 @@ impl RightsLedger {
             entry_hash: String::new(),
         };
         entry.entry_hash = Self::compute_hash(&entry);
-        self.entries.push(entry);
+
+        if let Some(wal) = &self.wal {
+            wal.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .append_entry(&entry)?;
+        }
+
+        self.push_to_ring(entry);
         self.entries.last().ok_or_else(|| {
             LegalError::Ledger("failed to retrieve appended ledger entry".to_owned())
         })
@@ -140,13 +364,14 @@ impl RightsLedger {
         }
     }
 
-    /// Re-verifies the entire BLAKE3 hash chain from `GENESIS`, sequence monotonicity,
-    /// and the `R0` zero-storage invariant across every entry.
+    /// Re-verifies the entire retained BLAKE3 hash chain from `anchor_seq` / `anchor_prev_hash`,
+    /// sequence monotonicity, and the `R0` zero-storage invariant across every entry.
     #[must_use]
     pub fn verify_integrity(&self) -> bool {
-        let mut expected_prev = "GENESIS".to_owned();
-        for (idx, e) in self.entries.iter().enumerate() {
-            if e.seq != idx as u64 || e.prev_hash != expected_prev {
+        let mut expected_seq = self.anchor_seq;
+        let mut expected_prev = self.anchor_prev_hash.clone();
+        for e in &self.entries {
+            if e.seq != expected_seq || e.prev_hash != expected_prev {
                 return false;
             }
             if Self::compute_hash(e) != e.entry_hash {
@@ -157,6 +382,7 @@ impl RightsLedger {
             {
                 return false;
             }
+            expected_seq = expected_seq.saturating_add(1);
             expected_prev = e.entry_hash.clone();
         }
         true

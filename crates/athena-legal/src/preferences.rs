@@ -1,8 +1,13 @@
 //! 288-cell AI-Preference Precedence Lattice (`tdmrep`, `Content-Signal`, `Content-Usage`,
-//! `X-Robots-Tag`, HTML `<meta>`, and advisory `llms.txt`) and `R0..R3` Rights Classifier (`C9.2`).
+//! `X-Robots-Tag`, HTML `<meta>`, and advisory `llms.txt`) and `R0..R3` Rights Classifier (`C9.2`,
+//! `ATH-32`).
 
+use athena_core::dom::{DomAdapter, DomNodeKind, ScraperDom, parse_html_document_bounded};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+const MAX_META_DOM_NODES: usize = 250_000;
+const DEFAULT_META_BOT_TOKENS: [&str; 4] = ["robots", "x-robots-tag", "athena-bot", "athenabot"];
 
 /// Downstream acquisition / usage purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,12 +80,30 @@ impl PreferenceSignals {
         }
     }
 
-    /// Extracts preference signals from HTTP response headers plus optional HTML `<meta>` tags.
+    /// Extracts preference signals from HTTP response headers plus optional HTML `<meta>` tags
+    /// using default Athena bot tokens.
     #[must_use]
     pub fn from_headers_and_html(
         robots_allowed: bool,
         headers: &HashMap<String, String>,
         html: Option<&str>,
+    ) -> Self {
+        Self::from_headers_and_html_for_tokens(
+            robots_allowed,
+            headers,
+            html,
+            &DEFAULT_META_BOT_TOKENS,
+        )
+    }
+
+    /// Extracts preference signals from HTTP response headers plus optional HTML `<meta>` tags
+    /// matching `bot_tokens` (e.g. `["robots", "x-robots-tag", "custombot"]`).
+    #[must_use]
+    pub fn from_headers_and_html_for_tokens(
+        robots_allowed: bool,
+        headers: &HashMap<String, String>,
+        html: Option<&str>,
+        bot_tokens: &[&str],
     ) -> Self {
         let mut sigs = Self {
             robots_allowed,
@@ -100,138 +123,94 @@ impl PreferenceSignals {
         };
 
         if let Some(doc) = html {
-            merge_html_meta_signals(&mut sigs, doc);
+            merge_html_meta_signals_for_tokens(&mut sigs, doc, bot_tokens);
         }
         sigs
     }
 }
 
-/// Scans `<meta ...>` elements in HTML head/body for `robots`, `tdm-reservation`,
-/// `content-signal`, and `content-usage`, merging with strict most-restrictive-wins semantics.
+/// Scans `<meta ...>` elements in the parsed HTML DOM using default bot tokens.
 pub fn merge_html_meta_signals(sigs: &mut PreferenceSignals, html: &str) {
-    let mut scan_limit = html.len().min(65_536);
-    while scan_limit > 0 && !html.is_char_boundary(scan_limit) {
-        scan_limit -= 1;
-    }
-    let mut idx = 0usize;
-    while idx < scan_limit {
-        let Some(rel_lt) = html[idx..scan_limit].find('<') else {
-            break;
-        };
-        let tag_start = idx + rel_lt;
-        let Some(rel_gt) = html[tag_start..scan_limit].find('>') else {
-            break;
-        };
-        let tag_end = tag_start + rel_gt + 1;
-        let tag = &html[tag_start + 1..tag_end - 1];
-        idx = tag_end;
+    merge_html_meta_signals_for_tokens(sigs, html, &DEFAULT_META_BOT_TOKENS);
+}
 
-        let trimmed = tag.trim_start();
-        if trimmed.len() < 4 || !trimmed[..4].eq_ignore_ascii_case("meta") {
-            continue;
-        }
-        if trimmed.len() > 4
-            && !trimmed.as_bytes()[4].is_ascii_whitespace()
-            && trimmed.as_bytes()[4] != b'/'
+/// Parses HTML via [`athena_core::dom::parse_html_document_bounded`] + [`ScraperDom`] traversal
+/// (`ATH-32`: ignores `<!--` HTML comments and `<script>`/`<style>` rawtext, zero 64 KiB cliff,
+/// and honors configurable `bot_tokens`).
+pub fn merge_html_meta_signals_for_tokens(
+    sigs: &mut PreferenceSignals,
+    html: &str,
+    bot_tokens: &[&str],
+) {
+    let Ok((doc, _warnings)) = parse_html_document_bounded(html, MAX_META_DOM_NODES) else {
+        // Fail closed if an adversarial HTML document exceeds node budget.
+        append_csv(&mut sigs.meta_robots, "noindex, noai");
+        return;
+    };
+    let dom = ScraperDom::new(&doc);
+    let normalized_tokens: HashSet<String> = bot_tokens
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut stack = vec![dom.root()];
+    while let Some(node_id) = stack.pop() {
+        if dom.kind(node_id) == DomNodeKind::Element
+            && let Some(tag_name) = dom.element_name(node_id)
+            && tag_name.eq_ignore_ascii_case("meta")
+            && let Some(name) = dom
+                .attr(node_id, "name")
+                .or_else(|| dom.attr(node_id, "http-equiv"))
+            && let Some(content) = dom.attr(node_id, "content")
         {
-            continue;
-        }
-        let attrs = parse_meta_attrs(&trimmed[4..]);
-        let Some(name) = attrs.get("name").or_else(|| attrs.get("http-equiv")) else {
-            continue;
-        };
-        let Some(content) = attrs.get("content") else {
-            continue;
-        };
-        let name_low = name.trim().to_ascii_lowercase();
-        let val = content.trim();
-        if val.is_empty() {
-            continue;
-        }
-        match name_low.as_str() {
-            "robots" | "x-robots-tag" | "googlebot" | "athena-bot" => {
-                append_csv(&mut sigs.meta_robots, val);
-            }
-            "tdm-reservation" => {
-                if let Ok(parsed) = val.parse::<u8>() {
-                    sigs.tdm_reservation = match sigs.tdm_reservation {
-                        Some(1) => Some(1),
-                        _ => Some(parsed),
-                    };
+            let name_low = name.trim().to_ascii_lowercase();
+            let val = content.trim();
+            if !val.is_empty() {
+                match name_low.as_str() {
+                    "tdm-reservation" => {
+                        if let Ok(parsed) = val.parse::<u8>() {
+                            sigs.tdm_reservation = match sigs.tdm_reservation {
+                                Some(1) => Some(1),
+                                _ => Some(parsed),
+                            };
+                        }
+                    }
+                    "content-signal" => append_csv(&mut sigs.content_signal_header, val),
+                    "content-usage" => append_csv(&mut sigs.aipref_content_usage, val),
+                    other
+                        if other == "robots"
+                            || other == "x-robots-tag"
+                            || normalized_tokens.contains(other) =>
+                    {
+                        append_csv(&mut sigs.meta_robots, val);
+                    }
+                    _ => {}
                 }
             }
-            "content-signal" => append_csv(&mut sigs.content_signal_header, val),
-            "content-usage" => append_csv(&mut sigs.aipref_content_usage, val),
-            _ => {}
+        }
+
+        // Push children in reverse sibling order so iterative DFS visits document order.
+        let mut child = dom.last_child(node_id);
+        while let Some(c) = child {
+            stack.push(c);
+            child = dom.prev_sibling(c);
         }
     }
 }
 
-fn append_csv(slot: &mut Option<String>, extra: &str) {
+pub(crate) fn append_csv(slot: &mut Option<String>, extra: &str) {
+    let trimmed = extra.trim();
+    if trimmed.is_empty() {
+        return;
+    }
     match slot {
         Some(existing) if !existing.is_empty() => {
             existing.push_str(", ");
-            existing.push_str(extra);
+            existing.push_str(trimmed);
         }
-        _ => *slot = Some(extra.to_owned()),
+        _ => *slot = Some(trimmed.to_owned()),
     }
-}
-
-fn parse_meta_attrs(raw: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        if i == name_start {
-            break;
-        }
-        let name = raw[name_start..i].to_ascii_lowercase();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            i += 1;
-            let v_start = i;
-            while i < bytes.len() && bytes[i] != quote {
-                i += 1;
-            }
-            let slice = &raw[v_start..i];
-            if i < bytes.len() {
-                i += 1;
-            }
-            slice
-        } else {
-            let v_start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            &raw[v_start..i]
-        };
-        map.insert(name, val.to_owned());
-    }
-    map
 }
 
 fn parse_content_signal_map(raw: &str) -> (HashMap<String, bool>, bool) {

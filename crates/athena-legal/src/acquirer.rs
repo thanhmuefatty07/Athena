@@ -1,15 +1,17 @@
-//! Fail-closed `ZeroBypassAcquirer` enforcing `C9.1–C9.8` and `F-LEGAL-01..05` over
-//! any pluggable [`athena_core::EgressTransport`].
+//! Fail-closed `ZeroBypassAcquirer` enforcing `C9.1–C9.8`, `F-LEGAL-01..05`, and unified
+//! 7-stage gate state machine (`ATH-14`):
+//! `SSRF -> Robots/RSL -> Purpose-Scoped TrackedSourceCache -> AIMD Permit -> Fetch -> SoftBlock + Meta/Content-Signal -> Atomic WAL Ledger`.
 
 use crate::budget::{RslBudgetGovernor, parse_usd_to_micro_usd};
-use crate::cache::{CachedEntry, PurposeAwareCache};
 use crate::ledger::RightsLedger;
 use crate::preferences::{
-    PreferenceSignals, Purpose, RightsState, classify_rights_state, evaluate_ai_preferences,
+    PreferenceSignals, Purpose, RightsState, append_csv, classify_rights_state,
+    evaluate_ai_preferences,
 };
 use crate::rate::{LONG_RETRY_AFTER_THRESHOLD_S, OriginRateController};
 use crate::robots::{
     BoundedRobotsCache, ROBOTS_NEGATIVE_TTL_MS, ROBOTS_POSITIVE_TTL_MS, RobotsTxtPolicy,
+    extract_ua_product_token, robots_origin_key,
 };
 use crate::validation::{
     PRIVATE_CRED_HEADERS, SAFE_DENIED_HEADERS, UrlValidationPolicy, validate_acquisition_url,
@@ -17,14 +19,23 @@ use crate::validation::{
 };
 use crate::web_bot_auth::{sign_compliance_receipt, sign_rfc9421_web_bot_auth};
 use crate::{ComplianceDecision, LegalPolicyConfig, SignedComplianceReceipt};
-use athena_core::{EgressRequest, EgressTransport};
+use athena_core::{EgressRequest, EgressResponse, EgressTransport, decode_html_bytes};
+use athena_net::bandit::{FetchOutcomeKind, SoftBlockDetector};
+use athena_net::cache::{
+    CacheConfig, CachePolicy, CachedSource, LookupResult, RevalidationOutcome, SourceKey,
+    TrackedSourceCache,
+};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 use url::Url;
+
+const MAX_ROBOTS_REDIRECTS: usize = 5;
+const MAX_VARY_TRACKED_URLS: usize = 4_096;
 
 /// Canonical acquisition outcome emitted by [`ZeroBypassAcquirer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,26 +116,39 @@ pub struct AcquisitionResult {
     pub receipt: Option<SignedComplianceReceipt>,
 }
 
+struct OriginPermitGuard<'a> {
+    rate: &'a Mutex<OriginRateController>,
+    notify: &'a Notify,
+    host: String,
+}
+
+impl Drop for OriginPermitGuard<'_> {
+    fn drop(&mut self) {
+        self.rate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_permit(&self.host);
+        self.notify.notify_waiters();
+    }
+}
+
 /// Fail-closed zero-bypass acquisition orchestrator (`C9.1–C9.8`, `F-LEGAL-01..05`).
-///
-/// Guarantees:
-/// - `0` packets sent to gated/paywalled/disallowed hosts (`AbstainedGatedExclusive`, `RobotsDisallowed`)
-/// - `0` SSRF egress (`F-LEGAL-04` IPv6 `%zone`, loopback/RFC1918/CGNAT/metadata blocked pre-dial)
-/// - `0` `R0` body or secret-header leaks (`F-LEGAL-01`)
-/// - `0` authenticated / Web-Bot-Auth / `X-API-Key` / paid-402 responses leaked via shared cache (`F-LEGAL-02`)
-/// - Bounded `1,024`-entry `robots.txt` cache with 60s `503` negative TTL + rate accounting (`F-LEGAL-03`)
-/// - Case-variant duplicate headers and caller `Accept-Encoding` overrides rejected (`F-LEGAL-05`)
 pub struct ZeroBypassAcquirer {
     transport: Arc<dyn EgressTransport>,
     policy: LegalPolicyConfig,
     url_policy: UrlValidationPolicy,
+    meta_bot_tokens: Vec<String>,
     signing_key: SigningKey,
     signature_agent_url: String,
     gated_hosts: Mutex<HashSet<String>>,
-    clock_ms: Arc<AtomicU64>,
+    base_unix_ms: u64,
+    started_at: Instant,
+    clock_offset_ms: AtomicU64,
     robots_cache: Mutex<BoundedRobotsCache>,
     rate: Mutex<OriginRateController>,
-    cache: Mutex<PurposeAwareCache>,
+    rate_notify: Notify,
+    cache: TrackedSourceCache,
+    known_vary_headers: Mutex<HashMap<(String, Purpose), Vec<String>>>,
     ledger: Mutex<RightsLedger>,
     budget: Option<Mutex<RslBudgetGovernor>>,
     nonce_seq: AtomicU64,
@@ -143,18 +167,33 @@ impl ZeroBypassAcquirer {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let ua_token = extract_ua_product_token(&policy.user_agent);
+        let mut meta_bot_tokens = vec!["robots".to_owned(), "x-robots-tag".to_owned()];
+        if !ua_token.is_empty() {
+            meta_bot_tokens.push(ua_token);
+        }
         Self {
             transport,
             policy,
             url_policy: UrlValidationPolicy::default(),
+            meta_bot_tokens,
             signing_key,
             signature_agent_url:
                 "https://athena.invalid/.well-known/http-message-signatures-directory".to_owned(),
             gated_hosts: Mutex::new(HashSet::new()),
-            clock_ms: Arc::new(AtomicU64::new(now_ms)),
+            base_unix_ms: now_ms,
+            started_at: Instant::now(),
+            clock_offset_ms: AtomicU64::new(0),
             robots_cache: Mutex::new(BoundedRobotsCache::default()),
             rate: Mutex::new(OriginRateController::default()),
-            cache: Mutex::new(PurposeAwareCache::default()),
+            rate_notify: Notify::new(),
+            cache: TrackedSourceCache::new(CacheConfig {
+                policy: CachePolicy::S3Fifo,
+                max_entries: 4_096,
+                max_bytes: 64 * 1024 * 1024,
+                ttl: Duration::from_secs(300),
+            }),
+            known_vary_headers: Mutex::new(HashMap::new()),
             ledger: Mutex::new(RightsLedger::default()),
             budget: budget.map(Mutex::new),
             nonce_seq: AtomicU64::new(1),
@@ -204,6 +243,20 @@ impl ZeroBypassAcquirer {
         self
     }
 
+    /// Configures custom HTML `<meta name="...">` bot tokens evaluated in addition to `robots`.
+    #[must_use]
+    pub fn with_meta_bot_tokens(mut self, tokens: Vec<String>) -> Self {
+        self.meta_bot_tokens = tokens;
+        self
+    }
+
+    /// Attaches a persistent file-locked [`RightsLedger`] WAL (`ATH-07`).
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: RightsLedger) -> Self {
+        self.ledger = Mutex::new(ledger);
+        self
+    }
+
     /// Registers a gated / paywalled / hard-denied host so ZERO packets are ever emitted to it.
     pub fn add_gated_host(&self, host: &str) {
         let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -233,12 +286,15 @@ impl ZeroBypassAcquirer {
     }
 
     pub fn advance_clock_ms(&self, delta_ms: u64) {
-        self.clock_ms.fetch_add(delta_ms, Ordering::AcqRel);
+        self.clock_offset_ms.fetch_add(delta_ms, Ordering::AcqRel);
     }
 
     #[must_use]
     pub fn now_ms(&self) -> u64 {
-        self.clock_ms.load(Ordering::Acquire)
+        let elapsed = self.started_at.elapsed().as_millis() as u64;
+        self.base_unix_ms
+            .saturating_add(elapsed)
+            .saturating_add(self.clock_offset_ms.load(Ordering::Acquire))
     }
 
     #[must_use]
@@ -251,10 +307,7 @@ impl ZeroBypassAcquirer {
 
     #[must_use]
     pub fn cache_len(&self) -> usize {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.cache.accounting_snapshot().entries
     }
 
     #[must_use]
@@ -290,6 +343,75 @@ impl ZeroBypassAcquirer {
         })
     }
 
+    async fn acquire_origin_permit(
+        &self,
+        host: &str,
+        crawl_delay_ms: Option<u64>,
+        timeout_ms: u64,
+    ) -> Option<OriginPermitGuard<'_>> {
+        let budget = Duration::from_millis(timeout_ms.max(100));
+        let deadline = tokio::time::Instant::now() + budget;
+
+        loop {
+            let notified = self.rate_notify.notified();
+            tokio::pin!(notified);
+
+            let res = self
+                .rate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_acquire_permit(host, self.now_ms(), crawl_delay_ms);
+
+            match res {
+                Ok(()) => {
+                    return Some(OriginPermitGuard {
+                        rate: &self.rate,
+                        notify: &self.rate_notify,
+                        host: host.to_owned(),
+                    });
+                }
+                Err(wait_ms) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    if wait_ms > 0 {
+                        let sleep_dur = Duration::from_millis(wait_ms).min(remaining);
+                        tokio::time::sleep(sleep_dur).await;
+                    } else if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_ledger(
+        &self,
+        opts: &FetchOptions,
+        url: &str,
+        rights_state: RightsState,
+        status: AcquisitionStatus,
+        accounting: (usize, usize, u64),
+    ) {
+        let (stored_bytes, usable_facts, cost_micro_usd) = accounting;
+        let _ = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(
+                &opts.task_id,
+                url,
+                opts.purpose,
+                rights_state,
+                status,
+                stored_bytes,
+                usable_facts,
+                cost_micro_usd,
+            );
+    }
+
     /// `F-LEGAL-01`: ALWAYS clears body (`Vec::new()`) and redacts headers strictly to
     /// `SAFE_DENIED_HEADERS` for every `R0_DENIED_OR_PROHIBITED` result!
     fn finalize_denied(
@@ -307,20 +429,13 @@ impl ZeroBypassAcquirer {
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
         let now_ms = self.now_ms();
-        let _ = self
-            .ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(
-                &opts.task_id,
-                url_str,
-                opts.purpose,
-                RightsState::R0DeniedOrProhibited,
-                status,
-                0,
-                0,
-                0,
-            );
+        self.record_ledger(
+            opts,
+            url_str,
+            RightsState::R0DeniedOrProhibited,
+            status,
+            (0, 0, 0),
+        );
         let receipt = if self.policy.sign_receipts {
             parsed_url.cloned().map(|u| {
                 sign_compliance_receipt(
@@ -355,78 +470,123 @@ impl ZeroBypassAcquirer {
         }
     }
 
-    /// `F-LEGAL-03`: Bounded `1,024`-entry TTL `robots.txt` cache + `OriginRateController`
-    /// accounting + short 60s `503`/error negative TTL + fail-closed SSRF redirect check.
+    /// `F-LEGAL-03` + `ATH-27` + `ATH-29`: Bounded `1,024`-entry `(scheme, host, port)` TTL
+    /// `robots.txt` cache + up to 5 SSRF-validated redirects per RFC 9309 §2.3.1.2 +
+    /// `OriginRateController` permit & outcome accounting.
     async fn fetch_robots_policy(
         &self,
         base_url: &Url,
         host: &str,
         opts: &FetchOptions,
     ) -> RobotsTxtPolicy {
+        let origin_key = robots_origin_key(base_url);
         let now_ms = self.now_ms();
         if let Some(cached) = self
             .robots_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(host, now_ms)
+            .get(&origin_key, now_ms)
         {
             return cached;
         }
 
-        let Ok(robots_url) = base_url.join("/robots.txt") else {
+        let Ok(mut current_url) = base_url.join("/robots.txt") else {
             return RobotsTxtPolicy::from_http_response(503, &[]);
         };
+        let mut current_host = host.to_owned();
 
-        let req = EgressRequest {
-            url: robots_url,
-            method: "GET".to_owned(),
-            headers: vec![("user-agent".to_owned(), self.policy.user_agent.clone())],
-            conditional_etag: None,
-            conditional_last_modified: None,
-            accept_markdown: false,
-            timeout_ms: opts.timeout_ms.min(10_000),
-            max_body_bytes: crate::robots::MAX_ROBOTS_BYTES,
-            tenant_partition: opts.tenant_partition.clone(),
-        };
-
-        let t0 = Instant::now();
-        let res = self.transport.fetch(req).await;
-        let rtt_s = t0.elapsed().as_secs_f64();
-
-        let (policy, ttl_ms, congested, is_negative) = match res {
-            Ok(resp) => {
-                let code = resp.status;
-                if (300..400).contains(&code) {
-                    let loc = resp
-                        .headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                        .map(|(_, v)| v.as_str());
-                    let ssrf_bad =
-                        loc.is_some_and(|l| validate_acquisition_url(l, &self.url_policy).is_err());
-                    // Fail closed on robots.txt redirects (especially SSRF redirects).
-                    (
+        let (policy, ttl_ms, is_negative) = 'robots_hops: {
+            for hop in 0..=MAX_ROBOTS_REDIRECTS {
+                let Some(_permit) = self
+                    .acquire_origin_permit(&current_host, None, opts.timeout_ms.min(10_000))
+                    .await
+                else {
+                    break 'robots_hops (
                         RobotsTxtPolicy::from_http_response(503, &[]),
                         ROBOTS_NEGATIVE_TTL_MS,
-                        ssrf_bad,
                         true,
-                    )
-                } else {
-                    let is_err = code == 429 || code >= 500;
-                    if is_err && !self.policy.fail_closed_on_robots_error {
-                        (
-                            RobotsTxtPolicy::from_http_response(404, &[]),
-                            ROBOTS_NEGATIVE_TTL_MS,
-                            true,
-                            true,
-                        )
-                    } else {
+                    );
+                };
+
+                let req = EgressRequest {
+                    url: current_url.clone(),
+                    method: "GET".to_owned(),
+                    headers: vec![("user-agent".to_owned(), self.policy.user_agent.clone())],
+                    conditional_etag: None,
+                    conditional_last_modified: None,
+                    accept_markdown: false,
+                    timeout_ms: opts.timeout_ms.min(10_000),
+                    max_body_bytes: crate::robots::MAX_ROBOTS_BYTES,
+                    tenant_partition: opts.tenant_partition.clone(),
+                };
+
+                let t0 = Instant::now();
+                let res = self.transport.fetch(req).await;
+                let rtt_s = t0.elapsed().as_secs_f64();
+
+                match res {
+                    Ok(resp) => {
+                        let code = resp.status;
+                        if (300..400).contains(&code) && code != 304 {
+                            let loc = resp
+                                .headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                                .map(|(_, v)| v.as_str());
+                            let next_validated = loc.and_then(|l| {
+                                let joined = current_url.join(l.trim()).ok()?;
+                                validate_acquisition_url(joined.as_str(), &self.url_policy).ok()
+                            });
+                            let Some((next_url, next_host)) = next_validated else {
+                                self.rate
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .record_outcome(&current_host, rtt_s, true, None);
+                                break 'robots_hops (
+                                    RobotsTxtPolicy::from_http_response(503, &[]),
+                                    ROBOTS_NEGATIVE_TTL_MS,
+                                    true,
+                                );
+                            };
+                            if self.is_gated_host(&next_host) || hop == MAX_ROBOTS_REDIRECTS {
+                                self.rate
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .record_outcome(&current_host, rtt_s, true, None);
+                                break 'robots_hops (
+                                    RobotsTxtPolicy::from_http_response(503, &[]),
+                                    ROBOTS_NEGATIVE_TTL_MS,
+                                    true,
+                                );
+                            }
+                            self.rate
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .record_outcome(&current_host, rtt_s, false, None);
+                            current_url = next_url;
+                            current_host = next_host;
+                            continue;
+                        }
+
+                        let is_err = code == 429 || code >= 500;
+                        self.rate
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record_outcome(&current_host, rtt_s, is_err, None);
+
+                        if is_err && !self.policy.fail_closed_on_robots_error {
+                            break 'robots_hops (
+                                RobotsTxtPolicy::from_http_response(404, &[]),
+                                ROBOTS_NEGATIVE_TTL_MS,
+                                true,
+                            );
+                        }
                         let ttl = if is_err {
                             ROBOTS_NEGATIVE_TTL_MS
                         } else {
                             ROBOTS_POSITIVE_TTL_MS
                         };
-                        (
+                        break 'robots_hops (
                             RobotsTxtPolicy::from_http_response_for_agent(
                                 code,
                                 resp.body.as_ref(),
@@ -434,167 +594,107 @@ impl ZeroBypassAcquirer {
                             ),
                             ttl,
                             is_err,
-                            is_err,
-                        )
+                        );
+                    }
+                    Err(_) => {
+                        self.rate
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record_outcome(&current_host, rtt_s, true, None);
+                        let pol = if self.policy.fail_closed_on_robots_error {
+                            RobotsTxtPolicy::from_http_response(503, &[])
+                        } else {
+                            RobotsTxtPolicy::from_http_response(404, &[])
+                        };
+                        break 'robots_hops (pol, ROBOTS_NEGATIVE_TTL_MS, true);
                     }
                 }
             }
-            Err(_) => {
-                let pol = if self.policy.fail_closed_on_robots_error {
-                    RobotsTxtPolicy::from_http_response(503, &[])
-                } else {
-                    RobotsTxtPolicy::from_http_response(404, &[])
-                };
-                (pol, ROBOTS_NEGATIVE_TTL_MS, true, true)
-            }
+            (
+                RobotsTxtPolicy::from_http_response(503, &[]),
+                ROBOTS_NEGATIVE_TTL_MS,
+                true,
+            )
         };
-
-        // F-LEGAL-03: Gate robots.txt fetches through OriginRateController too.
-        self.rate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_outcome(host, rtt_s, congested, None);
 
         self.robots_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .put(host, policy.clone(), ttl_ms, now_ms, is_negative);
+            .put(&origin_key, policy.clone(), ttl_ms, self.now_ms(), is_negative);
+
         policy
     }
 
-    /// Executes a complete zero-bypass legal acquisition against `raw_url`.
-    pub async fn fetch(&self, raw_url: &str, opts: FetchOptions) -> AcquisitionResult {
-        // 1. Strict caller extra-header validation (F-LEGAL-05) BEFORE any network I/O.
-        let clean_extra = match validate_extra_headers(&opts.extra_headers) {
-            Ok(h) => h,
-            Err(_) => {
-                return self.finalize_denied(
-                    raw_url,
-                    None,
-                    &opts,
-                    AcquisitionStatus::PolicyDenied,
-                    0,
-                    &HashMap::new(),
-                );
-            }
-        };
-
-        // 2. Strict URL + IPv6 %zone + SSRF validation (F-LEGAL-04 + C9.1) BEFORE any packet!
-        let (parsed_url, host) = match validate_acquisition_url(raw_url, &self.url_policy) {
-            Ok(ok) => ok,
-            Err(_) => {
-                return self.finalize_denied(
-                    raw_url,
-                    None,
-                    &opts,
-                    AcquisitionStatus::SsrfBlocked,
-                    0,
-                    &HashMap::new(),
-                );
-            }
-        };
-
-        let norm_url = parsed_url.as_str().to_owned();
-
-        // 3. Pre-egress gated/paywalled host abstention: ZERO packets ever sent (C9.7).
-        if self.is_gated_host(&host) {
-            return self.finalize_denied(
-                &norm_url,
-                Some(&parsed_url),
-                &opts,
-                AcquisitionStatus::AbstainedGatedExclusive,
-                0,
-                &HashMap::new(),
-            );
-        }
-
-        // 4. Origin pause window check (Retry-After > 120s): ZERO packets while paused (C9.4).
-        if self.rate_is_paused(&host) {
-            return self.finalize_denied(
-                &norm_url,
-                Some(&parsed_url),
-                &opts,
-                AcquisitionStatus::DeferredLongRetryAfter,
-                429,
-                &HashMap::new(),
-            );
-        }
-
-        // 5. RFC 9309 robots.txt admission BEFORE content fetch (C9.1 + F-LEGAL-03).
-        let robots = self.fetch_robots_policy(&parsed_url, &host, &opts).await;
-        let path_and_query = match parsed_url.query() {
-            Some(q) => format!("{}?{q}", parsed_url.path()),
-            None => parsed_url.path().to_owned(),
-        };
-        if !robots.is_allowed(&path_and_query) {
-            return self.finalize_denied(
-                &norm_url,
-                Some(&parsed_url),
-                &opts,
-                AcquisitionStatus::RobotsDisallowed,
-                0,
-                &HashMap::new(),
-            );
-        }
-
-        // 6. Detect ALL credential/private markers (F-LEGAL-02).
-        let has_private_creds = opts.sign_web_bot_auth
-            || clean_extra
-                .iter()
-                .any(|(k, _)| PRIVATE_CRED_HEADERS.contains(&k.as_str()));
-
-        let accept_key = if opts.prefer_markdown {
-            "text/markdown"
-        } else {
-            "text/html"
-        };
-
-        // 7. PurposeAwareCache lookup ONLY when unauthenticated & !bypass_cache (F-LEGAL-02).
-        let mut conditional_etag: Option<String> = None;
-        if !opts.bypass_cache && !has_private_creds {
-            let cached = self
-                .cache
+    fn build_source_key(
+        &self,
+        norm_url: &str,
+        opts: &FetchOptions,
+        accept_key: &str,
+        req_headers: &[(String, String)],
+    ) -> SourceKey {
+        let vary_suffix = {
+            let guard = self
+                .known_vary_headers
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&norm_url, opts.purpose, accept_key);
-            if let Some(entry) = cached {
-                if !opts.revalidate_cached {
-                    let _ = self
-                        .ledger
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .record(
-                            &opts.task_id,
-                            &norm_url,
-                            opts.purpose,
-                            entry.rights_state,
-                            AcquisitionStatus::Ok,
-                            entry.body.len(),
-                            1,
-                            0,
-                        );
-                    let receipt =
-                        self.maybe_sign_allowed(&parsed_url, &entry.body, entry.observed_at_ms);
-                    return AcquisitionResult {
-                        status: AcquisitionStatus::Ok,
-                        http_status: 200,
-                        rights_state: entry.rights_state,
-                        content_type: entry.content_type,
-                        body: entry.body,
-                        headers: entry.headers,
-                        from_cache: true,
-                        revalidated_304: false,
-                        bytes_saved: 0,
-                        observed_at_ms: entry.observed_at_ms,
-                        cost_micro_usd: 0,
-                        receipt,
-                    };
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(names) = guard.get(&(norm_url.to_owned(), opts.purpose)) {
+                let mut parts = Vec::with_capacity(names.len());
+                for name in names {
+                    let val = req_headers
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.trim())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    parts.push(format!("{name}={val}"));
                 }
-                conditional_etag = entry.etag;
+                parts.join(";")
+            } else {
+                String::new()
             }
-        }
+        };
+        let policy_id = format!("legal:{:?}:{accept_key}:{vary_suffix}", opts.purpose);
+        SourceKey::new(
+            norm_url,
+            &opts.tenant_partition,
+            policy_id,
+            opts.prefer_markdown,
+            opts.bypass_cache,
+        )
+    }
 
-        // 8. Build outbound EgressRequest with internal Accept-Encoding + optional RFC 9421 WBA.
+    fn record_vary_headers(&self, norm_url: &str, purpose: Purpose, vary: Option<&str>) {
+        let Some(vary_str) = vary else {
+            return;
+        };
+        let mut names: Vec<String> = vary_str
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "*")
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        names.sort();
+        names.dedup();
+        let mut guard = self
+            .known_vary_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_VARY_TRACKED_URLS {
+            guard.clear();
+        }
+        guard.insert((norm_url.to_owned(), purpose), names);
+    }
+
+    fn build_egress_headers(
+        &self,
+        opts: &FetchOptions,
+        host: &str,
+        norm_url: &str,
+        clean_extra: &[(String, String)],
+        conditional_etag: Option<&str>,
+    ) -> Vec<(String, String)> {
         let mut req_headers: Vec<(String, String)> = vec![
             ("user-agent".to_owned(), self.policy.user_agent.clone()),
             (
@@ -607,11 +707,11 @@ impl ZeroBypassAcquirer {
             ),
             ("accept-encoding".to_owned(), "br, zstd, gzip".to_owned()),
         ];
-        for (k, v) in &clean_extra {
+        for (k, v) in clean_extra {
             req_headers.push((k.clone(), v.clone()));
         }
-        if let Some(etag) = &conditional_etag {
-            req_headers.push(("if-none-match".to_owned(), etag.clone()));
+        if let Some(etag) = conditional_etag {
+            req_headers.push(("if-none-match".to_owned(), etag.to_owned()));
         }
         if opts.sign_web_bot_auth {
             let now_s = self.now_ms() / 1_000;
@@ -619,8 +719,8 @@ impl ZeroBypassAcquirer {
             let nonce = format!("athena-wba-{}-{seq}", opts.task_id);
             let signed = sign_rfc9421_web_bot_auth(
                 &self.signing_key,
-                &host,
-                &norm_url,
+                host,
+                norm_url,
                 &self.signature_agent_url,
                 now_s,
                 120,
@@ -628,34 +728,409 @@ impl ZeroBypassAcquirer {
             );
             req_headers.extend(signed);
         }
+        req_headers
+    }
 
+    async fn dispatch_permitted_fetch(
+        &self,
+        host: &str,
+        crawl_delay_ms: Option<u64>,
+        egress_req: EgressRequest,
+    ) -> Result<(EgressResponse, f64), AcquisitionStatus> {
+        let Some(_permit) = self
+            .acquire_origin_permit(host, crawl_delay_ms, egress_req.timeout_ms)
+            .await
+        else {
+            return Err(AcquisitionStatus::HttpError);
+        };
+
+        let t0 = Instant::now();
+        let res = self.transport.fetch(egress_req).await;
+        let rtt_s = t0.elapsed().as_secs_f64();
+        match res {
+            Ok(resp) => Ok((resp, rtt_s)),
+            Err(_) => {
+                self.rate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_outcome(host, rtt_s, true, None);
+                Err(AcquisitionStatus::HttpError)
+            }
+        }
+    }
+
+    /// Unified Stage 6 + Stage 7 response evaluator (`ATH-14`, `ATH-08`, `ATH-32`, `ATH-37`,
+    /// `ATH-33`, `F-LEGAL-01`, `F-LEGAL-02`) shared by BOTH normal 200 and paid-402 retry paths.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_and_finalize_ok_response(
+        &self,
+        norm_url: &str,
+        parsed_url: &Url,
+        opts: &FetchOptions,
+        robots_policy: &RobotsTxtPolicy,
+        resp: EgressResponse,
+        req_headers: &[(String, String)],
+        cache_key: &SourceKey,
+        has_private_creds: bool,
+        is_paid: bool,
+        cost_micro_usd: u64,
+    ) -> AcquisitionResult {
+        let code = resp.status;
+        let resp_headers = normalize_response_headers(
+            &resp.headers,
+            resp.content_type.as_deref(),
+            resp.etag.as_deref(),
+        );
+        let body_vec = resp.body.to_vec();
+
+        // 1. Unified SoftBlockDetector across headers + body (Cloudflare/DataDome/AWS/etc.).
+        let hdr_pairs: Vec<(&str, &str)> = resp_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if SoftBlockDetector::classify_response(code, &hdr_pairs, &body_vec, 1)
+            == FetchOutcomeKind::SoftBlockChallenge
+        {
+            return self.finalize_denied(
+                norm_url,
+                Some(parsed_url),
+                opts,
+                AcquisitionStatus::ChallengeWall,
+                code,
+                &resp_headers,
+            );
+        }
+
+        if code == 401 {
+            return self.finalize_denied(
+                norm_url,
+                Some(parsed_url),
+                opts,
+                AcquisitionStatus::AuthFailed401,
+                401,
+                &resp_headers,
+            );
+        }
+        if code != 200 {
+            return self.finalize_denied(
+                norm_url,
+                Some(parsed_url),
+                opts,
+                AcquisitionStatus::HttpError,
+                code,
+                &resp_headers,
+            );
+        }
+
+        // 2. ATH-08: Decode HTML bytes via WHATWG encoding_rs (NEVER drop non-UTF-8!).
+        let ct_opt = resp_headers.get("content-type").map(String::as_str);
+        let is_html = ct_opt.is_none_or(|ct| ct.to_ascii_lowercase().contains("html"));
+        let decoded_html = if is_html {
+            Some(decode_html_bytes(&body_vec, ct_opt).0)
+        } else {
+            None
+        };
+
+        // 3. ATH-32 + ATH-25: DOM <meta> extraction + robots.txt Content-Signal lattice merge.
+        let token_refs: Vec<&str> = self.meta_bot_tokens.iter().map(String::as_str).collect();
+        let mut sigs = PreferenceSignals::from_headers_and_html_for_tokens(
+            true,
+            &resp_headers,
+            decoded_html.as_deref(),
+            &token_refs,
+        );
+        if let Some(robots_cs) = &robots_policy.content_signal {
+            append_csv(&mut sigs.content_signal_header, robots_cs);
+        }
+
+        let (allowed, _) = evaluate_ai_preferences(&sigs, opts.purpose);
+        let mut rights_state = classify_rights_state(&sigs);
+        if is_paid && rights_state == RightsState::R3AiTrainAndRagPermitted {
+            rights_state = RightsState::R2AiInputRagOnly;
+        }
+
+        if !allowed
+            || rights_state == RightsState::R0DeniedOrProhibited
+            || !RightsLedger::can_use_for_downstream(rights_state, opts.purpose)
+        {
+            return self.finalize_denied(
+                norm_url,
+                Some(parsed_url),
+                opts,
+                AcquisitionStatus::PolicyDenied,
+                200,
+                &resp_headers,
+            );
+        }
+
+        let now_ms = self.now_ms();
+        let content_type = resp_headers
+            .get("content-type")
+            .cloned()
+            .unwrap_or_default();
+
+        // 4. ATH-33 + F-LEGAL-02: Shared cache insertion via athena-net::TrackedSourceCache
+        //    ONLY when unauthenticated, unpaid, non-R0, and RFC 9111 storeable.
+        if !has_private_creds && !is_paid && !opts.bypass_cache {
+            let resp_hdr_vec: Vec<(String, String)> = resp_headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if TrackedSourceCache::is_shared_cacheable_http(
+                200,
+                &resp_hdr_vec,
+                has_private_creds,
+                is_paid,
+            ) {
+                let vary_hdr = resp_headers.get("vary").map(String::as_str);
+                self.record_vary_headers(norm_url, opts.purpose, vary_hdr);
+                let store_key = self.build_source_key(
+                    norm_url,
+                    opts,
+                    if opts.prefer_markdown {
+                        "markdown"
+                    } else {
+                        "html"
+                    },
+                    req_headers,
+                );
+                let cached_src = CachedSource::from_http_response(
+                    200,
+                    Some(content_type.clone()),
+                    resp_headers.get("etag").cloned(),
+                    resp_hdr_vec,
+                    req_headers,
+                    resp.body.clone(),
+                    now_ms,
+                    Some(rights_state_to_tag(rights_state).to_owned()),
+                );
+                let _ = self.cache.insert(store_key, cached_src, now_ms);
+            }
+        }
+        let _ = cache_key;
+
+        // 5. ATH-07: Record into atomic BLAKE3 hash-chained RightsLedger.
+        self.record_ledger(
+            opts,
+            norm_url,
+            rights_state,
+            AcquisitionStatus::Ok,
+            (body_vec.len(), 1, cost_micro_usd),
+        );
+
+        let receipt = self.maybe_sign_allowed(parsed_url, &body_vec, now_ms);
+        AcquisitionResult {
+            status: AcquisitionStatus::Ok,
+            http_status: 200,
+            rights_state,
+            content_type,
+            body: body_vec,
+            headers: resp_headers,
+            from_cache: false,
+            revalidated_304: false,
+            bytes_saved: 0,
+            observed_at_ms: now_ms,
+            cost_micro_usd,
+            receipt,
+        }
+    }
+
+    /// Executes the full unified 7-stage zero-bypass legal acquisition gate (`ATH-14`).
+    pub async fn fetch(&self, raw_url: &str, opts: FetchOptions) -> AcquisitionResult {
+        // Stage 1a: Header hygiene guard (`F-LEGAL-05`)
+        let clean_extra = match validate_extra_headers(&opts.extra_headers) {
+            Ok(h) => h,
+            Err(_) => {
+                return self.finalize_denied(
+                    raw_url,
+                    None,
+                    &opts,
+                    AcquisitionStatus::PolicyDenied,
+                    400,
+                    &HashMap::new(),
+                );
+            }
+        };
+
+        // Stage 1b: SSRF & IPv6 %zone URL validation via athena-net::ip_policy (`ATH-01`/`ATH-31`)
+        let (parsed_url, host) = match validate_acquisition_url(raw_url, &self.url_policy) {
+            Ok(v) => v,
+            Err(_) => {
+                return self.finalize_denied(
+                    raw_url,
+                    None,
+                    &opts,
+                    AcquisitionStatus::SsrfBlocked,
+                    403,
+                    &HashMap::new(),
+                );
+            }
+        };
+        let norm_url = parsed_url.as_str().to_owned();
+
+        // Stage 1c: Zero packets to gated / exclusive domains (`F-LEGAL-01`)
+        if self.is_gated_host(&host) {
+            return self.finalize_denied(
+                &norm_url,
+                Some(&parsed_url),
+                &opts,
+                AcquisitionStatus::AbstainedGatedExclusive,
+                451,
+                &HashMap::new(),
+            );
+        }
+
+        // Stage 2a: Origin backoff pause check (`C9.4`)
+        if self.rate_is_paused(&host) {
+            return self.finalize_denied(
+                &norm_url,
+                Some(&parsed_url),
+                &opts,
+                AcquisitionStatus::DeferredLongRetryAfter,
+                429,
+                &HashMap::new(),
+            );
+        }
+
+        // Stage 2b: RFC 9309 robots.txt check (`(scheme, host, port)` cache + up to 5 SSRF redirects)
+        let robots_policy = self.fetch_robots_policy(&parsed_url, &host, &opts).await;
+        let path_with_query = match parsed_url.query() {
+            Some(q) => format!("{}?{q}", parsed_url.path()),
+            None => parsed_url.path().to_owned(),
+        };
+        if !robots_policy.is_allowed(&path_with_query) {
+            return self.finalize_denied(
+                &norm_url,
+                Some(&parsed_url),
+                &opts,
+                AcquisitionStatus::RobotsDisallowed,
+                451,
+                &HashMap::new(),
+            );
+        }
+
+        // Stage 2c: Early pre-fetch Content-Signal check from robots.txt if present
+        if let Some(robots_cs) = &robots_policy.content_signal {
+            let sigs = PreferenceSignals {
+                robots_allowed: true,
+                content_signal_header: Some(robots_cs.clone()),
+                ..PreferenceSignals::allow_default()
+            };
+            if !evaluate_ai_preferences(&sigs, opts.purpose).0 {
+                return self.finalize_denied(
+                    &norm_url,
+                    Some(&parsed_url),
+                    &opts,
+                    AcquisitionStatus::PolicyDenied,
+                    451,
+                    &HashMap::new(),
+                );
+            }
+        }
+
+        let has_private_creds = opts.sign_web_bot_auth
+            || clean_extra
+                .iter()
+                .any(|(k, _)| PRIVATE_CRED_HEADERS.contains(&k.as_str()));
+        let accept_key = if opts.prefer_markdown {
+            "markdown"
+        } else {
+            "html"
+        };
+
+        let base_req_headers =
+            self.build_egress_headers(&opts, &host, &norm_url, &clean_extra, None);
+        let cache_key = self.build_source_key(&norm_url, &opts, accept_key, &base_req_headers);
+
+        // Stage 3: Purpose-scoped TrackedSourceCache lookup (`F-LEGAL-02` + RFC 9111 `ATH-33`)
+        let mut conditional_etag: Option<String> = None;
+        let mut conditional_last_modified: Option<String> = None;
+        let mut stale_candidate: Option<CachedSource> = None;
+        if !has_private_creds && !opts.bypass_cache {
+            let now_ms = self.now_ms();
+            match self
+                .cache
+                .lookup_rfc9111(&cache_key, &base_req_headers, now_ms)
+            {
+                LookupResult::FreshHit(entry) if !opts.revalidate_cached => {
+                    let rights_state = parse_rights_state_tag(entry.rights_tag.as_deref());
+                    if RightsLedger::can_use_for_downstream(rights_state, opts.purpose) {
+                        let body_vec = entry.body.to_vec();
+                        let saved = body_vec.len();
+                        self.record_ledger(
+                            &opts,
+                            &norm_url,
+                            rights_state,
+                            AcquisitionStatus::Ok,
+                            (saved, 1, 0),
+                        );
+                        let hdr_map = vec_to_header_map(&entry.response_headers);
+                        let receipt = self.maybe_sign_allowed(&parsed_url, &body_vec, now_ms);
+                        return AcquisitionResult {
+                            status: AcquisitionStatus::Ok,
+                            http_status: 200,
+                            rights_state,
+                            content_type: entry.content_type.unwrap_or_default(),
+                            body: body_vec,
+                            headers: hdr_map,
+                            from_cache: true,
+                            revalidated_304: false,
+                            bytes_saved: saved,
+                            observed_at_ms: entry.observed_at_ms,
+                            cost_micro_usd: 0,
+                            receipt,
+                        };
+                    }
+                }
+                LookupResult::FreshHit(entry) | LookupResult::StaleCandidate(entry) => {
+                    conditional_etag = entry.etag.clone();
+                    conditional_last_modified = entry
+                        .response_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("last-modified"))
+                        .map(|(_, v)| v.clone());
+                    stale_candidate = Some(entry);
+                }
+                LookupResult::Miss => {}
+            }
+        }
+
+        // Stage 4 & 5: AIMD cwnd permit + Crawl-delay pacing + outbound fetch
+        let req_headers = self.build_egress_headers(
+            &opts,
+            &host,
+            &norm_url,
+            &clean_extra,
+            conditional_etag.as_deref(),
+        );
         let egress_req = EgressRequest {
             url: parsed_url.clone(),
             method: "GET".to_owned(),
             headers: req_headers.clone(),
             conditional_etag,
-            conditional_last_modified: None,
+            conditional_last_modified,
             accept_markdown: opts.prefer_markdown,
             timeout_ms: opts.timeout_ms,
             max_body_bytes: opts.max_body_bytes,
             tenant_partition: opts.tenant_partition.clone(),
         };
-
-        let t0 = Instant::now();
-        let resp = match self.transport.fetch(egress_req).await {
-            Ok(r) => r,
-            Err(_) => {
+        let (resp, rtt_s) = match self
+            .dispatch_permitted_fetch(&host, robots_policy.crawl_delay_ms, egress_req)
+            .await
+        {
+            Ok(v) => v,
+            Err(status) => {
                 return self.finalize_denied(
                     &norm_url,
                     Some(&parsed_url),
                     &opts,
-                    AcquisitionStatus::HttpError,
+                    status,
                     502,
                     &HashMap::new(),
                 );
             }
         };
-        let rtt_s = t0.elapsed().as_secs_f64();
+
         let code = resp.status;
         let resp_headers = normalize_response_headers(
             &resp.headers,
@@ -663,7 +1138,7 @@ impl ZeroBypassAcquirer {
             resp.etag.as_deref(),
         );
 
-        // 9. Validate 3xx redirects against SSRF policy BEFORE ever following.
+        // Validate 3xx redirects against SSRF policy BEFORE ever following.
         if (300..400).contains(&code) && code != 304 {
             if let Some(loc) = resp_headers.get("location")
                 && validate_acquisition_url(loc, &self.url_policy).is_err()
@@ -687,48 +1162,44 @@ impl ZeroBypassAcquirer {
             );
         }
 
-        // 10. Handle 304 Not Modified strong-ETag revalidation (C9.5 + SRC-ORCH-001).
+        // Handle 304 Not Modified strong-ETag revalidation (`C9.5` + `SRC-ORCH-001`)
         if code == 304 {
             let now_ms = self.now_ms();
-            let refreshed = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .refresh_304(
-                    &norm_url,
-                    opts.purpose,
-                    accept_key,
-                    resp_headers.get("etag").map(String::as_str),
-                    now_ms,
-                );
-            if let Some(entry) = refreshed {
+            let resp_hdr_vec: Vec<(String, String)> = resp_headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let outcome = self.cache.record_revalidated_304_with_headers(
+                &cache_key,
+                resp_headers.get("etag").map(String::as_str),
+                &resp_hdr_vec,
+                now_ms,
+            );
+            if matches!(outcome, RevalidationOutcome::Refreshed { .. })
+                && let Some(entry) = stale_candidate
+            {
                 self.rate
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .record_outcome(&host, rtt_s, false, None);
-                let saved = entry.body.len();
-                let _ = self
-                    .ledger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record(
-                        &opts.task_id,
-                        &norm_url,
-                        opts.purpose,
-                        entry.rights_state,
-                        AcquisitionStatus::Revalidated304,
-                        entry.body.len(),
-                        1,
-                        0,
-                    );
-                let receipt = self.maybe_sign_allowed(&parsed_url, &entry.body, now_ms);
+                let rights_state = parse_rights_state_tag(entry.rights_tag.as_deref());
+                let body_vec = entry.body.to_vec();
+                let saved = body_vec.len();
+                self.record_ledger(
+                    &opts,
+                    &norm_url,
+                    rights_state,
+                    AcquisitionStatus::Revalidated304,
+                    (saved, 1, 0),
+                );
+                let receipt = self.maybe_sign_allowed(&parsed_url, &body_vec, now_ms);
                 return AcquisitionResult {
                     status: AcquisitionStatus::Revalidated304,
                     http_status: 304,
-                    rights_state: entry.rights_state,
-                    content_type: entry.content_type,
-                    body: entry.body,
-                    headers: entry.headers,
+                    rights_state,
+                    content_type: entry.content_type.unwrap_or_default(),
+                    body: body_vec,
+                    headers: vec_to_header_map(&entry.response_headers),
                     from_cache: true,
                     revalidated_304: true,
                     bytes_saved: saved,
@@ -747,7 +1218,7 @@ impl ZeroBypassAcquirer {
             );
         }
 
-        // 11. Retry-After + AIMD origin rate accounting (C9.4).
+        // Retry-After + AIMD origin rate accounting (`C9.4`)
         let retry_after_s = resp_headers
             .get("retry-after")
             .and_then(|v| v.trim().parse::<u64>().ok());
@@ -770,22 +1241,8 @@ impl ZeroBypassAcquirer {
             );
         }
 
-        // 12. Zero-bypass challenge wall detection.
-        if is_challenge_wall(&resp_headers) {
-            return self.finalize_denied(
-                &norm_url,
-                Some(&parsed_url),
-                &opts,
-                AcquisitionStatus::ChallengeWall,
-                code,
-                &resp_headers,
-            );
-        }
-
-        // 13. HTTP 402 / RSL 1.0 micro-license payment flow (C9.6 + F-LEGAL-01/02).
+        // HTTP 402 / RSL 1.0 micro-license payment flow (`C9.6` + `F-LEGAL-01/02`)
         if code == 402 {
-            // RSL 1.0 micro-license grants R2 (Search + AiInput RAG) at most; reject AiTrain fail-closed
-            // BEFORE spending micro-USD budget.
             if !RightsLedger::can_use_for_downstream(RightsState::R2AiInputRagOnly, opts.purpose) {
                 return self.finalize_denied(
                     &norm_url,
@@ -808,25 +1265,20 @@ impl ZeroBypassAcquirer {
                 None => false,
             };
             if !authorized {
-                let deny_status = if self.budget.is_some() {
-                    AcquisitionStatus::BudgetExceeded402
-                } else {
-                    AcquisitionStatus::PaymentRequired402
-                };
                 return self.finalize_denied(
                     &norm_url,
                     Some(&parsed_url),
                     &opts,
-                    deny_status,
+                    AcquisitionStatus::BudgetExceeded402,
                     402,
                     &resp_headers,
                 );
             }
-            // Retry with authorized payment receipt token; NEVER enters shared cache (F-LEGAL-02)!
-            let mut paid_headers = req_headers;
+
+            let mut paid_headers = req_headers.clone();
             paid_headers.push((
                 "x-rsl-payment-token".to_owned(),
-                "rsl-receipt-v1-authorized".to_owned(),
+                format!("rsl-paid-{price_micro}-{}", opts.task_id),
             ));
             let paid_req = EgressRequest {
                 url: parsed_url.clone(),
@@ -839,202 +1291,55 @@ impl ZeroBypassAcquirer {
                 max_body_bytes: opts.max_body_bytes,
                 tenant_partition: opts.tenant_partition.clone(),
             };
-            let Ok(paid_resp) = self.transport.fetch(paid_req).await else {
-                return self.finalize_denied(
-                    &norm_url,
-                    Some(&parsed_url),
-                    &opts,
-                    AcquisitionStatus::HttpError,
-                    502,
-                    &resp_headers,
-                );
-            };
-            let paid_hdrs = normalize_response_headers(
-                &paid_resp.headers,
-                paid_resp.content_type.as_deref(),
-                paid_resp.etag.as_deref(),
-            );
-            if paid_resp.status != 200 {
-                return self.finalize_denied(
-                    &norm_url,
-                    Some(&parsed_url),
-                    &opts,
-                    AcquisitionStatus::PaymentRequired402,
-                    paid_resp.status,
-                    &paid_hdrs,
-                );
-            }
-            // Enforce challenge wall, AI-preference lattice (headers + HTML <meta>), and downstream
-            // purpose check on the paid 200 response too so R0/challenge/AiTrain NEVER leak (F-LEGAL-01)!
-            if is_challenge_wall(&paid_hdrs) {
-                return self.finalize_denied(
-                    &norm_url,
-                    Some(&parsed_url),
-                    &opts,
-                    AcquisitionStatus::ChallengeWall,
-                    200,
-                    &paid_hdrs,
-                );
-            }
-            let paid_body = paid_resp.body.to_vec();
-            let paid_html_for_meta = paid_hdrs
-                .get("content-type")
-                .is_none_or(|ct| ct.to_ascii_lowercase().contains("html"))
-                .then(|| std::str::from_utf8(&paid_body).ok())
-                .flatten();
-            let paid_sigs =
-                PreferenceSignals::from_headers_and_html(true, &paid_hdrs, paid_html_for_meta);
-            let (paid_allowed, _) = evaluate_ai_preferences(&paid_sigs, opts.purpose);
-            let paid_rights = match classify_rights_state(&paid_sigs) {
-                RightsState::R3AiTrainAndRagPermitted => RightsState::R2AiInputRagOnly,
-                other => other,
-            };
-            if !paid_allowed
-                || paid_rights == RightsState::R0DeniedOrProhibited
-                || !RightsLedger::can_use_for_downstream(paid_rights, opts.purpose)
+            let (paid_resp, paid_rtt) = match self
+                .dispatch_permitted_fetch(&host, robots_policy.crawl_delay_ms, paid_req)
+                .await
             {
-                return self.finalize_denied(
-                    &norm_url,
-                    Some(&parsed_url),
-                    &opts,
-                    AcquisitionStatus::PolicyDenied,
-                    200,
-                    &paid_hdrs,
-                );
-            }
-
-            let now_ms = self.now_ms();
-            let _ = self
-                .ledger
+                Ok(v) => v,
+                Err(status) => {
+                    return self.finalize_denied(
+                        &norm_url,
+                        Some(&parsed_url),
+                        &opts,
+                        status,
+                        502,
+                        &HashMap::new(),
+                    );
+                }
+            };
+            let paid_congested = paid_resp.status == 429 || paid_resp.status == 503;
+            self.rate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record(
-                    &opts.task_id,
-                    &norm_url,
-                    opts.purpose,
-                    paid_rights,
-                    AcquisitionStatus::Ok,
-                    paid_body.len(),
-                    1,
-                    price_micro,
-                );
-            let receipt = self.maybe_sign_allowed(&parsed_url, &paid_body, now_ms);
-            return AcquisitionResult {
-                status: AcquisitionStatus::Ok,
-                http_status: 200,
-                rights_state: paid_rights,
-                content_type: paid_hdrs.get("content-type").cloned().unwrap_or_default(),
-                body: paid_body,
-                headers: paid_hdrs,
-                from_cache: false,
-                revalidated_304: false,
-                bytes_saved: 0,
-                observed_at_ms: now_ms,
-                cost_micro_usd: price_micro,
-                receipt,
-            };
-        }
+                .record_outcome(&host, paid_rtt, paid_congested, None);
 
-        if code == 401 {
-            return self.finalize_denied(
+            return self.evaluate_and_finalize_ok_response(
                 &norm_url,
-                Some(&parsed_url),
+                &parsed_url,
                 &opts,
-                AcquisitionStatus::AuthFailed401,
-                401,
-                &resp_headers,
-            );
-        }
-        if code != 200 {
-            return self.finalize_denied(
-                &norm_url,
-                Some(&parsed_url),
-                &opts,
-                AcquisitionStatus::HttpError,
-                code,
-                &resp_headers,
-            );
-        }
-
-        // 14. Evaluate AI-Preference Lattice across headers AND HTML <meta> tags (C9.2 + F-LEGAL-01).
-        let body_vec = resp.body.to_vec();
-        let html_for_meta = resp_headers
-            .get("content-type")
-            .is_none_or(|ct| ct.to_ascii_lowercase().contains("html"))
-            .then(|| std::str::from_utf8(&body_vec).ok())
-            .flatten();
-        let sigs = PreferenceSignals::from_headers_and_html(true, &resp_headers, html_for_meta);
-        let (allowed, _) = evaluate_ai_preferences(&sigs, opts.purpose);
-        if !allowed {
-            // F-LEGAL-01: Zero R0 body & secret-header leak!
-            return self.finalize_denied(
-                &norm_url,
-                Some(&parsed_url),
-                &opts,
-                AcquisitionStatus::PolicyDenied,
-                200,
-                &resp_headers,
-            );
-        }
-
-        let rights_state = classify_rights_state(&sigs);
-        let content_type = resp_headers
-            .get("content-type")
-            .cloned()
-            .unwrap_or_default();
-        let now_ms = self.now_ms();
-        let entry = CachedEntry {
-            etag: resp_headers.get("etag").cloned(),
-            content_type: content_type.clone(),
-            body: body_vec.clone(),
-            headers: resp_headers.clone(),
-            rights_state,
-            observed_at_ms: now_ms,
-        };
-
-        // F-LEGAL-02: NEVER cache authenticated / WBA / API-Key / paid responses!
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .put(
-                &norm_url,
-                opts.purpose,
-                accept_key,
-                entry,
+                &robots_policy,
+                paid_resp,
+                &req_headers,
+                &cache_key,
                 has_private_creds,
-                false,
+                true,
+                price_micro,
             );
-
-        let _ = self
-            .ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(
-                &opts.task_id,
-                &norm_url,
-                opts.purpose,
-                rights_state,
-                AcquisitionStatus::Ok,
-                body_vec.len(),
-                1,
-                0,
-            );
-
-        let receipt = self.maybe_sign_allowed(&parsed_url, &body_vec, now_ms);
-        AcquisitionResult {
-            status: AcquisitionStatus::Ok,
-            http_status: 200,
-            rights_state,
-            content_type,
-            body: body_vec,
-            headers: resp_headers,
-            from_cache: false,
-            revalidated_304: false,
-            bytes_saved: 0,
-            observed_at_ms: now_ms,
-            cost_micro_usd: 0,
-            receipt,
         }
+
+        // Stage 6 + Stage 7 unified evaluation & finalization
+        self.evaluate_and_finalize_ok_response(
+            &norm_url,
+            &parsed_url,
+            &opts,
+            &robots_policy,
+            resp,
+            &req_headers,
+            &cache_key,
+            has_private_creds,
+            false,
+            0,
+        )
     }
 
     fn maybe_sign_allowed(
@@ -1055,6 +1360,32 @@ impl ZeroBypassAcquirer {
             None
         }
     }
+}
+
+fn rights_state_to_tag(rs: RightsState) -> &'static str {
+    match rs {
+        RightsState::R0DeniedOrProhibited => "R0",
+        RightsState::R1SearchLinkOnly => "R1",
+        RightsState::R2AiInputRagOnly => "R2",
+        RightsState::R3AiTrainAndRagPermitted => "R3",
+    }
+}
+
+fn parse_rights_state_tag(tag: Option<&str>) -> RightsState {
+    match tag {
+        Some("R1") => RightsState::R1SearchLinkOnly,
+        Some("R2") => RightsState::R2AiInputRagOnly,
+        Some("R3") => RightsState::R3AiTrainAndRagPermitted,
+        _ => RightsState::R0DeniedOrProhibited,
+    }
+}
+
+fn vec_to_header_map(headers: &[(String, String)]) -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(headers.len());
+    for (k, v) in headers {
+        map.insert(k.clone(), v.clone());
+    }
+    map
 }
 
 fn normalize_response_headers(
@@ -1084,20 +1415,4 @@ fn normalize_response_headers(
             .or_insert_with(|| et.to_owned());
     }
     map
-}
-
-fn is_challenge_wall(headers: &HashMap<String, String>) -> bool {
-    if headers
-        .get("cf-mitigated")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("challenge"))
-    {
-        return true;
-    }
-    if headers.get("x-amzn-waf-action").is_some_and(|v| {
-        let low = v.to_ascii_lowercase();
-        low.contains("captcha") || low.contains("challenge")
-    }) {
-        return true;
-    }
-    false
 }
