@@ -1,0 +1,1 @@
+https://metadata.azure.internal/metadata/instance

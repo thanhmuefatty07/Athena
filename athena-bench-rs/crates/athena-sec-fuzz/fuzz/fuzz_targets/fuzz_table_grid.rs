@@ -1,12 +1,16 @@
 #![no_main]
 
-//! `libFuzzer` target for tolerant table grid expansion and bounded header grounding
-//! (`SRC-TABLE-001`).
+//! `libFuzzer` target for tolerant table grid expansion, bounded header grounding,
+//! and `ATH-44` oversized table degradation (`SRC-TABLE-001`, `ATH-44`).
+
+use std::fmt::Write as _;
 
 use arbitrary::Arbitrary;
+use athena_core::{ProjectionOptions, project_html};
 use athena_core_v2::table::{Cell, Row, expand_tolerant_with_slot_limit, ground_grid_cells};
 use athena_sec_fuzz::cloudflare_regressions::ground_grid_cells_bounded;
 use libfuzzer_sys::fuzz_target;
+use url::Url;
 
 #[derive(Arbitrary, Debug)]
 struct FuzzCell {
@@ -57,6 +61,23 @@ fuzz_target!(|input: TableFuzzInput| {
                 .collect(),
         })
         .collect();
+
+    let mut html = String::from("<html><body><table>");
+    for r in &rows {
+        html.push_str("<tr>");
+        for c in &r.cells {
+            let tag = if c.is_header { "th" } else { "td" };
+            let _ = write!(
+                html,
+                "<{tag} rowspan=\"{}\" colspan=\"{}\">{}</{tag}>",
+                c.rowspan, c.colspan, c.text
+            );
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</table></body></html>");
+    let base = Url::parse("https://example.org/table-fuzz").expect("valid base url");
+    let _ = project_html(&html, &base, &ProjectionOptions::default());
 
     if let Ok(grid) = expand_tolerant_with_slot_limit(&rows, max_rows, max_cols, max_slots) {
         assert!(grid.slots.len() <= max_rows);

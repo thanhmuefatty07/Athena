@@ -26,9 +26,13 @@ loom = "0.7.3"
 
 [target.'cfg(not(loom))'.dev-dependencies]
 athena-core = { path = "../../../crates/athena-core", version = "=0.1.0" }
+athena-legal = { path = "../../../crates/athena-legal", version = "=0.1.0" }
+athena-mcp = { path = "../../../crates/athena-mcp", version = "=0.1.0" }
+athena-net = { path = "../../../crates/athena-net", version = "=0.1.0" }
 criterion = "0.8.2"
 divan = "0.1.21"
 futures-util = "0.3"
+http = "1.6"
 proptest = "1.12.0"
 tempfile.workspace = true
 

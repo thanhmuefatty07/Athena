@@ -25,18 +25,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      RUSTUP_TOOLCHAIN: '1.99.1'
+      RUSTUP_TOOLCHAIN: '1.100.1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
         with:
-          toolchain: '1.99.1'
+          toolchain: '1.100.1'
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: audit-1.99.1
+          key: audit-1.100.1
           workspaces: |
             .
             crates
@@ -301,7 +301,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ['1.99.1', 'stable']
+        toolchain: ['1.100.1', 'stable']
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
@@ -369,7 +369,7 @@ jobs:
           cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast \
             -E 'not test(dual_clock_python_sota_ipc_parity_and_zero_fork)'
       - name: Generate and validate athena-sec-fuzz SARIF v2.1.0 security report
-        if: matrix.toolchain == '1.99.1'
+        if: matrix.toolchain == '1.100.1'
         shell: bash
         run: |
           set -euo pipefail
@@ -384,7 +384,7 @@ jobs:
           test -s "${sarif_dir}/results.sarif"
           test -s "${sarif_dir}/sec_fuzz_summary.json"
       - name: Upload SARIF v2.1.0 report as workflow artifact
-        if: matrix.toolchain == '1.99.1'
+        if: matrix.toolchain == '1.100.1'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: athena-sec-fuzz-sarif-${{ github.run_id }}
@@ -394,7 +394,7 @@ jobs:
             ${{ runner.temp }}/athena-sarif/results.sarif
             ${{ runner.temp }}/athena-sarif/sec_fuzz_summary.json
       - name: Upload SARIF v2.1.0 to GitHub Code Scanning
-        if: matrix.toolchain == '1.99.1'
+        if: matrix.toolchain == '1.100.1'
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
@@ -405,18 +405,18 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     env:
-      RUSTUP_TOOLCHAIN: '1.99.1'
+      RUSTUP_TOOLCHAIN: '1.100.1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
         with:
-          toolchain: '1.99.1'
+          toolchain: '1.100.1'
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: linux-arm64-1.99.1
+          key: linux-arm64-1.100.1
           workspaces: |
             .
             crates
@@ -486,7 +486,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
         with:
-          toolchain: '1.99.1'
+          toolchain: '1.100.1'
           components: rustfmt, clippy
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
         with:
@@ -572,7 +572,7 @@ jobs:
             --lib --bins
           run_asan_step athena_sec_fuzz cargo test --locked --target x86_64-unknown-linux-gnu \
             --manifest-path athena-bench-rs/Cargo.toml \
-            -p athena-sec-fuzz --test adversarial_suite
+            -p athena-sec-fuzz --test adversarial_suite --test phase0_redteam_regressions
       - name: Run ThreadSanitizer on SingleFlight, SourceCache, and Bandit concurrency primitives
         shell: bash
         env:
@@ -600,7 +600,7 @@ jobs:
       - name: Run exhaustive Loom concurrency verification (athena-sec-fuzz)
         shell: bash
         env:
-          RUSTUP_TOOLCHAIN: '1.99.1'
+          RUSTUP_TOOLCHAIN: '1.100.1'
           RUSTFLAGS: '--cfg loom'
         run: |
           set -euo pipefail

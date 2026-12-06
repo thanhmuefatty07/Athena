@@ -1,9 +1,10 @@
 #![no_main]
 
 //! `libFuzzer` target for HTML projection, comment unwrapping, and RAG IPI sanitization
-//! (`SRC-IPI-001`, `SRC-PROJ-001`, `SRC-PROJ-002`).
+//! (`SRC-IPI-001`, `SRC-PROJ-001`, `SRC-PROJ-002`, `ATH-05`, `ATH-08`, `ATH-38`, `ATH-44`).
 
 use arbitrary::Arbitrary;
+use athena_core::{ProjectionOptions, project_bytes, project_html, render_projected_markdown};
 use athena_core_v2::projection::{
     BoilerplatePolicy, CommentUnwrapPolicy, ParseLimits, extract_annas_archive_records,
     parse_html_with_limits,
@@ -21,7 +22,8 @@ struct HtmlFuzzInput {
 }
 
 fuzz_target!(|input: HtmlFuzzInput| {
-    let html_cow = String::from_utf8_lossy(&input.html_bytes);
+    let bounded_bytes = &input.html_bytes[..input.html_bytes.len().min(65_536)];
+    let html_cow = String::from_utf8_lossy(bounded_bytes);
     let html = if html_cow.len() > 16_384 {
         let mut end = 16_384;
         while !html_cow.is_char_boundary(end) {
@@ -55,6 +57,24 @@ fuzz_target!(|input: HtmlFuzzInput| {
 
     if let Ok(proj) = parse_html_with_limits(html, &base, limits) {
         let _records = extract_annas_archive_records(&proj);
+    }
+
+    let opts = ProjectionOptions::default();
+    if let Ok(proj_bytes) = project_bytes(bounded_bytes, Some("text/html"), None, &base, &opts) {
+        let md = render_projected_markdown(&proj_bytes);
+        assert!(
+            !md.chars()
+                .any(|c| (0xE0000..=0xE007F).contains(&u32::from(c))),
+            "Unicode Tag code point survived athena-core byte projection"
+        );
+    }
+    if let Ok(proj_html) = project_html(html, &base, &opts) {
+        let md = render_projected_markdown(&proj_html);
+        assert!(
+            !md.chars()
+                .any(|c| (0xE0000..=0xE007F).contains(&u32::from(c))),
+            "Unicode Tag code point survived athena-core HTML projection"
+        );
     }
 
     let sanitized = sanitize_html_for_rag(html, &base);

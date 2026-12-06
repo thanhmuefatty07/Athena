@@ -547,6 +547,11 @@ fn libfuzzer_seed_corpus_replay_all_five_targets_zero_crashes() {
                         athena_core::project_bytes(&bytes, Some("text/html"), None, &base, &opts);
                 }
                 "fuzz_ip_ssrf" => {
+                    let _ = athena_net::ip_policy::validate_and_canonicalize_url(
+                        text.trim(),
+                        &athena_net::ip_policy::SsrfPolicy::strict(),
+                    );
+                    let _ = athena_legal::robots::RobotsTxtPolicy::from_http_response(200, &bytes);
                     let _ = athena_sec_fuzz::claude_bughunter::validate_url_and_pinned_ip(
                         &text,
                         &[std::net::IpAddr::V4(std::net::Ipv4Addr::new(
@@ -560,6 +565,9 @@ fn libfuzzer_seed_corpus_replay_all_five_targets_zero_crashes() {
                     );
                 }
                 "fuzz_math_ast" => {
+                    let opts = athena_core::ProjectionOptions::default();
+                    let _ =
+                        athena_core::project_bytes(&bytes, Some("text/html"), None, &base, &opts);
                     let _ = athena_sec_fuzz::cloudflare_regressions::iterative_mathml_to_latex(
                         &text, 64, 4_096,
                     );
@@ -585,8 +593,8 @@ fn libfuzzer_seed_corpus_replay_all_five_targets_zero_crashes() {
         }
     }
     assert!(
-        total_replayed >= 12,
-        "expected >=12 seeds replayed, got {total_replayed}"
+        total_replayed >= 22,
+        "expected >=22 seeds replayed, got {total_replayed}"
     );
     println!(
         "LIBFUZZER_SEED_CORPUS_REPLAY_PASS: targets=5 seeds_replayed={total_replayed} crashes=0"
