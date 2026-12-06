@@ -338,6 +338,11 @@ pub struct CachedSource {
     pub base_bytes: usize,
     pub prepared_rank: Option<Arc<PreparedRank>>,
     pub prepared_rank_bytes: usize,
+    pub response_headers: Vec<(String, String)>,
+    pub must_revalidate: bool,
+    pub ttl_override_ms: Option<u64>,
+    pub request_vary_headers: Vec<(String, String)>,
+    pub rights_tag: Option<String>,
 }
 
 impl CachedSource {
@@ -363,6 +368,61 @@ impl CachedSource {
             base_bytes,
             prepared_rank: None,
             prepared_rank_bytes: 0,
+            response_headers: Vec::new(),
+            must_revalidate: false,
+            ttl_override_ms: None,
+            request_vary_headers: Vec::new(),
+            rights_tag: None,
+        }
+    }
+
+    /// Constructs a [`CachedSource`] from full HTTP response & request headers while enforcing
+    /// RFC 9111 `Cache-Control` (`no-cache`, `max-age`), `Expires`, and `Vary` metadata.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_http_response(
+        status: u16,
+        content_type: Option<String>,
+        etag: Option<String>,
+        response_headers: Vec<(String, String)>,
+        request_headers: &[(String, String)],
+        body: Bytes,
+        observed_at_ms: u64,
+        rights_tag: Option<String>,
+    ) -> Self {
+        let freshness = parse_rfc9111_freshness(&response_headers, observed_at_ms);
+        let request_vary_headers = extract_vary_snapshot(freshness.vary.as_deref(), request_headers);
+        let hdr_bytes: usize = response_headers
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()))
+            .sum();
+        let vary_bytes: usize = request_vary_headers
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()))
+            .sum();
+        let meta_bytes = content_type.as_ref().map_or(0, String::len)
+            + etag.as_ref().map_or(0, String::len)
+            + freshness.vary.as_ref().map_or(0, String::len)
+            + rights_tag.as_ref().map_or(0, String::len)
+            + hdr_bytes
+            + vary_bytes
+            + size_of::<Self>();
+        let base_bytes = body.len().saturating_add(meta_bytes).max(64);
+        Self {
+            status,
+            content_type,
+            etag,
+            vary: freshness.vary,
+            body,
+            observed_at_ms,
+            base_bytes,
+            prepared_rank: None,
+            prepared_rank_bytes: 0,
+            response_headers,
+            must_revalidate: freshness.must_revalidate,
+            ttl_override_ms: freshness.ttl_override_ms,
+            request_vary_headers,
+            rights_tag,
         }
     }
 
@@ -383,6 +443,11 @@ impl CachedSource {
             base_bytes: base_bytes.max(1),
             prepared_rank: None,
             prepared_rank_bytes: 0,
+            response_headers: Vec::new(),
+            must_revalidate: false,
+            ttl_override_ms: None,
+            request_vary_headers: Vec::new(),
+            rights_tag: None,
         }
     }
 
@@ -561,12 +626,8 @@ impl CacheShard {
     }
 
     fn remove_from_queues(&mut self, key: &SourceKey) {
-        if let Some(pos) = self.main_queue.iter().position(|k| k == key) {
-            self.main_queue.remove(pos);
-        }
-        if let Some(pos) = self.small_queue.iter().position(|k| k == key) {
-            self.small_queue.remove(pos);
-        }
+        self.main_queue.retain(|k| k != key);
+        self.small_queue.retain(|k| k != key);
     }
 
     fn push_ghost(&mut self, key: SourceKey, max_ghost: usize) {
@@ -595,7 +656,7 @@ impl CacheShard {
                 let pos = self
                     .main_queue
                     .iter()
-                    .position(|k| protect_key != Some(k) || self.entries.len() == 1)?;
+                    .position(|k| protect_key != Some(k))?;
                 let victim_key = self.main_queue.remove(pos)?;
                 let slot = self.entries.remove(&victim_key)?;
                 Some((victim_key, slot))
@@ -607,7 +668,7 @@ impl CacheShard {
                     let Some(k) = self.small_queue.pop_front() else {
                         break;
                     };
-                    if protect_key == Some(&k) && self.entries.len() > 1 {
+                    if protect_key == Some(&k) {
                         self.small_queue.push_back(k);
                         continue;
                     }
@@ -629,7 +690,7 @@ impl CacheShard {
                     let Some(k) = self.main_queue.pop_front() else {
                         break;
                     };
-                    if protect_key == Some(&k) && self.entries.len() > 1 {
+                    if protect_key == Some(&k) {
                         self.main_queue.push_back(k);
                         continue;
                     }
@@ -647,7 +708,7 @@ impl CacheShard {
                 let fallback_key = self
                     .entries
                     .iter()
-                    .filter(|&(k, _)| protect_key != Some(k) || self.entries.len() == 1)
+                    .filter(|&(k, _)| protect_key != Some(k))
                     .min_by_key(|(_, s)| s.touch_seq)
                     .map(|(k, _)| k.clone())?;
                 self.remove_from_queues(&fallback_key);
@@ -659,7 +720,7 @@ impl CacheShard {
                 if let Some(pos) = self
                     .small_queue
                     .iter()
-                    .position(|k| protect_key != Some(k) || self.entries.len() == 1)
+                    .position(|k| protect_key != Some(k))
                     && let Some(k) = self.small_queue.remove(pos)
                     && let Some(slot) = self.entries.remove(&k)
                 {
@@ -668,7 +729,7 @@ impl CacheShard {
                 if let Some(pos) = self
                     .main_queue
                     .iter()
-                    .position(|k| protect_key != Some(k) || self.entries.len() == 1)
+                    .position(|k| protect_key != Some(k))
                     && let Some(k) = self.main_queue.remove(pos)
                     && let Some(slot) = self.entries.remove(&k)
                 {
@@ -677,7 +738,7 @@ impl CacheShard {
                 let fallback_key = self
                     .entries
                     .iter()
-                    .filter(|&(k, _)| protect_key != Some(k) || self.entries.len() == 1)
+                    .filter(|&(k, _)| protect_key != Some(k))
                     .min_by_key(|(_, s)| (s.freq, s.touch_seq))
                     .map(|(k, _)| k.clone())?;
                 self.remove_from_queues(&fallback_key);
@@ -690,7 +751,7 @@ impl CacheShard {
     fn oldest_evictable_seq(&self, protect_key: Option<&SourceKey>) -> Option<u64> {
         self.entries
             .iter()
-            .filter(|&(k, _)| protect_key != Some(k) || self.entries.len() == 1)
+            .filter(|&(k, _)| protect_key != Some(k))
             .map(|(_, s)| s.touch_seq)
             .min()
     }
@@ -761,8 +822,42 @@ impl TrackedSourceCache {
         (self.hasher.hash_key(key) as usize) & (CACHE_SHARDS - 1)
     }
 
-    /// Looks up a cached source. Respects `key.bypass_cache` (`SRC-ORCH-005`) and TTL freshness.
+    /// Returns `true` iff an HTTP response is eligible for shared caching under RFC 9111 + `F-LEGAL-02`.
+    #[must_use]
+    pub fn is_shared_cacheable_http(
+        status: u16,
+        response_headers: &[(String, String)],
+        is_private_or_authenticated: bool,
+        is_paid_receipt: bool,
+    ) -> bool {
+        if status != 200 || is_private_or_authenticated || is_paid_receipt {
+            return false;
+        }
+        parse_rfc9111_freshness(response_headers, 0).storeable
+    }
+
+    /// Looks up a cached source. Respects `key.bypass_cache` (`SRC-ORCH-005`), RFC 9111
+    /// `Cache-Control: no-cache` / `max-age=0` / `Expires`, and TTL freshness.
     pub fn lookup(&self, key: &SourceKey, now_ms: u64) -> LookupResult {
+        self.lookup_internal(key, None, now_ms)
+    }
+
+    /// Looks up a cached source with full RFC 9111 `Vary` nominating-header validation (`ATH-33`).
+    pub fn lookup_rfc9111(
+        &self,
+        key: &SourceKey,
+        req_headers: &[(String, String)],
+        now_ms: u64,
+    ) -> LookupResult {
+        self.lookup_internal(key, Some(req_headers), now_ms)
+    }
+
+    fn lookup_internal(
+        &self,
+        key: &SourceKey,
+        req_headers: Option<&[(String, String)]>,
+        now_ms: u64,
+    ) -> LookupResult {
         if !self.config.is_enabled() {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return LookupResult::Miss;
@@ -778,13 +873,26 @@ impl TrackedSourceCache {
             .unwrap_or_else(PoisonError::into_inner);
         shard.sketch.increment(key);
 
-        let ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
+        let default_ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
         let seq = self.touch_clock.fetch_add(1, Ordering::Relaxed) + 1;
         let is_lru = self.config.policy == CachePolicy::Lru;
 
         if let Some(slot) = shard.entries.get_mut(key) {
+            if let Some(req_hdrs) = req_headers
+                && !vary_headers_match(
+                    slot.source.vary.as_deref(),
+                    &slot.source.request_vary_headers,
+                    req_hdrs,
+                )
+            {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return LookupResult::Miss;
+            }
+
+            let effective_ttl_ms = slot.source.ttl_override_ms.unwrap_or(default_ttl_ms);
             let age_ms = now_ms.saturating_sub(slot.cached_at_ms);
-            let is_fresh = ttl_ms > 0 && age_ms < ttl_ms;
+            let is_fresh =
+                !slot.source.must_revalidate && effective_ttl_ms > 0 && age_ms < effective_ttl_ms;
             if is_fresh {
                 slot.last_accessed_ms = now_ms;
                 slot.touch_seq = seq;
@@ -1019,6 +1127,18 @@ impl TrackedSourceCache {
         response_etag: Option<&str>,
         now_ms: u64,
     ) -> RevalidationOutcome {
+        self.record_revalidated_304_with_headers(key, response_etag, &[], now_ms)
+    }
+
+    /// Validates an HTTP `304 Not Modified` response using strict strong-ETag matching,
+    /// refreshes `observed_at_ms` & TTL timestamp, and applies updated RFC 9111 headers.
+    pub fn record_revalidated_304_with_headers(
+        &self,
+        key: &SourceKey,
+        response_etag: Option<&str>,
+        response_headers: &[(String, String)],
+        now_ms: u64,
+    ) -> RevalidationOutcome {
         if !self.config.is_enabled() {
             return RevalidationOutcome::Disabled;
         }
@@ -1059,6 +1179,13 @@ impl TrackedSourceCache {
             .etag
             .clone()
             .expect("strong_etag_matches_for_304 verified Some");
+        if !response_headers.is_empty() {
+            let freshness = parse_rfc9111_freshness(response_headers, now_ms);
+            slot.source.must_revalidate = freshness.must_revalidate;
+            if freshness.ttl_override_ms.is_some() {
+                slot.source.ttl_override_ms = freshness.ttl_override_ms;
+            }
+        }
         slot.source.observed_at_ms = now_ms;
         slot.cached_at_ms = now_ms;
         slot.last_accessed_ms = now_ms;
@@ -1178,6 +1305,257 @@ impl TrackedSourceCache {
             silent_drops: 0,
         }
     }
+}
+
+
+/// Parsed RFC 9111 response caching directives (`Cache-Control`, `Expires`, `Vary`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rfc9111Freshness {
+    pub storeable: bool,
+    pub must_revalidate: bool,
+    pub ttl_override_ms: Option<u64>,
+    pub vary: Option<String>,
+}
+
+/// Parses RFC 9111 `Cache-Control`, `Expires`, `Date`, `Vary`, and private-response headers.
+#[must_use]
+pub fn parse_rfc9111_freshness(
+    headers: &[(String, String)],
+    now_unix_ms: u64,
+) -> Rfc9111Freshness {
+    let mut storeable = true;
+    let mut must_revalidate = false;
+    let mut max_age_s: Option<u64> = None;
+    let mut s_maxage_s: Option<u64> = None;
+    let mut expires_raw: Option<&str> = None;
+    let mut date_ms: Option<u64> = None;
+    let mut vary_parts: Vec<String> = Vec::new();
+
+    for (k, v) in headers {
+        let kl = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match kl.as_str() {
+            "set-cookie" | "www-authenticate" | "x-rsl-receipt" => {
+                storeable = false;
+            }
+            "vary" if !val.is_empty() => {
+                vary_parts.push(val.to_owned());
+            }
+            "date" => {
+                date_ms = parse_http_date_unix_ms(val);
+            }
+            "expires" => {
+                expires_raw = Some(val);
+            }
+            "cache-control" => {
+                for dir in val.split(',') {
+                    let d = dir.trim().to_ascii_lowercase();
+                    if d.is_empty() {
+                        continue;
+                    }
+                    if d == "no-store" || d == "private" {
+                        storeable = false;
+                    } else if d == "no-cache"
+                        || d.starts_with("no-cache=")
+                        || d == "must-revalidate"
+                        || d == "proxy-revalidate"
+                    {
+                        must_revalidate = true;
+                    } else if let Some(rest) = d.strip_prefix("s-maxage=") {
+                        if let Ok(secs) = rest.trim_matches('"').parse::<u64>() {
+                            s_maxage_s = Some(secs);
+                        }
+                    } else if let Some(rest) = d.strip_prefix("max-age=")
+                        && let Ok(secs) = rest.trim_matches('"').parse::<u64>()
+                    {
+                        max_age_s = Some(secs);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ttl_override_ms = if let Some(secs) = s_maxage_s.or(max_age_s) {
+        Some(secs.saturating_mul(1_000))
+    } else if let Some(exp) = expires_raw {
+        let ref_ms = date_ms.unwrap_or(now_unix_ms);
+        match parse_http_date_unix_ms(exp) {
+            Some(exp_ms) if exp_ms > ref_ms => Some(exp_ms.saturating_sub(ref_ms)),
+            _ => Some(0), // RFC 9111 §5.3: past, "0", "-1", or invalid Expires => immediately stale
+        }
+    } else {
+        None
+    };
+
+    let vary = if vary_parts.is_empty() {
+        None
+    } else {
+        Some(vary_parts.join(", "))
+    };
+
+    Rfc9111Freshness {
+        storeable,
+        must_revalidate,
+        ttl_override_ms,
+        vary,
+    }
+}
+
+/// Captures canonicalized `(lowercase_name, normalized_value)` pairs for every nominating
+/// header named in `Vary`.
+#[must_use]
+pub fn extract_vary_snapshot(
+    vary: Option<&str>,
+    request_headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    let Some(vary_str) = vary else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = vary_str
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "*")
+        .collect();
+    names.sort();
+    names.dedup();
+
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let joined = collect_header_values(&name, request_headers);
+        out.push((name, joined));
+    }
+    out
+}
+
+/// Verifies RFC 9111 §4.1 `Vary` matching between stored nominating headers and a new request.
+#[must_use]
+pub fn vary_headers_match(
+    vary: Option<&str>,
+    stored_vary_headers: &[(String, String)],
+    req_headers: &[(String, String)],
+) -> bool {
+    let Some(vary_str) = vary else {
+        return true;
+    };
+    for raw_name in vary_str.split(',') {
+        let name = raw_name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        if name == "*" {
+            return false;
+        }
+        let stored_val = stored_vary_headers
+            .iter()
+            .find(|(k, _)| k == &name)
+            .map_or("", |(_, v)| v.as_str());
+        let req_val = collect_header_values(&name, req_headers);
+        if stored_val != req_val {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_header_values(name_lower: &str, headers: &[(String, String)]) -> String {
+    let mut vals: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name_lower))
+        .map(|(_, v)| v.trim())
+        .collect();
+    if vals.is_empty() {
+        String::new()
+    } else if vals.len() == 1 {
+        vals.pop().unwrap_or_default().to_owned()
+    } else {
+        vals.join(", ")
+    }
+}
+
+/// Parses RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, RFC 850, or `asctime`) into Unix milliseconds.
+#[must_use]
+pub fn parse_http_date_unix_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Strip optional weekday prefix ("Wed, " or "Wednesday, ")
+    let rest = if let Some((_, after_comma)) = s.split_once(',') {
+        after_comma.trim()
+    } else {
+        s
+    };
+    let tokens: Vec<&str> = rest.split([' ', '-']).filter(|t| !t.is_empty()).collect();
+    let (day, month, year, time_tok) = if (tokens.len() == 4 || tokens.len() == 5)
+        && tokens[0].bytes().all(|b| b.is_ascii_digit())
+    {
+        // IMF-fixdate / RFC 850: "21 Oct 2015 07:28:00 [GMT]" or "21-Oct-15 07:28:00 [GMT]"
+        let d: u64 = tokens[0].parse().ok()?;
+        let m = parse_month(tokens[1])?;
+        let mut y: i64 = tokens[2].parse().ok()?;
+        if y < 100 {
+            y += if y >= 70 { 1900 } else { 2000 };
+        }
+        (d, m, y, tokens[3])
+    } else if tokens.len() == 5 && parse_month(tokens[1]).is_some() {
+        // asctime: "Wed Oct 21 07:28:00 2015"
+        let m = parse_month(tokens[1])?;
+        let d: u64 = tokens[2].parse().ok()?;
+        let y: i64 = tokens[4].parse().ok()?;
+        (d, m, y, tokens[3])
+    } else {
+        return None;
+    };
+
+    if year < 1970 || !(1..=31).contains(&day) {
+        return None;
+    }
+    let hms: Vec<&str> = time_tok.split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: u64 = hms[0].parse().ok()?;
+    let min: u64 = hms[1].parse().ok()?;
+    let sec: u64 = hms[2].parse().ok()?;
+    if hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let total_secs = days
+        .saturating_mul(86_400)
+        .saturating_add(hour * 3_600)
+        .saturating_add(min * 60)
+        .saturating_add(sec);
+    Some(total_secs.saturating_mul(1_000))
+}
+
+fn parse_month(m: &str) -> Option<i64> {
+    match m.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: u64) -> Option<u64> {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    u64::try_from(days_since_epoch).ok()
 }
 
 #[cfg(all(test, not(loom)))]

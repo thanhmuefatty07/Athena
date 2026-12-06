@@ -4,20 +4,23 @@
 //! Enforces:
 //! - Compile-time mutually exclusive TLS backends (`tls-aws-lc` default vs `tls-ring`).
 //! - Strict SSRF URL validation, `#fragment` stripping (`D9`), IPv6 `%zone` & decimal/octal IP
-//!   rejection, and pre-dial DNS pinning via `reqwest::ClientBuilder::resolve_to_addrs`.
+//!   rejection, unified redirect re-validation, and async pre-dial DNS pinning with bounded TTL
+//!   cache inside ONE total `tokio::time::timeout_at` deadline (`ATH-02`, `ATH-18`, `ATH-35`).
 //! - Bounded streaming reads with ZERO premature 4 KiB Identity truncation (`SRC-NET-001`),
 //!   multi-header `Content-Encoding` rejection (`SRC-NET-001`), raw-deflate `mod 31 == 0`
 //!   fallback (`D8`), and cumulative multi-member GZIP budgets (`SRC-NET-002`).
-//! - `Accept: text/markdown` + `Vary: Accept` negotiation and `304 Not Modified` conditional
-//!   ETag revalidation (`SRC-ORCH-001`).
-//! - Native QUIC/HTTP/3 client powered by `quinn` + `h3` + `h3-quinn`.
+//! - `Accept: text/markdown` + `Vary: Accept` negotiation, header deduplication, and `304 Not
+//!   Modified` conditional ETag revalidation (`SRC-ORCH-001`).
+//! - Pooled QUIC/HTTP/3 `quinn::Endpoint` + active connection pool per `(origin, pinned_ip)`
+//!   with TLS `server_name == host` SAN verification.
 
 use crate::cache::strong_etag_matches_for_304;
 use crate::compression::{
     CompressionError, DecompressionBudget, decompress_body, parse_content_encoding_header_map,
 };
 use crate::ip_policy::{
-    ClientPoolKey, SsrfError, SsrfPolicy, resolve_and_pin_target, validate_and_canonicalize_url,
+    BoundedDnsCache, ClientPoolKey, SsrfError, SsrfPolicy, resolve_and_pin_target_with_deadline,
+    validate_and_canonicalize_url, validate_redirect_target, validate_resolved_addrs,
 };
 use crate::{NetConfig, active_tls_backend};
 use athena_core::{
@@ -28,7 +31,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures_util::StreamExt;
 use reqwest::header::{
     ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, VARY,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, LOCATION, VARY,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -54,6 +57,8 @@ pub enum TransportError {
     InvalidHeader(String),
     #[error("invalid HTTP method `{0}`")]
     InvalidMethod(String),
+    #[error("too many redirects (exceeded {limit})")]
+    TooManyRedirects { limit: usize },
     #[error("HTTP/3 transport error: {0}")]
     Http3(String),
     #[error("request timed out after {0:?}")]
@@ -114,12 +119,13 @@ pub fn active_rustls_provider() -> Arc<quinn::rustls::crypto::CryptoProvider> {
     }
 }
 
+/// Pool key for `reqwest::Client` instances (`ATH-18`: excludes `request_timeout` so varying
+/// per-request deadlines never churn connection pools).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PinnedClientCacheKey {
     pool_key: ClientPoolKey,
     https_only: bool,
     connect_timeout: Duration,
-    request_timeout: Duration,
 }
 
 struct PooledClientEntry {
@@ -127,13 +133,40 @@ struct PooledClientEntry {
     created_at: Instant,
 }
 
-/// Hardened direct HTTP/1.1, HTTP/2, and QUIC/HTTP/3 egress transport with pre-dial DNS pinning.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct H3PoolKey {
+    scheme: String,
+    host: String,
+    port: u16,
+    pinned_addr: SocketAddr,
+}
+
+struct PooledH3Entry {
+    conn: quinn::Connection,
+    send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    driver_task: tokio::task::JoinHandle<()>,
+    created_at: Instant,
+}
+
+impl Drop for PooledH3Entry {
+    fn drop(&mut self) {
+        self.driver_task.abort();
+        self.conn.close(0u32.into(), b"pool_evict");
+    }
+}
+
+/// Hardened direct HTTP/1.1, HTTP/2, and QUIC/HTTP/3 egress transport with async DNS pinning,
+/// `quinn::Endpoint` + connection pooling, and single-deadline enforcement.
 pub struct HardenedHttpTransport {
     config: NetConfig,
     ssrf_policy: SsrfPolicy,
     decompression_budget: DecompressionBudget,
     user_agent: String,
+    dns_cache: BoundedDnsCache,
     pinned_clients: Mutex<HashMap<PinnedClientCacheKey, PooledClientEntry>>,
+    h3_endpoint_v4: Mutex<Option<quinn::Endpoint>>,
+    h3_endpoint_v6: Mutex<Option<quinn::Endpoint>>,
+    h3_connections: Mutex<HashMap<H3PoolKey, PooledH3Entry>>,
     custom_root_certs_der: Vec<Vec<u8>>,
 }
 
@@ -154,7 +187,11 @@ impl HardenedHttpTransport {
             config,
             ssrf_policy,
             user_agent: "AthenaVNext/0.1 (+https://athena.local/bot)".to_owned(),
+            dns_cache: BoundedDnsCache::default(),
             pinned_clients: Mutex::new(HashMap::new()),
+            h3_endpoint_v4: Mutex::new(None),
+            h3_endpoint_v6: Mutex::new(None),
+            h3_connections: Mutex::new(HashMap::new()),
             custom_root_certs_der: Vec::new(),
         }
     }
@@ -182,16 +219,30 @@ impl HardenedHttpTransport {
         &self.ssrf_policy
     }
 
+    #[must_use]
+    pub fn pooled_client_count(&self) -> usize {
+        self.pinned_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    #[must_use]
+    pub fn h3_pool_len(&self) -> usize {
+        self.h3_connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     fn get_or_build_pinned_client(
         &self,
         pool_key: &ClientPoolKey,
-        request_timeout: Duration,
     ) -> Result<reqwest::Client, TransportError> {
         let cache_key = PinnedClientCacheKey {
             pool_key: pool_key.clone(),
             https_only: self.ssrf_policy.https_only,
             connect_timeout: self.config.connect_timeout,
-            request_timeout,
         };
         let now = Instant::now();
         {
@@ -210,7 +261,6 @@ impl HardenedHttpTransport {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(self.config.connect_timeout)
-            .timeout(request_timeout)
             .pool_max_idle_per_host(8)
             .pool_idle_timeout(CLIENT_POOL_TTL)
             .user_agent(&self.user_agent)
@@ -251,10 +301,70 @@ impl HardenedHttpTransport {
         Ok(client)
     }
 
-    /// Executes an HTTP/1.1 or HTTP/2 request with strict SSRF validation, pre-dial DNS pinning,
-    /// `Accept: text/markdown` negotiation, `304` strong-ETag verification, and bounded streaming
-    /// decompression (zero 4 KiB Identity truncation).
+    fn effective_timeout(&self, req: &EgressRequest) -> Duration {
+        if req.timeout_ms > 0 {
+            Duration::from_millis(req.timeout_ms)
+        } else {
+            self.config.request_timeout
+        }
+    }
+
+    /// Executes an HTTP/1.1 or HTTP/2 request with strict SSRF validation, async pre-dial DNS
+    /// pinning inside ONE total `timeout_at` deadline across DNS + connect + headers + full body,
+    /// deduplicated request headers, and SSRF redirect location validation.
     pub async fn fetch_http(&self, req: EgressRequest) -> Result<EgressResponse, TransportError> {
+        let timeout = self.effective_timeout(&req);
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.fetch_http_once_with_deadline(req, timeout, deadline)
+            .await
+    }
+
+    /// Executes an HTTP/1.1 or HTTP/2 request following up to `max_redirects` SSRF-validated
+    /// redirects under a single shared deadline.
+    pub async fn fetch_http_with_redirects(
+        &self,
+        mut req: EgressRequest,
+        max_redirects: usize,
+    ) -> Result<EgressResponse, TransportError> {
+        let timeout = self.effective_timeout(&req);
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        for hop in 0..=max_redirects {
+            let resp = self
+                .fetch_http_once_with_deadline(req.clone(), timeout, deadline)
+                .await?;
+            if !(300..400).contains(&resp.status) || resp.status == 304 {
+                return Ok(resp);
+            }
+            let Some((_, loc)) = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            else {
+                return Ok(resp);
+            };
+            let next_target = validate_redirect_target(&resp.final_url, loc, &self.ssrf_policy)?;
+            if hop == max_redirects {
+                return Err(TransportError::TooManyRedirects {
+                    limit: max_redirects,
+                });
+            }
+            if matches!(resp.status, 301..=303) && !req.method.eq_ignore_ascii_case("HEAD") {
+                req.method = "GET".to_owned();
+            }
+            req.url = next_target.url;
+        }
+        Err(TransportError::TooManyRedirects {
+            limit: max_redirects,
+        })
+    }
+
+    async fn fetch_http_once_with_deadline(
+        &self,
+        req: EgressRequest,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<EgressResponse, TransportError> {
         let started = Instant::now();
         initialize_tls_provider()?;
 
@@ -262,57 +372,33 @@ impl HardenedHttpTransport {
             .inspect_err(|e| {
                 tracing::warn!(error = %e, "athena-net SSRF URL validation denied");
             })?;
-        let pool_key = resolve_and_pin_target(&target, &self.ssrf_policy)
-            .await
-            .inspect_err(|e| {
-                tracing::warn!(host = %target.host, error = %e, "athena-net pre-dial DNS pinning denied");
-            })?;
+        let pool_key = resolve_and_pin_target_with_deadline(
+            &target,
+            &self.ssrf_policy,
+            deadline,
+            Some(&self.dns_cache),
+        )
+        .await
+        .map_err(|e| match e {
+            SsrfError::DnsTimeout(_) => TransportError::Timeout(timeout),
+            other => TransportError::Ssrf(other),
+        })
+        .inspect_err(|e| {
+            tracing::warn!(host = %target.host, error = %e, "athena-net pre-dial DNS pinning denied");
+        })?;
 
-        let timeout = if req.timeout_ms > 0 {
-            Duration::from_millis(req.timeout_ms)
-        } else {
-            self.config.request_timeout
-        };
         let max_body = req.max_body_bytes.min(self.config.max_body_bytes).max(1);
-        let client = self.get_or_build_pinned_client(&pool_key, timeout)?;
+        let client = self.get_or_build_pinned_client(&pool_key)?;
 
         let method = reqwest::Method::from_bytes(req.method.trim().as_bytes())
             .map_err(|_| TransportError::InvalidMethod(req.method.clone()))?;
+        let req_headers = build_request_headers(&req, &self.config)?;
 
-        let mut builder = client
+        let builder = client
             .request(method, target.url.clone())
-            .header(ACCEPT_ENCODING, "zstd, br, gzip, deflate, identity");
+            .headers(req_headers);
 
-        let accept_header = if req.accept_markdown && self.config.accept_markdown {
-            "text/markdown, text/html;q=0.9, application/json;q=0.8, text/plain;q=0.5"
-        } else {
-            "text/html, application/json;q=0.9, text/plain;q=0.5"
-        };
-        builder = builder.header(ACCEPT, accept_header);
-
-        if let Some(etag) = &req.conditional_etag {
-            let val = HeaderValue::from_str(etag)
-                .map_err(|_| TransportError::InvalidHeader("If-None-Match".to_owned()))?;
-            builder = builder.header(IF_NONE_MATCH, val);
-        }
-        if let Some(lm) = &req.conditional_last_modified {
-            let val = HeaderValue::from_str(lm)
-                .map_err(|_| TransportError::InvalidHeader("If-Modified-Since".to_owned()))?;
-            builder = builder.header(IF_MODIFIED_SINCE, val);
-        }
-        for (name, value) in &req.headers {
-            // Never allow callers to override Accept-Encoding or Host on pinned egress.
-            if name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("host") {
-                continue;
-            }
-            let hn = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| TransportError::InvalidHeader(name.clone()))?;
-            let hv = HeaderValue::from_str(value)
-                .map_err(|_| TransportError::InvalidHeader(name.clone()))?;
-            builder = builder.header(hn, hv);
-        }
-
-        let response = tokio::time::timeout(timeout, builder.send())
+        let response = tokio::time::timeout_at(deadline, builder.send())
             .await
             .map_err(|_| TransportError::Timeout(timeout))?
             .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
@@ -320,6 +406,14 @@ impl HardenedHttpTransport {
         let status = response.status().as_u16();
         let protocol = format_http_version(response.version());
         let resp_headers = response.headers().clone();
+
+        // Enforce unified SSRF validation on any 3xx Location before returning to caller.
+        if (300..400).contains(&status)
+            && status != 304
+            && let Some(loc) = header_str(&resp_headers, LOCATION)
+        {
+            validate_redirect_target(&target.url, &loc, &self.ssrf_policy)?;
+        }
 
         // SRC-NET-001: inspect ALL Content-Encoding header lines before touching body bytes.
         let encoding = parse_content_encoding_header_map(&resp_headers)?;
@@ -352,10 +446,10 @@ impl HardenedHttpTransport {
             return Err(TransportError::BodyTooLarge { limit: max_body });
         }
 
-        // SRC-NET-001 fix: stream FULL wire body up to `max_body` with ZERO 4 KiB early break!
+        // SRC-NET-001 + ATH-18: stream FULL wire body up to `max_body` under ONE total deadline.
         let mut wire = BytesMut::new();
         let mut stream = response.bytes_stream();
-        while let Some(chunk_res) = tokio::time::timeout(timeout, stream.next())
+        while let Some(chunk_res) = tokio::time::timeout_at(deadline, stream.next())
             .await
             .map_err(|_| TransportError::Timeout(timeout))?
         {
@@ -392,31 +486,18 @@ impl HardenedHttpTransport {
         })
     }
 
-    /// Executes a real QUIC / HTTP/3 (`quinn` + `h3` + `h3-quinn`) request against a pre-validated
-    /// pinned [`SocketAddr`] using the active compiled TLS backend (`aws-lc-rs` or `ring`).
-    pub async fn fetch_http3_pinned(
-        &self,
-        req: EgressRequest,
-        pinned_addr: SocketAddr,
-    ) -> Result<EgressResponse, TransportError> {
-        let started = Instant::now();
-        initialize_tls_provider()?;
-
-        let target = validate_and_canonicalize_url(req.url.as_str(), &self.ssrf_policy)?;
-        let pool_key =
-            crate::ip_policy::validate_resolved_addrs(&target, &[pinned_addr], &self.ssrf_policy)?;
-        let dial_addr = pool_key.resolved_addrs[0];
-
-        let timeout = if req.timeout_ms > 0 {
-            Duration::from_millis(req.timeout_ms)
+    fn get_or_init_h3_endpoint(&self, is_ipv6: bool) -> Result<quinn::Endpoint, TransportError> {
+        let slot = if is_ipv6 {
+            &self.h3_endpoint_v6
         } else {
-            self.config.request_timeout
+            &self.h3_endpoint_v4
         };
-        let deadline = tokio::time::Instant::now() + timeout;
-        let max_body = req.max_body_bytes.min(self.config.max_body_bytes).max(1);
-
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ep) = guard.as_ref() {
+            return Ok(ep.clone());
+        }
         let quic_client_cfg = self.build_quinn_client_config()?;
-        let bind_addr: SocketAddr = if dial_addr.is_ipv6() {
+        let bind_addr: SocketAddr = if is_ipv6 {
             "[::]:0".parse().expect("valid ipv6 wildcard")
         } else {
             "0.0.0.0:0".parse().expect("valid ipv4 wildcard")
@@ -424,10 +505,35 @@ impl HardenedHttpTransport {
         let mut endpoint = quinn::Endpoint::client(bind_addr)
             .map_err(|e| TransportError::Http3(format!("quinn client endpoint: {e}")))?;
         endpoint.set_default_client_config(quic_client_cfg);
+        *guard = Some(endpoint.clone());
+        Ok(endpoint)
+    }
 
+    async fn acquire_h3_sender(
+        &self,
+        pool_key: &H3PoolKey,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, TransportError> {
+        let now = Instant::now();
+        {
+            let mut pool = self
+                .h3_connections
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pool.retain(|_, v| {
+                v.conn.close_reason().is_none()
+                    && now.duration_since(v.created_at) < CLIENT_POOL_TTL
+            });
+            if let Some(hit) = pool.get(pool_key) {
+                return Ok(hit.send_request.clone());
+            }
+        }
+
+        let endpoint = self.get_or_init_h3_endpoint(pool_key.pinned_addr.is_ipv6())?;
         let conn = tokio::time::timeout_at(deadline, async {
             endpoint
-                .connect(dial_addr, &target.host)
+                .connect(pool_key.pinned_addr, &pool_key.host)
                 .map_err(|e| TransportError::Http3(format!("quic connect: {e}")))?
                 .await
                 .map_err(|e| TransportError::Http3(format!("quic handshake: {e}")))
@@ -436,7 +542,7 @@ impl HardenedHttpTransport {
         .map_err(|_| TransportError::Timeout(timeout))??;
 
         let h3_conn = h3_quinn::Connection::new(conn.clone());
-        let (mut driver, mut send_request) =
+        let (mut driver, send_request) =
             tokio::time::timeout_at(deadline, h3::client::new(h3_conn))
                 .await
                 .map_err(|_| TransportError::Timeout(timeout))?
@@ -445,71 +551,153 @@ impl HardenedHttpTransport {
         let driver_task = tokio::spawn(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
-        let driver_guard = H3DriverGuard::new(conn, driver_task);
+
+        let cloned_sender = send_request.clone();
+        {
+            let mut pool = self
+                .h3_connections
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pool.len() >= MAX_POOLED_CLIENTS
+                && let Some(oldest_key) = pool
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+            {
+                pool.remove(&oldest_key);
+            }
+            pool.insert(
+                pool_key.clone(),
+                PooledH3Entry {
+                    conn,
+                    send_request,
+                    driver_task,
+                    created_at: Instant::now(),
+                },
+            );
+        }
+
+        Ok(cloned_sender)
+    }
+
+    fn invalidate_h3_sender(&self, pool_key: &H3PoolKey) {
+        let mut pool = self
+            .h3_connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pool.remove(pool_key);
+    }
+
+    /// Executes a pooled QUIC / HTTP/3 (`quinn` + `h3` + `h3-quinn`) request against a
+    /// pre-validated pinned [`SocketAddr`] using the active compiled TLS backend (`aws-lc-rs` or `ring`).
+    ///
+    /// Reuses a single `quinn::Endpoint` (UDP socket) and pools active QUIC connections per
+    /// `(origin, pinned_ip)` while enforcing `server_name == target.host` TLS SAN verification.
+    pub async fn fetch_http3_pinned(
+        &self,
+        req: EgressRequest,
+        pinned_addr: SocketAddr,
+    ) -> Result<EgressResponse, TransportError> {
+        let started = Instant::now();
+        initialize_tls_provider()?;
+
+        let timeout = self.effective_timeout(&req);
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let target = validate_and_canonicalize_url(req.url.as_str(), &self.ssrf_policy)?;
+        let pool_key =
+            validate_resolved_addrs(&target, &[pinned_addr], &self.ssrf_policy)?;
+        let dial_addr = pool_key.resolved_addrs[0];
+        let max_body = req.max_body_bytes.min(self.config.max_body_bytes).max(1);
+
+        let h3_key = H3PoolKey {
+            scheme: target.url.scheme().to_owned(),
+            host: target.host.clone(),
+            port: target.port,
+            pinned_addr: dial_addr,
+        };
 
         let method = reqwest::Method::from_bytes(req.method.trim().as_bytes())
             .map_err(|_| TransportError::InvalidMethod(req.method.clone()))?;
-        let mut h = HeaderMap::new();
-        h.insert(
-            ACCEPT_ENCODING,
-            HeaderValue::from_static("zstd, br, gzip, deflate, identity"),
-        );
-        let accept_val = if req.accept_markdown && self.config.accept_markdown {
-            HeaderValue::from_static(
-                "text/markdown, text/html;q=0.9, application/json;q=0.8, text/plain;q=0.5",
-            )
-        } else {
-            HeaderValue::from_static("text/html, application/json;q=0.9, text/plain;q=0.5")
-        };
-        h.insert(ACCEPT, accept_val);
-        if let Some(etag) = &req.conditional_etag {
-            let hv = HeaderValue::from_str(etag)
-                .map_err(|_| TransportError::InvalidHeader("If-None-Match".to_owned()))?;
-            h.insert(IF_NONE_MATCH, hv);
-        }
-        if let Some(lm) = &req.conditional_last_modified {
-            let hv = HeaderValue::from_str(lm)
-                .map_err(|_| TransportError::InvalidHeader("If-Modified-Since".to_owned()))?;
-            h.insert(IF_MODIFIED_SINCE, hv);
-        }
-        for (name, value) in &req.headers {
-            if name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("host") {
-                continue;
-            }
-            let hn = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| TransportError::InvalidHeader(name.clone()))?;
-            let hv = HeaderValue::from_str(value)
-                .map_err(|_| TransportError::InvalidHeader(name.clone()))?;
-            h.insert(hn, hv);
-        }
-
-        let mut http_req = default_arg_for_send_request(
+        let h = build_request_headers(&req, &self.config)?;
+        let mut http_req_template = default_arg_for_send_request(
             h3::client::SendRequest::<h3_quinn::OpenStreams, Bytes>::send_request,
         );
-        *http_req.method_mut() = method;
-        *http_req.uri_mut() = target
+        *http_req_template.method_mut() = method;
+        *http_req_template.uri_mut() = target
             .url
             .as_str()
             .parse()
             .map_err(|e| TransportError::Http3(format!("invalid h3 uri: {e}")))?;
-        *http_req.headers_mut() = h;
+        *http_req_template.headers_mut() = h;
 
-        let mut req_stream = tokio::time::timeout_at(deadline, send_request.send_request(http_req))
-            .await
-            .map_err(|_| TransportError::Timeout(timeout))?
-            .map_err(|e| TransportError::Http3(format!("h3 send_request: {e}")))?;
-        tokio::time::timeout_at(deadline, req_stream.finish())
-            .await
-            .map_err(|_| TransportError::Timeout(timeout))?
-            .map_err(|e| TransportError::Http3(format!("h3 finish: {e}")))?;
+        let (status, resp_headers, wire) = tokio::time::timeout_at(deadline, async {
+            let mut attempt = 0u8;
+            let mut req_stream = loop {
+                attempt += 1;
+                let mut send_request = self
+                    .acquire_h3_sender(&h3_key, timeout, deadline)
+                    .await?;
+                let http_req = http_req_template.clone();
 
-        let resp = tokio::time::timeout_at(deadline, req_stream.recv_response())
-            .await
-            .map_err(|_| TransportError::Timeout(timeout))?
-            .map_err(|e| TransportError::Http3(format!("h3 recv_response: {e}")))?;
+                match send_request.send_request(http_req).await {
+                    Ok(stream) => break stream,
+                    Err(_) if attempt == 1 => {
+                        self.invalidate_h3_sender(&h3_key);
+                        continue;
+                    }
+                    Err(e) => {
+                        self.invalidate_h3_sender(&h3_key);
+                        return Err(TransportError::Http3(format!("h3 send_request: {e}")));
+                    }
+                }
+            };
 
-        let status = resp.status().as_u16();
-        let resp_headers = resp.headers().clone();
+            req_stream
+                .finish()
+                .await
+                .map_err(|e| TransportError::Http3(format!("h3 finish: {e}")))?;
+
+            let resp = req_stream
+                .recv_response()
+                .await
+                .map_err(|e| TransportError::Http3(format!("h3 recv_response: {e}")))?;
+
+            let status = resp.status().as_u16();
+            let resp_headers = resp.headers().clone();
+
+            if (300..400).contains(&status)
+                && status != 304
+                && let Some(loc) = header_str(&resp_headers, LOCATION)
+            {
+                validate_redirect_target(&target.url, &loc, &self.ssrf_policy)?;
+            }
+
+            let mut wire = BytesMut::new();
+            if status != 304 {
+                while let Some(mut chunk) = req_stream
+                    .recv_data()
+                    .await
+                    .map_err(|e| TransportError::Http3(format!("h3 recv_data: {e}")))?
+                {
+                    let remaining = chunk.remaining();
+                    if wire.len().saturating_add(remaining) > max_body {
+                        return Err(TransportError::BodyTooLarge { limit: max_body });
+                    }
+                    while chunk.has_remaining() {
+                        let slice = chunk.chunk();
+                        wire.extend_from_slice(slice);
+                        let len = slice.len();
+                        chunk.advance(len);
+                    }
+                }
+            }
+
+            Ok((status, resp_headers, wire))
+        })
+        .await
+        .map_err(|_| TransportError::Timeout(timeout))??;
+
         let encoding = parse_content_encoding_header_map(&resp_headers)?;
         let content_type = header_str(&resp_headers, CONTENT_TYPE);
         let etag = header_str(&resp_headers, ETAG);
@@ -517,7 +705,6 @@ impl HardenedHttpTransport {
         let flat_headers = flatten_headers(&resp_headers);
 
         if status == 304 {
-            driver_guard.finish(b"done");
             let revalidated_304 =
                 strong_etag_matches_for_304(req.conditional_etag.as_deref(), etag.as_deref());
             return Ok(EgressResponse {
@@ -533,27 +720,6 @@ impl HardenedHttpTransport {
                 provenance: build_provenance("athena-net-h3", started, vary, None),
             });
         }
-
-        let mut wire = BytesMut::new();
-        while let Some(mut chunk) = tokio::time::timeout_at(deadline, req_stream.recv_data())
-            .await
-            .map_err(|_| TransportError::Timeout(timeout))?
-            .map_err(|e| TransportError::Http3(format!("h3 recv_data: {e}")))?
-        {
-            let remaining = chunk.remaining();
-            if wire.len().saturating_add(remaining) > max_body {
-                driver_guard.finish(b"body_too_large");
-                return Err(TransportError::BodyTooLarge { limit: max_body });
-            }
-            while chunk.has_remaining() {
-                let slice = chunk.chunk();
-                wire.extend_from_slice(slice);
-                let len = slice.len();
-                chunk.advance(len);
-            }
-        }
-
-        driver_guard.finish(b"done");
 
         let budget = DecompressionBudget {
             max_output_bytes: max_body,
@@ -602,6 +768,66 @@ impl HardenedHttpTransport {
     }
 }
 
+fn build_request_headers(
+    req: &EgressRequest,
+    config: &NetConfig,
+) -> Result<HeaderMap, TransportError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT_ENCODING,
+        HeaderValue::from_static("zstd, br, gzip, deflate, identity"),
+    );
+
+    let caller_accept = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        .map(|(_, v)| v.as_str());
+
+    let accept_val = if req.accept_markdown && config.accept_markdown {
+        HeaderValue::from_static(
+            "text/markdown, text/html;q=0.9, application/json;q=0.8, text/plain;q=0.5",
+        )
+    } else if let Some(custom) = caller_accept {
+        HeaderValue::from_str(custom)
+            .map_err(|_| TransportError::InvalidHeader("Accept".to_owned()))?
+    } else {
+        HeaderValue::from_static("text/html, application/json;q=0.9, text/plain;q=0.5")
+    };
+    headers.insert(ACCEPT, accept_val);
+
+    if let Some(etag) = &req.conditional_etag {
+        let hv = HeaderValue::from_str(etag)
+            .map_err(|_| TransportError::InvalidHeader("If-None-Match".to_owned()))?;
+        headers.insert(IF_NONE_MATCH, hv);
+    }
+    if let Some(lm) = &req.conditional_last_modified {
+        let hv = HeaderValue::from_str(lm)
+            .map_err(|_| TransportError::InvalidHeader("If-Modified-Since".to_owned()))?;
+        headers.insert(IF_MODIFIED_SINCE, hv);
+    }
+
+    for (name, value) in &req.headers {
+        // Never allow callers to override Accept-Encoding, Host, or duplicate managed headers.
+        if name.eq_ignore_ascii_case("accept-encoding")
+            || name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("accept")
+            || (req.conditional_etag.is_some() && name.eq_ignore_ascii_case("if-none-match"))
+            || (req.conditional_last_modified.is_some()
+                && name.eq_ignore_ascii_case("if-modified-since"))
+        {
+            continue;
+        }
+        let hn = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| TransportError::InvalidHeader(name.clone()))?;
+        let hv = HeaderValue::from_str(value)
+            .map_err(|_| TransportError::InvalidHeader(name.clone()))?;
+        headers.insert(hn, hv);
+    }
+
+    Ok(headers)
+}
+
 impl EgressTransport for HardenedHttpTransport {
     fn name(&self) -> &'static str {
         "athena-net-hardened-http"
@@ -646,38 +872,6 @@ fn format_http_version(version: reqwest::Version) -> String {
         reqwest::Version::HTTP_2 => "h2".to_owned(),
         reqwest::Version::HTTP_3 => "h3".to_owned(),
         _ => "http/unknown".to_owned(),
-    }
-}
-
-struct H3DriverGuard {
-    conn: quinn::Connection,
-    driver_task: tokio::task::JoinHandle<()>,
-    closed: bool,
-}
-
-impl H3DriverGuard {
-    fn new(conn: quinn::Connection, driver_task: tokio::task::JoinHandle<()>) -> Self {
-        Self {
-            conn,
-            driver_task,
-            closed: false,
-        }
-    }
-
-    fn finish(mut self, reason: &'static [u8]) {
-        self.conn.close(0u32.into(), reason);
-        self.driver_task.abort();
-        self.closed = true;
-    }
-}
-
-impl Drop for H3DriverGuard {
-    fn drop(&mut self) {
-        if !self.closed {
-            self.conn.close(0u32.into(), b"aborted");
-            self.driver_task.abort();
-            self.closed = true;
-        }
     }
 }
 
@@ -767,7 +961,8 @@ mod tests {
                                 .chain(body.iter().copied())
                                 .collect()
                             } else {
-                                let body = format!("<html><body>{}</body></html>", "<p>nav</p>".repeat(80));
+                                let body =
+                                    format!("<html><body>{}</body></html>", "<p>nav</p>".repeat(80));
                                 format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nVary: Accept\r\nETag: \"html-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                     body.len(),
@@ -784,7 +979,8 @@ mod tests {
                             }
                         }
                         "/reval-mismatch" => {
-                            b"HTTP/1.1 304 Not Modified\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n".to_vec()
+                            b"HTTP/1.1 304 Not Modified\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n"
+                                .to_vec()
                         }
                         "/stacked-ce" => {
                             let gz = encode_gzip(b"hello").unwrap();
@@ -797,7 +993,6 @@ mod tests {
                             hdr
                         }
                         "/identity-large" => {
-                            // > 16 KiB identity response containing a word early: must NOT truncate at 4 KiB!
                             let mut body = b"<html><body><p>cf-chl-early</p>".to_vec();
                             body.extend(vec![b'Z'; 20_000]);
                             body.extend_from_slice(b"</body></html>");
@@ -859,8 +1054,9 @@ mod tests {
             HardenedHttpTransport::new(NetConfig::default(), SsrfPolicy::loopback_for_tests(false));
         let dyn_transport: &dyn EgressTransport = &transport;
 
-        // 1. Accept: text/markdown + Vary: Accept negotiation + fragment stripping (D9)
-        let md_req = get_request(Url::parse(&format!("http://{addr}/markdown#sec1")).unwrap());
+        // Verify PinnedClientCacheKey does NOT churn when request timeout_ms varies!
+        let mut md_req = get_request(Url::parse(&format!("http://{addr}/markdown#sec1")).unwrap());
+        md_req.timeout_ms = 5_000;
         let md_resp = dyn_transport.fetch(md_req).await.expect("markdown fetch");
         assert_eq!(md_resp.status, 200);
         assert!(md_resp.final_url.fragment().is_none());
@@ -876,11 +1072,14 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k.eq_ignore_ascii_case("vary") && v.contains("Accept"))
         );
+        assert_eq!(transport.pooled_client_count(), 1);
 
         let mut html_req = get_request(Url::parse(&format!("http://{addr}/markdown")).unwrap());
         html_req.accept_markdown = false;
+        html_req.timeout_ms = 12_345;
         let html_resp = dyn_transport.fetch(html_req).await.expect("html fetch");
         assert!(md_resp.body.len() < html_resp.body.len());
+        assert_eq!(transport.pooled_client_count(), 1);
 
         // 2. 304 strong ETag match vs mismatch (SRC-ORCH-001)
         let mut r304_ok = get_request(Url::parse(&format!("http://{addr}/reval-match")).unwrap());
@@ -1049,7 +1248,6 @@ mod tests {
                     .send_data(Bytes::from_static(b"# Athena HTTP/3 QUIC Verified\n"))
                     .await;
                 let _ = stream.finish().await;
-                // Keep connection alive until client finishes reading and closes cleanly.
                 let _ = h3_srv.accept().await;
             }
         });
