@@ -318,7 +318,7 @@ async fn live_f_mcp_02_authenticated_tenant_binding_and_sub_ms_cancel() {
 
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // 5a. Attacker authenticated as `tenant-attacker` tries cross-tenant cancel (no body tenant_id) => 403!
+    // 5a. ATH-21: Attacker trying cross-tenant cancel returns constant 202 (no 403/202 oracle) and MUST NOT cancel victim!
     let (st_cross1, body_cross1) = post_mcp_bearer(
         addr,
         &host,
@@ -331,13 +331,9 @@ async fn live_f_mcp_02_authenticated_tenant_binding_and_sub_ms_cancel() {
         }),
     )
     .await;
-    assert_eq!(st_cross1, 403);
-    assert_eq!(
-        body_cross1
-            .pointer("/error/message")
-            .and_then(Value::as_str),
-        Some("CROSS_TENANT_CANCEL_FORBIDDEN")
-    );
+    assert_eq!(st_cross1, 202);
+    assert_eq!(body_cross1, json!({ "status": "accepted" }));
+    assert_eq!(srv.state.active_inflight_count(), 1);
 
     // 5b. Attacker authenticated as `tenant-attacker` spoofs JSON body `params.tenant_id = "tenant-owner"` => 403!
     let (st_cross2, body_cross2) = post_mcp_bearer(
@@ -406,9 +402,9 @@ async fn live_f_mcp_02_authenticated_tenant_binding_and_sub_ms_cancel() {
     );
     assert_eq!(
         srv.state
-            .cross_tenant_cancel_rejections
+            .tenant_override_rejections
             .load(std::sync::atomic::Ordering::Acquire),
-        1
+        2
     );
 
     srv.shutdown().await;
@@ -1014,8 +1010,8 @@ async fn audit_defect_2_inflight_no_cross_tenant_overwrite_drop_guard_and_strict
     // Victim's entry MUST still be present (active_inflight == 1)!
     assert_eq!(srv.state.active_inflight_count(), 1);
 
-    // Attacker trying to cancel victim's slot MUST STILL get HTTP 403!
-    let (st_atk_cancel, _) = post_mcp_bearer(
+    // ATH-21: Attacker trying to cancel victim's slot returns constant 202 (zero oracle) and leaves victim inflight untouched!
+    let (st_atk_cancel, body_atk_cancel) = post_mcp_bearer(
         addr,
         &host,
         "tenant-attacker",
@@ -1027,7 +1023,9 @@ async fn audit_defect_2_inflight_no_cross_tenant_overwrite_drop_guard_and_strict
         }),
     )
     .await;
-    assert_eq!(st_atk_cancel, 403);
+    assert_eq!(st_atk_cancel, 202);
+    assert_eq!(body_atk_cancel, json!({ "status": "accepted" }));
+    assert_eq!(srv.state.active_inflight_count(), 1);
 
     // Victim's own cancel MUST STILL succeed and cancel victim's slow RPC!
     let (st_vic_cancel, _) = post_mcp_bearer(

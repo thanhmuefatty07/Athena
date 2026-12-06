@@ -1,5 +1,6 @@
-//! `F-MCP-03` Fix: Mandatory Slowloris header-read timeout, keep-alive idle timeout,
-//! body-read timeout, backend execution deadline, and strict request body-size cap.
+//! `F-MCP-03` & `ATH-06` Fix: Global `Arc<Semaphore>` max-connections cap, mandatory Slowloris
+//! header-read timeout, header-size cap, keep-alive idle timeout, body-read timeout, backend
+//! execution deadline, and strict request body-size cap.
 
 use crate::error::{McpError, McpResult};
 use serde::{Deserialize, Serialize};
@@ -7,11 +8,18 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep};
+
+/// Default maximum concurrent accepted TCP connections (`ATH-06`).
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+/// Maximum HTTP request header block size before `\r\n\r\n` (`64 KiB`, `ATH-06`).
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Bounded Slowloris HTTP, keep-alive, body, and backend timeout policy (`F-MCP-03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,20 +85,32 @@ enum StreamReadPhase {
     KeepAliveIdle,
 }
 
-/// TCP stream wrapper enforcing wire-level Slowloris `header_read_timeout` and
-/// `keep_alive_timeout` cleanly without `unsafe` code (`F-MCP-03`).
+/// TCP stream wrapper enforcing wire-level Slowloris `header_read_timeout`, `keep_alive_timeout`,
+/// header size cap, and holding the global connection semaphore permit until dropped (`F-MCP-03` / `ATH-06`).
 pub struct BoundedTimeoutStream {
     inner: TcpStream,
     header_timeout: Duration,
     keep_alive_timeout: Duration,
     phase: StreamReadPhase,
     crlf_state: u8,
+    header_bytes_read: usize,
     deadline: Option<Pin<Box<Sleep>>>,
+    _conn_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl BoundedTimeoutStream {
     #[must_use]
     pub fn new(inner: TcpStream, header_timeout: Duration, keep_alive_timeout: Duration) -> Self {
+        Self::with_permit(inner, header_timeout, keep_alive_timeout, None)
+    }
+
+    #[must_use]
+    pub fn with_permit(
+        inner: TcpStream,
+        header_timeout: Duration,
+        keep_alive_timeout: Duration,
+        conn_permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
         let _ = inner.set_nodelay(true);
         Self {
             inner,
@@ -98,15 +118,24 @@ impl BoundedTimeoutStream {
             keep_alive_timeout,
             phase: StreamReadPhase::ReadingHeaders,
             crlf_state: 0,
+            header_bytes_read: 0,
             deadline: Some(Box::pin(tokio::time::sleep_until(
                 Instant::now() + header_timeout,
             ))),
+            _conn_permit: conn_permit,
         }
     }
 
-    fn advance_header_terminator(&mut self, bytes: &[u8]) {
+    fn advance_header_terminator(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut st = self.crlf_state;
         for &b in bytes {
+            self.header_bytes_read = self.header_bytes_read.saturating_add(1);
+            if self.header_bytes_read > MAX_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "http header exceeded MAX_HEADER_BYTES (ATH-06)",
+                ));
+            }
             st = match (st, b) {
                 (0, b'\r') => 1,
                 (1, b'\n') => 2,
@@ -126,6 +155,26 @@ impl BoundedTimeoutStream {
             self.phase = StreamReadPhase::HeadersComplete;
             self.deadline = None;
         }
+        Ok(())
+    }
+
+    const fn timeout_message(&self) -> &'static str {
+        match self.phase {
+            StreamReadPhase::ReadingHeaders => "http header read timeout (F-MCP-03)",
+            StreamReadPhase::KeepAliveIdle => "http keep-alive idle timeout (F-MCP-03)",
+            StreamReadPhase::HeadersComplete => "http stream timeout (F-MCP-03)",
+        }
+    }
+
+    fn arm_keep_alive_deadline(&mut self, cx: &mut Context<'_>) {
+        self.phase = StreamReadPhase::KeepAliveIdle;
+        self.crlf_state = 0;
+        self.header_bytes_read = 0;
+        let mut sleep = Box::pin(tokio::time::sleep_until(
+            Instant::now() + self.keep_alive_timeout,
+        ));
+        let _ = sleep.as_mut().poll(cx);
+        self.deadline = Some(sleep);
     }
 }
 
@@ -135,8 +184,6 @@ impl AsyncRead for BoundedTimeoutStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // F-MCP-03: Check deadline BEFORE reading from the socket so a Slowloris client
-        // dripping 1 byte every few milliseconds cannot extend past `header_read_timeout`.
         if let Some(deadline) = self.deadline.as_mut()
             && deadline.as_mut().poll(cx).is_ready()
         {
@@ -154,19 +201,22 @@ impl AsyncRead for BoundedTimeoutStream {
                     let newly_read = buf.filled()[before..after].to_vec();
                     match self.phase {
                         StreamReadPhase::KeepAliveIdle => {
-                            // First byte of a new pipelined/keep-alive request received:
-                            // arm header_read_timeout until `\r\n\r\n` finishes.
                             self.phase = StreamReadPhase::ReadingHeaders;
                             self.crlf_state = 0;
+                            self.header_bytes_read = 0;
                             let mut sleep = Box::pin(tokio::time::sleep_until(
                                 Instant::now() + self.header_timeout,
                             ));
                             let _ = sleep.as_mut().poll(cx);
                             self.deadline = Some(sleep);
-                            self.advance_header_terminator(&newly_read);
+                            if let Err(err) = self.advance_header_terminator(&newly_read) {
+                                return Poll::Ready(Err(err));
+                            }
                         }
                         StreamReadPhase::ReadingHeaders => {
-                            self.advance_header_terminator(&newly_read);
+                            if let Err(err) = self.advance_header_terminator(&newly_read) {
+                                return Poll::Ready(Err(err));
+                            }
                         }
                         StreamReadPhase::HeadersComplete => {}
                     }
@@ -185,16 +235,6 @@ impl AsyncRead for BoundedTimeoutStream {
                 }
                 Poll::Pending
             }
-        }
-    }
-}
-
-impl BoundedTimeoutStream {
-    const fn timeout_message(&self) -> &'static str {
-        match self.phase {
-            StreamReadPhase::ReadingHeaders => "http header read timeout (F-MCP-03)",
-            StreamReadPhase::KeepAliveIdle => "http keep-alive idle timeout (F-MCP-03)",
-            StreamReadPhase::HeadersComplete => "http stream timeout (F-MCP-03)",
         }
     }
 }
@@ -237,35 +277,58 @@ impl AsyncWrite for BoundedTimeoutStream {
     }
 }
 
-impl BoundedTimeoutStream {
-    fn arm_keep_alive_deadline(&mut self, cx: &mut Context<'_>) {
-        self.phase = StreamReadPhase::KeepAliveIdle;
-        self.crlf_state = 0;
-        let mut sleep = Box::pin(tokio::time::sleep_until(
-            Instant::now() + self.keep_alive_timeout,
-        ));
-        // Poll immediately with the connection task's waker so Tokio registers the timer
-        // even when hyper does not re-poll `poll_read` after flushing (`read_blocked == true`).
-        let _ = sleep.as_mut().poll(cx);
-        self.deadline = Some(sleep);
-    }
-}
-
-/// `axum::serve::Listener` wrapping every accepted TCP connection in [`BoundedTimeoutStream`].
+/// `axum::serve::Listener` wrapping every accepted TCP connection in [`BoundedTimeoutStream`]
+/// bounded by a global `Arc<Semaphore>` max-connections cap (`ATH-06`).
 pub struct BoundedTimeoutListener {
     inner: TcpListener,
     header_timeout: Duration,
     keep_alive_timeout: Duration,
+    conn_sem: Arc<Semaphore>,
+    max_connections: usize,
 }
 
 impl BoundedTimeoutListener {
     #[must_use]
     pub fn new(inner: TcpListener, header_timeout: Duration, keep_alive_timeout: Duration) -> Self {
+        Self::with_max_connections(
+            inner,
+            header_timeout,
+            keep_alive_timeout,
+            DEFAULT_MAX_CONNECTIONS,
+        )
+    }
+
+    #[must_use]
+    pub fn with_max_connections(
+        inner: TcpListener,
+        header_timeout: Duration,
+        keep_alive_timeout: Duration,
+        max_connections: usize,
+    ) -> Self {
+        let max_connections = max_connections.max(1);
         Self {
             inner,
             header_timeout,
             keep_alive_timeout,
+            conn_sem: Arc::new(Semaphore::new(max_connections)),
+            max_connections,
         }
+    }
+
+    #[must_use]
+    pub fn semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.conn_sem)
+    }
+
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.max_connections
+            .saturating_sub(self.conn_sem.available_permits())
     }
 }
 
@@ -275,18 +338,24 @@ impl axum::serve::Listener for BoundedTimeoutListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
+            let Ok(permit) = Arc::clone(&self.conn_sem).acquire_owned().await else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
             match self.inner.accept().await {
                 Ok((stream, addr)) => {
                     return (
-                        BoundedTimeoutStream::new(
+                        BoundedTimeoutStream::with_permit(
                             stream,
                             self.header_timeout,
                             self.keep_alive_timeout,
+                            Some(permit),
                         ),
                         addr,
                     );
                 }
                 Err(_) => {
+                    drop(permit);
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }

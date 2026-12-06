@@ -39,14 +39,8 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
 
 [advisories]
-# Keep global vulnerability and unmaintained checks enabled; ignore ONLY these 3 verified Phase-A advisories:
+# Keep global vulnerability and unmaintained checks enabled; ignore ONLY verified unmaintained transitive:
 ignore = [
-  # url 2.5.8 Url::origin() nested blob: overflow; verified 0 origin( call sites in src/; root Cargo.lock & 8 locks/*.lock pinned by libraries.py:LOCK_SHA256
-  { id = "RUSTSEC-2026-0592", reason = "url 2.5.8 Url::origin() nested blob: overflow; zero origin( call sites in src/; locked by Phase-A pins" },
-  # rmcp 3.7.0 Streamable HTTP client buffering; mcp_sdk/rust enables server-only transports; pinned rmcp = "=3.7.0"
-  { id = "RUSTSEC-2026-0462", reason = "rmcp 3.7.0 client buffering advisory; server-only transports enabled; pinned rmcp = =3.7.0" },
-  # chrono 0.4.45 unmaintained, transitive via rmcp 3.7.0 & schemars 1.2.3; "No safe upgrade available"
-  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 unmaintained transitive via rmcp 3.7.0 & schemars 1.2.3; No safe upgrade available" },
-  # paste 1.0.15 unmaintained transitive via criterion/fastembed; zero vulnerability, no upstream upgrade
-  { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 unmaintained transitive via fastembed/criterion; no fixed upgrade available" },
+  # paste 1.0.15 unmaintained transitive via tokenizers 0.23.2 (--features reranker-onnx); zero vulnerability, no upstream upgrade
+  { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 unmaintained transitive via tokenizers 0.23.2 (reranker-onnx); zero vulnerability, no upstream upgrade" },
 ]

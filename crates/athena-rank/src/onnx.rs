@@ -1,26 +1,33 @@
-//! Optional ONNX cross-encoder reranker adapter backed by `fastembed` (`BGERerankerBase`).
+//! Optional ONNX cross-encoder reranker adapter backed by `ort` + `tokenizers`.
 //!
 //! Enabled via `--features reranker-onnx`. Implements the exact same [`PassageReranker`]
 //! contract as [`L05HybridReranker`], reusing Stage-1 sparse candidate generation (`top_n = 32`)
-//! before invoking `fastembed::TextRerank`.
+//! before invoking ONNX Runtime cross-encoder inference over `(query, passage)` pairs.
 
 use crate::reranker::{
     L05HybridConfig, L05HybridReranker, PassageReranker, RankedPassage, RerankRequest,
 };
 use athena_core::{CoreError, CoreResult};
-use fastembed::{RerankInitOptions, RerankerModel, TextRerank};
+use ndarray::Array2;
+use ort::session::{Session, SessionInputValue};
+use ort::value::TensorRef;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokenizers::{
+    EncodeInput, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams, TruncationStrategy,
+};
 
-/// Configuration for the optional `fastembed` ONNX cross-encoder reranker.
+/// Configuration for the optional `ort` + `tokenizers` ONNX cross-encoder reranker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnnxRerankerConfig {
     pub model_name: String,
+    pub model_dir: Option<PathBuf>,
+    pub model_path: Option<PathBuf>,
+    pub tokenizer_path: Option<PathBuf>,
     pub max_candidates: usize,
     pub cache_dir: Option<PathBuf>,
     pub max_length: usize,
     pub batch_size: Option<usize>,
-    pub allow_download: bool,
     pub fallback_to_hybrid: bool,
 }
 
@@ -28,32 +35,46 @@ impl Default for OnnxRerankerConfig {
     fn default() -> Self {
         Self {
             model_name: "BAAI/bge-reranker-base".to_owned(),
+            model_dir: None,
+            model_path: None,
+            tokenizer_path: None,
             max_candidates: 32,
             cache_dir: None,
             max_length: 512,
             batch_size: None,
-            allow_download: false,
             fallback_to_hybrid: false,
         }
     }
 }
 
 impl OnnxRerankerConfig {
-    /// Sets the ONNX cache directory.
+    /// Sets a local directory containing `model.onnx` and `tokenizer.json`.
+    #[must_use]
+    pub fn with_model_dir(mut self, model_dir: PathBuf) -> Self {
+        self.model_dir = Some(model_dir);
+        self
+    }
+
+    /// Sets explicit local paths to `model.onnx` and `tokenizer.json`.
+    #[must_use]
+    pub fn with_model_and_tokenizer(
+        mut self,
+        model_path: PathBuf,
+        tokenizer_path: PathBuf,
+    ) -> Self {
+        self.model_path = Some(model_path);
+        self.tokenizer_path = Some(tokenizer_path);
+        self
+    }
+
+    /// Sets the ONNX cache/model directory.
     #[must_use]
     pub fn with_cache_dir(mut self, cache_dir: PathBuf) -> Self {
         self.cache_dir = Some(cache_dir);
         self
     }
 
-    /// Controls whether lazy initialization may download missing Hugging Face weights.
-    #[must_use]
-    pub const fn with_allow_download(mut self, allow: bool) -> Self {
-        self.allow_download = allow;
-        self
-    }
-
-    /// Controls whether offline/uninitialized rerank calls fall back to [`L05HybridReranker`].
+    /// Controls whether uninitialized rerank calls fall back to [`L05HybridReranker`].
     #[must_use]
     pub const fn with_fallback_to_hybrid(mut self, fallback: bool) -> Self {
         self.fallback_to_hybrid = fallback;
@@ -80,50 +101,62 @@ impl OnnxRerankerConfig {
         self.batch_size = Some(batch_size);
         self
     }
-}
 
-/// Resolves a canonical model identifier into a `fastembed::RerankerModel`.
-pub fn resolve_reranker_model(model_name: &str) -> CoreResult<RerankerModel> {
-    let trimmed = model_name.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "baai/bge-reranker-base" | "bge-reranker-base" | "bgererankerbase" => {
-            Ok(RerankerModel::BGERerankerBase)
+    fn resolve_paths(&self) -> CoreResult<(PathBuf, PathBuf)> {
+        if let (Some(m), Some(t)) = (&self.model_path, &self.tokenizer_path) {
+            return Ok((m.clone(), t.clone()));
         }
-        "baai/bge-reranker-v2-m3" | "bge-reranker-v2-m3" | "bgererankerv2m3" => {
-            Ok(RerankerModel::BGERerankerV2M3)
+        let dir = self
+            .model_dir
+            .as_ref()
+            .or(self.cache_dir.as_ref())
+            .ok_or_else(|| {
+                CoreError::BackendUnavailable(format!(
+                    "ONNX model path/dir not configured for '{}'",
+                    self.model_name
+                ))
+            })?;
+        let model_path = dir.join("model.onnx");
+        let tok_path = dir.join("tokenizer.json");
+        if !model_path.is_file() || !tok_path.is_file() {
+            return Err(CoreError::BackendUnavailable(format!(
+                "missing model.onnx or tokenizer.json in '{}'",
+                dir.display()
+            )));
         }
-        "jinaai/jina-reranker-v1-turbo-en"
-        | "jina-reranker-v1-turbo-en"
-        | "jinarerankerv1turboen" => Ok(RerankerModel::JINARerankerV1TurboEn),
-        "jinaai/jina-reranker-v2-base-multilingual"
-        | "jina-reranker-v2-base-multilingual"
-        | "jinarerankerv2basemultilingual" => Ok(RerankerModel::JINARerankerV2BaseMultilingual),
-        _ => Err(CoreError::BackendUnavailable(format!(
-            "unsupported fastembed ONNX reranker model '{trimmed}'"
-        ))),
+        Ok((model_path, tok_path))
     }
 }
 
-fn build_init_options(config: &OnnxRerankerConfig) -> CoreResult<RerankInitOptions> {
-    let model = resolve_reranker_model(&config.model_name)?;
-    let mut opts = RerankInitOptions::new(model)
-        .with_show_download_progress(false)
-        .with_max_length(config.max_length.max(32));
-    if let Some(ref dir) = config.cache_dir {
-        opts = opts.with_cache_dir(dir.clone());
+static ORT_ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+
+fn shared_ort_env() -> CoreResult<&'static ort::environment::Environment> {
+    let res = ORT_ENV.get_or_init(|| {
+        ort::init()
+            .with_name("athena-rank")
+            .build()
+            .map_err(|e| format!("ort env init failed: {e}"))
+    });
+    match res {
+        Ok(env) => Ok(env),
+        Err(msg) => Err(CoreError::BackendUnavailable(msg.clone())),
     }
-    Ok(opts)
 }
 
-/// `fastembed` (`BGERerankerBase`) ONNX cross-encoder implementing [`PassageReranker`].
+struct LoadedOnnxState {
+    session: Session,
+    tokenizer: Tokenizer,
+}
+
+/// Real `ort` + `tokenizers` ONNX cross-encoder implementing [`PassageReranker`].
 ///
 /// Uses Stage-1 sparse BM25F + QL-Dirichlet + RRF candidate generation (`top_n = max_candidates`)
-/// and runs `fastembed::TextRerank` over the shortlisted passages. Thread-safe (`Send + Sync`).
+/// and executes batched cross-encoder ONNX inference over `(query, passage)` pairs.
 #[derive(Clone)]
 pub struct OnnxPassageReranker {
     config: OnnxRerankerConfig,
     stage1: L05HybridReranker,
-    model: Arc<Mutex<Option<TextRerank>>>,
+    state: Arc<Mutex<Option<LoadedOnnxState>>>,
 }
 
 impl std::fmt::Debug for OnnxPassageReranker {
@@ -136,7 +169,7 @@ impl std::fmt::Debug for OnnxPassageReranker {
 }
 
 impl OnnxPassageReranker {
-    /// Creates a lazy [`OnnxPassageReranker`] without touching disk or network during construction.
+    /// Creates a lazy [`OnnxPassageReranker`] without touching disk during construction.
     #[must_use]
     pub fn new(config: OnnxRerankerConfig) -> Self {
         let stage1 = L05HybridReranker::new(L05HybridConfig {
@@ -146,153 +179,314 @@ impl OnnxPassageReranker {
         Self {
             config,
             stage1,
-            model: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Eagerly initializes the `fastembed::TextRerank` ONNX session from cache or Hugging Face.
+    /// Eagerly loads `model.onnx` + `tokenizer.json` from local filesystem paths.
     pub fn try_init(config: OnnxRerankerConfig) -> CoreResult<Self> {
-        let opts = build_init_options(&config)?;
-        let session = TextRerank::try_new(opts).map_err(|err| {
+        let (model_path, tok_path) = config.resolve_paths()?;
+        let mut tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| {
             CoreError::BackendUnavailable(format!(
-                "failed to initialize fastembed ONNX reranker '{}': {err}",
-                config.model_name
+                "failed loading tokenizer '{}': {e}",
+                tok_path.display()
             ))
         })?;
-        Ok(Self::from_text_rerank(config, session))
-    }
-
-    /// Wraps an already-initialized `fastembed::TextRerank` session (including user-defined ONNX).
-    #[must_use]
-    pub fn from_text_rerank(config: OnnxRerankerConfig, model: TextRerank) -> Self {
+        configure_tokenizer(&mut tokenizer, config.max_length);
+        let env = shared_ort_env()?;
+        let session = Session::builder(env)
+            .map_err(|e| CoreError::BackendUnavailable(format!("ort session builder failed: {e}")))?
+            .commit_from_file(&model_path)
+            .map_err(|e| {
+                CoreError::BackendUnavailable(format!(
+                    "failed loading ONNX model '{}': {e}",
+                    model_path.display()
+                ))
+            })?;
         let stage1 = L05HybridReranker::new(L05HybridConfig {
             stage1_top_n: config.max_candidates.max(1),
             ..L05HybridConfig::default()
         });
-        Self {
+        Ok(Self {
             config,
             stage1,
-            model: Arc::new(Mutex::new(Some(model))),
-        }
+            state: Arc::new(Mutex::new(Some(LoadedOnnxState { session, tokenizer }))),
+        })
     }
 
-    /// Returns the active ONNX reranker configuration.
+    /// Loads an ONNX cross-encoder session and tokenizer directly from in-memory bytes.
+    pub fn from_memory(
+        config: OnnxRerankerConfig,
+        model_bytes: &[u8],
+        tokenizer_bytes: &[u8],
+    ) -> CoreResult<Self> {
+        let mut tokenizer = Tokenizer::from_bytes(tokenizer_bytes).map_err(|e| {
+            CoreError::BackendUnavailable(format!("failed loading tokenizer bytes: {e}"))
+        })?;
+        configure_tokenizer(&mut tokenizer, config.max_length);
+        let env = shared_ort_env()?;
+        let session = Session::builder(env)
+            .map_err(|e| CoreError::BackendUnavailable(format!("ort session builder failed: {e}")))?
+            .commit_from_memory(model_bytes)
+            .map_err(|e| {
+                CoreError::BackendUnavailable(format!("failed loading ONNX model bytes: {e}"))
+            })?;
+        let stage1 = L05HybridReranker::new(L05HybridConfig {
+            stage1_top_n: config.max_candidates.max(1),
+            ..L05HybridConfig::default()
+        });
+        Ok(Self {
+            config,
+            stage1,
+            state: Arc::new(Mutex::new(Some(LoadedOnnxState { session, tokenizer }))),
+        })
+    }
+
+    /// Returns whether the ONNX Runtime session and tokenizer are currently loaded.
     #[must_use]
-    pub fn config(&self) -> &OnnxRerankerConfig {
+    pub fn is_loaded(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &OnnxRerankerConfig {
         &self.config
     }
 
-    /// Resolves and validates the configured `fastembed::RerankerModel`.
-    pub fn resolved_model(&self) -> CoreResult<RerankerModel> {
-        resolve_reranker_model(&self.config.model_name)
+    fn try_ensure_loaded<'a>(
+        &self,
+        guard: &'a mut Option<LoadedOnnxState>,
+    ) -> CoreResult<&'a mut LoadedOnnxState> {
+        if guard.is_none() {
+            let (model_path, tok_path) = self.config.resolve_paths()?;
+            let mut tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| {
+                CoreError::BackendUnavailable(format!(
+                    "failed loading tokenizer '{}': {e}",
+                    tok_path.display()
+                ))
+            })?;
+            configure_tokenizer(&mut tokenizer, self.config.max_length);
+            let env = shared_ort_env()?;
+            let session = Session::builder(env)
+                .map_err(|e| {
+                    CoreError::BackendUnavailable(format!("ort session builder failed: {e}"))
+                })?
+                .commit_from_file(&model_path)
+                .map_err(|e| {
+                    CoreError::BackendUnavailable(format!(
+                        "failed loading ONNX model '{}': {e}",
+                        model_path.display()
+                    ))
+                })?;
+            *guard = Some(LoadedOnnxState { session, tokenizer });
+        }
+        guard
+            .as_mut()
+            .ok_or_else(|| CoreError::BackendUnavailable("ONNX session missing".to_owned()))
     }
+}
 
-    /// Returns `true` if the underlying `TextRerank` session is already initialized in memory.
-    #[must_use]
-    pub fn is_loaded(&self) -> bool {
-        self.model
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false)
-    }
+fn configure_tokenizer(tokenizer: &mut Tokenizer, max_length: usize) {
+    let max_len = max_length.max(16);
+    let _ = tokenizer.with_truncation(Some(TruncationParams {
+        max_length: max_len,
+        strategy: TruncationStrategy::LongestFirst,
+        ..TruncationParams::default()
+    }));
+    let _ = tokenizer.with_padding(Some(PaddingParams {
+        strategy: PaddingStrategy::BatchLongest,
+        ..PaddingParams::default()
+    }));
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
 }
 
 impl PassageReranker for OnnxPassageReranker {
     fn name(&self) -> &'static str {
-        "fastembed-onnx"
+        "ort-onnx-cross-encoder"
     }
 
     fn rerank(&self, request: &RerankRequest<'_>) -> CoreResult<Vec<RankedPassage>> {
-        if request.chunks.is_empty() || request.top_k == 0 {
+        if request.top_k == 0 || request.chunks.is_empty() {
             return Ok(Vec::new());
         }
 
-        let pool_cap = self.config.max_candidates.max(1).min(request.chunks.len());
-        let candidates = self
-            .stage1
-            .stage1_candidates(request.chunks, request.query, pool_cap);
+        let candidate_limit = self
+            .config
+            .max_candidates
+            .max(request.top_k)
+            .min(request.chunks.len());
+        let stage1_req = RerankRequest {
+            query: request.query,
+            chunks: request.chunks,
+            top_k: candidate_limit,
+            mode: request.mode,
+        };
+        let candidates = self.stage1.rerank(&stage1_req)?;
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut guard = self.model.lock().map_err(|_| {
-            CoreError::Internal("ONNX reranker session mutex was poisoned".to_owned())
-        })?;
-
-        if guard.is_none() {
-            if !self.config.allow_download {
-                drop(guard);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = match self.try_ensure_loaded(&mut guard) {
+            Ok(st) => st,
+            Err(err) => {
                 if self.config.fallback_to_hybrid {
-                    tracing::warn!(
-                        model = %self.config.model_name,
-                        "ONNX reranker model not loaded and downloads disabled; falling back to L05HybridReranker"
-                    );
-                    return self.stage1.rerank(request);
+                    let mut out = candidates;
+                    out.truncate(request.top_k);
+                    return Ok(out);
                 }
-                return Err(CoreError::BackendUnavailable(format!(
-                    "ONNX reranker model '{}' not loaded and allow_download is disabled",
-                    self.config.model_name
-                )));
+                return Err(err);
             }
-            let opts = build_init_options(&self.config)?;
-            match TextRerank::try_new(opts) {
-                Ok(session) => *guard = Some(session),
-                Err(err) => {
-                    drop(guard);
-                    if self.config.fallback_to_hybrid {
-                        tracing::warn!(
-                            model = %self.config.model_name,
-                            error = %err,
-                            "ONNX reranker initialization failed; falling back to L05HybridReranker"
-                        );
-                        return self.stage1.rerank(request);
-                    }
-                    return Err(CoreError::BackendUnavailable(format!(
-                        "failed to initialize ONNX reranker '{}': {err}",
-                        self.config.model_name
-                    )));
-                }
-            }
-        }
+        };
 
-        let session = guard.as_mut().ok_or_else(|| {
-            CoreError::Internal("ONNX reranker session unexpectedly missing after init".to_owned())
-        })?;
-
-        let docs: Vec<&str> = candidates
+        let batch_size = self.config.batch_size.unwrap_or(candidates.len()).max(1);
+        let input_names: Vec<String> = state
+            .session
+            .inputs()
             .iter()
-            .map(|&(idx, _)| request.chunks[idx].text.as_str())
+            .map(|o| o.name().to_owned())
             .collect();
 
-        let scored = session
-            .rerank(request.query, &docs, false, self.config.batch_size)
-            .map_err(|err| {
+        let mut scored: Vec<RankedPassage> = Vec::with_capacity(candidates.len());
+        for batch in candidates.chunks(batch_size) {
+            let pairs: Vec<EncodeInput<'_>> = batch
+                .iter()
+                .filter_map(|cand| {
+                    request
+                        .chunks
+                        .get(cand.chunk_index)
+                        .map(|ch| EncodeInput::Dual(request.query.into(), ch.text.as_str().into()))
+                })
+                .collect();
+            if pairs.is_empty() {
+                continue;
+            }
+            let encodings = state
+                .tokenizer
+                .encode_batch(pairs, true)
+                .map_err(|e| CoreError::Internal(format!("tokenizer encode_batch failed: {e}")))?;
+            let b = encodings.len();
+            let seq_len = encodings
+                .iter()
+                .map(|e| e.get_ids().len())
+                .max()
+                .unwrap_or(1)
+                .max(1);
+
+            let mut ids_flat = Vec::with_capacity(b * seq_len);
+            let mut mask_flat = Vec::with_capacity(b * seq_len);
+            let mut type_flat = Vec::with_capacity(b * seq_len);
+            for enc in &encodings {
+                for &id in enc.get_ids() {
+                    ids_flat.push(i64::from(id));
+                }
+                while ids_flat.len() % seq_len != 0 {
+                    ids_flat.push(0);
+                }
+                for &m in enc.get_attention_mask() {
+                    mask_flat.push(i64::from(m));
+                }
+                while mask_flat.len() % seq_len != 0 {
+                    mask_flat.push(0);
+                }
+                for &t in enc.get_type_ids() {
+                    type_flat.push(i64::from(t));
+                }
+                while type_flat.len() % seq_len != 0 {
+                    type_flat.push(0);
+                }
+            }
+
+            let ids_arr = Array2::from_shape_vec((b, seq_len), ids_flat)
+                .map_err(|e| CoreError::Internal(format!("input_ids shape error: {e}")))?;
+            let mask_arr = Array2::from_shape_vec((b, seq_len), mask_flat)
+                .map_err(|e| CoreError::Internal(format!("attention_mask shape error: {e}")))?;
+            let type_arr = Array2::from_shape_vec((b, seq_len), type_flat)
+                .map_err(|e| CoreError::Internal(format!("token_type_ids shape error: {e}")))?;
+
+            let mut inputs: Vec<(&str, SessionInputValue<'_>)> = Vec::with_capacity(3);
+            if input_names.iter().any(|n| n == "input_ids") {
+                inputs.push((
+                    "input_ids",
+                    TensorRef::from_array_view(&ids_arr)
+                        .map_err(|e| {
+                            CoreError::Internal(format!("ort input_ids tensor error: {e}"))
+                        })?
+                        .into(),
+                ));
+            }
+            if input_names.iter().any(|n| n == "attention_mask") {
+                inputs.push((
+                    "attention_mask",
+                    TensorRef::from_array_view(&mask_arr)
+                        .map_err(|e| {
+                            CoreError::Internal(format!("ort attention_mask tensor error: {e}"))
+                        })?
+                        .into(),
+                ));
+            }
+            if input_names.iter().any(|n| n == "token_type_ids") {
+                inputs.push((
+                    "token_type_ids",
+                    TensorRef::from_array_view(&type_arr)
+                        .map_err(|e| {
+                            CoreError::Internal(format!("ort token_type_ids tensor error: {e}"))
+                        })?
+                        .into(),
+                ));
+            }
+            if inputs.is_empty() {
+                return Err(CoreError::BackendUnavailable(
+                    "ONNX model lacks input_ids input".to_owned(),
+                ));
+            }
+
+            let outputs = state.session.run(inputs).map_err(|e| {
                 CoreError::Internal(format!(
-                    "fastembed ONNX rerank inference failed for '{}': {err}",
+                    "ONNX cross-encoder inference failed for '{}': {e}",
                     self.config.model_name
                 ))
             })?;
+            let (_, first_out) = outputs.iter().next().ok_or_else(|| {
+                CoreError::Internal("ONNX session returned zero outputs".to_owned())
+            })?;
+            let logits = first_out.try_extract_array::<f32>().map_err(|e| {
+                CoreError::Internal(format!("ONNX output extract_array<f32> failed: {e}"))
+            })?;
+            let raw_scores: Vec<f32> = logits.iter().copied().collect();
+            let stride = (raw_scores.len() / b.max(1)).max(1);
 
-        let mut out: Vec<RankedPassage> = scored
-            .into_iter()
-            .filter_map(|res| {
-                candidates
-                    .get(res.index)
-                    .map(|&(orig_idx, lex_score)| RankedPassage {
-                        chunk_index: orig_idx,
-                        score: f64::from(res.score),
-                        lexical_score: Some(lex_score),
-                        neural_score: Some(f64::from(res.score)),
-                    })
-            })
-            .collect();
+            for (idx, cand) in batch.iter().enumerate() {
+                let raw_logit = f64::from(raw_scores.get(idx * stride).copied().unwrap_or(0.0));
+                let prob = if raw_logit.is_finite() {
+                    sigmoid(raw_logit)
+                } else {
+                    0.0
+                };
+                scored.push(RankedPassage {
+                    chunk_index: cand.chunk_index,
+                    score: prob,
+                    lexical_score: cand.lexical_score,
+                    neural_score: Some(prob),
+                });
+            }
+        }
 
-        out.sort_unstable_by(|a, b| {
+        scored.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
                 .then_with(|| a.chunk_index.cmp(&b.chunk_index))
         });
-        out.truncate(request.top_k.min(out.len()));
-        Ok(out)
+        scored.truncate(request.top_k);
+        Ok(scored)
     }
 }
