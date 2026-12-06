@@ -134,9 +134,15 @@ fn cli_src_main_001_zero_panics_and_typed_exit_codes() {
     let over_diag: Value = serde_json::from_slice(&over_out.stderr).expect("oversize stderr json");
     assert_eq!(over_diag["code"].as_str(), Some("INPUT_TOO_LARGE"));
 
-    // 3. Invalid UTF-8 => exit code 5 (no panic!)
+    // 3. Invalid UTF-8 under --strict-utf8 => exit code 5 (no panic!)
     let mut bad_utf8 = Command::new(athena_bin())
-        .args(["extract", "-", "--base-url", "https://example.org/"])
+        .args([
+            "extract",
+            "-",
+            "--base-url",
+            "https://example.org/",
+            "--strict-utf8",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -184,4 +190,122 @@ fn cli_src_main_001_zero_panics_and_typed_exit_codes() {
     assert_eq!(no_secret.status.code(), Some(2));
     let sec_diag: Value = serde_json::from_slice(&no_secret.stderr).expect("secret diag json");
     assert_eq!(sec_diag["code"].as_str(), Some("INVALID_ARGUMENT"));
+}
+
+#[test]
+fn ath_08_cli_extract_decodes_non_utf8_via_encoding_rs() {
+    // Windows-1252 / ISO-8859-1 HTML bytes (0xe9 = 'é') MUST decode cleanly without InvalidUtf8 failure!
+    let latin1_html = b"<html><head><meta charset=\"windows-1252\"><title>Caf\xe9</title></head><body><p>na\xefve r\xe9sum\xe9</p></body></html>";
+    let tmp = std::env::temp_dir().join(format!("athena_ath08_{}.html", std::process::id()));
+    std::fs::write(&tmp, latin1_html).expect("write latin1");
+    let out = Command::new(athena_bin())
+        .args([
+            "extract",
+            tmp.to_str().expect("path"),
+            "--base-url",
+            "https://example.org/latin1",
+        ])
+        .output()
+        .expect("run extract on latin1");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        out.status.success(),
+        "non-UTF-8 HTML must decode via encoding_rs, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = String::from_utf8(out.stdout).expect("stdout utf8");
+    assert!(
+        md.contains("Café"),
+        "expected decoded title Café, got: {md}"
+    );
+    assert!(
+        md.contains("naïve résumé"),
+        "expected decoded body naïve résumé, got: {md}"
+    );
+}
+
+#[test]
+fn ath_11_cli_rejects_bearer_token_argv_and_supports_secret_file() {
+    // --bearer-token argv secret MUST NOT exist on CLI
+    let rejected = Command::new(athena_bin())
+        .args([
+            "serve-mcp",
+            "--allowed-host",
+            "127.0.0.1:8080",
+            "--bearer-token",
+            "secret-on-argv-should-never-exist",
+        ])
+        .output()
+        .expect("run serve-mcp with --bearer-token");
+    assert_eq!(rejected.status.code(), Some(2));
+
+    // --auth-secret-file with short/missing file fails cleanly with INVALID_ARGUMENT (exit 2)
+    let tmp_sec = std::env::temp_dir().join(format!("athena_short_sec_{}.txt", std::process::id()));
+    std::fs::write(&tmp_sec, "too-short").expect("write short secret");
+    let short_out = Command::new(athena_bin())
+        .args([
+            "serve-mcp",
+            "--allowed-host",
+            "127.0.0.1:8080",
+            "--auth-secret-file",
+            tmp_sec.to_str().expect("path"),
+        ])
+        .output()
+        .expect("run serve-mcp with short file secret");
+    let _ = std::fs::remove_file(&tmp_sec);
+    assert_eq!(short_out.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn ath_09_11_serve_mcp_loads_secret_from_file_and_drains_cleanly_on_sigterm() {
+    use std::io::{BufRead, BufReader};
+    let tmp_sec = std::env::temp_dir().join(format!("athena_valid_sec_{}.txt", std::process::id()));
+    std::fs::write(
+        &tmp_sec,
+        "athena-cli-file-secret-at-least-32bytes!!
+",
+    )
+    .expect("write secret");
+    let mut child = Command::new(athena_bin())
+        .args([
+            "serve-mcp",
+            "--bind",
+            "127.0.0.1:0",
+            "--allowed-host",
+            "127.0.0.1:8080",
+            "--auth-secret-file",
+            tmp_sec.to_str().expect("path"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve-mcp");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line).expect("read ready line");
+    let _ = std::fs::remove_file(&tmp_sec);
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+    assert_eq!(ready["event"].as_str(), Some("mcp_server_ready"));
+
+    let pid = child.id().to_string();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+
+    let status = child.wait().expect("wait child");
+    assert!(
+        status.success(),
+        "serve-mcp must exit cleanly on SIGTERM: {status:?}"
+    );
+    let mut drain_line = String::new();
+    let _ = reader.read_line(&mut drain_line).expect("read drain line");
+    assert!(
+        drain_line.contains("mcp_server_draining"),
+        "expected mcp_server_draining event, got: {drain_line}"
+    );
 }

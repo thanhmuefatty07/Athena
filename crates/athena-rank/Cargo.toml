@@ -15,7 +15,9 @@ serde_json = { workspace = true }
 unicode-normalization = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-fastembed = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
@@ -23,7 +25,7 @@ criterion = { workspace = true }
 
 [features]
 default = []
-reranker-onnx = ["dep:fastembed"]
+reranker-onnx = ["dep:ort", "dep:tokenizers", "dep:ndarray"]
 
 [lints]
 workspace = true

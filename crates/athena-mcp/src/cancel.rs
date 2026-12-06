@@ -1,7 +1,12 @@
-//! Zero-dependency hierarchical cooperative cancellation token (`< 1 ms` local cancel propagation).
+//! Zero-dependency hierarchical cooperative cancellation token (`< 1 ms` local cancel propagation)
+//! with Rust `core::mem::DropGuard` support (`ATH-15`).
 
 use std::sync::Arc;
 use tokio::sync::watch;
+
+fn cancel_token_on_drop(token: CancellationToken) {
+    token.cancel();
+}
 
 /// Cooperative cancellation token backed by `tokio::sync::watch`, delivering sub-millisecond
 /// local cancel propagation and parent-to-child cancellation chaining.
@@ -38,8 +43,16 @@ impl CancellationToken {
         *self.rx.borrow()
     }
 
+    /// Returns a Rust `core::mem::DropGuard` that cancels this token on drop unless dismissed
+    /// via `core::mem::DropGuard::dismiss(guard)` (`ATH-15`).
+    #[must_use]
+    pub fn drop_guard(&self) -> core::mem::DropGuard<Self, fn(Self)> {
+        core::mem::DropGuard::new(self.clone(), cancel_token_on_drop)
+    }
+
     /// Creates a child token that is automatically cancelled when `self` is cancelled,
     /// while allowing independent cancellation of the child without affecting the parent.
+    /// Exits cleanly without task leaks as soon as all child receivers are dropped.
     #[must_use]
     pub fn child_token(&self) -> Self {
         let child = Self::new();
@@ -50,10 +63,21 @@ impl CancellationToken {
         let mut parent_rx = self.rx.clone();
         let child_tx = Arc::clone(&child.tx);
         tokio::spawn(async move {
-            while parent_rx.changed().await.is_ok() {
-                if *parent_rx.borrow() {
-                    let _ = child_tx.send(true);
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = child_tx.closed() => break,
+                    changed = parent_rx.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                if *parent_rx.borrow() {
+                                    let _ = child_tx.send(true);
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
         });

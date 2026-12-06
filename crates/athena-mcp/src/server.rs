@@ -1,6 +1,12 @@
-//! Hardened `axum` Streamable HTTP (`2026-07-28`) JSON-RPC MCP server enforcing
-//! `F-MCP-01`, `F-MCP-02`, `F-MCP-03`, `F-SERVICE-01`, `< 1 ms` cancellation propagation,
-//! and Suite C8 50 ms poison-pill watchdog isolation.
+//! Hardened `axum` Streamable HTTP MCP server supporting dual-version negotiation:
+//! - `2026-07-28` (default stateless core): `_meta["io.modelcontextprotocol/protocolVersion"]`,
+//!   `server/discover`, `Mcp-Method` HTTP routing header, deterministic `tools/list(cursor)`
+//!   with `ttlMs` and `cacheScope`, full `inputSchema`.
+//! - `2025-11-25` (compat fallback): stateful `initialize`, `notifications/initialized`, `ping`,
+//!   `Mcp-Session-Id` backed by bounded LRU+TTL session map (`ATH-12`) with 128-bit CSPRNG IDs.
+//!
+//! Enforces `F-MCP-01`/`ATH-27`, `F-MCP-02`/`ATH-11`/`ATH-21`, `F-MCP-03`/`ATH-06`,
+//! `F-SERVICE-01`/`ATH-03`, `ATH-22`/`ATH-10`, `ATH-15`, and `Suite C8`/`ATH-09`.
 
 use crate::auth::{
     AuthConfig, AuthenticatedTenant, current_unix_secs, enforce_transport_tenant,
@@ -15,8 +21,15 @@ use crate::watchdog::{
     DEFAULT_WATCHDOG_BUDGET_MS, PoisonPillWatchdog, WatchdogLane, WatchdogOutcome,
 };
 use crate::{McpServerConfig, default_tool_descriptors};
-use athena_core::{BoxFuture, CoreResult, ParseBudget};
-use athena_legal::{AcquisitionStatus, FetchOptions, Purpose, RightsState, ZeroBypassAcquirer};
+use athena_core::{
+    BoxFuture, CoreError, CoreResult, DEFAULT_MAX_AAE_BYTES, ParseBudget, ProjectedDocument,
+    ProjectionOptions, decode_html_whatwg, project_bytes, project_html,
+    render_projected_markdown_with_limit,
+};
+use athena_legal::crypto::hex_encode;
+use athena_legal::{
+    AcquisitionStatus, FetchOptions, Purpose, RightsState, ZeroBypassAcquirer, parse_base_url,
+};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -24,17 +37,266 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rand::RngCore;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 
-/// Canonical Streamable HTTP MCP protocol version (`2026-07-28`).
+/// Canonical Streamable HTTP MCP protocol version (`2026-07-28`, default stateless core).
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+/// Supported compatibility fallback MCP protocol version (`2025-11-25`, stateful sessions).
+pub const MCP_PROTOCOL_VERSION_COMPAT: &str = "2025-11-25";
+/// Default deterministic `tools/list` cache TTL (`300_000 ms` = 5 minutes).
+pub const DEFAULT_TOOLS_LIST_TTL_MS: u64 = 300_000;
+/// Default bounded raw HTML byte cap when explicit opt-in privilege is enabled (`ATH-22`).
+pub const DEFAULT_MAX_RAW_HTML_BYTES: usize = 256 * 1024;
+/// Default maximum sanitized output payload size (`1 MiB`, `ATH-10`).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = DEFAULT_MAX_AAE_BYTES;
+/// Default session TTL for `2025-11-25` stateful sessions (`30 minutes`, `ATH-12`).
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 1800;
+/// Default maximum bounded sessions in the LRU+TTL store (`ATH-12`).
+pub const DEFAULT_MAX_SESSIONS: usize = 4096;
+/// Default maximum bounded blocking HTML extraction tasks (`ATH-10`).
+const DEFAULT_MAX_BLOCKING_EXTRACTS: usize = 16;
+
+const META_PROTOCOL_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtocolVersion {
+    V2026_07_28,
+    V2025_11_25,
+}
+
+impl ProtocolVersion {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::V2026_07_28 => MCP_PROTOCOL_VERSION,
+            Self::V2025_11_25 => MCP_PROTOCOL_VERSION_COMPAT,
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            MCP_PROTOCOL_VERSION => Some(Self::V2026_07_28),
+            MCP_PROTOCOL_VERSION_COMPAT => Some(Self::V2025_11_25),
+            _ => None,
+        }
+    }
+}
+
+/// Generates a 128-bit CSPRNG session identifier encoded as 32 lowercase hex chars (`ATH-21`).
+#[must_use]
+fn generate_csprng_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    hex_encode(&bytes)
+}
+
+#[derive(Debug, Clone)]
+struct SessionEntry {
+    tenant_id: String,
+    protocol_version: ProtocolVersion,
+    initialized: bool,
+    expires_at_ms: u64,
+    last_tick: u64,
+}
+
+#[derive(Debug)]
+struct SessionStoreInner {
+    tick: u64,
+    sessions: HashMap<String, SessionEntry>,
+    lru: VecDeque<(String, u64)>,
+}
+
+/// Bounded LRU + TTL session table for `2025-11-25` stateful compatibility mode (`ATH-12`).
+#[derive(Debug)]
+pub struct SessionStore {
+    max_sessions: usize,
+    ttl_ms: u64,
+    inner: Mutex<SessionStoreInner>,
+}
+
+impl SessionStore {
+    #[must_use]
+    pub fn new(max_sessions: usize, ttl: Duration) -> Self {
+        Self {
+            max_sessions: max_sessions.max(1),
+            ttl_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX).max(1),
+            inner: Mutex::new(SessionStoreInner {
+                tick: 0,
+                sessions: HashMap::new(),
+                lru: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Creates a new CSPRNG 128-bit session bound strictly to `tenant_id`.
+    #[must_use]
+    fn create(&self, tenant_id: &str, protocol_version: ProtocolVersion) -> String {
+        let now = now_unix_ms();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evict_expired_sessions(&mut guard, now);
+        while guard.sessions.len() >= self.max_sessions {
+            let Some((old_sid, old_tick)) = guard.lru.pop_front() else {
+                break;
+            };
+            if guard
+                .sessions
+                .get(&old_sid)
+                .is_some_and(|e| e.last_tick == old_tick)
+            {
+                guard.sessions.remove(&old_sid);
+            }
+        }
+        let sid = generate_csprng_session_id();
+        guard.tick = guard.tick.wrapping_add(1);
+        let tick = guard.tick;
+        guard.sessions.insert(
+            sid.clone(),
+            SessionEntry {
+                tenant_id: tenant_id.to_owned(),
+                protocol_version,
+                initialized: false,
+                expires_at_ms: now.saturating_add(self.ttl_ms),
+                last_tick: tick,
+            },
+        );
+        guard.lru.push_back((sid.clone(), tick));
+        if guard.lru.len() > self.max_sessions.saturating_mul(4) {
+            let inner = &mut *guard;
+            let sessions = &inner.sessions;
+            inner
+                .lru
+                .retain(|(id, t)| sessions.get(id).is_some_and(|e| e.last_tick == *t));
+        }
+        sid
+    }
+
+    /// Validates session existence, TTL, and tenant ownership; refreshes TTL & LRU tick.
+    fn validate_and_touch(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        mark_initialized: bool,
+    ) -> Option<ProtocolVersion> {
+        let now = now_unix_ms();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.tick = guard.tick.wrapping_add(1);
+        let tick = guard.tick;
+        let expired = guard
+            .sessions
+            .get(session_id)
+            .is_some_and(|e| now >= e.expires_at_ms);
+        if expired {
+            guard.sessions.remove(session_id);
+            return None;
+        }
+        let proto = {
+            let entry = guard.sessions.get_mut(session_id)?;
+            if entry.tenant_id != tenant_id {
+                return None;
+            }
+            if mark_initialized {
+                entry.initialized = true;
+            }
+            entry.expires_at_ms = now.saturating_add(self.ttl_ms);
+            entry.last_tick = tick;
+            entry.protocol_version
+        };
+        guard.lru.push_back((session_id.to_owned(), tick));
+        Some(proto)
+    }
+}
+
+fn evict_expired_sessions(inner: &mut SessionStoreInner, now_ms: u64) {
+    inner
+        .sessions
+        .retain(|_, entry| now_ms < entry.expires_at_ms);
+}
+
+/// Renders a [`ProjectedDocument`] into compact Token-Oriented Object Notation (TOON) (`ATH-22`).
+pub fn render_projected_toon(
+    projected: &ProjectedDocument,
+    url: &str,
+    max_bytes: usize,
+) -> CoreResult<String> {
+    let mut out = String::new();
+    out.push_str("url: ");
+    out.push_str(url);
+    out.push('\n');
+    if let Some(ref title) = projected.title {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            out.push_str("title: ");
+            out.push_str(&sanitize_toon_line(trimmed));
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "chunks[{}]{{role,text}}:\n",
+        projected.chunks.len()
+    ));
+    for chunk in &projected.chunks {
+        let text = sanitize_toon_line(chunk.text.trim());
+        if text.is_empty() {
+            continue;
+        }
+        let line = format!("  {:?},{text}\n", chunk.role);
+        if out.len().saturating_add(line.len()) > max_bytes {
+            return Err(CoreError::BudgetExceeded {
+                resource: "output_bytes",
+                limit: max_bytes,
+                observed: out.len().saturating_add(line.len()),
+            });
+        }
+        out.push_str(&line);
+    }
+    if !projected.tables.is_empty() {
+        let header = format!("tables[{}]:\n", projected.tables.len());
+        if out.len().saturating_add(header.len()) <= max_bytes {
+            out.push_str(&header);
+            for t in &projected.tables {
+                let row_summary = t
+                    .cells
+                    .iter()
+                    .take(16)
+                    .map(|c| sanitize_toon_line(&c.text))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let line = format!("  {row_summary}\n");
+                if out.len().saturating_add(line.len()) > max_bytes {
+                    break;
+                }
+                out.push_str(&line);
+            }
+        }
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+fn sanitize_toon_line(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// Structured result produced by a tool execution inside [`McpToolExecutor`].
 #[derive(Debug, Clone)]
@@ -43,7 +305,8 @@ pub struct ToolExecutionOutput {
     pub status_code: u16,
     /// Structured JSON-RPC `result` object (when `is_error == false`) or error payload.
     pub payload: Value,
-    /// Optional cache key scoped inside the caller's authenticated tenant partition.
+    /// Optional cacheability signal/key scoped inside the caller's authenticated tenant partition.
+    /// `None` vetoes insertion into [`ResponseCache`] (e.g. `R0`, paid 402, `Set-Cookie`, `no-store`).
     pub cache_key: Option<String>,
 }
 
@@ -58,12 +321,18 @@ pub trait McpToolExecutor: Send + Sync {
     ) -> BoxFuture<'a, CoreResult<ToolExecutionOutput>>;
 }
 
-/// Default built-in MCP tool executor supporting `athena_extract`, optional `athena_fetch`
-/// backed by [`ZeroBypassAcquirer`], and opt-in test fixtures (`allow_test_fixtures`).
+/// Default built-in MCP tool executor supporting `athena_extract` (offloaded onto bounded
+/// `spawn_blocking` pool with strict input/output caps, `ATH-10`), `athena_fetch` (defaulting to
+/// sanitized Markdown/TOON with gated raw HTML behind explicit opt-in privilege + cap, `ATH-22`),
+/// and opt-in test fixtures (`allow_test_fixtures`).
 pub struct DefaultMcpToolExecutor {
     acquirer: Option<Arc<ZeroBypassAcquirer>>,
     budget: ParseBudget,
     allow_test_fixtures: bool,
+    allow_raw_html: bool,
+    max_raw_html_bytes: usize,
+    max_output_bytes: usize,
+    blocking_sem: Arc<Semaphore>,
 }
 
 impl DefaultMcpToolExecutor {
@@ -77,7 +346,28 @@ impl DefaultMcpToolExecutor {
             acquirer,
             budget,
             allow_test_fixtures,
+            allow_raw_html: false,
+            max_raw_html_bytes: DEFAULT_MAX_RAW_HTML_BYTES,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            blocking_sem: Arc::new(Semaphore::new(DEFAULT_MAX_BLOCKING_EXTRACTS)),
         }
+    }
+
+    #[must_use]
+    pub fn with_raw_html_privilege(
+        mut self,
+        allow_raw_html: bool,
+        max_raw_html_bytes: usize,
+    ) -> Self {
+        self.allow_raw_html = allow_raw_html;
+        self.max_raw_html_bytes = max_raw_html_bytes.max(1);
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes.max(1);
+        self
     }
 }
 
@@ -95,11 +385,18 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                     let html = arguments
                         .get("html")
                         .and_then(Value::as_str)
-                        .unwrap_or_default();
+                        .unwrap_or_default()
+                        .to_owned();
                     let base_url = arguments
                         .get("base_url")
                         .and_then(Value::as_str)
-                        .unwrap_or("https://example.invalid/");
+                        .unwrap_or("https://example.invalid/")
+                        .to_owned();
+                    let format = arguments
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .unwrap_or("markdown")
+                        .to_owned();
                     if html.len() > self.budget.max_html_bytes {
                         return Ok(ToolExecutionOutput {
                             status_code: 413,
@@ -110,17 +407,58 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                             cache_key: None,
                         });
                     }
-                    let extracted = extract_text_cooperative(html, &cancel).await;
+
+                    let permit = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
+                        }
+                        res = Arc::clone(&self.blocking_sem).acquire_owned() => {
+                            res.map_err(|_| CoreError::Internal("blocking pool closed".to_owned()))?
+                        }
+                    };
+
+                    let budget = self.budget;
+                    let max_output = self.max_output_bytes;
+                    let html_len = html.len();
+                    let html_hash = athena_legal::crypto::blake3_hex(html.as_bytes());
+                    let base_url_clone = base_url.clone();
+                    let rendered_res = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let parsed_url = parse_base_url(&base_url_clone)
+                            .map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
+                        let opts = ProjectionOptions {
+                            budget,
+                            max_output_bytes: max_output,
+                            ..ProjectionOptions::default()
+                        };
+                        let projected = project_html(&html, &parsed_url, &opts)?;
+                        render_format_with_cap(&projected, parsed_url.as_str(), &format, max_output)
+                    })
+                    .await
+                    .map_err(|e| {
+                        CoreError::Internal(format!("extract blocking join error: {e}"))
+                    })?;
+
                     if cancel.is_cancelled() {
-                        return Err(athena_core::CoreError::PolicyDenied(
-                            "REQUEST_CANCELLED".to_owned(),
-                        ));
+                        return Err(CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
                     }
-                    let key = format!(
-                        "extract:{}:{}",
-                        base_url,
-                        athena_legal::crypto::blake3_hex(html.as_bytes())
-                    );
+                    let extracted = match rendered_res {
+                        Ok(text) => text,
+                        Err(CoreError::BudgetExceeded { .. }) => {
+                            return Ok(ToolExecutionOutput {
+                                status_code: 413,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": "OUTPUT_BUDGET_EXCEEDED" }],
+                                    "isError": true
+                                }),
+                                cache_key: None,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                    let key = format!("extract:{base_url}:{html_hash}");
                     Ok(ToolExecutionOutput {
                         status_code: 200,
                         payload: json!({
@@ -129,7 +467,7 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                             "meta": {
                                 "tenant": tenant.as_str(),
                                 "base_url": base_url,
-                                "raw_bytes": html.len()
+                                "raw_bytes": html_len
                             }
                         }),
                         cache_key: Some(key),
@@ -140,6 +478,21 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                         .get("url")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
+                    let raw_html_requested = arguments
+                        .get("raw_html")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || arguments.get("format").and_then(Value::as_str) == Some("raw_html");
+                    if raw_html_requested && !self.allow_raw_html {
+                        return Ok(ToolExecutionOutput {
+                            status_code: 403,
+                            payload: json!({
+                                "content": [{ "type": "text", "text": "RAW_HTML_NOT_PERMITTED" }],
+                                "isError": true
+                            }),
+                            cache_key: None,
+                        });
+                    }
                     let Some(acq) = &self.acquirer else {
                         return Ok(ToolExecutionOutput {
                             status_code: 503,
@@ -167,19 +520,152 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                         res.status,
                         AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
                     ) && res.rights_state != RightsState::R0DeniedOrProhibited;
-                    let text = if is_ok {
-                        String::from_utf8_lossy(&res.body).into_owned()
+                    if !is_ok {
+                        let status_code = if res.http_status >= 400 {
+                            res.http_status
+                        } else {
+                            403
+                        };
+                        return Ok(ToolExecutionOutput {
+                            status_code,
+                            payload: json!({
+                                "content": [{ "type": "text", "text": "" }],
+                                "isError": true,
+                                "meta": {
+                                    "status": res.status,
+                                    "http_status": res.http_status,
+                                    "rights_state": res.rights_state,
+                                    "cost_micro_usd": res.cost_micro_usd
+                                }
+                            }),
+                            cache_key: None,
+                        });
+                    }
+
+                    let format = arguments
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .unwrap_or("markdown")
+                        .to_owned();
+                    let text = if raw_html_requested {
+                        if res.body.len() > self.max_raw_html_bytes {
+                            return Ok(ToolExecutionOutput {
+                                status_code: 413,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": "RAW_HTML_BUDGET_EXCEEDED" }],
+                                    "isError": true
+                                }),
+                                cache_key: None,
+                            });
+                        }
+                        let ct = res.content_type.clone();
+                        let body = res.body.clone();
+                        let max_raw = self.max_raw_html_bytes;
+                        let decoded = tokio::task::spawn_blocking(move || {
+                            decode_html_whatwg(&body, Some(ct.as_str()), None).text
+                        })
+                        .await
+                        .map_err(|e| CoreError::Internal(format!("decode join error: {e}")))?;
+                        if decoded.len() > max_raw {
+                            return Ok(ToolExecutionOutput {
+                                status_code: 413,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": "RAW_HTML_BUDGET_EXCEEDED" }],
+                                    "isError": true
+                                }),
+                                cache_key: None,
+                            });
+                        }
+                        decoded
+                    } else if res
+                        .content_type
+                        .to_ascii_lowercase()
+                        .starts_with("text/plain")
+                    {
+                        let ct = res.content_type.clone();
+                        let body = res.body.clone();
+                        let max_out = self.max_output_bytes;
+                        let decoded = tokio::task::spawn_blocking(move || {
+                            decode_html_whatwg(&body, Some(ct.as_str()), None).text
+                        })
+                        .await
+                        .map_err(|e| CoreError::Internal(format!("decode join error: {e}")))?;
+                        if decoded.len() > max_out {
+                            return Ok(ToolExecutionOutput {
+                                status_code: 413,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": "OUTPUT_BUDGET_EXCEEDED" }],
+                                    "isError": true
+                                }),
+                                cache_key: None,
+                            });
+                        }
+                        decoded
                     } else {
-                        String::new()
+                        if res.body.len() > self.budget.max_html_bytes {
+                            return Ok(ToolExecutionOutput {
+                                status_code: 413,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": "HTML_BUDGET_EXCEEDED" }],
+                                    "isError": true
+                                }),
+                                cache_key: None,
+                            });
+                        }
+                        let permit = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                return Err(CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
+                            }
+                            r = Arc::clone(&self.blocking_sem).acquire_owned() => {
+                                r.map_err(|_| CoreError::Internal("blocking pool closed".to_owned()))?
+                            }
+                        };
+                        let budget = self.budget;
+                        let max_out = self.max_output_bytes;
+                        let body = res.body.clone();
+                        let ct = res.content_type.clone();
+                        let url_owned = url.to_owned();
+                        let fmt_owned = format.clone();
+                        let projected_res = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let parsed_url = parse_base_url(&url_owned)
+                                .map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
+                            let opts = ProjectionOptions {
+                                budget,
+                                max_output_bytes: max_out,
+                                ..ProjectionOptions::default()
+                            };
+                            let projected =
+                                project_bytes(&body, Some(ct.as_str()), None, &parsed_url, &opts)?;
+                            render_format_with_cap(
+                                &projected,
+                                parsed_url.as_str(),
+                                &fmt_owned,
+                                max_out,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            CoreError::Internal(format!("fetch projection join error: {e}"))
+                        })?;
+                        match projected_res {
+                            Ok(s) => s,
+                            Err(CoreError::BudgetExceeded { .. }) => {
+                                return Ok(ToolExecutionOutput {
+                                    status_code: 413,
+                                    payload: json!({
+                                        "content": [{ "type": "text", "text": "OUTPUT_BUDGET_EXCEEDED" }],
+                                        "isError": true
+                                    }),
+                                    cache_key: None,
+                                });
+                            }
+                            Err(e) => return Err(e),
+                        }
                     };
-                    let status_code = if is_ok {
-                        200
-                    } else if res.http_status >= 400 {
-                        res.http_status
-                    } else {
-                        403
-                    };
-                    let cacheable = is_ok
+
+                    let cacheable = !raw_html_requested
                         && !bypass_or_revalidate
                         && res.cost_micro_usd == 0
                         && !res
@@ -193,10 +679,10 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                             }
                         });
                     Ok(ToolExecutionOutput {
-                        status_code,
+                        status_code: 200,
                         payload: json!({
                             "content": [{ "type": "text", "text": text }],
-                            "isError": !is_ok,
+                            "isError": false,
                             "meta": {
                                 "status": res.status,
                                 "http_status": res.http_status,
@@ -205,7 +691,7 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                             }
                         }),
                         cache_key: if cacheable {
-                            Some(format!("fetch:{url}"))
+                            Some(format!("fetch:{url}:{format}"))
                         } else {
                             None
                         },
@@ -223,15 +709,18 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                                 "content": [{ "type": "text", "text": "ok:fast" }],
                                 "isError": false
                             }),
-                            cache_key: arguments
-                                .get("cache_key")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
+                            cache_key: Some(
+                                arguments
+                                    .get("cache_key")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("fixture:fast")
+                                    .to_owned(),
+                            ),
                         }),
                         "short" => {
                             tokio::select! {
                                 _ = cancel.cancelled() => {
-                                    return Err(athena_core::CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
+                                    return Err(CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
                                 }
                                 _ = tokio::time::sleep(Duration::from_millis(1)) => {}
                             }
@@ -247,24 +736,23 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                         "slow_cancel" => {
                             tokio::select! {
                                 _ = cancel.cancelled() => {
-                                    return Err(athena_core::CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
+                                    return Err(CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
                                 }
                                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                             }
                             Ok(ToolExecutionOutput {
                                 status_code: 200,
                                 payload: json!({
-                                    "content": [{ "type": "text", "text": "ok:slow_cancel_completed" }],
+                                    "content": [{ "type": "text", "text": "slow_done" }],
                                     "isError": false
                                 }),
                                 cache_key: None,
                             })
                         }
                         "poison_pill" => {
-                            // Simulates a pathological heavy input that exceeds the 50 ms C8 watchdog.
                             for _ in 0..40 {
                                 if cancel.is_cancelled() {
-                                    return Err(athena_core::CoreError::PolicyDenied(
+                                    return Err(CoreError::PolicyDenied(
                                         "REQUEST_CANCELLED".to_owned(),
                                     ));
                                 }
@@ -285,10 +773,7 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                                 "content": [{ "type": "text", "text": "UPSTREAM_500" }],
                                 "isError": true
                             }),
-                            cache_key: arguments
-                                .get("cache_key")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
+                            cache_key: None,
                         }),
                         _ => Ok(ToolExecutionOutput {
                             status_code: 400,
@@ -313,41 +798,38 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
     }
 }
 
-async fn extract_text_cooperative(html: &str, cancel: &CancellationToken) -> String {
-    let mut out = String::with_capacity(html.len().min(65_536));
-    let mut in_tag = false;
-    let mut last_ws = true;
-    for (idx, ch) in html.chars().enumerate() {
-        if idx % 4_096 == 0 {
-            if cancel.is_cancelled() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                if !last_ws {
-                    out.push(' ');
-                    last_ws = true;
-                }
-            }
-            c if !in_tag => {
-                if c.is_whitespace() {
-                    if !last_ws {
-                        out.push(' ');
-                        last_ws = true;
-                    }
+fn render_format_with_cap(
+    projected: &ProjectedDocument,
+    url: &str,
+    format: &str,
+    max_output_bytes: usize,
+) -> CoreResult<String> {
+    let rendered = match format {
+        "toon" => render_projected_toon(projected, url, max_output_bytes)?,
+        _ => {
+            let body_md = render_projected_markdown_with_limit(projected, max_output_bytes)?;
+            if let Some(ref title) = projected.title
+                && !title.trim().is_empty()
+                && !body_md.starts_with(&format!("# {}", title.trim()))
+            {
+                if body_md.is_empty() {
+                    format!("# {}", title.trim())
                 } else {
-                    out.push(c);
-                    last_ws = false;
+                    format!("# {}\n\n{body_md}", title.trim())
                 }
+            } else {
+                body_md
             }
-            _ => {}
         }
+    };
+    if rendered.len() > max_output_bytes {
+        return Err(CoreError::BudgetExceeded {
+            resource: "output_bytes",
+            limit: max_output_bytes,
+            observed: rendered.len(),
+        });
     }
-    out.trim().to_owned()
+    Ok(rendered)
 }
 
 /// Complete validated runtime configuration for the hardened MCP Streamable HTTP server.
@@ -359,7 +841,13 @@ pub struct HardenedMcpConfig {
     pub watchdog_budget: Duration,
     pub cache_max_entries: usize,
     pub cache_max_bytes: usize,
+    pub max_sessions: usize,
+    pub session_ttl: Duration,
+    pub max_connections: Option<usize>,
     pub allow_test_fixtures: bool,
+    pub allow_raw_html: bool,
+    pub max_raw_html_bytes: usize,
+    pub max_output_bytes: usize,
     pub executor: Option<Arc<dyn McpToolExecutor>>,
 }
 
@@ -384,7 +872,13 @@ impl HardenedMcpConfig {
             watchdog_budget: Duration::from_millis(DEFAULT_WATCHDOG_BUDGET_MS),
             cache_max_entries: 1_024,
             cache_max_bytes: 16 * 1024 * 1024,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            session_ttl: Duration::from_secs(DEFAULT_SESSION_TTL_SECS),
+            max_connections: None,
             allow_test_fixtures: false,
+            allow_raw_html: false,
+            max_raw_html_bytes: DEFAULT_MAX_RAW_HTML_BYTES,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             executor: None,
         })
     }
@@ -396,49 +890,23 @@ struct InflightSlot {
     token: CancellationToken,
 }
 
-type InflightTable = HashMap<(String, String), HashMap<String, InflightSlot>>;
+/// Keyed strictly by `(tenant_id, req_id_str)` (`ATH-21`), preventing any cross-tenant collision
+/// or cross-tenant cancel oracle.
+type InflightTable = HashMap<(String, String), InflightSlot>;
 
-struct InflightDropGuard {
-    state: Arc<McpRuntimeState>,
-    key: (String, String),
-    tenant_id: String,
-    seq: u64,
-    token: CancellationToken,
-}
-
-impl Drop for InflightDropGuard {
-    fn drop(&mut self) {
-        // Cancel backend execution immediately if caller disconnected or task was dropped.
-        self.token.cancel();
-        let mut map = self
-            .state
-            .inflight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(by_tenant) = map.get_mut(&self.key) {
-            let is_mine = by_tenant
-                .get(&self.tenant_id)
-                .is_some_and(|slot| slot.seq == self.seq);
-            if is_mine {
-                by_tenant.remove(&self.tenant_id);
-            }
-            if by_tenant.is_empty() {
-                map.remove(&self.key);
-            }
-        }
-    }
-}
-
-/// Shared runtime state inspected by handlers, diagnostics, and tests.
+/// Shared runtime state inspected by handlers, diagnostics, `/healthz`, and tests.
 pub struct McpRuntimeState {
     pub host_policy: HostAllowlistPolicy,
     pub auth: AuthConfig,
     pub timeouts: TimeoutPolicy,
     pub watchdog: PoisonPillWatchdog,
     pub cache: ResponseCache,
+    pub sessions: SessionStore,
     executor: Arc<dyn McpToolExecutor>,
     concurrency_sem: Arc<Semaphore>,
+    conn_sem: Mutex<Option<(Arc<Semaphore>, usize)>>,
     inflight: Mutex<InflightTable>,
+    draining: AtomicBool,
     pub total_calls: AtomicU64,
     pub cancelled_rpcs: AtomicU64,
     pub cross_tenant_cancel_rejections: AtomicU64,
@@ -446,7 +914,6 @@ pub struct McpRuntimeState {
     pub host_rejections: AtomicU64,
     pub auth_rejections: AtomicU64,
     pub cache_hits: AtomicU64,
-    next_session_seq: AtomicU64,
     next_inflight_seq: AtomicU64,
 }
 
@@ -454,22 +921,29 @@ impl McpRuntimeState {
     pub fn from_config(cfg: HardenedMcpConfig) -> McpResult<Arc<Self>> {
         cfg.timeouts.validate()?;
         let executor = cfg.executor.unwrap_or_else(|| {
-            Arc::new(DefaultMcpToolExecutor::new(
-                None,
-                ParseBudget::default(),
-                cfg.allow_test_fixtures,
-            ))
+            Arc::new(
+                DefaultMcpToolExecutor::new(None, ParseBudget::default(), cfg.allow_test_fixtures)
+                    .with_raw_html_privilege(cfg.allow_raw_html, cfg.max_raw_html_bytes)
+                    .with_max_output_bytes(cfg.max_output_bytes),
+            )
         });
         let slots = cfg.base.max_concurrent_requests.max(2);
+        let max_conns = cfg
+            .max_connections
+            .unwrap_or(cfg.base.max_concurrent_requests)
+            .max(1);
         Ok(Arc::new(Self {
             host_policy: cfg.host_policy,
             auth: cfg.auth,
             timeouts: cfg.timeouts,
             watchdog: PoisonPillWatchdog::new(cfg.watchdog_budget, slots),
             cache: ResponseCache::new(cfg.cache_max_entries, cfg.cache_max_bytes),
+            sessions: SessionStore::new(cfg.max_sessions, cfg.session_ttl),
             executor,
             concurrency_sem: Arc::new(Semaphore::new(slots)),
+            conn_sem: Mutex::new(Some((Arc::new(Semaphore::new(max_conns)), max_conns))),
             inflight: Mutex::new(HashMap::new()),
+            draining: AtomicBool::new(false),
             total_calls: AtomicU64::new(0),
             cancelled_rpcs: AtomicU64::new(0),
             cross_tenant_cancel_rejections: AtomicU64::new(0),
@@ -477,9 +951,49 @@ impl McpRuntimeState {
             host_rejections: AtomicU64::new(0),
             auth_rejections: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
-            next_session_seq: AtomicU64::new(0),
             next_inflight_seq: AtomicU64::new(1),
         }))
+    }
+
+    fn bind_listener_semaphore(&self, sem: Arc<Semaphore>, max_connections: usize) {
+        let mut guard = self
+            .conn_sem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((sem, max_connections));
+    }
+
+    /// Marks the server as draining for SIGTERM graceful drain (`ATH-09`); `/healthz` returns `503`.
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Returns total active TCP connections tracked by the global connection semaphore (`ATH-06`).
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        let guard = self
+            .conn_sem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some((sem, max)) => max.saturating_sub(sem.available_permits()),
+            None => 0,
+        }
+    }
+
+    /// Returns configured global max TCP connections (`ATH-06`).
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        let guard = self
+            .conn_sem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map_or(0, |(_, max)| *max)
     }
 
     /// Returns total active in-flight RPC slots across all tenants.
@@ -488,9 +1002,59 @@ impl McpRuntimeState {
         self.inflight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .map(HashMap::len)
-            .sum()
+            .len()
+    }
+}
+
+/// Derives canonical `(tool_name, blake3(canonical_args))` response cache key (`ATH-03`).
+/// Strips transient request-control fields (`bypass_cache`, `revalidate_cached`, `tenant_id`)
+/// and serializes object keys in deterministic sorted order so equivalent requests hit cache.
+#[must_use]
+pub fn canonical_tool_cache_key(tool_name: &str, args: &Value) -> String {
+    let mut normalized = args.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.remove("bypass_cache");
+        obj.remove("revalidate_cached");
+        obj.remove("tenant_id");
+    }
+    let mut buf = Vec::with_capacity(256);
+    write_canonical_json(&normalized, &mut buf);
+    let digest = blake3::hash(&buf);
+    format!("{tool_name}:{}", digest.to_hex())
+}
+
+fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push(b'{');
+            for (idx, (k, v)) in sorted.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(key_bytes) = serde_json::to_vec(k) {
+                    out.extend_from_slice(&key_bytes);
+                }
+                out.push(b':');
+                write_canonical_json(v, out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(arr) => {
+            out.push(b'[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        scalar => {
+            if let Ok(bytes) = serde_json::to_vec(scalar) {
+                out.extend_from_slice(&bytes);
+            }
+        }
     }
 }
 
@@ -510,6 +1074,7 @@ pub struct McpServerHandle {
     pub state: Arc<McpRuntimeState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
+    heartbeat_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl McpServerHandle {
@@ -531,16 +1096,39 @@ impl McpServerHandle {
             .map_err(|e| McpError::Io(format!("local_addr failed: {e}")))?;
         let header_timeout = cfg.timeouts.header_read_timeout;
         let keep_alive_timeout = cfg.timeouts.keep_alive_timeout;
+        let max_connections = cfg
+            .max_connections
+            .unwrap_or(cfg.base.max_concurrent_requests)
+            .max(1);
         let state = McpRuntimeState::from_config(cfg)?;
         let app = build_router(Arc::clone(&state));
-        let bounded_listener =
-            BoundedTimeoutListener::new(listener, header_timeout, keep_alive_timeout);
+        let bounded_listener = BoundedTimeoutListener::with_max_connections(
+            listener,
+            header_timeout,
+            keep_alive_timeout,
+            max_connections,
+        );
+        state.bind_listener_semaphore(bounded_listener.semaphore(), max_connections);
+
+        let state_hb = Arc::clone(&state);
+        let heartbeat_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                interval.tick().await;
+                if state_hb.is_draining() {
+                    break;
+                }
+                state_hb.watchdog.record_heartbeat();
+            }
+        });
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let state_srv = Arc::clone(&state);
         let join_handle = tokio::spawn(async move {
             let _ = axum::serve(bounded_listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
+                    state_srv.begin_drain();
                 })
                 .await;
         });
@@ -550,21 +1138,30 @@ impl McpServerHandle {
             state,
             shutdown_tx: Some(shutdown_tx),
             join_handle: Some(join_handle),
+            heartbeat_handle: Some(heartbeat_handle),
         })
     }
 
     pub async fn shutdown(mut self) {
+        self.state.begin_drain();
+        if let Some(hb) = self.heartbeat_handle.take() {
+            hb.abort();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         if let Some(h) = self.join_handle.take() {
-            let _ = h.await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
         }
     }
 }
 
 impl Drop for McpServerHandle {
     fn drop(&mut self) {
+        self.state.begin_drain();
+        if let Some(hb) = self.heartbeat_handle.take() {
+            hb.abort();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -603,6 +1200,7 @@ async fn enforce_host_allowlist_middleware(
             StatusCode::FORBIDDEN,
             Json(json!({
                 "jsonrpc": "2.0",
+                "id": Value::Null,
                 "error": { "code": -32001, "message": reason }
             })),
         )
@@ -628,6 +1226,7 @@ async fn authenticate_tenant_middleware(
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
                     "jsonrpc": "2.0",
+                    "id": Value::Null,
                     "error": { "code": -32002, "message": err.to_string() }
                 })),
             )
@@ -636,12 +1235,25 @@ async fn authenticate_tenant_middleware(
     }
 }
 
-async fn handle_healthz() -> (StatusCode, Json<Value>) {
+async fn handle_healthz(State(state): State<Arc<McpRuntimeState>>) -> (StatusCode, Json<Value>) {
+    let draining = state.is_draining();
+    let pool = state.watchdog.pool_status();
+    let status = if draining {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
     (
-        StatusCode::OK,
+        status,
         Json(json!({
-            "status": "ok",
-            "protocol_version": MCP_PROTOCOL_VERSION
+            "status": if draining { "draining" } else { "ok" },
+            "draining": draining,
+            "protocol_version": MCP_PROTOCOL_VERSION,
+            "supported_protocol_versions": [MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_COMPAT],
+            "worker_pool": pool,
+            "active_inflight": state.active_inflight_count(),
+            "active_connections": state.active_connections(),
+            "max_connections": state.max_connections()
         })),
     )
 }
@@ -653,11 +1265,14 @@ async fn handle_diagnostics(
     let active_inflight = state.active_inflight_count();
     let cache_snap = state.cache.snapshot();
     let wd = state.watchdog.metrics();
+    let pool = state.watchdog.pool_status();
     Json(json!({
         "protocol_version": MCP_PROTOCOL_VERSION,
+        "supported_protocol_versions": [MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_COMPAT],
         "tls_backend": athena_net::active_tls_backend().as_str(),
         "reranker_onnx": athena_rank::onnx_reranker_compiled(),
         "authenticated_tenant": tenant.as_str(),
+        "draining": state.is_draining(),
         "total_calls": state.total_calls.load(Ordering::Acquire),
         "cancelled_rpcs": state.cancelled_rpcs.load(Ordering::Acquire),
         "cross_tenant_cancel_rejections": state.cross_tenant_cancel_rejections.load(Ordering::Acquire),
@@ -669,8 +1284,106 @@ async fn handle_diagnostics(
         "cache_retained_bytes": cache_snap.retained_bytes_atomic,
         "cache_exact_sum_bytes": cache_snap.exact_sum_bytes,
         "active_inflight": active_inflight,
+        "active_connections": state.active_connections(),
+        "max_connections": state.max_connections(),
+        "worker_pool": pool,
         "watchdog": wd
     }))
+}
+
+fn rpc_error(
+    status: StatusCode,
+    headers: HeaderMap,
+    id: Value,
+    code: i64,
+    message: impl Into<String>,
+    data: Option<Value>,
+) -> (StatusCode, HeaderMap, Json<Value>) {
+    let mut err_obj = json!({
+        "code": code,
+        "message": message.into()
+    });
+    if let Some(d) = data
+        && let Some(m) = err_obj.as_object_mut()
+    {
+        m.insert("data".to_owned(), d);
+    }
+    (
+        status,
+        headers,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": err_obj
+        })),
+    )
+}
+
+fn negotiate_protocol_version(
+    headers: &HeaderMap,
+    payload: &Value,
+    method: &str,
+) -> Result<ProtocolVersion, &'static str> {
+    let hdr_ver = match headers.get("mcp-protocol-version") {
+        Some(v) => {
+            let s = v.to_str().map_err(|_| "INVALID_PROTOCOL_VERSION")?;
+            Some(ProtocolVersion::parse(s).ok_or("UNSUPPORTED_PROTOCOL_VERSION")?)
+        }
+        None => None,
+    };
+
+    let meta_ver_raw = payload
+        .get("_meta")
+        .and_then(|m| m.get(META_PROTOCOL_KEY))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            payload
+                .get("params")
+                .and_then(|p| p.get("_meta"))
+                .and_then(|m| m.get(META_PROTOCOL_KEY))
+                .and_then(Value::as_str)
+        });
+    let meta_ver = match meta_ver_raw {
+        Some(s) => Some(ProtocolVersion::parse(s).ok_or("UNSUPPORTED_PROTOCOL_VERSION")?),
+        None => None,
+    };
+
+    let init_ver = if method == "initialize" {
+        match payload
+            .get("params")
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(Value::as_str)
+        {
+            Some(s) => Some(ProtocolVersion::parse(s).ok_or("UNSUPPORTED_PROTOCOL_VERSION")?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    if let (Some(h), Some(m)) = (hdr_ver, meta_ver)
+        && h != m
+    {
+        return Err("PROTOCOL_VERSION_MISMATCH");
+    }
+    if let (Some(h), Some(i)) = (hdr_ver, init_ver)
+        && h != i
+    {
+        return Err("PROTOCOL_VERSION_MISMATCH");
+    }
+
+    Ok(hdr_ver
+        .or(meta_ver)
+        .or(init_ver)
+        .unwrap_or(ProtocolVersion::V2026_07_28))
+}
+
+fn is_valid_request_id(id: Option<&Value>) -> Option<(Value, String)> {
+    match id {
+        Some(Value::String(s)) if !s.is_empty() => Some((Value::String(s.clone()), s.clone())),
+        Some(Value::Number(n)) => Some((Value::Number(n.clone()), n.to_string())),
+        _ => None,
+    }
 }
 
 async fn handle_mcp_rpc(
@@ -685,24 +1398,22 @@ async fn handle_mcp_rpc(
         HeaderValue::from_static(MCP_PROTOCOL_VERSION),
     );
 
-    // F-MCP-03: Check Content-Length upfront against max_request_body_bytes -> 413 Payload Too Large.
     let max_body = state.timeouts.max_request_body_bytes;
     if let Some(cl_hdr) = headers.get("content-length")
         && let Ok(cl_str) = cl_hdr.to_str()
         && let Ok(cl) = cl_str.trim().parse::<usize>()
         && cl > max_body
     {
-        return (
+        return rpc_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             resp_headers,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "error": { "code": -32013, "message": "PAYLOAD_TOO_LARGE" }
-            })),
+            Value::Null,
+            -32013,
+            "PAYLOAD_TOO_LARGE",
+            None,
         );
     }
 
-    // F-MCP-03: Bounded body-read timeout (408) AND strict streaming size limit (413).
     let raw_bytes = match tokio::time::timeout(
         state.timeouts.body_read_timeout,
         to_bytes(body, max_body),
@@ -711,23 +1422,23 @@ async fn handle_mcp_rpc(
     {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => {
-            return (
+            return rpc_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 resp_headers,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": -32013, "message": "PAYLOAD_TOO_LARGE" }
-                })),
+                Value::Null,
+                -32013,
+                "PAYLOAD_TOO_LARGE",
+                None,
             );
         }
         Err(_) => {
-            return (
+            return rpc_error(
                 StatusCode::REQUEST_TIMEOUT,
                 resp_headers,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": -32008, "message": "BODY_READ_TIMEOUT" }
-                })),
+                Value::Null,
+                -32008,
+                "BODY_READ_TIMEOUT",
+                None,
             );
         }
     };
@@ -735,83 +1446,337 @@ async fn handle_mcp_rpc(
     let payload: Value = match serde_json::from_slice(&raw_bytes) {
         Ok(v) => v,
         Err(_) => {
-            return (
+            return rpc_error(
                 StatusCode::BAD_REQUEST,
                 resp_headers,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": -32700, "message": "PARSE_ERROR" }
-                })),
+                Value::Null,
+                -32700,
+                "PARSE_ERROR",
+                None,
             );
         }
     };
 
-    let session_id = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            format!("sess-{seq}")
-        });
+    let req_id = payload.get("id").cloned().unwrap_or(Value::Null);
 
-    if let Ok(val) = HeaderValue::from_str(&session_id) {
-        resp_headers.insert("mcp-session-id", val);
-    }
+    let hdr_method = match headers.get("mcp-method") {
+        Some(v) => match v.to_str().map(str::trim) {
+            Ok(s) if !s.is_empty() => Some(s.to_owned()),
+            _ => {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    resp_headers,
+                    req_id,
+                    -32600,
+                    "INVALID_MCP_METHOD_HEADER",
+                    None,
+                );
+            }
+        },
+        None => None,
+    };
+    let body_method = payload.get("method").and_then(Value::as_str);
+    let method_owned = match (body_method, hdr_method) {
+        (Some(bm), Some(hm)) if bm != hm => {
+            return rpc_error(
+                StatusCode::BAD_REQUEST,
+                resp_headers,
+                req_id,
+                -32600,
+                "MCP_METHOD_HEADER_MISMATCH",
+                None,
+            );
+        }
+        (Some(bm), _) => bm.to_owned(),
+        (None, Some(hm)) => hm,
+        (None, None) => String::new(),
+    };
+    let method = method_owned.as_str();
 
-    let method = payload
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let req_id = payload.get("id").cloned().unwrap_or(json!(0));
-    let req_id_str = match &req_id {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+    let protocol_version = match negotiate_protocol_version(&headers, &payload, method) {
+        Ok(v) => v,
+        Err(msg) => {
+            return rpc_error(
+                StatusCode::BAD_REQUEST,
+                resp_headers,
+                req_id,
+                -32600,
+                msg,
+                None,
+            );
+        }
+    };
+    resp_headers.insert(
+        "mcp-protocol-version",
+        HeaderValue::from_static(protocol_version.as_str()),
+    );
+
+    let incoming_session_id = match headers.get("mcp-session-id") {
+        Some(v) => match v.to_str().map(str::trim) {
+            Ok(s) if !s.is_empty() && s.len() <= 128 => Some(s.to_owned()),
+            _ => {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    resp_headers,
+                    req_id,
+                    -32600,
+                    "INVALID_SESSION_ID",
+                    None,
+                );
+            }
+        },
+        None => None,
     };
 
+    if protocol_version == ProtocolVersion::V2025_11_25
+        && !matches!(method, "initialize" | "server/discover")
+        && let Some(ref sid) = incoming_session_id
+    {
+        if state
+            .sessions
+            .validate_and_touch(
+                sid,
+                auth_tenant.as_str(),
+                method == "notifications/initialized",
+            )
+            .is_none()
+        {
+            return rpc_error(
+                StatusCode::NOT_FOUND,
+                resp_headers,
+                req_id,
+                -32004,
+                "SESSION_NOT_FOUND",
+                None,
+            );
+        }
+        if let Ok(val) = HeaderValue::from_str(sid) {
+            resp_headers.insert("mcp-session-id", val);
+        }
+    }
+
     match method {
-        "initialize" => (
-            StatusCode::OK,
-            resp_headers,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "serverInfo": {
-                        "name": "athena-mcp",
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "capabilities": {
-                        "tools": { "listChanged": false }
-                    }
+        "server/discover" => {
+            let mut result = json!({
+                "protocolVersion": protocol_version.as_str(),
+                "stateless": protocol_version == ProtocolVersion::V2026_07_28,
+                "supportedProtocolVersions": [MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_COMPAT],
+                "serverInfo": {
+                    "name": "athena-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {
+                    "tools": { "listChanged": false }
                 }
-            })),
-        ),
-        "tools/list" => {
-            let tools: Vec<Value> = default_tool_descriptors()
-                .into_iter()
-                .map(|t| {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "inputSchema": { "type": "object" }
-                    })
-                })
-                .collect();
+            });
+            if protocol_version == ProtocolVersion::V2026_07_28
+                && let Some(obj) = result.as_object_mut()
+            {
+                obj.insert(
+                    "_meta".to_owned(),
+                    json!({ META_PROTOCOL_KEY: MCP_PROTOCOL_VERSION }),
+                );
+            }
             (
                 StatusCode::OK,
                 resp_headers,
                 Json(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": { "tools": tools }
+                    "result": result
+                })),
+            )
+        }
+        "initialize" => {
+            let Some((valid_id, _)) = is_valid_request_id(payload.get("id")) else {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    resp_headers,
+                    Value::Null,
+                    -32600,
+                    "MISSING_REQUEST_ID",
+                    None,
+                );
+            };
+            let sid = state
+                .sessions
+                .create(auth_tenant.as_str(), protocol_version);
+            if let Ok(val) = HeaderValue::from_str(&sid) {
+                resp_headers.insert("mcp-session-id", val);
+            }
+            let mut result = json!({
+                "protocolVersion": protocol_version.as_str(),
+                "serverInfo": {
+                    "name": "athena-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                }
+            });
+            if protocol_version == ProtocolVersion::V2026_07_28
+                && let Some(obj) = result.as_object_mut()
+            {
+                obj.insert(
+                    "_meta".to_owned(),
+                    json!({ META_PROTOCOL_KEY: MCP_PROTOCOL_VERSION }),
+                );
+            }
+            (
+                StatusCode::OK,
+                resp_headers,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": valid_id,
+                    "result": result
+                })),
+            )
+        }
+        "notifications/initialized" => {
+            if protocol_version == ProtocolVersion::V2025_11_25 && incoming_session_id.is_none() {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    resp_headers,
+                    req_id,
+                    -32600,
+                    "MISSING_SESSION_ID",
+                    None,
+                );
+            }
+            (
+                StatusCode::ACCEPTED,
+                resp_headers,
+                Json(json!({ "status": "accepted" })),
+            )
+        }
+        "ping" => {
+            let Some((valid_id, _)) = is_valid_request_id(payload.get("id")) else {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    resp_headers,
+                    Value::Null,
+                    -32600,
+                    "MISSING_REQUEST_ID",
+                    None,
+                );
+            };
+            (
+                StatusCode::OK,
+                resp_headers,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": valid_id,
+                    "result": {}
+                })),
+            )
+        }
+        "tools/list" => {
+            let params = payload.get("params");
+            if let Some(p) = params {
+                let Some(obj) = p.as_object() else {
+                    return rpc_error(
+                        StatusCode::BAD_REQUEST,
+                        resp_headers,
+                        req_id,
+                        -32602,
+                        "INVALID_PARAMS",
+                        None,
+                    );
+                };
+                for k in obj.keys() {
+                    if k != "cursor" {
+                        return rpc_error(
+                            StatusCode::BAD_REQUEST,
+                            resp_headers,
+                            req_id,
+                            -32602,
+                            "UNSUPPORTED_TOOLS_LIST_PARAM",
+                            None,
+                        );
+                    }
+                }
+            }
+            let offset = match params.and_then(|p| p.get("cursor")) {
+                None | Some(Value::Null) => 0usize,
+                Some(Value::String(c)) => match c.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return rpc_error(
+                            StatusCode::BAD_REQUEST,
+                            resp_headers,
+                            req_id,
+                            -32602,
+                            "INVALID_CURSOR",
+                            None,
+                        );
+                    }
+                },
+                Some(_) => {
+                    return rpc_error(
+                        StatusCode::BAD_REQUEST,
+                        resp_headers,
+                        req_id,
+                        -32602,
+                        "INVALID_CURSOR",
+                        None,
+                    );
+                }
+            };
+            let descriptors = default_tool_descriptors();
+            if offset > descriptors.len() {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    resp_headers,
+                    req_id,
+                    -32602,
+                    "CURSOR_OUT_OF_RANGE",
+                    None,
+                );
+            }
+            let tools: Vec<Value> = descriptors[offset..]
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": t.input_schema()
+                    })
+                })
+                .collect();
+            let mut result = json!({
+                "tools": tools,
+                "ttlMs": DEFAULT_TOOLS_LIST_TTL_MS,
+                "cacheScope": "server"
+            });
+            if protocol_version == ProtocolVersion::V2026_07_28
+                && let Some(obj) = result.as_object_mut()
+            {
+                obj.insert(
+                    "_meta".to_owned(),
+                    json!({ META_PROTOCOL_KEY: MCP_PROTOCOL_VERSION }),
+                );
+            }
+            (
+                StatusCode::OK,
+                resp_headers,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result
                 })),
             )
         }
         "tools/call" => {
+            let Some((valid_id, req_id_str)) = is_valid_request_id(payload.get("id")) else {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    resp_headers,
+                    Value::Null,
+                    -32600,
+                    "MISSING_REQUEST_ID",
+                    None,
+                );
+            };
             state.total_calls.fetch_add(1, Ordering::Relaxed);
             let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
             let tool_name = params
@@ -823,8 +1788,6 @@ async fn handle_mcp_rpc(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            // F-MCP-02: NEVER trust body tenant_id; validate BOTH arguments.tenant_id and
-            // params.tenant_id independently and reject non-string/non-null or mismatched values!
             if let Err(code) =
                 validate_body_tenant_claim(auth_tenant.as_str(), args.get("tenant_id")).and_then(
                     |()| validate_body_tenant_claim(auth_tenant.as_str(), params.get("tenant_id")),
@@ -833,18 +1796,16 @@ async fn handle_mcp_rpc(
                 state
                     .tenant_override_rejections
                     .fetch_add(1, Ordering::AcqRel);
-                return (
+                return rpc_error(
                     StatusCode::FORBIDDEN,
                     resp_headers,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32003, "message": code }
-                    })),
+                    valid_id,
+                    -32003,
+                    code,
+                    None,
                 );
             }
 
-            // Optional tenant-partitioned cache lookup before spawning tool execution.
             let skip_response_cache = args
                 .get("bypass_cache")
                 .and_then(Value::as_bool)
@@ -853,13 +1814,9 @@ async fn handle_mcp_rpc(
                     .get("revalidate_cached")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-            let pre_cache_key = args
-                .get("cache_key")
-                .and_then(Value::as_str)
-                .map(|k| format!("{tool_name}:{k}"));
+            let canonical_key = canonical_tool_cache_key(tool_name, &args);
             if !skip_response_cache
-                && let Some(ref ck) = pre_cache_key
-                && let Some(cached) = state.cache.get(auth_tenant.as_str(), ck)
+                && let Some(cached) = state.cache.get(auth_tenant.as_str(), &canonical_key)
             {
                 state.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return (
@@ -867,50 +1824,60 @@ async fn handle_mcp_rpc(
                     resp_headers,
                     Json(json!({
                         "jsonrpc": "2.0",
-                        "id": req_id,
+                        "id": valid_id,
                         "result": cached
                     })),
                 );
             }
 
             let Ok(_conc_permit) = state.concurrency_sem.clone().try_acquire_owned() else {
-                return (
+                return rpc_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     resp_headers,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32009, "message": "CONCURRENCY_SATURATED" }
-                    })),
+                    valid_id,
+                    -32009,
+                    "CONCURRENCY_SATURATED",
+                    None,
                 );
             };
 
             let token = CancellationToken::new();
-            let inflight_key = (session_id.clone(), req_id_str.clone());
+            let inflight_key = (auth_tenant.as_str().to_owned(), req_id_str);
             let inflight_seq = state.next_inflight_seq.fetch_add(1, Ordering::Relaxed);
             {
                 let mut map = state
                     .inflight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let by_tenant = map.entry(inflight_key.clone()).or_default();
-                by_tenant.insert(
-                    auth_tenant.as_str().to_owned(),
+                map.insert(
+                    inflight_key.clone(),
                     InflightSlot {
                         seq: inflight_seq,
                         token: token.clone(),
                     },
                 );
             }
-            let _inflight_guard = InflightDropGuard {
-                state: Arc::clone(&state),
-                key: inflight_key,
-                tenant_id: auth_tenant.as_str().to_owned(),
-                seq: inflight_seq,
-                token: token.clone(),
-            };
+            let inflight_guard = core::mem::DropGuard::new(
+                (
+                    Arc::clone(&state),
+                    inflight_key,
+                    inflight_seq,
+                    token.clone(),
+                ),
+                |(st, key, seq, tok)| {
+                    tok.cancel();
+                    let mut map = st
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(slot) = map.get(&key)
+                        && slot.seq == seq
+                    {
+                        map.remove(&key);
+                    }
+                },
+            );
 
-            // Determine watchdog lane & whether C8 50 ms watchdog applies.
             let use_watchdog = tool_name == "athena_extract"
                 || args.get("fixture_case").and_then(Value::as_str) == Some("poison_pill");
             let lane = if args.get("fixture_case").and_then(Value::as_str) == Some("poison_pill") {
@@ -959,83 +1926,64 @@ async fn handle_mcp_rpc(
                 }
             };
 
-            drop(_inflight_guard);
+            drop(inflight_guard);
 
             match exec_result {
-                Err(McpError::Cancelled) => (
+                Err(McpError::Cancelled) => rpc_error(
                     StatusCode::OK,
                     resp_headers,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32800, "message": "REQUEST_CANCELLED" }
-                    })),
+                    valid_id,
+                    -32800,
+                    "REQUEST_CANCELLED",
+                    None,
                 ),
-                Err(McpError::WatchdogQuarantined { elapsed_ms }) => (
+                Err(McpError::WatchdogQuarantined { elapsed_ms }) => rpc_error(
                     StatusCode::OK,
                     resp_headers,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32008,
-                            "message": "WATCHDOG_QUARANTINED",
-                            "data": { "elapsed_ms": elapsed_ms }
-                        }
-                    })),
+                    valid_id,
+                    -32008,
+                    "WATCHDOG_QUARANTINED",
+                    Some(json!({ "elapsed_ms": elapsed_ms })),
                 ),
-                Err(McpError::Timeout(_)) => (
+                Err(McpError::Timeout(_)) => rpc_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     resp_headers,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32008, "message": "BACKEND_EXECUTION_TIMEOUT" }
-                    })),
+                    valid_id,
+                    -32008,
+                    "BACKEND_EXECUTION_TIMEOUT",
+                    None,
                 ),
-                Err(other) => (
+                Err(other) => rpc_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     resp_headers,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32603, "message": other.to_string() }
-                    })),
+                    valid_id,
+                    -32603,
+                    other.to_string(),
+                    None,
                 ),
                 Ok(Err(core_err)) => {
                     let msg = core_err.to_string();
                     if msg.contains("REQUEST_CANCELLED") {
-                        (
+                        rpc_error(
                             StatusCode::OK,
                             resp_headers,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": { "code": -32800, "message": "REQUEST_CANCELLED" }
-                            })),
+                            valid_id,
+                            -32800,
+                            "REQUEST_CANCELLED",
+                            None,
                         )
                     } else {
-                        (
-                            StatusCode::OK,
-                            resp_headers,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": { "code": -32603, "message": msg }
-                            })),
-                        )
+                        rpc_error(StatusCode::OK, resp_headers, valid_id, -32603, msg, None)
                     }
                 }
                 Ok(Ok(out)) => {
-                    // F-SERVICE-01: Cache ONLY HTTP 2xx responses inside authenticated tenant partition!
-                    if !skip_response_cache && let Some(ck) = out.cache_key {
-                        let full_key = format!("{tool_name}:{ck}");
+                    if !skip_response_cache && out.cache_key.is_some() {
                         let approx_bytes = serde_json::to_vec(&out.payload)
                             .map(|v| v.len())
                             .unwrap_or(128);
                         let _ = state.cache.insert(
                             auth_tenant.as_str(),
-                            &full_key,
+                            &canonical_key,
                             out.status_code,
                             out.payload.clone(),
                             approx_bytes,
@@ -1046,7 +1994,7 @@ async fn handle_mcp_rpc(
                         resp_headers,
                         Json(json!({
                             "jsonrpc": "2.0",
-                            "id": req_id,
+                            "id": valid_id,
                             "result": out.payload
                         })),
                     )
@@ -1063,85 +2011,57 @@ async fn handle_mcp_rpc(
                 })
                 .unwrap_or_default();
 
-            // F-MCP-02: NEVER trust body `params.tenant_id`! Reject non-string/mismatched overrides.
             if let Err(code) =
                 validate_body_tenant_claim(auth_tenant.as_str(), params.get("tenant_id"))
             {
                 state
                     .tenant_override_rejections
                     .fetch_add(1, Ordering::AcqRel);
-                return (
+                return rpc_error(
                     StatusCode::FORBIDDEN,
                     resp_headers,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "error": { "code": -32003, "message": code }
-                    })),
+                    req_id,
+                    -32003,
+                    code,
+                    None,
                 );
             }
 
-            let key = (session_id, target_req_id);
-            enum CancelLookup {
-                Own(CancellationToken),
-                CrossTenant,
-                NotFound,
-            }
-            let lookup = {
-                let map = state
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match map.get(&key) {
-                    Some(by_tenant) => {
-                        if let Some(slot) = by_tenant.get(auth_tenant.as_str()) {
-                            CancelLookup::Own(slot.token.clone())
-                        } else if !by_tenant.is_empty() {
-                            CancelLookup::CrossTenant
-                        } else {
-                            CancelLookup::NotFound
-                        }
-                    }
-                    None => CancelLookup::NotFound,
-                }
-            };
-
-            match lookup {
-                CancelLookup::CrossTenant => {
-                    state
-                        .cross_tenant_cancel_rejections
-                        .fetch_add(1, Ordering::AcqRel);
-                    (
-                        StatusCode::FORBIDDEN,
-                        resp_headers,
-                        Json(json!({
-                            "jsonrpc": "2.0",
-                            "error": { "code": -32003, "message": "CROSS_TENANT_CANCEL_FORBIDDEN" }
-                        })),
-                    )
-                }
-                CancelLookup::Own(tok) => {
-                    tok.cancel();
+            if !target_req_id.is_empty() {
+                let key = (auth_tenant.as_str().to_owned(), target_req_id);
+                let tok = {
+                    let map = state
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    map.get(&key).map(|slot| slot.token.clone())
+                };
+                if let Some(t) = tok {
+                    t.cancel();
                     state.cancelled_rpcs.fetch_add(1, Ordering::AcqRel);
-                    (
-                        StatusCode::ACCEPTED,
-                        resp_headers,
-                        Json(json!({ "status": "cancelled" })),
-                    )
                 }
-                CancelLookup::NotFound => (
-                    StatusCode::ACCEPTED,
-                    resp_headers,
-                    Json(json!({ "status": "not_found_or_completed" })),
-                ),
             }
+
+            (
+                StatusCode::ACCEPTED,
+                resp_headers,
+                Json(json!({ "status": "accepted" })),
+            )
         }
-        _ => (
+        _ => rpc_error(
             StatusCode::BAD_REQUEST,
             resp_headers,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "error": { "code": -32601, "message": "METHOD_NOT_FOUND" }
-            })),
+            req_id,
+            -32601,
+            "METHOD_NOT_FOUND",
+            None,
         ),
     }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }

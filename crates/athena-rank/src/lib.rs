@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Zero-OOM sparse lexical ranking (`BM25F`, `BM25+`, `BM25L`, `QL-Dirichlet`, `RRF`, `MSLP`),
 //! `D11` level-aware `H1..H6` heading inheritance, `PreparedRank` retained-byte accounting,
-//! Stage-1 + Stage-2 Pure-Rust `L05HybridReranker`, and optional `fastembed` ONNX reranking.
+//! Stage-1 + Stage-2 Pure-Rust `L05HybridReranker`, and optional `ort` + `tokenizers` ONNX reranking.
 
 pub mod heading;
 pub mod lexical;
@@ -39,7 +39,7 @@ pub use text::{
     role_weight_str, saturate_stem_tf, split_compound_identifier, stem_token_guarded, words,
 };
 
-/// Returns whether the optional ONNX (`fastembed`) reranker feature is compiled in.
+/// Returns whether the optional ONNX (`ort` + `tokenizers`) reranker feature is compiled in.
 pub const fn onnx_reranker_compiled() -> bool {
     cfg!(feature = "reranker-onnx")
 }

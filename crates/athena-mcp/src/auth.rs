@@ -2,9 +2,10 @@
 //! bearer tokens or signed tenant headers. Handlers MUST NEVER trust `tenant_id` from JSON body.
 
 use crate::error::{McpError, McpResult};
-use athena_legal::crypto::{constant_time_eq, hex_encode, hmac_sha256};
+use athena_legal::crypto::{hex_encode, hmac_sha256, sha256};
 use axum::http::HeaderMap;
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::{Choice, ConstantTimeEq};
 
 /// Minimum HMAC secret length (`16` bytes) enforced fail-closed.
 pub const MIN_AUTH_SECRET_BYTES: usize = 16;
@@ -76,6 +77,16 @@ pub fn issue_hmac_bearer_token(secret: &[u8], tenant_id: &str, issued_at_unix_s:
 pub fn sign_tenant_header(secret: &[u8], tenant_id: &str) -> String {
     let payload = format!("x-athena-tenant:{tenant_id}");
     hex_encode(&hmac_sha256(secret, payload.as_bytes()))
+}
+
+/// Constant-time equality using `subtle::ConstantTimeEq` over SHA-256 digests (`ATH-11`),
+/// eliminating timing and length-oracle side channels.
+#[must_use]
+pub fn constant_time_eq_sha256(a: &[u8], b: &[u8]) -> bool {
+    let digest_a = sha256(a);
+    let digest_b = sha256(b);
+    let len_eq = Choice::from(u8::from(a.len() == b.len()));
+    bool::from(digest_a.ct_eq(&digest_b) & len_eq)
 }
 
 /// Returns current UNIX epoch seconds.
@@ -168,7 +179,7 @@ pub fn verify_transport_credentials(
             )
         })?;
         let expected = sign_tenant_header(auth.secret(), tenant);
-        if !constant_time_eq(sig.trim().as_bytes(), expected.as_bytes()) {
+        if !constant_time_eq_sha256(sig.trim().as_bytes(), expected.as_bytes()) {
             return Err(McpError::Unauthorized(
                 "invalid x-athena-signature HMAC".to_owned(),
             ));
@@ -221,7 +232,7 @@ fn verify_bearer_token(token: &str, auth: &AuthConfig, now_unix_s: u64) -> McpRe
         ));
     }
     let expected_mac = hex_encode(&hmac_sha256(auth.secret(), prefix.as_bytes()));
-    if !constant_time_eq(mac_hex.as_bytes(), expected_mac.as_bytes()) {
+    if !constant_time_eq_sha256(mac_hex.as_bytes(), expected_mac.as_bytes()) {
         return Err(McpError::Unauthorized(
             "invalid bearer token HMAC signature".to_owned(),
         ));

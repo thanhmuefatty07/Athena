@@ -22,7 +22,7 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use athena_core::{
     BoxFuture, Chunk, CoreError, CoreResult, DEFAULT_MAX_AAE_BYTES, DocumentOutput,
     DocumentProvenance, EgressTransport, LinkMode, OutputFormat, ParseBudget, ProjectedDocument,
-    ProjectionOptions, QueryMode, export_jsonl_with_highlights,
+    ProjectionOptions, QueryMode, decode_html_whatwg, export_jsonl_with_highlights,
     render_projected_markdown_with_limit,
 };
 use athena_legal::crypto::blake3_hex;
@@ -31,9 +31,10 @@ use athena_legal::{
     ZeroBypassAcquirer, parse_base_url,
 };
 use athena_mcp::{
-    AuthConfig, AuthenticatedTenant, CancellationToken, HardenedMcpConfig, HostAllowlistPolicy,
-    MCP_PROTOCOL_VERSION, McpServerConfig, McpServerHandle, McpToolExecutor, TimeoutPolicy,
-    ToolExecutionOutput,
+    AuthConfig, AuthenticatedTenant, CancellationToken, DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_RAW_HTML_BYTES, HardenedMcpConfig, HostAllowlistPolicy, MCP_PROTOCOL_VERSION,
+    McpServerConfig, McpServerHandle, McpToolExecutor, TimeoutPolicy, ToolExecutionOutput,
+    render_projected_toon,
 };
 use athena_net::NetConfig;
 use athena_net::http::HardenedHttpTransport;
@@ -46,8 +47,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -134,6 +136,7 @@ impl CliError {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliOutputFormat {
     Markdown,
+    Toon,
     #[value(name = "aae-jsonl")]
     AaeJsonl,
 }
@@ -142,6 +145,7 @@ impl CliOutputFormat {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Markdown => "markdown",
+            Self::Toon => "toon",
             Self::AaeJsonl => "aae-jsonl",
         }
     }
@@ -180,6 +184,10 @@ enum Commands {
         /// Maximum input bytes accepted (default & hard cap: 4194304 = 4 MiB).
         #[arg(long, default_value_t = DEFAULT_MAX_INPUT_BYTES)]
         max_bytes: usize,
+
+        /// Reject non-UTF-8 inputs with exit code 5 instead of WHATWG encoding_rs decoding.
+        #[arg(long, default_value_t = false)]
+        strict_utf8: bool,
     },
 
     /// Start the hardened MCP Streamable HTTP (`2026-07-28`) server.
@@ -195,7 +203,19 @@ enum Commands {
 
         /// Environment variable containing the HMAC-SHA256 authentication secret (`>= 16` bytes, `F-MCP-02`).
         #[arg(long = "auth-secret-env")]
-        auth_secret_env: String,
+        auth_secret_env: Option<String>,
+
+        /// Path to a file containing the HMAC-SHA256 authentication secret (`>= 16` bytes, `F-MCP-02`).
+        #[arg(long = "auth-secret-file")]
+        auth_secret_file: Option<PathBuf>,
+
+        /// Read the HMAC-SHA256 authentication secret from standard input (`>= 16` bytes, `F-MCP-02`).
+        #[arg(long = "auth-secret-stdin", default_value_t = false)]
+        auth_secret_stdin: bool,
+
+        /// Explicitly permit gated capped `raw_html` responses from `athena_fetch` (`ATH-22`).
+        #[arg(long = "allow-raw-html", default_value_t = false)]
+        allow_raw_html: bool,
 
         /// Maximum concurrent MCP tool calls.
         #[arg(long, default_value_t = 64)]
@@ -293,9 +313,9 @@ fn build_info() -> BuildInfo {
     }
 }
 
-/// Reads at most `max_bytes + 1` bytes from `reader`, failing cleanly with `OversizeInput`
-/// on the very first byte past `max_bytes` (`SRC-MAIN-001`).
-fn read_utf8_bounded(reader: impl Read, max_bytes: usize) -> Result<String, CliError> {
+/// Reads at most `max_bytes + 1` raw bytes from `reader`, failing cleanly with `OversizeInput`
+/// on the very first byte past `max_bytes` (`SRC-MAIN-001`, `ATH-08`).
+fn read_bytes_bounded(reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, CliError> {
     let probe_limit = u64::try_from(max_bytes)
         .ok()
         .and_then(|limit| limit.checked_add(1))
@@ -311,6 +331,12 @@ fn read_utf8_bounded(reader: impl Read, max_bytes: usize) -> Result<String, CliE
             observed: bytes.len(),
         });
     }
+    Ok(bytes)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_utf8_bounded(reader: impl Read, max_bytes: usize) -> Result<String, CliError> {
+    let bytes = read_bytes_bounded(reader, max_bytes)?;
     String::from_utf8(bytes).map_err(|e| CliError::InvalidUtf8(e.to_string()))
 }
 
@@ -395,6 +421,11 @@ fn render_projected_output(
     };
 
     let (output_format, rendered) = match format {
+        CliOutputFormat::Toon => {
+            let toon =
+                render_projected_toon(&projected, parsed_url.as_str(), DEFAULT_MAX_AAE_BYTES)?;
+            (OutputFormat::Markdown, toon)
+        }
         CliOutputFormat::Markdown => {
             let body_md = if trimmed_query.is_some() && !ranked_passages.is_empty() {
                 let passages_md = format_reranked_passages_markdown(
@@ -487,6 +518,7 @@ fn render_projected_output(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn project_html_bounded(
     html: &str,
     base_url: &str,
@@ -544,14 +576,20 @@ struct ProductionMcpToolExecutor {
     acquirer: Arc<ZeroBypassAcquirer>,
     projection_flights: Arc<DetachedSingleFlight<String, ProjectedDocument, CoreError>>,
     budget: ParseBudget,
+    allow_raw_html: bool,
+    max_raw_html_bytes: usize,
+    blocking_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProductionMcpToolExecutor {
-    fn new(acquirer: Arc<ZeroBypassAcquirer>, budget: ParseBudget) -> Self {
+    fn new(acquirer: Arc<ZeroBypassAcquirer>, budget: ParseBudget, allow_raw_html: bool) -> Self {
         Self {
             acquirer,
             projection_flights: Arc::new(DetachedSingleFlight::new()),
             budget,
+            allow_raw_html,
+            max_raw_html_bytes: DEFAULT_MAX_RAW_HTML_BYTES,
+            blocking_sem: Arc::new(tokio::sync::Semaphore::new(16)),
         }
     }
 }
@@ -570,6 +608,7 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
             }
             let fmt = match arguments.get("format").and_then(Value::as_str) {
                 Some("aae-jsonl") => CliOutputFormat::AaeJsonl,
+                Some("toon") => CliOutputFormat::Toon,
                 _ => CliOutputFormat::Markdown,
             };
             let query = arguments
@@ -604,9 +643,14 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                     let budget = self.budget;
                     let html_len = html.len();
                     let base_url_for_flight = base_url.clone();
+                    let permit = Arc::clone(&self.blocking_sem)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| CoreError::Internal("blocking pool closed".to_owned()))?;
                     let projected = self
                         .projection_flights
                         .call(flight_key, move || async move {
+                            let _permit = permit;
                             tokio::task::spawn_blocking(move || {
                                 project_html_with_active_backend(
                                     &html,
@@ -638,6 +682,7 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                         query.as_deref().unwrap_or(""),
                         match fmt {
                             CliOutputFormat::Markdown => "md",
+                            CliOutputFormat::Toon => "toon",
                             CliOutputFormat::AaeJsonl => "aae",
                         }
                     );
@@ -664,6 +709,21 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    let raw_html_requested = arguments
+                        .get("raw_html")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || arguments.get("format").and_then(Value::as_str) == Some("raw_html");
+                    if raw_html_requested && !self.allow_raw_html {
+                        return Ok(ToolExecutionOutput {
+                            status_code: 403,
+                            payload: json!({
+                                "content": [{ "type": "text", "text": "RAW_HTML_NOT_PERMITTED" }],
+                                "isError": true
+                            }),
+                            cache_key: None,
+                        });
+                    }
                     let mut opts =
                         FetchOptions::new(Purpose::AiInput, format!("mcp-{}", tenant.as_str()));
                     opts.tenant_partition = tenant.as_str().to_owned();
@@ -707,21 +767,67 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                         });
                     }
 
-                    let html = String::from_utf8_lossy(&res.body).into_owned();
                     let raw_len = res.body.len();
                     let hash = blake3_hex(&res.body);
+                    let ct = res.content_type.clone();
+                    if raw_html_requested {
+                        if raw_len > self.max_raw_html_bytes {
+                            return Ok(ToolExecutionOutput {
+                                status_code: 413,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": "RAW_HTML_BUDGET_EXCEEDED" }],
+                                    "isError": true
+                                }),
+                                cache_key: None,
+                            });
+                        }
+                        let raw_bytes = res.body.clone();
+                        let decoded = tokio::task::spawn_blocking(move || {
+                            decode_html_whatwg(&raw_bytes, Some(ct.as_str()), None).text
+                        })
+                        .await
+                        .map_err(|e| CoreError::Internal(format!("decode join error: {e}")))?;
+                        return Ok(ToolExecutionOutput {
+                            status_code: 200,
+                            payload: json!({
+                                "content": [{ "type": "text", "text": decoded }],
+                                "isError": false,
+                                "meta": {
+                                    "tenant": tenant.as_str(),
+                                    "url": url,
+                                    "rights_state": format!("{:?}", res.rights_state),
+                                    "http_status": res.http_status
+                                }
+                            }),
+                            cache_key: None,
+                        });
+                    }
+
+                    let raw_bytes = res.body.clone();
                     let flight_key = format!("fetch:{url}:{hash}");
                     let budget = self.budget;
                     let base_url_for_flight = url.clone();
+                    let permit = Arc::clone(&self.blocking_sem)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| CoreError::Internal("blocking pool closed".to_owned()))?;
                     let projected = self
                         .projection_flights
                         .call(flight_key, move || async move {
+                            let _permit = permit;
                             tokio::task::spawn_blocking(move || {
-                                project_html_with_active_backend(
-                                    &html,
+                                let decoded =
+                                    decode_html_whatwg(&raw_bytes, Some(ct.as_str()), None);
+                                let mut effective_budget = budget;
+                                effective_budget.max_html_bytes =
+                                    effective_budget.max_html_bytes.max(decoded.text.len());
+                                let mut doc = project_html_with_active_backend(
+                                    &decoded.text,
                                     &base_url_for_flight,
-                                    &budget,
-                                )
+                                    &effective_budget,
+                                )?;
+                                doc.detected_charset = Some(decoded.resolved_charset);
+                                Ok(doc)
                             })
                             .await
                             .map_err(|e| {
@@ -739,6 +845,16 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                         fmt,
                         query.as_deref(),
                     )?;
+                    if doc.rendered.len() > DEFAULT_MAX_OUTPUT_BYTES {
+                        return Ok(ToolExecutionOutput {
+                            status_code: 413,
+                            payload: json!({
+                                "content": [{ "type": "text", "text": "OUTPUT_BUDGET_EXCEEDED" }],
+                                "isError": true
+                            }),
+                            cache_key: None,
+                        });
+                    }
                     let cache_key = compute_fetch_response_cache_key(
                         &url,
                         &hash,
@@ -779,17 +895,7 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
 }
 
 fn derive_ed25519_seed_from_secret(secret: &[u8]) -> [u8; 32] {
-    let hex = blake3_hex(secret);
-    let bytes = hex.as_bytes();
-    let mut seed = [0u8; 32];
-    for (idx, slot) in seed.iter_mut().enumerate() {
-        if let (Some(&b0), Some(&b1)) = (bytes.get(idx * 2), bytes.get(idx * 2 + 1)) {
-            let hi = (b0 as char).to_digit(16).unwrap_or(0) as u8;
-            let lo = (b1 as char).to_digit(16).unwrap_or(0) as u8;
-            *slot = (hi << 4) | lo;
-        }
-    }
-    seed
+    blake3::derive_key("athena-vnext-ed25519-receipt-seed-v1", secret)
 }
 
 fn run_extract(
@@ -798,6 +904,7 @@ fn run_extract(
     format: CliOutputFormat,
     query: Option<&str>,
     max_bytes: usize,
+    strict_utf8: bool,
 ) -> Result<(), CliError> {
     if max_bytes == 0 || max_bytes > HARD_MAX_INPUT_BYTES {
         return Err(CliError::BudgetOverrun {
@@ -808,31 +915,94 @@ fn run_extract(
     }
     let parsed_url = parse_base_url(base_url).map_err(|e| CliError::InvalidUrl(e.to_string()))?;
 
-    let html = if input == "-" {
+    let raw_bytes = if input == "-" {
         let stdin = io::stdin();
-        read_utf8_bounded(stdin.lock(), max_bytes)?
+        read_bytes_bounded(stdin.lock(), max_bytes)?
     } else {
         let file = File::open(input)
             .map_err(|e| CliError::Io(format!("unable to open `{input}`: {e}")))?;
-        read_utf8_bounded(file, max_bytes)?
+        read_bytes_bounded(file, max_bytes)?
+    };
+
+    let (html, resolved_charset) = if strict_utf8 {
+        let text =
+            String::from_utf8(raw_bytes).map_err(|e| CliError::InvalidUtf8(e.to_string()))?;
+        (text, "UTF-8".to_owned())
+    } else {
+        let decoded = decode_html_whatwg(&raw_bytes, None, None);
+        (decoded.text, decoded.resolved_charset)
     };
 
     let budget = ParseBudget {
-        max_html_bytes: max_bytes,
+        max_html_bytes: max_bytes.max(html.len()),
         ..ParseBudget::default()
     };
-    let doc = project_html_bounded(&html, parsed_url.as_str(), format, query, &budget)?;
+    let mut projected = project_html_with_active_backend(&html, parsed_url.as_str(), &budget)
+        .map_err(map_core_error)?;
+    projected.detected_charset = Some(resolved_charset);
+    let doc = render_projected_output(
+        projected,
+        html.len(),
+        blake3_hex(html.as_bytes()),
+        parsed_url.as_str(),
+        format,
+        query,
+    )
+    .map_err(map_core_error)?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", doc.rendered)
         .map_err(|e| CliError::Io(format!("failed writing stdout: {e}")))?;
     Ok(())
 }
 
+fn load_auth_secret(
+    auth_secret_env: Option<String>,
+    auth_secret_file: Option<PathBuf>,
+    auth_secret_stdin: bool,
+) -> Result<String, CliError> {
+    let sources = usize::from(auth_secret_env.is_some())
+        + usize::from(auth_secret_file.is_some())
+        + usize::from(auth_secret_stdin);
+    if sources != 1 {
+        return Err(CliError::InvalidArgument(
+            "provide exactly one of --auth-secret-env, --auth-secret-file, or --auth-secret-stdin"
+                .to_owned(),
+        ));
+    }
+    if let Some(var_name) = auth_secret_env {
+        return env::var(&var_name).map_err(|_| {
+            CliError::InvalidArgument(format!(
+                "required auth secret environment variable `{var_name}` is not set"
+            ))
+        });
+    }
+    if let Some(path) = auth_secret_file {
+        let raw = fs::read(&path).map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "unable to read auth secret file `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        let text = String::from_utf8(raw).map_err(|_| {
+            CliError::InvalidArgument("auth secret file must be valid UTF-8".to_owned())
+        })?;
+        return Ok(text.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    let raw = read_bytes_bounded(io::stdin().lock(), 4096)?;
+    let text = String::from_utf8(raw).map_err(|_| {
+        CliError::InvalidArgument("auth secret stdin must be valid UTF-8".to_owned())
+    })?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_serve_mcp(
     bind: String,
     allowed_hosts: Vec<String>,
-    auth_secret_env: String,
+    auth_secret_env: Option<String>,
+    auth_secret_file: Option<PathBuf>,
+    auth_secret_stdin: bool,
+    allow_raw_html: bool,
     max_concurrent: usize,
     header_timeout_ms: u64,
     body_timeout_ms: u64,
@@ -841,11 +1011,7 @@ fn run_serve_mcp(
     watchdog_budget_ms: u64,
     max_body_bytes: usize,
 ) -> Result<(), CliError> {
-    let secret = env::var(&auth_secret_env).map_err(|_| {
-        CliError::InvalidArgument(format!(
-            "required auth secret environment variable `{auth_secret_env}` is not set"
-        ))
-    })?;
+    let secret = load_auth_secret(auth_secret_env, auth_secret_file, auth_secret_stdin)?;
     let ed25519_seed = derive_ed25519_seed_from_secret(secret.as_bytes());
     let auth = AuthConfig::new(secret.into_bytes(), 300)
         .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
@@ -892,7 +1058,12 @@ fn run_serve_mcp(
         max_html_bytes: max_body_bytes.min(HARD_MAX_INPUT_BYTES),
         ..ParseBudget::default()
     };
-    cfg.executor = Some(Arc::new(ProductionMcpToolExecutor::new(acquirer, budget)));
+    cfg.allow_raw_html = allow_raw_html;
+    cfg.executor = Some(Arc::new(ProductionMcpToolExecutor::new(
+        acquirer,
+        budget,
+        allow_raw_html,
+    )));
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -917,10 +1088,38 @@ fn run_serve_mcp(
             "parser_backend": build_info().parser_feature
         });
         let _ = writeln!(io::stderr(), "{ready}");
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_signal().await;
+        handle.state.begin_drain();
+        let drain_evt = json!({
+            "level": "info",
+            "event": "mcp_server_draining",
+            "active_inflight": handle.state.active_inflight_count()
+        });
+        let _ = writeln!(io::stderr(), "{drain_evt}");
         handle.shutdown().await;
         Ok(())
     })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn run_info() -> Result<(), CliError> {
@@ -953,11 +1152,22 @@ fn run() -> Result<(), CliError> {
             format,
             query,
             max_bytes,
-        } => run_extract(&input, &base_url, format, query.as_deref(), max_bytes),
+            strict_utf8,
+        } => run_extract(
+            &input,
+            &base_url,
+            format,
+            query.as_deref(),
+            max_bytes,
+            strict_utf8,
+        ),
         Commands::ServeMcp {
             bind,
             allowed_hosts,
             auth_secret_env,
+            auth_secret_file,
+            auth_secret_stdin,
+            allow_raw_html,
             max_concurrent,
             header_timeout_ms,
             body_timeout_ms,
@@ -969,6 +1179,9 @@ fn run() -> Result<(), CliError> {
             bind,
             allowed_hosts,
             auth_secret_env,
+            auth_secret_file,
+            auth_secret_stdin,
+            allow_raw_html,
             max_concurrent,
             header_timeout_ms,
             body_timeout_ms,

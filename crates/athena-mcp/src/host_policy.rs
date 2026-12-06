@@ -145,10 +145,11 @@ pub fn canonicalize_host_port(raw: &str) -> Result<String, &'static str> {
 
 fn canonicalize_origin_host_port(origin: &str) -> Result<String, &'static str> {
     let s = origin.trim();
-    let (default_port, rest) = if let Some(r) = s.strip_prefix("http://") {
-        (80u16, r)
-    } else if let Some(r) = s.strip_prefix("https://") {
-        (443u16, r)
+    let (scheme, rest) = s.split_once("://").ok_or("INVALID_ORIGIN_HEADER")?;
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80u16
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443u16
     } else {
         return Err("INVALID_ORIGIN_HEADER");
     };

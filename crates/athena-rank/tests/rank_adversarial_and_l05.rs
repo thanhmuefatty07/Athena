@@ -887,28 +887,109 @@ fn l05_hybrid_reranker_sub_millisecond_cpu_latency_benchmark() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Optional `--features reranker-onnx` (`fastembed` `BGERerankerBase`) tests
+// 7. Optional `--features reranker-onnx` (`ort` + `tokenizers`) tests
 // ---------------------------------------------------------------------------
+
+#[cfg(feature = "reranker-onnx")]
+fn build_minimal_cross_encoder_onnx_bytes() -> Vec<u8> {
+    // Minimal valid ONNX IR v8 / opset 11 graph:
+    //   input_ids: int64[batch, seq] -> Cast(to=FLOAT) -> ReduceSum(axes=[1], keepdims=1) -> logits: float[batch, 1]
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn field_varint(num: u32, v: u64, out: &mut Vec<u8>) {
+        varint((num as u64) << 3, out);
+        varint(v, out);
+    }
+    fn field_bytes(num: u32, data: &[u8], out: &mut Vec<u8>) {
+        varint(((num as u64) << 3) | 2, out);
+        varint(data.len() as u64, out);
+        out.extend_from_slice(data);
+    }
+    fn value_info_2d(name: &str, elem_type: u64) -> Vec<u8> {
+        let mut dim_b = Vec::new();
+        field_bytes(2, b"batch", &mut dim_b);
+        let mut dim_s = Vec::new();
+        field_bytes(2, b"seq", &mut dim_s);
+        let mut shape = Vec::new();
+        field_bytes(1, &dim_b, &mut shape);
+        field_bytes(1, &dim_s, &mut shape);
+        let mut tensor_t = Vec::new();
+        field_varint(1, elem_type, &mut tensor_t); // 1=FLOAT, 7=INT64
+        field_bytes(2, &shape, &mut tensor_t);
+        let mut tp = Vec::new();
+        field_bytes(1, &tensor_t, &mut tp);
+        let mut vi = Vec::new();
+        field_bytes(1, name.as_bytes(), &mut vi);
+        field_bytes(2, &tp, &mut vi);
+        vi
+    }
+    fn attr_int(name: &str, val: u64) -> Vec<u8> {
+        let mut a = Vec::new();
+        field_bytes(1, name.as_bytes(), &mut a);
+        field_varint(3, val, &mut a); // i
+        field_varint(20, 2, &mut a); // AttributeType::INT = 2
+        a
+    }
+    fn attr_ints(name: &str, vals: &[u64]) -> Vec<u8> {
+        let mut a = Vec::new();
+        field_bytes(1, name.as_bytes(), &mut a);
+        for &v in vals {
+            field_varint(8, v, &mut a); // ints
+        }
+        field_varint(20, 7, &mut a); // AttributeType::INTS = 7
+        a
+    }
+    // Node 1: Cast(input_ids -> cast_out, to=1 FLOAT)
+    let mut n1 = Vec::new();
+    field_bytes(1, b"input_ids", &mut n1);
+    field_bytes(2, b"cast_out", &mut n1);
+    field_bytes(4, b"Cast", &mut n1);
+    field_bytes(5, &attr_int("to", 1), &mut n1);
+    // Node 2: ReduceSum(cast_out -> logits, axes=[1], keepdims=1)
+    let mut n2 = Vec::new();
+    field_bytes(1, b"cast_out", &mut n2);
+    field_bytes(2, b"logits", &mut n2);
+    field_bytes(4, b"ReduceSum", &mut n2);
+    field_bytes(5, &attr_ints("axes", &[1]), &mut n2);
+    field_bytes(5, &attr_int("keepdims", 1), &mut n2);
+
+    let mut graph = Vec::new();
+    field_bytes(1, &n1, &mut graph);
+    field_bytes(1, &n2, &mut graph);
+    field_bytes(2, b"cross_encoder_test", &mut graph);
+    field_bytes(11, &value_info_2d("input_ids", 7), &mut graph);
+    field_bytes(11, &value_info_2d("attention_mask", 7), &mut graph);
+    field_bytes(12, &value_info_2d("logits", 1), &mut graph);
+
+    let mut opset = Vec::new();
+    field_bytes(1, b"", &mut opset);
+    field_varint(2, 11, &mut opset);
+
+    let mut model = Vec::new();
+    field_varint(1, 8, &mut model); // ir_version = 8
+    field_bytes(8, &opset, &mut model);
+    field_bytes(7, &graph, &mut model);
+    model
+}
 
 #[cfg(feature = "reranker-onnx")]
 #[test]
 fn onnx_reranker_feature_contract_and_offline_fallback() {
-    use athena_rank::onnx::{OnnxPassageReranker, OnnxRerankerConfig, resolve_reranker_model};
-    use fastembed::RerankerModel;
+    use athena_rank::onnx::{OnnxPassageReranker, OnnxRerankerConfig};
 
     assert!(onnx_reranker_compiled());
 
     let cfg = OnnxRerankerConfig::default();
     assert_eq!(cfg.model_name, "BAAI/bge-reranker-base");
     assert_eq!(cfg.max_candidates, 32);
-    assert_eq!(
-        resolve_reranker_model(&cfg.model_name).unwrap(),
-        RerankerModel::BGERerankerBase
-    );
-    assert!(resolve_reranker_model("unknown/model").is_err());
 
     let strict = OnnxPassageReranker::new(cfg);
-    assert_eq!(strict.name(), "fastembed-onnx");
+    assert_eq!(strict.name(), "ort-onnx-cross-encoder");
     assert!(!strict.is_loaded());
     let dyn_ref: &dyn PassageReranker = &strict;
 
@@ -938,7 +1019,7 @@ fn onnx_reranker_feature_contract_and_offline_fallback() {
             .is_empty()
     );
 
-    // Offline strict mode (`allow_download: false`, `fallback_to_hybrid: false`) fails closed.
+    // Offline strict mode (`fallback_to_hybrid: false`) without model path fails closed.
     let err = dyn_ref
         .rerank(&RerankRequest {
             query: "rust memory safety",
@@ -965,6 +1046,80 @@ fn onnx_reranker_feature_contract_and_offline_fallback() {
     assert_eq!(fallback_out.len(), 1);
     assert_eq!(fallback_out[0].chunk_index, 0);
     assert!(fallback_out[0].neural_score.is_none());
+
+    // Real ONNX Runtime (`ort`) + `tokenizers` cross-encoder inference over in-memory model!
+    let tokenizer_json = br#"{
+      "version": "1.0",
+      "truncation": null,
+      "padding": null,
+      "added_tokens": [],
+      "normalizer": { "type": "Lowercase" },
+      "pre_tokenizer": { "type": "Whitespace" },
+      "post_processor": null,
+      "decoder": null,
+      "model": {
+        "type": "WordLevel",
+        "vocab": {
+          "[UNK]": 0,
+          "rust": 5,
+          "memory": 4,
+          "safety": 3,
+          "gardening": 1,
+          "tomatoes": 2
+        },
+        "unk_token": "[UNK]"
+      }
+    }"#;
+    let model_bytes = build_minimal_cross_encoder_onnx_bytes();
+    let real_onnx = OnnxPassageReranker::from_memory(
+        OnnxRerankerConfig::default().with_max_length(64),
+        &model_bytes,
+        tokenizer_json,
+    )
+    .expect("load real ort + tokenizers session from memory");
+    assert!(real_onnx.is_loaded());
+
+    let out = real_onnx
+        .rerank(&RerankRequest {
+            query: "rust memory safety",
+            chunks: &chunks,
+            top_k: 2,
+            mode: QueryMode::PassageRerank,
+        })
+        .expect("real ort inference must succeed");
+    assert!(!out.is_empty());
+    assert_eq!(out[0].chunk_index, 0);
+    let neural = out[0]
+        .neural_score
+        .expect("real ONNX neural_score must be populated");
+    assert!(
+        neural > 0.5 && neural <= 1.0,
+        "expected sigmoid logit > 0.5, got {neural}"
+    );
+
+    // Also verify try_init with explicit local model_dir (model.onnx + tokenizer.json)
+    let tmp_dir = std::env::temp_dir().join(format!("athena_onnx_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    std::fs::write(tmp_dir.join("model.onnx"), &model_bytes).expect("write model.onnx");
+    std::fs::write(tmp_dir.join("tokenizer.json"), tokenizer_json).expect("write tokenizer.json");
+    let disk_onnx = OnnxPassageReranker::try_init(
+        OnnxRerankerConfig::default()
+            .with_model_dir(tmp_dir.clone())
+            .with_max_length(64),
+    )
+    .expect("try_init from local model_dir");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(disk_onnx.is_loaded());
+    let out_disk = disk_onnx
+        .rerank(&RerankRequest {
+            query: "rust memory safety",
+            chunks: &chunks,
+            top_k: 1,
+            mode: QueryMode::PassageRerank,
+        })
+        .expect("disk ort inference");
+    assert_eq!(out_disk[0].chunk_index, 0);
+    assert!(out_disk[0].neural_score.is_some());
 }
 
 #[cfg(not(feature = "reranker-onnx"))]
