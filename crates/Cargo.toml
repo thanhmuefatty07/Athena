@@ -10,6 +10,7 @@ members = [
     "athena-gateway",
     "athena-cli",
     "athena-sandbox",
+    "athena-design-kb",
 ]
 
 [workspace.package]
