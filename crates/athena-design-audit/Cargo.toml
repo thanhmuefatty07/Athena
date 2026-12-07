@@ -1,0 +1,19 @@
+[package]
+name = "athena-design-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Clean-room Apache-2.0 design math, depth-bounded anti-slop & a11y audit over SlabDom, and SARIF 2.1.0 reporting"
+
+[dependencies]
+athena-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ahash = { workspace = true }
+memchr = { workspace = true }
+smallvec = { workspace = true }
+
+[lints]
+workspace = true
