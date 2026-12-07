@@ -184,6 +184,7 @@ pub async fn handle_utcp_call(
                     schema: None,
                     formats,
                     only_main_content,
+                    sandbox: false,
                 },
             )
             .await?
@@ -209,6 +210,7 @@ pub async fn handle_utcp_call(
                     only_main_content,
                     query,
                     bypass_cache,
+                    sandbox: false,
                 },
             )
             .await?;

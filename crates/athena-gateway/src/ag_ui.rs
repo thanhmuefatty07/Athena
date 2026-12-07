@@ -82,6 +82,7 @@ async fn build_ag_ui_events(
                     only_main_content: Some(true),
                     query: req.query.clone(),
                     bypass_cache: false,
+                    sandbox: false,
                 },
             )
             .await?;
@@ -121,6 +122,7 @@ async fn build_ag_ui_events(
                     schema: None,
                     formats,
                     only_main_content: Some(true),
+                    sandbox: false,
                 },
             )
             .await?;

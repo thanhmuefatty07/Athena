@@ -12,6 +12,7 @@ athena-rank = { workspace = true }
 athena-net = { workspace = true }
 athena-legal = { workspace = true }
 athena-mcp = { workspace = true }
+athena-sandbox = { workspace = true }
 athena-lexbor-ffi = { workspace = true, optional = true }
 tokio = { workspace = true }
 axum = { workspace = true }

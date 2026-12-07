@@ -462,6 +462,7 @@ pub async fn handle_a2ui_surface(
                 only_main_content: Some(true),
                 query: req.query,
                 bypass_cache: false,
+                sandbox: false,
             },
         )
         .await?;
@@ -489,6 +490,7 @@ pub async fn handle_a2ui_surface(
                 schema: None,
                 formats: vec!["markdown".to_owned()],
                 only_main_content: Some(true),
+                sandbox: false,
             },
         )
         .await?;

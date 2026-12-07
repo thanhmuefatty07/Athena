@@ -43,6 +43,9 @@ pub enum GatewayError {
     #[error("mcp error: {0}")]
     Mcp(#[from] McpError),
 
+    #[error("sandbox error: {0}")]
+    Sandbox(#[from] athena_sandbox::SandboxError),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -64,6 +67,7 @@ impl GatewayError {
             Self::Core(CoreError::BudgetExceeded { .. }) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Core(CoreError::InvalidUrl(_)) => StatusCode::BAD_REQUEST,
             Self::Core(CoreError::PolicyDenied(_)) => StatusCode::FORBIDDEN,
+            Self::Sandbox(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Core(_) | Self::Mcp(_) | Self::Io(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -83,6 +87,7 @@ impl GatewayError {
             Self::NotImplemented(_) => "NOT_IMPLEMENTED",
             Self::Core(_) => "CORE_ERROR",
             Self::Mcp(_) => "MCP_ERROR",
+            Self::Sandbox(_) => "SANDBOX_ERROR",
             Self::Io(_) => "IO_ERROR",
             Self::Internal(_) => "INTERNAL_ERROR",
         }

@@ -378,6 +378,7 @@ pub struct GatewayEngine {
     blocking_sem: Arc<Semaphore>,
     projection_flights: Arc<DetachedSingleFlight<String, ProjectedDocument, CoreError>>,
     extract_cache: BoundedExtractCache,
+    sandbox_runtime: tokio::sync::OnceCell<Arc<athena_sandbox::ToonFilterRuntime>>,
     started_at_ms: u64,
 }
 
@@ -394,6 +395,7 @@ impl GatewayEngine {
             blocking_sem: Arc::new(Semaphore::new(16)),
             projection_flights: Arc::new(DetachedSingleFlight::new()),
             extract_cache: BoundedExtractCache::new(DEFAULT_EXTRACT_CACHE_MAX),
+            sandbox_runtime: tokio::sync::OnceCell::new(),
             started_at_ms: now_unix_ms(),
         }
     }
@@ -454,12 +456,57 @@ impl GatewayEngine {
             "parser_backend": active_parser_backend(),
             "tls_backend": athena_net::active_tls_backend().as_str(),
             "reranker_onnx": athena_rank::onnx_reranker_compiled(),
+            "sandbox_engine": "wasmtime-51-wasip2",
             "uptime_ms": self.uptime_ms(),
             "mcp_protocol_versions": [
                 athena_mcp::MCP_PROTOCOL_VERSION,
                 athena_mcp::MCP_PROTOCOL_VERSION_COMPAT
             ],
         })
+    }
+
+    /// Lazily initializes and returns the shared in-process Wasmtime WASI-P2 TOON runtime.
+    pub async fn sandbox_runtime(&self) -> GatewayResult<&Arc<athena_sandbox::ToonFilterRuntime>> {
+        self.sandbox_runtime
+            .get_or_try_init(|| async {
+                let engine =
+                    athena_sandbox::SandboxEngine::new(athena_sandbox::SandboxConfig::default())?;
+                let rt = athena_sandbox::ToonFilterRuntime::new(engine)?;
+                Ok(Arc::new(rt))
+            })
+            .await
+    }
+
+    /// Runs an extracted payload through the in-process WASI-P2 TOON filter sandbox.
+    pub async fn sandbox_filter_payload(
+        &self,
+        payload: &ExtractionResultPayload,
+    ) -> GatewayResult<athena_sandbox::ToonFilterOutput> {
+        let rt = self.sandbox_runtime().await?;
+        let mut combined_text = String::new();
+        for ch in &payload.document.chunks {
+            let trimmed = ch.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !combined_text.is_empty() {
+                combined_text.push('\n');
+            }
+            combined_text.push_str(trimmed);
+            if combined_text.len() >= 16_384 {
+                break;
+            }
+        }
+        let doc = athena_sandbox::DocInput {
+            id: payload.content_blake3.chars().take(16).collect(),
+            title: payload.title.clone().unwrap_or_default(),
+            url: payload.url.clone(),
+            raw_bytes: payload.raw_bytes as u64,
+            score: 1.0,
+            text: combined_text,
+        };
+        let opts = athena_sandbox::ToonFilterOptions::default();
+        Ok(rt.filter_doc(&doc, opts).await?)
     }
 
     /// Validates target URL and resolved DNS addresses through `athena_net::ip_policy::validate_target_with_dns`.
@@ -744,9 +791,14 @@ fn normalize_formats(formats: &[String], allow_raw_html: bool) -> GatewayResult<
                     out.push("raw_html".to_owned());
                 }
             }
+            "toon-sandbox" | "toon_sandbox" => {
+                if !out.iter().any(|x| x == "toon-sandbox") {
+                    out.push("toon-sandbox".to_owned());
+                }
+            }
             other => {
                 return Err(GatewayError::InvalidRequest(format!(
-                    "unsupported format `{other}`; expected one of markdown, toon, aae-jsonl, links"
+                    "unsupported format `{other}`; expected one of markdown, toon, toon-sandbox, aae-jsonl, links"
                 )));
             }
         }
@@ -838,6 +890,9 @@ fn render_formats_payload(
                     parsed_url.as_str(),
                     max_output_bytes,
                 )?);
+            }
+            "toon-sandbox" => {
+                // Rendered async via WASI-P2 `GatewayEngine::sandbox_filter_payload` in v2.
             }
             "aae-jsonl" => {
                 let jsonl = export_jsonl_with_highlights(

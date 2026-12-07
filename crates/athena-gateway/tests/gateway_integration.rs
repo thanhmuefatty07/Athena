@@ -727,3 +727,79 @@ async fn v2_search_ag_ui_sse_and_a2ui_allowlist_and_injection_rejection() {
 
     gw.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_extract_and_scrape_wire_athena_sandbox_wasip2_toon() {
+    let fetcher = Arc::new(FixturePageFetcher::new());
+    fetcher.set_dns(
+        "sandbox-demo.example",
+        vec![SocketAddr::from(([93, 184, 216, 34], 443))],
+    );
+    fetcher.insert_html(
+        "https://sandbox-demo.example/article",
+        "<html><head><title>Sandbox Demo</title></head><body><main><h1>Athena Omega</h1><p>WASI-P2 sandboxed TOON filter works inside Tokio without blocking.</p></main></body></html>",
+    );
+    let engine = Arc::new(GatewayEngine::new(fetcher));
+    let info = engine.build_info_json();
+    assert_eq!(info["sandbox_engine"], "wasmtime-51-wasip2");
+
+    let gw = start_test_http_gateway(engine).await;
+    let addr = gw.addr;
+    let hmac_tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-sbx", current_unix_secs());
+
+    let (st, _, ext_res) = http_json(
+        addr,
+        "POST",
+        "/v2/extract",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "html": "<html><head><title>Inline Sandbox</title></head><body><main><p>Zero unsafe packed-slab DOM plus Wasmtime 51 WASI-P2 TOON compression.</p></main></body></html>",
+            "url": "https://sandbox-demo.example/inline",
+            "formats": ["toon", "toon-sandbox"],
+            "sandbox": true
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "extract failed: {ext_res}");
+    assert!(
+        ext_res["data"]["toon"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
+    let s_toon = ext_res["data"]["sandboxToon"]
+        .as_str()
+        .expect("sandboxToon");
+    assert!(
+        s_toon.contains("docs[1]"),
+        "unexpected sandboxToon: {s_toon}"
+    );
+    assert!(
+        ext_res["data"]["sandboxMetrics"]["fuelConsumed"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    let (st2, _, scr_res) = http_json(
+        addr,
+        "POST",
+        "/v2/scrape",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "url": "https://sandbox-demo.example/article",
+            "formats": ["markdown", "toon-sandbox"],
+            "sandbox": true
+        })),
+    )
+    .await;
+    assert_eq!(st2, 200, "scrape failed: {scr_res}");
+    assert!(
+        scr_res["data"]["sandboxToon"]
+            .as_str()
+            .is_some_and(|t| t.contains("docs[1]"))
+    );
+
+    gw.shutdown().await;
+}

@@ -218,6 +218,7 @@ dependencies = [
  "athena-mcp",
  "athena-net",
  "athena-rank",
+ "athena-sandbox",
  "axum",
  "bytes",
  "futures-util",

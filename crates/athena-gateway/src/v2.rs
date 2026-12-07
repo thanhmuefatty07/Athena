@@ -29,6 +29,8 @@ pub struct ScrapeRequest {
     pub query: Option<String>,
     #[serde(default, alias = "bypassCache")]
     pub bypass_cache: bool,
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,6 +92,8 @@ pub struct ExtractV2Request {
     pub formats: Vec<String>,
     #[serde(default, alias = "onlyMainContent")]
     pub only_main_content: Option<bool>,
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,6 +107,8 @@ pub struct ScrapeDocumentData {
     pub aae_jsonl: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_html: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_toon: Option<String>,
     pub links: Vec<String>,
     pub metadata: ScrapeMetadata,
 }
@@ -130,6 +136,7 @@ pub fn to_scrape_data(page: &FetchedPage, payload: &ExtractionResultPayload) -> 
         toon: payload.toon.clone(),
         aae_jsonl: payload.aae_jsonl.clone(),
         raw_html: payload.raw_html.clone(),
+        sandbox_toon: None,
         links: payload.links.clone(),
         metadata: ScrapeMetadata {
             title: payload.title.clone(),
@@ -145,12 +152,20 @@ pub fn to_scrape_data(page: &FetchedPage, payload: &ExtractionResultPayload) -> 
     }
 }
 
+fn wants_sandbox_toon(sandbox_flag: bool, formats: &[String]) -> bool {
+    sandbox_flag
+        || formats
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("toon-sandbox"))
+}
+
 pub async fn execute_scrape(
     engine: &GatewayEngine,
     tenant: &str,
     req: ScrapeRequest,
 ) -> GatewayResult<ScrapeDocumentData> {
     let only_main = req.only_main_content.unwrap_or(true);
+    let use_sandbox = wants_sandbox_toon(req.sandbox, &req.formats);
     let (page, payload) = engine
         .scrape_url(
             &req.url,
@@ -161,7 +176,12 @@ pub async fn execute_scrape(
             req.bypass_cache,
         )
         .await?;
-    Ok(to_scrape_data(&page, &payload))
+    let mut data = to_scrape_data(&page, &payload);
+    if use_sandbox {
+        let out = engine.sandbox_filter_payload(&payload).await?;
+        data.sandbox_toon = Some(out.toon);
+    }
+    Ok(data)
 }
 
 pub async fn execute_extract(
@@ -172,6 +192,7 @@ pub async fn execute_extract(
     let query_or_prompt = req.query.as_deref().or(req.prompt.as_deref());
     let only_main = req.only_main_content.unwrap_or(true);
 
+    let use_sandbox = wants_sandbox_toon(req.sandbox, &req.formats);
     if let Some(html) = req.html {
         let base = req
             .base_url
@@ -181,11 +202,23 @@ pub async fn execute_extract(
         let payload = engine
             .extract_html(html, base, &req.formats, query_or_prompt, only_main)
             .await?;
+        let sandbox_out = if use_sandbox {
+            Some(engine.sandbox_filter_payload(&payload).await?)
+        } else {
+            None
+        };
         return Ok(json!({
             "url": payload.url,
             "title": payload.title,
             "markdown": payload.markdown,
             "toon": payload.toon,
+            "sandboxToon": sandbox_out.as_ref().map(|o| &o.toon),
+            "sandboxMetrics": sandbox_out.as_ref().map(|o| json!({
+                "fuelConsumed": o.fuel_consumed,
+                "tokenReductionPct": o.token_reduction_pct_4char,
+                "inputTokensEst": o.estimated_raw_tokens_4char,
+                "outputTokensEst": o.estimated_toon_tokens_4char
+            })),
             "aaeJsonl": payload.aae_jsonl,
             "links": payload.links,
             "chunks": payload.document.chunks,

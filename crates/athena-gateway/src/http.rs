@@ -220,6 +220,7 @@ impl McpToolExecutor for GatewayMcpToolExecutor {
                             only_main_content,
                             query: query.clone(),
                             bypass_cache,
+                            sandbox: false,
                         },
                     )
                     .await
