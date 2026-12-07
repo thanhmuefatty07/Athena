@@ -10,6 +10,7 @@ members = [
     "athena-gateway",
     "athena-cli",
     "athena-sandbox",
+    "athena-visual-diff",
 ]
 
 [workspace.package]
@@ -91,6 +92,10 @@ ndarray = "0.17.2"
 loom = "0.7"
 proptest = "1.12"
 criterion = "0.8"
+
+# Parallelism & PNG image codecs
+rayon = "1.12"
+png = "0.18"
 tempfile = "3.27"
 
 [profile.release]
