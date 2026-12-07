@@ -3,6 +3,7 @@ use crate::dom::{
     DomAdapter, DomNodeKind, ScraperDom, parse_html_document_bounded, unwrap_comments_stateful,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::flat_dom::parse_flat_dom_with_depth;
 use crate::parser::{ParsedDocument, decode_html_whatwg, normalize_nfc_full, normalize_nfkc_full};
 use crate::sanitizer::{
     CssColor, SanitizerContext, SanitizerOptions, is_canonical_mathml_a11y_wrapper,
@@ -74,6 +75,11 @@ pub struct ProjectedDocument {
 }
 
 impl ProjectedDocument {
+    /// Serializes this projected document into canonical TOON (`--format toon`).
+    pub fn to_toon_string(&self, url: &str) -> String {
+        crate::toon::to_toon_string(self, url)
+    }
+
     pub fn into_parsed_document(self, backend_name: impl Into<String>) -> ParsedDocument {
         let chunks = self.chunks.iter().map(ProjectedChunk::to_chunk).collect();
         ParsedDocument {
@@ -242,6 +248,7 @@ fn precompute_doc_context<D: DomAdapter>(
         allow_scroll_reveal,
     });
     let mut title: Option<String> = None;
+    let mut saw_outside_table = false;
     let mut stack = vec![(dom.root(), false, 0usize)];
 
     while let Some((node, in_main, depth)) = stack.pop() {
@@ -251,6 +258,9 @@ fn precompute_doc_context<D: DomAdapter>(
         let name = dom.element_name(node).unwrap_or("");
         let next_in_main = in_main || matches!(name, "main" | "article");
         if compute_nav_tables {
+            if name == "table" && !in_main {
+                saw_outside_table = true;
+            }
             order.push((node, next_in_main));
         }
 
@@ -283,12 +293,14 @@ fn precompute_doc_context<D: DomAdapter>(
 
         let mut ch = dom.last_child(node);
         while let Some(child) = ch {
-            stack.push((child, next_in_main, depth + 1));
+            if dom.kind(child) == DomNodeKind::Element {
+                stack.push((child, next_in_main, depth + 1));
+            }
             ch = dom.prev_sibling(child);
         }
     }
 
-    let nav_tables = if compute_nav_tables {
+    let nav_tables = if compute_nav_tables && saw_outside_table {
         #[derive(Clone, Copy, Default)]
         struct NodeStats {
             links: u32,
@@ -298,56 +310,85 @@ fn precompute_doc_context<D: DomAdapter>(
             single_link_td: u32,
         }
 
-        let mut stats = AHashMap::<D::NodeId, NodeStats>::with_capacity(order.len());
+        let use_dense = dom.dense_node_index(dom.root()).is_some();
+        let mut dense_stats = if use_dense {
+            vec![NodeStats::default(); hint.max(order.len())]
+        } else {
+            Vec::new()
+        };
+        let mut map_stats = if use_dense {
+            AHashMap::new()
+        } else {
+            AHashMap::<D::NodeId, NodeStats>::with_capacity(order.len())
+        };
         let mut tables = AHashSet::<D::NodeId>::new();
 
         for &(nid, in_main) in order.iter().rev() {
             let mut cur = NodeStats::default();
-            match dom.kind(nid) {
-                DomNodeKind::Text => {
-                    if let Some(t) = dom.text(nid) {
-                        cur.words = t.split_whitespace().count() as u32;
-                    }
+            if dom.kind(nid) == DomNodeKind::Element {
+                let name = dom.element_name(nid).unwrap_or("");
+                if name == "a" {
+                    cur.links = 1;
                 }
-                DomNodeKind::Element => {
-                    let name = dom.element_name(nid).unwrap_or("");
-                    if name == "a" {
-                        cur.links = 1;
-                    }
-                    if name == "th" || name == "caption" {
-                        cur.has_th_or_caption = true;
-                    }
-                    let mut ch = dom.first_child(nid);
-                    while let Some(child) = ch {
-                        if dom.element_name(child) != Some("table")
-                            && let Some(&cs) = stats.get(&child)
-                        {
-                            cur.links = cur.links.saturating_add(cs.links);
-                            cur.words = cur.words.saturating_add(cs.words);
-                            cur.has_th_or_caption |= cs.has_th_or_caption;
-                            cur.total_td = cur.total_td.saturating_add(cs.total_td);
-                            cur.single_link_td =
-                                cur.single_link_td.saturating_add(cs.single_link_td);
+                if name == "th" || name == "caption" {
+                    cur.has_th_or_caption = true;
+                }
+                let mut ch = dom.first_child(nid);
+                while let Some(child) = ch {
+                    match dom.kind(child) {
+                        DomNodeKind::Text => {
+                            if let Some(t) = dom.text(child) {
+                                cur.words = cur
+                                    .words
+                                    .saturating_add(t.split_whitespace().count() as u32);
+                            }
                         }
-                        ch = dom.next_sibling(child);
+                        DomNodeKind::Element if dom.element_name(child) != Some("table") => {
+                            let child_stats = if use_dense {
+                                dom.dense_node_index(child)
+                                    .and_then(|idx| dense_stats.get(idx).copied())
+                            } else {
+                                map_stats.get(&child).copied()
+                            };
+                            if let Some(cs) = child_stats {
+                                cur.links = cur.links.saturating_add(cs.links);
+                                cur.words = cur.words.saturating_add(cs.words);
+                                cur.has_th_or_caption |= cs.has_th_or_caption;
+                                cur.total_td = cur.total_td.saturating_add(cs.total_td);
+                                cur.single_link_td =
+                                    cur.single_link_td.saturating_add(cs.single_link_td);
+                            }
+                        }
+                        _ => {}
                     }
-                    if name == "td" {
-                        cur.total_td = 1;
-                        cur.single_link_td = u32::from(cur.links >= 1 && cur.words <= 4);
-                    } else if name == "table"
-                        && !in_main
-                        && !cur.has_th_or_caption
-                        && cur.total_td > 0
-                        && cur.single_link_td == cur.total_td
-                    {
-                        tables.insert(nid);
-                    }
+                    ch = dom.next_sibling(child);
                 }
-                _ => {}
+                if name == "td" {
+                    cur.total_td = 1;
+                    cur.single_link_td = u32::from(cur.links >= 1 && cur.words <= 4);
+                } else if name == "table"
+                    && !in_main
+                    && !cur.has_th_or_caption
+                    && cur.total_td > 0
+                    && cur.single_link_td == cur.total_td
+                {
+                    tables.insert(nid);
+                }
             }
-            stats.insert(nid, cur);
+            if use_dense {
+                if let Some(idx) = dom.dense_node_index(nid) {
+                    if idx >= dense_stats.len() {
+                        dense_stats.resize(idx + 1, NodeStats::default());
+                    }
+                    dense_stats[idx] = cur;
+                }
+            } else {
+                map_stats.insert(nid, cur);
+            }
         }
         Some(tables)
+    } else if compute_nav_tables {
+        Some(AHashSet::new())
     } else {
         None
     };
@@ -368,13 +409,23 @@ fn fnv1a_exact_hash64(text: &str) -> u64 {
     h
 }
 
+#[inline]
+fn fnv1a_ascii_lower_hash64(text: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in text.as_bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 pub(crate) fn simhash64_tokens(text: &str) -> u64 {
     let mut acc = [0i32; 64];
     for tok in text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
     {
-        let h = fnv1a_exact_hash64(&tok.to_ascii_lowercase());
+        let h = fnv1a_ascii_lower_hash64(tok);
         let weight = if tok.bytes().any(|b| b.is_ascii_digit()) {
             3
         } else {
@@ -669,7 +720,6 @@ pub fn project_dom<D: DomAdapter>(
 
                 let cur_dom_id = next_dom_id;
                 next_dom_id = next_dom_id.saturating_add(1);
-                let cur_slug = format!("{name}[{cur_dom_id}]");
 
                 if is_canonical_mathml_a11y_wrapper(dom, node_id) {
                     let math_txt = extract_math_from_a11y_wrapper_with_sanitizer(
@@ -695,7 +745,7 @@ pub fn project_dom<D: DomAdapter>(
                             None,
                             None,
                             None,
-                            cur_slug,
+                            format!("{name}[{cur_dom_id}]"),
                             strip_ipi,
                             norm_mode,
                         )?;
@@ -729,7 +779,7 @@ pub fn project_dom<D: DomAdapter>(
                             None,
                             None,
                             None,
-                            cur_slug,
+                            format!("{name}[{cur_dom_id}]"),
                             strip_ipi,
                             norm_mode,
                         )?;
@@ -782,7 +832,7 @@ pub fn project_dom<D: DomAdapter>(
                             None,
                             None,
                             None,
-                            cur_slug,
+                            format!("{name}[{cur_dom_id}]"),
                             strip_ipi,
                             norm_mode,
                         )?;
@@ -847,7 +897,7 @@ pub fn project_dom<D: DomAdapter>(
                                     None,
                                     None,
                                     Some(tbl_id),
-                                    format!("{cur_slug}/cell[{}]", cell.cell_id),
+                                    format!("{name}[{cur_dom_id}]/cell[{}]", cell.cell_id),
                                     strip_ipi,
                                     norm_mode,
                                 )?;
@@ -885,7 +935,7 @@ pub fn project_dom<D: DomAdapter>(
                                     None,
                                     None,
                                     None,
-                                    format!("{cur_slug}/degraded_caption"),
+                                    format!("{name}[{cur_dom_id}]/degraded_caption"),
                                     strip_ipi,
                                     norm_mode,
                                 )?;
@@ -915,7 +965,7 @@ pub fn project_dom<D: DomAdapter>(
                                     None,
                                     None,
                                     None,
-                                    format!("{cur_slug}/degraded_row[{r_idx}]"),
+                                    format!("{name}[{cur_dom_id}]/degraded_row[{r_idx}]"),
                                     strip_ipi,
                                     norm_mode,
                                 )?;
@@ -951,7 +1001,7 @@ pub fn project_dom<D: DomAdapter>(
                             None,
                             code_lang,
                             None,
-                            cur_slug,
+                            format!("{name}[{cur_dom_id}]"),
                             strip_ipi,
                             norm_mode,
                         )?;
@@ -1005,7 +1055,7 @@ pub fn project_dom<D: DomAdapter>(
                             h_level,
                             None,
                             None,
-                            cur_slug,
+                            format!("{name}[{cur_dom_id}]"),
                             strip_ipi,
                             norm_mode,
                         )?;
@@ -1053,7 +1103,7 @@ pub fn project_dom<D: DomAdapter>(
                             ops_in_order.push(WalkOp::EmitOrphanInline(
                                 std::mem::take(&mut inline_run),
                                 orphan_id,
-                                format!("{cur_slug}/orphan[{orphan_id}]"),
+                                format!("{name}[{cur_dom_id}]/orphan[{orphan_id}]"),
                                 now_in_main,
                                 cur_bg,
                             ));
@@ -1089,7 +1139,7 @@ pub fn project_dom<D: DomAdapter>(
                     ops_in_order.push(WalkOp::EmitOrphanInline(
                         inline_run,
                         orphan_id,
-                        format!("{cur_slug}/orphan[{orphan_id}]"),
+                        format!("{name}[{cur_dom_id}]/orphan[{orphan_id}]"),
                         now_in_main,
                         cur_bg,
                     ));
@@ -1123,8 +1173,32 @@ pub fn project_dom<D: DomAdapter>(
     })
 }
 
-/// Single-pass HTML5 parse (`html5ever`) + projection with HTML5-stateful comment unwrapping.
+/// Single-pass HTML5 parse (`html5ever` -> packed-slab `SlabDom`) + projection with
+/// HTML5-stateful comment unwrapping.
 pub fn project_html(
+    html: &str,
+    base_url: &Url,
+    options: &ProjectionOptions,
+) -> CoreResult<ProjectedDocument> {
+    if html.len() > options.budget.max_html_bytes {
+        return Err(CoreError::BudgetExceeded {
+            resource: "html_bytes",
+            limit: options.budget.max_html_bytes,
+            observed: html.len(),
+        });
+    }
+    let html_cow = unwrap_comments_stateful(html, options.comment_unwrap);
+    let (dom, parse_warnings) = parse_flat_dom_with_depth(
+        html_cow.as_ref(),
+        options.budget.max_parser_nodes,
+        options.budget.max_dom_depth,
+    )?;
+    project_dom(&dom, base_url, options, parse_warnings)
+}
+
+/// Legacy `scraper::Html` parse + projection path preserved for differential A/B benchmarking.
+#[doc(hidden)]
+pub fn project_html_scraper(
     html: &str,
     base_url: &Url,
     options: &ProjectionOptions,

@@ -23,6 +23,13 @@ pub struct ParsedDocument {
     pub backend_name: String,
 }
 
+impl ParsedDocument {
+    /// Serializes this parsed document into canonical TOON (`--format toon`).
+    pub fn to_toon_string(&self) -> String {
+        crate::toon::parsed_document_to_toon(self)
+    }
+}
+
 /// Pluggable HTML5 parser backend contract (`html5ever` default, optional `athena-lexbor-ffi`).
 pub trait HtmlParserBackend: Send + Sync {
     fn name(&self) -> &'static str;

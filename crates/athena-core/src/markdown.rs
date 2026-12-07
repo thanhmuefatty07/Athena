@@ -1,8 +1,10 @@
+use crate::config::ProjectionOptions;
 use crate::error::{CoreError, CoreResult};
 use crate::parser::ParsedDocument;
 use crate::projection::ProjectedDocument;
 use crate::types::ChunkRole;
 use ahash::AHashSet;
+use url::Url;
 
 fn longest_backtick_run(text: &str) -> usize {
     let mut best = 0usize;
@@ -68,15 +70,18 @@ pub fn render_projected_markdown_with_limit(
     max_bytes: usize,
 ) -> CoreResult<String> {
     let mut out = String::new();
-    let mut emitted_tables = AHashSet::<u32>::new();
+    let mut emitted_tables = vec![false; doc.tables.len()];
 
     for chunk in &doc.chunks {
         if let Some(tid) = chunk.table_index
             && matches!(chunk.role, ChunkRole::TableHeader | ChunkRole::TableCell)
         {
-            if emitted_tables.insert(tid)
-                && let Some(tbl) = doc.tables.get(tid as usize)
+            let tid_idx = tid as usize;
+            if let Some(slot) = emitted_tables.get_mut(tid_idx)
+                && !*slot
+                && let Some(tbl) = doc.tables.get(tid_idx)
             {
+                *slot = true;
                 let rendered = tbl.to_markdown();
                 let trimmed = rendered.trim_end();
                 if !trimmed.is_empty() {
@@ -215,6 +220,15 @@ pub fn render_parsed_markdown_with_limit(
 /// Renders a [`ParsedDocument`] into LLM-ready Markdown with a 16 MiB default cap.
 pub fn render_parsed_markdown(doc: &ParsedDocument) -> String {
     render_parsed_markdown_with_limit(doc, 16 * 1024 * 1024).unwrap_or_default()
+}
+
+/// Fast single-pass HTML -> [`crate::flat_dom::SlabDom`] -> Markdown extractor.
+pub fn extract_markdown_fast(
+    html: &str,
+    base_url: &Url,
+    options: &ProjectionOptions,
+) -> CoreResult<String> {
+    crate::flat_dom::extract_markdown_fast(html, base_url, options)
 }
 
 /// Joins query-reranked passages with `"\n\n"` so multi-block passage spans are never collapsed

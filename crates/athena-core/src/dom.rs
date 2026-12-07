@@ -38,6 +38,12 @@ pub trait DomAdapter {
     fn next_sibling(&self, id: Self::NodeId) -> Option<Self::NodeId>;
     fn prev_sibling(&self, id: Self::NodeId) -> Option<Self::NodeId>;
     fn node_count_hint(&self) -> usize;
+
+    /// Optional O(1) dense node index (`0..node_count_hint`) for slab-backed adapters.
+    #[inline]
+    fn dense_node_index(&self, _id: Self::NodeId) -> Option<usize> {
+        None
+    }
 }
 
 /// Opaque node handle for `scraper::Html` without requiring direct `ego_tree` dependency.
@@ -308,6 +314,11 @@ impl DomAdapter for FlatDom {
     #[inline]
     fn node_count_hint(&self) -> usize {
         self.nodes.len()
+    }
+
+    #[inline]
+    fn dense_node_index(&self, id: Self::NodeId) -> Option<usize> {
+        Some(id as usize)
     }
 }
 
