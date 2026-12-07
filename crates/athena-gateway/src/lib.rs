@@ -14,6 +14,7 @@ pub mod design;
 pub mod engine;
 pub mod error;
 pub mod http;
+pub mod qa_loop;
 pub mod skills_verify;
 pub mod uds;
 pub mod utcp;
@@ -29,6 +30,12 @@ pub use design::{
     DesignDiffRequest, DesignDiffResponse, DesignExtractRequest, DesignExtractResponse,
     DesignKbRequest, DesignKbResponse, DesignTokenBundle, DesignTokensRequest,
     run_design_audit_sync, run_design_diff_sync, run_design_kb_sync,
+};
+pub use qa_loop::{
+    DEFAULT_QA_CLS_TARGET, MAX_LEDGER_ENTRIES, MAX_QA_ITERATIONS, MIN_UID_REDUCTION_PCT,
+    QaCoverageLedger, QaIterationReport, QaLedgerEntry, QaLedgerResponse, QaLedgerSummary,
+    QaRunMode, QaRunRequest, QaRunResponse, QaVisualDiffSummary, execute_qa_run_with_ledger,
+    read_qa_ledger_file,
 };
 pub use skills_verify::{SkillVerificationReport, discover_skills_root, verify_skills_tree};
 pub use engine::{

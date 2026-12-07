@@ -1,0 +1,853 @@
+#![forbid(unsafe_code)]
+
+use crate::design::{DesignDiffRequest, run_design_audit_sync, run_design_diff_sync};
+use crate::error::{GatewayError, GatewayResult};
+use crate::http::GatewayHttpState;
+use athena_design_audit::{AuditSummary, DesignScorecard};
+use athena_legal::crypto::base64_encode_std;
+use athena_visual_diff::DiffBoundingBox;
+use axum::Json;
+use axum::extract::State;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const MAX_QA_ITERATIONS: u8 = 3;
+pub const DEFAULT_QA_CLS_TARGET: f64 = 0.05;
+pub const MIN_UID_REDUCTION_PCT: f64 = 18.0;
+pub const MAX_LEDGER_ENTRIES: usize = 1000;
+const BROWSER_DRIVER_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum QaRunMode {
+    #[default]
+    Static,
+    Browser,
+}
+
+fn default_archetype_id() -> String {
+    "default".to_owned()
+}
+
+const fn default_visual_threshold() -> f64 {
+    0.1
+}
+
+const fn default_max_mismatch_percent() -> f64 {
+    1.0
+}
+
+const fn default_min_ssim() -> f64 {
+    0.95
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaRunRequest {
+    #[serde(default = "default_archetype_id", alias = "archetype_id")]
+    pub archetype_id: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub mode: QaRunMode,
+    #[serde(default, alias = "max_iterations")]
+    pub max_iterations: Option<u8>,
+    #[serde(default, alias = "expected_png_base64")]
+    pub expected_png_base64: Option<String>,
+    #[serde(default, alias = "actual_png_base64")]
+    pub actual_png_base64: Option<String>,
+    #[serde(default = "default_visual_threshold", alias = "visual_threshold")]
+    pub visual_threshold: f64,
+    #[serde(
+        default = "default_max_mismatch_percent",
+        alias = "max_mismatch_percent"
+    )]
+    pub max_mismatch_percent: f64,
+    #[serde(default = "default_min_ssim", alias = "min_ssim")]
+    pub min_ssim: f64,
+    #[serde(default = "default_true", alias = "include_sarif")]
+    pub include_sarif: bool,
+    #[serde(default, alias = "milestone_lighthouse")]
+    pub milestone_lighthouse: bool,
+    #[serde(default, alias = "out_dir")]
+    pub out_dir: Option<String>,
+    #[serde(default, alias = "driver_script")]
+    pub driver_script: Option<String>,
+    #[serde(default, alias = "ledger_path")]
+    pub ledger_path: Option<String>,
+    #[serde(default, alias = "auto_remediate_static")]
+    pub auto_remediate_static: bool,
+}
+
+impl Default for QaRunRequest {
+    fn default() -> Self {
+        Self {
+            archetype_id: default_archetype_id(),
+            url: None,
+            html: None,
+            mode: QaRunMode::Static,
+            max_iterations: None,
+            expected_png_base64: None,
+            actual_png_base64: None,
+            visual_threshold: default_visual_threshold(),
+            max_mismatch_percent: default_max_mismatch_percent(),
+            min_ssim: default_min_ssim(),
+            include_sarif: true,
+            milestone_lighthouse: false,
+            out_dir: None,
+            driver_script: None,
+            ledger_path: None,
+            auto_remediate_static: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaVisualDiffSummary {
+    pub width: u32,
+    pub height: u32,
+    pub diff_pixels: u64,
+    pub mismatch_percent: f64,
+    pub ssim: f64,
+    pub bounding_boxes: Vec<DiffBoundingBox>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_png_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaIterationReport {
+    pub iteration: u8,
+    pub passed: bool,
+    pub blocking_reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_summary: Option<AuditSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scorecard: Option<DesignScorecard>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sarif: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visual_diff: Option<QaVisualDiffSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_capture: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaLedgerEntry {
+    pub run_id: String,
+    pub timestamp_unix_s: u64,
+    pub archetype_id: String,
+    pub artifact_uri: String,
+    pub mode: QaRunMode,
+    pub max_iterations: u8,
+    pub iterations_run: u8,
+    pub passed: bool,
+    pub audit_errors: usize,
+    pub audit_warnings: usize,
+    pub axe_critical_serious: usize,
+    pub cls: f64,
+    pub overflow_px: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mismatch_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssim: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid_reduction_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot_count: Option<usize>,
+    pub blocking_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaLedgerSummary {
+    pub total_entries: usize,
+    pub passed_count: usize,
+    pub failed_count: usize,
+    pub max_iterations_bound: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaLedgerResponse {
+    pub success: bool,
+    pub phase: String,
+    pub total_entries: usize,
+    pub passed_count: usize,
+    pub failed_count: usize,
+    pub max_iterations_bound: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_path: Option<String>,
+    pub entries: Vec<QaLedgerEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaRunResponse {
+    pub success: bool,
+    pub phase: String,
+    pub mode: QaRunMode,
+    pub archetype_id: String,
+    pub artifact_uri: String,
+    pub max_iterations: u8,
+    pub iterations_run: u8,
+    pub passed: bool,
+    pub blocking_reasons: Vec<String>,
+    pub iterations: Vec<QaIterationReport>,
+    pub ledger_entry: QaLedgerEntry,
+    pub ledger_summary: QaLedgerSummary,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaCoverageLedger {
+    pub entries: Vec<QaLedgerEntry>,
+    #[serde(skip)]
+    pub file_path: Option<PathBuf>,
+    #[serde(skip)]
+    next_seq: u64,
+}
+
+impl QaCoverageLedger {
+    #[must_use]
+    pub fn new(file_path: Option<PathBuf>) -> Self {
+        let mut ledger = Self {
+            entries: Vec::new(),
+            file_path: file_path.clone(),
+            next_seq: 1,
+        };
+        if let Some(path) = file_path
+            && let Ok(raw) = fs::read_to_string(&path)
+        {
+            if let Ok(resp) = serde_json::from_str::<QaLedgerResponse>(&raw) {
+                ledger.entries = resp.entries;
+            } else if let Ok(entries) = serde_json::from_str::<Vec<QaLedgerEntry>>(&raw) {
+                ledger.entries = entries;
+            }
+            if ledger.entries.len() > MAX_LEDGER_ENTRIES {
+                let excess = ledger.entries.len() - MAX_LEDGER_ENTRIES;
+                ledger.entries.drain(0..excess);
+            }
+            ledger.next_seq = (ledger.entries.len() as u64).saturating_add(1);
+        }
+        ledger
+    }
+
+    pub fn next_run_id(&mut self) -> String {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let ts = current_unix_secs();
+        format!("qa-{ts}-{seq}")
+    }
+
+    pub fn record(&mut self, entry: QaLedgerEntry) {
+        if self.entries.len() >= MAX_LEDGER_ENTRIES {
+            let excess = (self.entries.len() + 1) - MAX_LEDGER_ENTRIES;
+            self.entries.drain(0..excess);
+        }
+        self.entries.push(entry);
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> QaLedgerSummary {
+        let passed_count = self.entries.iter().filter(|e| e.passed).count();
+        let total_entries = self.entries.len();
+        QaLedgerSummary {
+            total_entries,
+            passed_count,
+            failed_count: total_entries.saturating_sub(passed_count),
+            max_iterations_bound: MAX_QA_ITERATIONS,
+        }
+    }
+
+    #[must_use]
+    pub fn to_response(&self) -> QaLedgerResponse {
+        let summary = self.summary();
+        QaLedgerResponse {
+            success: true,
+            phase: "phase3".to_owned(),
+            total_entries: summary.total_entries,
+            passed_count: summary.passed_count,
+            failed_count: summary.failed_count,
+            max_iterations_bound: MAX_QA_ITERATIONS,
+            ledger_path: self
+                .file_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            entries: self.entries.clone(),
+        }
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn persist_ledger_snapshot(path: &Path, resp: &QaLedgerResponse) -> GatewayResult<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let serialized = serde_json::to_string_pretty(resp)
+        .map_err(|e| GatewayError::Internal(format!("failed serializing QA ledger: {e}")))?;
+    fs::write(path, serialized)?;
+    Ok(())
+}
+
+fn resolve_driver_script(override_path: Option<&str>) -> GatewayResult<PathBuf> {
+    if let Some(p) = override_path
+        && !p.trim().is_empty()
+    {
+        let candidate = PathBuf::from(p.trim());
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        return Err(GatewayError::InvalidRequest(format!(
+            "qa driver script not found at `{}`",
+            candidate.display()
+        )));
+    }
+    if let Ok(env_path) = std::env::var("ATHENA_QA_DRIVER")
+        && !env_path.trim().is_empty()
+    {
+        let candidate = PathBuf::from(env_path.trim());
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    for rel in [
+        "qa-driver/capture.mjs",
+        "../qa-driver/capture.mjs",
+        "../../qa-driver/capture.mjs",
+    ] {
+        let candidate = PathBuf::from(rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(GatewayError::InvalidRequest(
+        "qa-driver/capture.mjs not found; pass `driverScript` or set ATHENA_QA_DRIVER".to_owned(),
+    ))
+}
+
+fn run_browser_driver_blocking(
+    driver_script: &Path,
+    url: &str,
+    out_dir: &Path,
+    milestone_lighthouse: bool,
+) -> GatewayResult<Value> {
+    fs::create_dir_all(out_dir)?;
+    let mut cmd = Command::new("node");
+    cmd.arg(driver_script)
+        .arg("--url")
+        .arg(url)
+        .arg("--out")
+        .arg(out_dir);
+    if milestone_lighthouse {
+        cmd.arg("--milestone-lighthouse");
+    }
+
+    let output = cmd.output().map_err(|e| {
+        GatewayError::QaDriver(format!("failed launching node qa-driver: {e}"))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(GatewayError::QaDriver(format!(
+            "qa-driver exited with status {}: {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<Value>(stdout.trim()).map_err(|e| {
+        GatewayError::QaDriver(format!("qa-driver emitted invalid JSON: {e}"))
+    })
+}
+
+fn apply_static_remediation(html: &str) -> String {
+    let mut fixed = html.to_owned();
+    if !fixed.contains("lang=") {
+        if fixed.contains("<html>") {
+            fixed = fixed.replacen("<html>", "<html lang=\"en\">", 1);
+        } else if fixed.contains("<html ") {
+            fixed = fixed.replacen("<html ", "<html lang=\"en\" ", 1);
+        }
+    }
+    if !fixed.contains("name=\"viewport\"") && fixed.contains("</head>") {
+        fixed = fixed.replacen(
+            "</head>",
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>",
+            1,
+        );
+    }
+    fixed = fixed.replace("transition: all", "transition: opacity, transform");
+    fixed = fixed.replace("transition:all", "transition:opacity,transform");
+    fixed = fixed.replace("outline: none", "outline: 2px solid currentColor");
+    fixed = fixed.replace("outline:none", "outline:2px solid currentColor");
+    fixed = fixed.replace("<button></button>", "<button aria-label=\"Action\">Action</button>");
+    fixed
+}
+
+fn validate_qa_request(req: &QaRunRequest) -> GatewayResult<()> {
+    if !req.visual_threshold.is_finite() || !(0.0..=1.0).contains(&req.visual_threshold) {
+        return Err(GatewayError::InvalidRequest(
+            "`visualThreshold` must be finite in 0.0..=1.0".to_owned(),
+        ));
+    }
+    if !req.max_mismatch_percent.is_finite() || !(0.0..=100.0).contains(&req.max_mismatch_percent)
+    {
+        return Err(GatewayError::InvalidRequest(
+            "`maxMismatchPercent` must be finite in 0.0..=100.0".to_owned(),
+        ));
+    }
+    if !req.min_ssim.is_finite() || !(0.0..=1.0).contains(&req.min_ssim) {
+        return Err(GatewayError::InvalidRequest(
+            "`minSsim` must be finite in 0.0..=1.0".to_owned(),
+        ));
+    }
+    match req.mode {
+        QaRunMode::Static => {
+            let has_html = req.html.as_deref().is_some_and(|h| !h.trim().is_empty());
+            let has_url = req.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+            let has_diff = req.expected_png_base64.is_some() && req.actual_png_base64.is_some();
+            if !has_html && !has_url && !has_diff {
+                return Err(GatewayError::InvalidRequest(
+                    "static QA run requires `html`, `url`, or baseline/actual PNG pair".to_owned(),
+                ));
+            }
+        }
+        QaRunMode::Browser => {
+            let url = req.url.as_deref().unwrap_or("").trim();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(GatewayError::InvalidRequest(
+                    "browser QA run requires an `http://` or `https://` `url`".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn select_browser_screenshot_base64(capture_val: &Value) -> Option<String> {
+    let shots = capture_val.get("screenshots")?.as_array()?;
+    let target = shots
+        .iter()
+        .find(|s| {
+            s.get("viewport").and_then(Value::as_str) == Some("1440x900")
+                && s.get("theme").and_then(Value::as_str) == Some("light")
+        })
+        .or_else(|| shots.first())?;
+    let path_str = target.get("path")?.as_str()?;
+    let bytes = fs::read(path_str).ok()?;
+    Some(base64_encode_std(&bytes))
+}
+
+pub async fn execute_qa_run_with_ledger(
+    state: Option<&GatewayHttpState>,
+    req: QaRunRequest,
+) -> GatewayResult<QaRunResponse> {
+    validate_qa_request(&req)?;
+
+    let max_iterations = req
+        .max_iterations
+        .unwrap_or(MAX_QA_ITERATIONS)
+        .clamp(1, MAX_QA_ITERATIONS);
+    let archetype_id = if req.archetype_id.trim().is_empty() {
+        default_archetype_id()
+    } else {
+        req.archetype_id.trim().to_owned()
+    };
+
+    let (initial_html, artifact_uri) = if let Some(ref html) = req.html {
+        let uri = req
+            .url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| format!("inline://{archetype_id}.html"));
+        (Some(html.clone()), uri)
+    } else if req.mode == QaRunMode::Static
+        && let Some(ref u) = req.url
+        && let Some(gw_state) = state
+    {
+        let (page, _) = gw_state
+            .engine
+            .scrape_url(u, "qa-loop", &["markdown".to_owned()], None, false, false)
+            .await?;
+        (
+            Some(String::from_utf8_lossy(&page.body).into_owned()),
+            page.final_url,
+        )
+    } else {
+        let uri = req
+            .url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| format!("inline://{archetype_id}.png"));
+        (None, uri)
+    };
+
+    let driver_override = req.driver_script.as_deref().or_else(|| {
+        state
+            .and_then(|s| s.qa_driver_script.as_deref())
+            .and_then(|p| p.to_str())
+    });
+    let resolved_driver = if req.mode == QaRunMode::Browser {
+        Some(resolve_driver_script(driver_override)?)
+    } else {
+        None
+    };
+
+    let mut current_html = initial_html;
+    let mut iterations = Vec::new();
+    let mut final_audit_errors = 0usize;
+    let mut final_audit_warnings = 0usize;
+    let mut final_axe_cs = 0usize;
+    let mut final_cls = 0.0f64;
+    let mut final_overflow_px = 0u64;
+    let mut final_mismatch_percent: Option<f64> = None;
+    let mut final_ssim: Option<f64> = None;
+    let mut final_uid_reduction_pct: Option<f64> = None;
+    let mut final_screenshot_count: Option<usize> = None;
+    let mut final_passed = false;
+    let mut final_reasons = Vec::new();
+
+    for iter_idx in 1..=max_iterations {
+        let mut blocking_reasons = Vec::new();
+        let mut iter_audit_summary: Option<AuditSummary> = None;
+        let mut iter_scorecard: Option<DesignScorecard> = None;
+        let mut iter_sarif: Option<Value> = None;
+        let mut iter_visual_diff: Option<QaVisualDiffSummary> = None;
+        let mut iter_browser_capture: Option<Value> = None;
+
+        if let Some(ref html_doc) = current_html {
+            let html_owned = html_doc.clone();
+            let uri_owned = artifact_uri.clone();
+            let include_sarif = req.include_sarif;
+            let audit = tokio::task::spawn_blocking(move || {
+                run_design_audit_sync(&html_owned, &uri_owned, include_sarif, 512)
+            })
+            .await
+            .map_err(|e| GatewayError::Internal(format!("qa audit join error: {e}")))??;
+
+            final_audit_errors = audit.summary.error_count;
+            final_audit_warnings = audit.summary.warning_count;
+            if audit.summary.error_count > 0 {
+                blocking_reasons.push(format!(
+                    "design audit reported {} error(s)",
+                    audit.summary.error_count
+                ));
+            }
+            iter_audit_summary = Some(audit.summary);
+            iter_scorecard = Some(audit.scorecard);
+            iter_sarif = audit.sarif;
+        }
+
+        if req.mode == QaRunMode::Browser
+            && let Some(ref driver_path) = resolved_driver
+        {
+            let target_url = req.url.clone().unwrap_or_default();
+            let base_out = req
+                .out_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!("athena-qa-run-{}", current_unix_secs()))
+                });
+            let iter_out = base_out.join(format!("iter-{iter_idx}"));
+            let script = driver_path.clone();
+            let lighthouse = req.milestone_lighthouse && iter_idx == max_iterations;
+
+            let capture_fut = tokio::task::spawn_blocking(move || {
+                run_browser_driver_blocking(&script, &target_url, &iter_out, lighthouse)
+            });
+            let capture_val = tokio::time::timeout(BROWSER_DRIVER_TIMEOUT, capture_fut)
+                .await
+                .map_err(|_| GatewayError::Timeout("qa-driver timed out".to_owned()))?
+                .map_err(|e| GatewayError::Internal(format!("qa-driver join error: {e}")))??;
+
+            let axe_cs = capture_val
+                .pointer("/a11y/critical_serious_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let cls = capture_val
+                .pointer("/shifts/cls")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let overflow_px = capture_val
+                .pointer("/shifts/overflow_375px/overflowPx")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let console_errs = capture_val
+                .get("console_error_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let page_errs = capture_val
+                .get("page_error_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let uid_red = capture_val
+                .pointer("/uid_projection/reduction_pct")
+                .and_then(Value::as_f64);
+            let shot_count = capture_val
+                .get("screenshot_count")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let lingering = capture_val
+                .pointer("/teardown/lingering_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+
+            final_axe_cs = axe_cs;
+            final_cls = cls;
+            final_overflow_px = overflow_px;
+            final_uid_reduction_pct = uid_red;
+            final_screenshot_count = shot_count;
+
+            if axe_cs > 0 {
+                blocking_reasons.push(format!(
+                    "axe-core reported {axe_cs} critical/serious violation(s)"
+                ));
+            }
+            if cls > DEFAULT_QA_CLS_TARGET {
+                blocking_reasons.push(format!(
+                    "CLS {cls:.4} exceeds target {DEFAULT_QA_CLS_TARGET:.2}"
+                ));
+            }
+            if overflow_px > 0 {
+                blocking_reasons.push(format!(
+                    "375px horizontal overflow detected ({overflow_px}px)"
+                ));
+            }
+            if console_errs > 0 || page_errs > 0 {
+                blocking_reasons.push(format!(
+                    "browser runtime errors detected (console={console_errs}, page={page_errs})"
+                ));
+            }
+            if let Some(red) = uid_red
+                && red < MIN_UID_REDUCTION_PCT
+            {
+                blocking_reasons.push(format!(
+                    "compact uid projection reduction {red:.2}% below {MIN_UID_REDUCTION_PCT:.1}%"
+                ));
+            }
+            if lingering > 0 {
+                blocking_reasons.push(format!(
+                    "browser teardown left {lingering} lingering spawned PID(s)"
+                ));
+            }
+
+            iter_browser_capture = Some(capture_val);
+        }
+
+        let resolved_actual_b64 = req.actual_png_base64.clone().or_else(|| {
+            iter_browser_capture
+                .as_ref()
+                .and_then(select_browser_screenshot_base64)
+        });
+
+        if let (Some(exp), Some(act)) = (req.expected_png_base64.as_ref(), resolved_actual_b64) {
+            let diff_req = DesignDiffRequest {
+                expected_png_base64: Some(exp.clone()),
+                actual_png_base64: Some(act),
+                expected_rgba_base64: None,
+                actual_rgba_base64: None,
+                width: None,
+                height: None,
+                threshold: req.visual_threshold,
+                include_aa: false,
+                emit_diff_png: true,
+            };
+            let diff = tokio::task::spawn_blocking(move || run_design_diff_sync(&diff_req))
+                .await
+                .map_err(|e| GatewayError::Internal(format!("qa visual diff join error: {e}")))??;
+
+            final_mismatch_percent = Some(diff.mismatch_percent);
+            final_ssim = Some(diff.ssim);
+
+            if diff.mismatch_percent > req.max_mismatch_percent {
+                blocking_reasons.push(format!(
+                    "visual mismatch {:.4}% exceeds threshold {:.4}%",
+                    diff.mismatch_percent, req.max_mismatch_percent
+                ));
+            }
+            if diff.ssim < req.min_ssim {
+                blocking_reasons.push(format!(
+                    "SSIM {:.4} below minimum {:.4}",
+                    diff.ssim, req.min_ssim
+                ));
+            }
+
+            iter_visual_diff = Some(QaVisualDiffSummary {
+                width: diff.width,
+                height: diff.height,
+                diff_pixels: diff.diff_pixels,
+                mismatch_percent: diff.mismatch_percent,
+                ssim: diff.ssim,
+                bounding_boxes: diff.bounding_boxes,
+                diff_png_base64: diff.diff_png_base64,
+            });
+        }
+
+        let iter_passed = blocking_reasons.is_empty();
+        final_passed = iter_passed;
+        final_reasons = blocking_reasons.clone();
+
+        iterations.push(QaIterationReport {
+            iteration: iter_idx,
+            passed: iter_passed,
+            blocking_reasons,
+            audit_summary: iter_audit_summary,
+            scorecard: iter_scorecard,
+            sarif: iter_sarif,
+            visual_diff: iter_visual_diff,
+            browser_capture: iter_browser_capture,
+        });
+
+        if iter_passed {
+            break;
+        }
+        if iter_idx < max_iterations {
+            if req.mode == QaRunMode::Static && req.auto_remediate_static {
+                if let Some(ref html_doc) = current_html {
+                    let patched = apply_static_remediation(html_doc);
+                    if &patched == html_doc {
+                        break;
+                    }
+                    current_html = Some(patched);
+                }
+            } else if req.mode == QaRunMode::Static {
+                break;
+            }
+        }
+    }
+
+    let iterations_run = u8::try_from(iterations.len()).unwrap_or(MAX_QA_ITERATIONS);
+    let ts = current_unix_secs();
+
+    let (entry, ledger_summary, persist_target) = if let Some(gw_state) = state {
+        let mut ledger = gw_state
+            .qa_ledger
+            .write()
+            .map_err(|_| GatewayError::Internal("qa ledger lock poisoned".to_owned()))?;
+        let run_id = ledger.next_run_id();
+        let entry = QaLedgerEntry {
+            run_id,
+            timestamp_unix_s: ts,
+            archetype_id: archetype_id.clone(),
+            artifact_uri: artifact_uri.clone(),
+            mode: req.mode,
+            max_iterations,
+            iterations_run,
+            passed: final_passed,
+            audit_errors: final_audit_errors,
+            audit_warnings: final_audit_warnings,
+            axe_critical_serious: final_axe_cs,
+            cls: final_cls,
+            overflow_px: final_overflow_px,
+            mismatch_percent: final_mismatch_percent,
+            ssim: final_ssim,
+            uid_reduction_pct: final_uid_reduction_pct,
+            screenshot_count: final_screenshot_count,
+            blocking_reasons: final_reasons.clone(),
+        };
+        ledger.record(entry.clone());
+        let summary = ledger.summary();
+        let target_path = req
+            .ledger_path
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| ledger.file_path.clone());
+        let snapshot_resp = target_path.as_ref().map(|p| (p.clone(), ledger.to_response()));
+        (entry, summary, snapshot_resp)
+    } else {
+        let mut ledger = QaCoverageLedger::new(req.ledger_path.as_ref().map(PathBuf::from));
+        let run_id = ledger.next_run_id();
+        let entry = QaLedgerEntry {
+            run_id,
+            timestamp_unix_s: ts,
+            archetype_id: archetype_id.clone(),
+            artifact_uri: artifact_uri.clone(),
+            mode: req.mode,
+            max_iterations,
+            iterations_run,
+            passed: final_passed,
+            audit_errors: final_audit_errors,
+            audit_warnings: final_audit_warnings,
+            axe_critical_serious: final_axe_cs,
+            cls: final_cls,
+            overflow_px: final_overflow_px,
+            mismatch_percent: final_mismatch_percent,
+            ssim: final_ssim,
+            uid_reduction_pct: final_uid_reduction_pct,
+            screenshot_count: final_screenshot_count,
+            blocking_reasons: final_reasons.clone(),
+        };
+        ledger.record(entry.clone());
+        let summary = ledger.summary();
+        let snapshot_resp = ledger.file_path.as_ref().map(|p| (p.clone(), ledger.to_response()));
+        (entry, summary, snapshot_resp)
+    };
+
+    if let Some((path, resp)) = persist_target {
+        tokio::task::spawn_blocking(move || persist_ledger_snapshot(&path, &resp))
+            .await
+            .map_err(|e| GatewayError::Internal(format!("qa ledger write join error: {e}")))??;
+    }
+
+    Ok(QaRunResponse {
+        success: true,
+        phase: "phase3".to_owned(),
+        mode: req.mode,
+        archetype_id,
+        artifact_uri,
+        max_iterations,
+        iterations_run,
+        passed: final_passed,
+        blocking_reasons: final_reasons,
+        iterations,
+        ledger_entry: entry,
+        ledger_summary,
+    })
+}
+
+pub async fn handle_qa_run(
+    State(state): State<Arc<GatewayHttpState>>,
+    Json(req): Json<QaRunRequest>,
+) -> GatewayResult<Json<QaRunResponse>> {
+    let resp = execute_qa_run_with_ledger(Some(&state), req).await?;
+    Ok(Json(resp))
+}
+
+pub async fn handle_qa_ledger(
+    State(state): State<Arc<GatewayHttpState>>,
+) -> GatewayResult<Json<QaLedgerResponse>> {
+    let ledger = state
+        .qa_ledger
+        .read()
+        .map_err(|_| GatewayError::Internal("qa ledger lock poisoned".to_owned()))?;
+    Ok(Json(ledger.to_response()))
+}
+
+/// Reads a persisted `coverage-ledger.json` file or returns an empty ledger summary.
+pub fn read_qa_ledger_file(path: Option<&Path>) -> GatewayResult<QaLedgerResponse> {
+    let ledger = QaCoverageLedger::new(path.map(Path::to_path_buf));
+    Ok(ledger.to_response())
+}

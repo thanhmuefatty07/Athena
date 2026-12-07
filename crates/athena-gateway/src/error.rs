@@ -55,6 +55,9 @@ pub enum GatewayError {
     #[error("design audit error: {0}")]
     DesignAudit(#[from] athena_design_audit::DesignAuditError),
 
+    #[error("qa driver error: {0}")]
+    QaDriver(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -79,6 +82,7 @@ impl GatewayError {
             Self::Sandbox(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::DesignKb(_) | Self::VisualDiff(_) => StatusCode::BAD_REQUEST,
             Self::DesignAudit(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::QaDriver(_) => StatusCode::BAD_GATEWAY,
             Self::Core(_) | Self::Mcp(_) | Self::Io(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -102,6 +106,7 @@ impl GatewayError {
             Self::DesignKb(_) => "DESIGN_KB_ERROR",
             Self::VisualDiff(_) => "VISUAL_DIFF_ERROR",
             Self::DesignAudit(_) => "DESIGN_AUDIT_ERROR",
+            Self::QaDriver(_) => "QA_DRIVER_ERROR",
             Self::Io(_) => "IO_ERROR",
             Self::Internal(_) => "INTERNAL_ERROR",
         }

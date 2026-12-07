@@ -3,6 +3,7 @@
 use crate::a2ui::handle_a2ui_surface;
 use crate::ag_ui::{handle_ag_ui_stream_get, handle_ag_ui_stream_post};
 use crate::design::{handle_design_audit, handle_design_compare, handle_design_diff, handle_design_extract, handle_design_kb, handle_design_tokens, handle_design_tokens_post};
+use crate::qa_loop::{QaCoverageLedger, handle_qa_ledger, handle_qa_run};
 use crate::skills_verify::{handle_skills_list, handle_skills_verify};
 use crate::engine::GatewayEngine;
 use crate::error::{GatewayError, GatewayResult};
@@ -308,6 +309,8 @@ pub struct GatewayHttpConfig {
     pub max_connections: usize,
     pub uds_socket_path: Option<PathBuf>,
     pub allow_test_fixtures: bool,
+    pub qa_ledger_path: Option<PathBuf>,
+    pub qa_driver_script: Option<PathBuf>,
 }
 
 impl GatewayHttpConfig {
@@ -327,6 +330,8 @@ impl GatewayHttpConfig {
             max_connections: 64,
             uds_socket_path: None,
             allow_test_fixtures: false,
+            qa_ledger_path: None,
+            qa_driver_script: None,
         })
     }
 }
@@ -340,6 +345,8 @@ pub struct GatewayHttpState {
     pub static_bearer_token: Option<String>,
     pub max_body_bytes: usize,
     pub uds_socket_path: Option<PathBuf>,
+    pub qa_ledger: Arc<std::sync::RwLock<QaCoverageLedger>>,
+    pub qa_driver_script: Option<PathBuf>,
 }
 
 /// Builds the full multi-protocol `axum::Router` mounting `athena-mcp` + UTCP + `/v2` + AG-UI + A2UI.
@@ -375,6 +382,8 @@ pub fn build_gateway_router(state: Arc<GatewayHttpState>) -> Router {
         .route("/v2/design/compare", post(handle_design_compare))
         .route("/v2/skills", get(handle_skills_list))
         .route("/v2/skills/verify", post(handle_skills_verify))
+        .route("/v2/qa/run", post(handle_qa_run))
+        .route("/v2/qa/ledger", get(handle_qa_ledger))
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn(move |req, next| {
             let st = Arc::clone(&auth_state);
@@ -590,6 +599,8 @@ impl GatewayHttpHandle {
             static_bearer_token: cfg.static_bearer_token,
             max_body_bytes,
             uds_socket_path: cfg.uds_socket_path,
+            qa_ledger: Arc::new(std::sync::RwLock::new(QaCoverageLedger::new(cfg.qa_ledger_path))),
+            qa_driver_script: cfg.qa_driver_script,
         });
 
         let app = build_gateway_router(Arc::clone(&state));
