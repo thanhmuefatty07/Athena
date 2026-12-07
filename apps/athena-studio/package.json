@@ -1,0 +1,53 @@
+{
+  "name": "@athena/studio",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "storybook": "storybook dev -p 6006",
+    "build-storybook": "storybook build",
+    "license:check": "node scripts/verify-licenses.mjs"
+  },
+  "dependencies": {
+    "@ag-ui/client": "^1.0.5",
+    "@assistant-ui/react": "^0.15.38",
+    "@base-ui/react": "^1.9.0",
+    "@excalidraw/excalidraw": "^0.18.1",
+    "@tanstack/react-table": "^9.3.1",
+    "@xyflow/react": "^13.0.3",
+    "clsx": "^2.1.1",
+    "d3": "^7.9.2",
+    "echarts": "^6.1.0",
+    "lucide-react": "^1.88.0",
+    "mermaid": "^12.4.1",
+    "motion": "^15.0.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "^3.11.3",
+    "tailwind-merge": "^3.7.3",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@storybook/react-vite": "^11.0.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.3.3",
+    "@types/d3": "^7.4.3",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^31.0.1",
+    "storybook": "^11.0.3",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}
