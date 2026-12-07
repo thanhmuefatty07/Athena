@@ -28,12 +28,13 @@ use athena_core::{
 use athena_design_audit::audit_html;
 use athena_design_kb::DesignKb;
 use athena_gateway::{
+    QaRunMode, QaRunRequest, execute_qa_run_with_ledger, read_qa_ledger_file,
     SkillVerificationReport, discover_skills_root, verify_skills_tree,
     AcquirerPageFetcher, DEFAULT_UDS_MAX_CONNECTIONS, GatewayEngine, GatewayHttpConfig,
     GatewayHttpHandle, UdsClient, UdsConfig, UdsServerHandle, default_lock_path, default_pid_path,
     default_socket_path, verify_socket_security,
 };
-use athena_legal::crypto::blake3_hex;
+use athena_legal::crypto::{base64_encode_std, blake3_hex};
 use athena_legal::{
     AcquisitionResult, AcquisitionStatus, FetchOptions, LegalPolicyConfig, Purpose, RightsState,
     ZeroBypassAcquirer, parse_base_url,
@@ -333,6 +334,12 @@ enum Commands {
         action: DesignCommands,
     },
 
+    /// Phase-3 bounded QA loop (`run`, `ledger`).
+    Qa {
+        #[command(subcommand)]
+        action: QaCommands,
+    },
+
     /// Verify `.well-known/agent-skills/index.json` + `skills/digests.sha256` (zero hooks).
     Skills {
         #[command(subcommand)]
@@ -370,6 +377,65 @@ enum DesignCommands {
         input: String,
         #[arg(long, default_value_t = false)]
         sarif: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliQaMode {
+    Static,
+    Browser,
+}
+
+impl From<CliQaMode> for QaRunMode {
+    fn from(m: CliQaMode) -> Self {
+        match m {
+            CliQaMode::Static => Self::Static,
+            CliQaMode::Browser => Self::Browser,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum QaCommands {
+    /// Run bounded (1..=3 iterations) static/browser/visual-diff QA loop and update coverage ledger.
+    Run {
+        #[arg(long)]
+        archetype_id: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        html: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliQaMode::Static)]
+        mode: CliQaMode,
+        #[arg(long, default_value_t = 3)]
+        max_iterations: u8,
+        #[arg(long)]
+        expected_png: Option<PathBuf>,
+        #[arg(long)]
+        actual_png: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.1)]
+        visual_threshold: f64,
+        #[arg(long, default_value_t = 1.0)]
+        max_mismatch_percent: f64,
+        #[arg(long, default_value_t = 0.95)]
+        min_ssim: f64,
+        #[arg(long, default_value_t = true)]
+        sarif: bool,
+        #[arg(long, default_value_t = false)]
+        milestone_lighthouse: bool,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        driver_script: Option<PathBuf>,
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        auto_remediate_static: bool,
+    },
+    /// Inspect persisted QA coverage ledger JSON summary and entries.
+    Ledger {
+        #[arg(long)]
+        ledger: Option<PathBuf>,
     },
 }
 
@@ -1866,6 +1932,44 @@ fn run() -> Result<(), CliError> {
             } => run_design_diff(&expected, &actual, threshold, diff_out),
             DesignCommands::Audit { input, sarif } => run_design_audit(&input, sarif),
         },
+        Commands::Qa { action } => match action {
+            QaCommands::Run {
+                archetype_id,
+                url,
+                html,
+                mode,
+                max_iterations,
+                expected_png,
+                actual_png,
+                visual_threshold,
+                max_mismatch_percent,
+                min_ssim,
+                sarif,
+                milestone_lighthouse,
+                out_dir,
+                driver_script,
+                ledger,
+                auto_remediate_static,
+            } => run_qa_run(
+                archetype_id,
+                url,
+                html,
+                mode,
+                max_iterations,
+                expected_png,
+                actual_png,
+                visual_threshold,
+                max_mismatch_percent,
+                min_ssim,
+                sarif,
+                milestone_lighthouse,
+                out_dir,
+                driver_script,
+                ledger,
+                auto_remediate_static,
+            ),
+            QaCommands::Ledger { ledger } => run_qa_ledger(ledger),
+        },
         Commands::Skills { action } => match action {
             SkillsCommands::Verify { root } => run_skills_verify(root),
         },
@@ -2062,6 +2166,91 @@ fn run_design_audit(input: &str, sarif: bool) -> Result<(), CliError> {
             serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
         );
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qa_run(
+    archetype_id: Option<String>,
+    url: Option<String>,
+    html: Option<String>,
+    mode: CliQaMode,
+    max_iterations: u8,
+    expected_png: Option<PathBuf>,
+    actual_png: Option<PathBuf>,
+    visual_threshold: f64,
+    max_mismatch_percent: f64,
+    min_ssim: f64,
+    sarif: bool,
+    milestone_lighthouse: bool,
+    out_dir: Option<PathBuf>,
+    driver_script: Option<PathBuf>,
+    ledger: Option<PathBuf>,
+    auto_remediate_static: bool,
+) -> Result<(), CliError> {
+    let html_content = match html {
+        Some(ref path_or_dash) if path_or_dash == "-" => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| CliError::Io(e.to_string()))?;
+            Some(buf)
+        }
+        Some(ref path) => Some(fs::read_to_string(path).map_err(|e| CliError::Io(e.to_string()))?),
+        None => None,
+    };
+    let expected_png_base64 = match expected_png {
+        Some(ref path) => {
+            let bytes = fs::read(path).map_err(|e| CliError::Io(e.to_string()))?;
+            Some(base64_encode_std(&bytes))
+        }
+        None => None,
+    };
+    let actual_png_base64 = match actual_png {
+        Some(ref path) => {
+            let bytes = fs::read(path).map_err(|e| CliError::Io(e.to_string()))?;
+            Some(base64_encode_std(&bytes))
+        }
+        None => None,
+    };
+    let req = QaRunRequest {
+        archetype_id: archetype_id.unwrap_or_else(|| "cli".to_owned()),
+        url,
+        html: html_content,
+        mode: mode.into(),
+        max_iterations: Some(max_iterations),
+        expected_png_base64,
+        actual_png_base64,
+        visual_threshold,
+        max_mismatch_percent,
+        min_ssim,
+        include_sarif: sarif,
+        milestone_lighthouse,
+        out_dir: out_dir.map(|p| p.to_string_lossy().into_owned()),
+        driver_script: driver_script.map(|p| p.to_string_lossy().into_owned()),
+        ledger_path: ledger.map(|p| p.to_string_lossy().into_owned()),
+        auto_remediate_static,
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::Server(format!("failed starting tokio runtime: {e}")))?;
+    let resp = rt
+        .block_on(execute_qa_run_with_ledger(None, req))
+        .map_err(|e| CliError::Server(e.to_string()))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned())
+    );
+    Ok(())
+}
+
+fn run_qa_ledger(ledger: Option<PathBuf>) -> Result<(), CliError> {
+    let resp = read_qa_ledger_file(ledger.as_deref()).map_err(|e| CliError::Server(e.to_string()))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned())
+    );
     Ok(())
 }
 

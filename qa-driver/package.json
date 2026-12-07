@@ -1,0 +1,19 @@
+{
+  "name": "athena-qa-driver",
+  "version": "0.1.0",
+  "description": "Clean-room Node ESM browser QA driver for Athena Phase 3 (4x2 viewport captures, axe-core a11y, CLS/overflow collector, compact uid projection, optional chrome-devtools-mcp Lighthouse).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./capture.mjs",
+  "exports": {
+    ".": "./capture.mjs",
+    "./shifts": "./shifts.cjs"
+  },
+  "scripts": {
+    "capture": "node ./capture.mjs",
+    "test": "node --test ./test/qa_driver.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
