@@ -2230,6 +2230,7 @@ fn run_qa_run(
         driver_script: driver_script.map(|p| p.to_string_lossy().into_owned()),
         ledger_path: ledger.map(|p| p.to_string_lossy().into_owned()),
         auto_remediate_static,
+        design_md: None,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

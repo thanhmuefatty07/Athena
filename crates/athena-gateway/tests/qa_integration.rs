@@ -118,6 +118,7 @@ async fn qa_run_clamps_max_iterations_runs_sarif_and_visual_diff_and_persists_le
     );
     assert_eq!(clean_resp["iterations"][0]["visualDiff"]["diffPixels"], 0);
     assert_eq!(clean_resp["iterations"][0]["visualDiff"]["ssim"], 1.0);
+    assert_eq!(clean_resp["iterations"][0]["criticVerdict"]["status"], "pass");
 
     // 2. Defective HTML (suppressed focus outline) with autoRemediateStatic -> repairs on iteration 2
     let broken_html = r#"<!doctype html><html><head><title>Broken</title></head><body><main><h1>Title</h1><button style="outline: none">Click</button></main></body></html>"#;
@@ -144,6 +145,8 @@ async fn qa_run_clamps_max_iterations_runs_sarif_and_visual_diff_and_persists_le
     assert_eq!(broken_resp["passed"], true);
     assert_eq!(broken_resp["iterations"][0]["passed"], false);
     assert_eq!(broken_resp["iterations"][1]["passed"], true);
+    assert_eq!(broken_resp["iterations"][0]["criticVerdict"]["status"], "fail");
+    assert_eq!(broken_resp["iterations"][1]["criticVerdict"]["status"], "pass");
 
     // 3. Visual mismatch failure -> fails cleanly and records blocking reason in ledger
     let (status3, diff_fail_resp) = http_json(

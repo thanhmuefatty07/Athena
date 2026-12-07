@@ -3,7 +3,12 @@
 use crate::design::{DesignDiffRequest, run_design_audit_sync, run_design_diff_sync};
 use crate::error::{GatewayError, GatewayResult};
 use crate::http::GatewayHttpState;
-use athena_design_audit::{AuditSummary, DesignScorecard};
+use athena_design_audit::{
+    AuditSummary, AxeImpact, AxeViolation, CaptureTheme, CriticBoundingBox,
+    CriticDiagnostic, CriticInput, CriticThresholds, CriticVerdict,
+    DesignAuditSummaryInput, DesignScorecard, Diagnostic, RuleCategory, Severity,
+    VerdictStatus, ViewportCapture, VisualDiffMetrics, evaluate_critic_with_thresholds,
+};
 use athena_legal::crypto::base64_encode_std;
 use athena_visual_diff::DiffBoundingBox;
 use axum::Json;
@@ -88,6 +93,8 @@ pub struct QaRunRequest {
     pub ledger_path: Option<String>,
     #[serde(default, alias = "auto_remediate_static")]
     pub auto_remediate_static: bool,
+    #[serde(default, alias = "design_md")]
+    pub design_md: Option<String>,
 }
 
 impl Default for QaRunRequest {
@@ -109,6 +116,7 @@ impl Default for QaRunRequest {
             driver_script: None,
             ledger_path: None,
             auto_remediate_static: false,
+            design_md: None,
         }
     }
 }
@@ -142,6 +150,8 @@ pub struct QaIterationReport {
     pub visual_diff: Option<QaVisualDiffSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_capture: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub critic_verdict: Option<CriticVerdict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,6 +416,180 @@ fn apply_static_remediation(html: &str) -> String {
     fixed
 }
 
+
+fn parse_axe_impact(raw: Option<&str>) -> AxeImpact {
+    match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "critical" => AxeImpact::Critical,
+        "serious" => AxeImpact::Serious,
+        "moderate" => AxeImpact::Moderate,
+        _ => AxeImpact::Minor,
+    }
+}
+
+struct QaCriticSnapshot<'a> {
+    artifact_uri: &'a str,
+    scorecard: Option<&'a DesignScorecard>,
+    summary: Option<&'a AuditSummary>,
+    diagnostics: &'a [Diagnostic],
+    browser_capture: Option<&'a Value>,
+    visual_diff: Option<&'a QaVisualDiffSummary>,
+    cls_score: f64,
+    overflow_px: u64,
+    design_md: Option<&'a str>,
+}
+
+fn build_isolated_critic_input(ctx: &QaCriticSnapshot<'_>) -> CriticInput {
+    let artifact_uri = ctx.artifact_uri;
+    let audit_scorecard = ctx.scorecard;
+    let audit_summary = ctx.summary;
+    let audit_diagnostics = ctx.diagnostics;
+    let browser_capture = ctx.browser_capture;
+    let visual_diff = ctx.visual_diff;
+    let cls_score = ctx.cls_score;
+    let overflow_px = ctx.overflow_px;
+    let design_md = ctx.design_md;
+    let mut anti_slop_errors = 0usize;
+    let critic_diags: Vec<CriticDiagnostic> = audit_diagnostics
+        .iter()
+        .map(|d| {
+            if d.category == RuleCategory::AiSlop && d.severity != Severity::Note {
+                anti_slop_errors += 1;
+            }
+            CriticDiagnostic {
+                rule_id: d.rule_id.clone(),
+                slug: d.slug.clone(),
+                category: d.category,
+                severity: d.severity,
+                message: d.message.clone(),
+                help: d.help.clone(),
+                tag: d.tag.clone(),
+                snippet: d.snippet.clone(),
+            }
+        })
+        .collect();
+
+    let design_audit = DesignAuditSummaryInput {
+        composite_score: audit_scorecard.map_or(100, |c| c.composite),
+        error_count: audit_summary.map_or(0, |a| a.error_count),
+        warning_count: audit_summary.map_or(0, |a| a.warning_count),
+        note_count: audit_summary.map_or(0, |a| a.note_count),
+        anti_slop_errors,
+        diagnostics: critic_diags,
+    };
+
+    let diff_metrics = visual_diff.map(|vd| VisualDiffMetrics {
+        ssim: vd.ssim,
+        mismatch_ratio: vd.mismatch_percent / 100.0,
+        mismatch_percent: vd.mismatch_percent,
+        diff_pixels: vd.diff_pixels,
+        total_pixels: u64::from(vd.width).saturating_mul(u64::from(vd.height)),
+        bounding_boxes: vd
+            .bounding_boxes
+            .iter()
+            .map(|b| CriticBoundingBox {
+                x: b.x,
+                y: b.y,
+                width: b.width,
+                height: b.height,
+                changed_pixels: b.changed_pixels,
+            })
+            .collect(),
+    });
+
+    let mut viewport_captures = Vec::new();
+    let mut diff_attached = false;
+    if let Some(shots) = browser_capture
+        .and_then(|v| v.get("screenshots"))
+        .and_then(Value::as_array)
+    {
+        for shot in shots {
+            let width = shot.get("css_width").and_then(Value::as_u64).unwrap_or(1440) as u32;
+            let height = shot.get("css_height").and_then(Value::as_u64).unwrap_or(900) as u32;
+            let theme = match shot.get("theme").and_then(Value::as_str) {
+                Some("dark") => CaptureTheme::Dark,
+                _ => CaptureTheme::Light,
+            };
+            let png_path = shot
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let sha256 = shot
+                .get("sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let attach_here = !diff_attached && width == 1440 && theme == CaptureTheme::Light;
+            if attach_here {
+                diff_attached = true;
+            }
+            viewport_captures.push(ViewportCapture {
+                width,
+                height,
+                theme,
+                png_path,
+                sha256,
+                visual_diff: if attach_here { diff_metrics.clone() } else { None },
+            });
+        }
+    }
+    if !diff_attached && let Some(metrics) = diff_metrics {
+        let (w, h) = visual_diff.map_or((1440, 900), |vd| (vd.width, vd.height));
+        viewport_captures.push(ViewportCapture {
+            width: w,
+            height: h,
+            theme: CaptureTheme::Light,
+            png_path: String::new(),
+            sha256: String::new(),
+            visual_diff: Some(metrics),
+        });
+    }
+
+    let axe_violations: Vec<AxeViolation> = browser_capture
+        .and_then(|v| v.pointer("/a11y/violations"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let targets = item
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .map(|nodes| {
+                            nodes
+                                .iter()
+                                .filter_map(|n| n.get("target"))
+                                .flat_map(|t| t.as_array().into_iter().flatten())
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    AxeViolation {
+                        id: item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("axe-rule")
+                            .to_owned(),
+                        impact: parse_axe_impact(item.get("impact").and_then(Value::as_str)),
+                        targets,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    CriticInput {
+        artifact_uri: artifact_uri.to_owned(),
+        viewport_captures,
+        design_audit,
+        axe_violations,
+        cls_score,
+        horizontal_overflow_px: u32::try_from(overflow_px).unwrap_or(u32::MAX),
+        design_md: design_md.map(str::to_owned),
+    }
+}
+
 fn validate_qa_request(req: &QaRunRequest) -> GatewayResult<()> {
     if !req.visual_threshold.is_finite() || !(0.0..=1.0).contains(&req.visual_threshold) {
         return Err(GatewayError::InvalidRequest(
@@ -536,6 +720,9 @@ pub async fn execute_qa_run_with_ledger(
         let mut iter_sarif: Option<Value> = None;
         let mut iter_visual_diff: Option<QaVisualDiffSummary> = None;
         let mut iter_browser_capture: Option<Value> = None;
+        let mut iter_diagnostics: Vec<Diagnostic> = Vec::new();
+        let mut iter_cls: f64 = 0.0;
+        let mut iter_overflow_px: u64 = 0;
 
         if let Some(ref html_doc) = current_html {
             let html_owned = html_doc.clone();
@@ -557,6 +744,7 @@ pub async fn execute_qa_run_with_ledger(
             }
             iter_audit_summary = Some(audit.summary);
             iter_scorecard = Some(audit.scorecard);
+            iter_diagnostics = audit.diagnostics;
             iter_sarif = audit.sarif;
         }
 
@@ -618,6 +806,8 @@ pub async fn execute_qa_run_with_ledger(
             final_axe_cs = axe_cs;
             final_cls = cls;
             final_overflow_px = overflow_px;
+            iter_cls = cls;
+            iter_overflow_px = overflow_px;
             final_uid_reduction_pct = uid_red;
             final_screenshot_count = shot_count;
 
@@ -706,7 +896,36 @@ pub async fn execute_qa_run_with_ledger(
             });
         }
 
-        let iter_passed = blocking_reasons.is_empty();
+        let critic_input = build_isolated_critic_input(&QaCriticSnapshot {
+            artifact_uri: &artifact_uri,
+            scorecard: iter_scorecard.as_ref(),
+            summary: iter_audit_summary.as_ref(),
+            diagnostics: &iter_diagnostics,
+            browser_capture: iter_browser_capture.as_ref(),
+            visual_diff: iter_visual_diff.as_ref(),
+            cls_score: iter_cls,
+            overflow_px: iter_overflow_px,
+            design_md: req.design_md.as_deref(),
+        });
+        let critic_verdict = evaluate_critic_with_thresholds(
+            &critic_input,
+            &CriticThresholds {
+                max_cls: DEFAULT_QA_CLS_TARGET,
+                max_overflow_px: 0,
+                min_ssim: req.min_ssim,
+                max_mismatch_ratio: req.max_mismatch_percent / 100.0,
+                max_iterations,
+            },
+        );
+        if critic_verdict.status == VerdictStatus::Fail && blocking_reasons.is_empty() {
+            for fix in &critic_verdict.fixes {
+                if fix.severity == athena_design_audit::FixSeverity::Blocking {
+                    blocking_reasons.push(format!("[critic:{}] {}", fix.id, fix.action));
+                }
+            }
+        }
+
+        let iter_passed = blocking_reasons.is_empty() && critic_verdict.status == VerdictStatus::Pass;
         final_passed = iter_passed;
         final_reasons = blocking_reasons.clone();
 
@@ -719,6 +938,7 @@ pub async fn execute_qa_run_with_ledger(
             sarif: iter_sarif,
             visual_diff: iter_visual_diff,
             browser_capture: iter_browser_capture,
+            critic_verdict: Some(critic_verdict),
         });
 
         if iter_passed {
