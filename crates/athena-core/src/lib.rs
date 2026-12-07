@@ -7,12 +7,14 @@ pub mod aae;
 pub mod config;
 pub mod dom;
 pub mod error;
+pub mod flat_dom;
 pub mod markdown;
 pub mod parser;
 pub mod projection;
 pub mod sanitizer;
 pub mod structured;
 pub mod table;
+pub mod toon;
 pub mod traits;
 pub mod types;
 
@@ -27,6 +29,10 @@ pub use config::{
 };
 pub use dom::{DomAdapter, DomNodeKind, FlatDom, FlatNode, ScraperDom, unwrap_comments_stateful};
 pub use error::{CoreError, CoreResult};
+pub use flat_dom::{
+    AttrEntry, DomProjection, MAX_DOM_DEPTH, NodeRecord, SLAB_NONE, SlabDom, extract_markdown_fast,
+    extract_markdown_fast_default, parse_flat_dom, parse_flat_dom_with_depth, project_flat_dom,
+};
 pub use markdown::{
     join_query_passages_markdown, render_parsed_markdown, render_parsed_markdown_with_limit,
     render_projected_markdown, render_projected_markdown_with_limit,
@@ -43,6 +49,11 @@ pub use table::{
     Cell, CompactGroundedTable, Grid, GridError, GroundedCell, HeaderDictionary, Row,
     TableGroundingStats, expand, expand_tolerant, expand_tolerant_with_slot_limit,
     expand_with_slot_limit, ground_grid_cells_compact,
+};
+pub use toon::{
+    ToToon, ToonValue, decode_toon, document_output_to_toon, encode_toon, encode_toon_with_limit,
+    parsed_document_to_toon, projected_to_toon_value, render_projected_toon, to_toon_string,
+    to_toon_string_with_limit,
 };
 pub use traits::{
     BoxFuture, BrowserFallback, BrowserRenderRequest, BrowserRenderResponse, BrowserRenderTrigger,
