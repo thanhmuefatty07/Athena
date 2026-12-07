@@ -1,0 +1,23 @@
+Apache-2.0 Third-Party Notice
+=============================
+
+This crate (`athena-design-audit`) contains clean-room Rust implementations of
+perceptual color, luminance, contrast, typography scale, spacing rhythm,
+touch-target geometry, and layout balance mathematics inspired by and modeled
+on the Apache-2.0 `impeccable-comp` foundation from:
+
+  pbakaus/impeccable
+  https://github.com/pbakaus/impeccable
+  Licensed under the Apache License, Version 2.0
+
+Specifically:
+- WCAG 2.1 relative luminance and contrast ratio calculations
+- W3C WCAG 3.0 APCA (Accessible Perceptual Contrast Algorithm, W3 0.0.98G-4g)
+  perceptual lightness contrast (Lc) mathematics
+- Modular typographic scale compliance, 4px/8px spatial rhythm adherence,
+  touch-target geometry checks, and layout density/symmetry metrics
+- SARIF v2.1.0 diagnostic reporting structure
+
+No code from `impeccable-html` or any non-Apache/GPL/AGPL/Commons-Clause
+rule packs is included in this crate. All HTML/CSS scanning and DOM traversal
+is implemented from scratch in safe Rust over `athena-core::flat_dom::SlabDom`.

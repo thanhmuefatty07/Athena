@@ -11,6 +11,7 @@ members = [
     "athena-cli",
     "athena-sandbox",
     "athena-design-kb",
+    "athena-design-audit",
 ]
 
 [workspace.package]

@@ -209,6 +209,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "athena-design-audit"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "athena-core",
+ "memchr",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror",
+]
+
+[[package]]
 name = "athena-design-kb"
 version = "0.1.0"
 dependencies = [
