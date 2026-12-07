@@ -2,7 +2,8 @@
 
 use crate::a2ui::handle_a2ui_surface;
 use crate::ag_ui::{handle_ag_ui_stream_get, handle_ag_ui_stream_post};
-use crate::design::{handle_design_compare, handle_design_extract, handle_design_tokens};
+use crate::design::{handle_design_audit, handle_design_compare, handle_design_diff, handle_design_extract, handle_design_kb, handle_design_tokens, handle_design_tokens_post};
+use crate::skills_verify::{handle_skills_list, handle_skills_verify};
 use crate::engine::GatewayEngine;
 use crate::error::{GatewayError, GatewayResult};
 use crate::utcp::{handle_utcp_call, handle_utcp_manual};
@@ -366,9 +367,14 @@ pub fn build_gateway_router(state: Arc<GatewayHttpState>) -> Router {
             post(handle_ag_ui_stream_post).get(handle_ag_ui_stream_get),
         )
         .route("/v2/a2ui/surface", post(handle_a2ui_surface))
+        .route("/v2/design/kb", post(handle_design_kb))
         .route("/v2/design/extract", post(handle_design_extract))
-        .route("/v2/design/tokens", get(handle_design_tokens))
+        .route("/v2/design/tokens", get(handle_design_tokens).post(handle_design_tokens_post))
+        .route("/v2/design/audit", post(handle_design_audit))
+        .route("/v2/design/diff", post(handle_design_diff))
         .route("/v2/design/compare", post(handle_design_compare))
+        .route("/v2/skills", get(handle_skills_list))
+        .route("/v2/skills/verify", post(handle_skills_verify))
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn(move |req, next| {
             let st = Arc::clone(&auth_state);

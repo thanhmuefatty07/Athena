@@ -25,7 +25,10 @@ use athena_core::{
     ProjectionOptions, QueryMode, decode_html_whatwg, export_jsonl_with_highlights,
     render_projected_markdown_with_limit,
 };
+use athena_design_audit::audit_html;
+use athena_design_kb::DesignKb;
 use athena_gateway::{
+    SkillVerificationReport, discover_skills_root, verify_skills_tree,
     AcquirerPageFetcher, DEFAULT_UDS_MAX_CONNECTIONS, GatewayEngine, GatewayHttpConfig,
     GatewayHttpHandle, UdsClient, UdsConfig, UdsServerHandle, default_lock_path, default_pid_path,
     default_socket_path, verify_socket_security,
@@ -324,8 +327,59 @@ enum Commands {
         max_body_bytes: usize,
     },
 
+    /// Phase-2 design intelligence commands (`kb`, `diff`, `audit`).
+    Design {
+        #[command(subcommand)]
+        action: DesignCommands,
+    },
+
+    /// Verify `.well-known/agent-skills/index.json` + `skills/digests.sha256` (zero hooks).
+    Skills {
+        #[command(subcommand)]
+        action: SkillsCommands,
+    },
+
     /// Print compiled build capabilities (allocator, parser feature, reranker feature, rustc/version).
     Info,
+}
+
+#[derive(Debug, Subcommand)]
+enum DesignCommands {
+    /// Query MIT BM25 design KB and generate DTCG tokens, Tailwind v4 @theme, and DESIGN.md.
+    Kb {
+        #[arg(long)]
+        query: String,
+        #[arg(long, default_value = "Athena Studio")]
+        project_name: String,
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Compare two PNG screenshots with OKLab HyAB+AA, 8x8 SSIM, and DSU bounding boxes.
+    Diff {
+        expected: PathBuf,
+        actual: PathBuf,
+        #[arg(long, default_value_t = 0.1)]
+        threshold: f64,
+        #[arg(long)]
+        diff_out: Option<PathBuf>,
+    },
+    /// Audit an HTML file (or `-` stdin) with 34 clean-room design & anti-slop rules.
+    Audit {
+        input: String,
+        #[arg(long, default_value_t = false)]
+        sarif: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillsCommands {
+    /// Verify `skills/digests.sha256`, `index.json` digests, and zero-hook invariants.
+    Verify {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1797,6 +1851,24 @@ fn run() -> Result<(), CliError> {
 
     match cli.command.unwrap_or(Commands::Info) {
         Commands::Info => run_info(),
+        Commands::Design { action } => match action {
+            DesignCommands::Kb {
+                query,
+                project_name,
+                top_k,
+                out_dir,
+            } => run_design_kb(&query, &project_name, top_k, out_dir),
+            DesignCommands::Diff {
+                expected,
+                actual,
+                threshold,
+                diff_out,
+            } => run_design_diff(&expected, &actual, threshold, diff_out),
+            DesignCommands::Audit { input, sarif } => run_design_audit(&input, sarif),
+        },
+        Commands::Skills { action } => match action {
+            SkillsCommands::Verify { root } => run_skills_verify(root),
+        },
         Commands::Extract {
             input,
             base_url,
@@ -1904,6 +1976,109 @@ fn run() -> Result<(), CliError> {
             max_body_bytes,
         ),
     }
+}
+
+fn run_design_kb(
+    query: &str,
+    project_name: &str,
+    top_k: usize,
+    out_dir: Option<PathBuf>,
+) -> Result<(), CliError> {
+    let kb = DesignKb::global();
+    let hits = kb.search(query, top_k.clamp(1, 50));
+    let bundle = kb
+        .generate_bundle(query, project_name)
+        .map_err(|e| CliError::Server(e.to_string()))?;
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(&dir).map_err(|e| CliError::Io(e.to_string()))?;
+        fs::write(dir.join("tokens.json"), &bundle.tokens_json)
+            .map_err(|e| CliError::Io(e.to_string()))?;
+        fs::write(dir.join("theme.css"), &bundle.tailwind_css)
+            .map_err(|e| CliError::Io(e.to_string()))?;
+        fs::write(dir.join("DESIGN.md"), &bundle.design_md)
+            .map_err(|e| CliError::Io(e.to_string()))?;
+    }
+    let out = json!({
+        "counts": kb.counts(),
+        "hits": hits,
+        "bundle": bundle,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_owned())
+    );
+    Ok(())
+}
+
+fn run_design_diff(
+    expected: &PathBuf,
+    actual: &PathBuf,
+    threshold: f64,
+    diff_out: Option<PathBuf>,
+) -> Result<(), CliError> {
+    let exp = fs::read(expected).map_err(|e| CliError::Io(e.to_string()))?;
+    let act = fs::read(actual).map_err(|e| CliError::Io(e.to_string()))?;
+    let cfg = athena_visual_diff::VisualDiffConfig {
+        threshold,
+        emit_diff_rgba: diff_out.is_some(),
+        ..athena_visual_diff::VisualDiffConfig::default()
+    };
+    let report = athena_visual_diff::VisualDiff::new(cfg)
+        .compare_png(&exp, &act)
+        .map_err(|e| CliError::Server(e.to_string()))?;
+    if let Some(out_path) = diff_out
+        && let Some(png_bytes) = report
+            .encode_diff_png()
+            .map_err(|e| CliError::Server(e.to_string()))?
+    {
+        fs::write(out_path, png_bytes).map_err(|e| CliError::Io(e.to_string()))?;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+    );
+    Ok(())
+}
+
+fn run_design_audit(input: &str, sarif: bool) -> Result<(), CliError> {
+    let html = if input == "-" {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| CliError::Io(e.to_string()))?;
+        buf
+    } else {
+        fs::read_to_string(input).map_err(|e| CliError::Io(e.to_string()))?
+    };
+    let report = audit_html(&html).map_err(|e| CliError::Server(e.to_string()))?;
+    if sarif {
+        let s = report
+            .to_sarif_json()
+            .map_err(|e| CliError::Server(e.to_string()))?;
+        println!("{s}");
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+        );
+    }
+    Ok(())
+}
+
+fn run_skills_verify(root: Option<PathBuf>) -> Result<(), CliError> {
+    let resolved = match root {
+        Some(r) => r,
+        None => discover_skills_root().ok_or_else(|| {
+            CliError::Server("skills/digests.sha256 not found from current directory".to_owned())
+        })?,
+    };
+    let report: SkillVerificationReport =
+        verify_skills_tree(&resolved).map_err(|e| CliError::Server(e.to_string()))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {

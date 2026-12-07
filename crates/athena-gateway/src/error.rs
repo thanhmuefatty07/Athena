@@ -46,6 +46,15 @@ pub enum GatewayError {
     #[error("sandbox error: {0}")]
     Sandbox(#[from] athena_sandbox::SandboxError),
 
+    #[error("design kb error: {0}")]
+    DesignKb(#[from] athena_design_kb::DesignKbError),
+
+    #[error("visual diff error: {0}")]
+    VisualDiff(#[from] athena_visual_diff::VisualDiffError),
+
+    #[error("design audit error: {0}")]
+    DesignAudit(#[from] athena_design_audit::DesignAuditError),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -68,6 +77,8 @@ impl GatewayError {
             Self::Core(CoreError::InvalidUrl(_)) => StatusCode::BAD_REQUEST,
             Self::Core(CoreError::PolicyDenied(_)) => StatusCode::FORBIDDEN,
             Self::Sandbox(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::DesignKb(_) | Self::VisualDiff(_) => StatusCode::BAD_REQUEST,
+            Self::DesignAudit(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Core(_) | Self::Mcp(_) | Self::Io(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -88,6 +99,9 @@ impl GatewayError {
             Self::Core(_) => "CORE_ERROR",
             Self::Mcp(_) => "MCP_ERROR",
             Self::Sandbox(_) => "SANDBOX_ERROR",
+            Self::DesignKb(_) => "DESIGN_KB_ERROR",
+            Self::VisualDiff(_) => "VISUAL_DIFF_ERROR",
+            Self::DesignAudit(_) => "DESIGN_AUDIT_ERROR",
             Self::Io(_) => "IO_ERROR",
             Self::Internal(_) => "INTERNAL_ERROR",
         }

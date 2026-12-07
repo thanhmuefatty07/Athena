@@ -14,6 +14,7 @@ pub mod design;
 pub mod engine;
 pub mod error;
 pub mod http;
+pub mod skills_verify;
 pub mod uds;
 pub mod utcp;
 pub mod v2;
@@ -24,9 +25,12 @@ pub use a2ui::{
 };
 pub use ag_ui::{AgUiEvent, AgUiStreamRequest};
 pub use design::{
-    DesignCompareRequest, DesignCompareResponse, DesignExtractRequest, DesignExtractResponse,
-    DesignTokenBundle,
+    DesignAuditRequest, DesignAuditResponse, DesignCompareRequest, DesignCompareResponse,
+    DesignDiffRequest, DesignDiffResponse, DesignExtractRequest, DesignExtractResponse,
+    DesignKbRequest, DesignKbResponse, DesignTokenBundle, DesignTokensRequest,
+    run_design_audit_sync, run_design_diff_sync, run_design_kb_sync,
 };
+pub use skills_verify::{SkillVerificationReport, discover_skills_root, verify_skills_tree};
 pub use engine::{
     AcquirerPageFetcher, ExtractionResultPayload, FetchedPage, FixturePageFetcher, GatewayEngine,
     PageFetcher, active_parser_backend,

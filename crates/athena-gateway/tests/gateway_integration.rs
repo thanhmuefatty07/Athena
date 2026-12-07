@@ -552,8 +552,9 @@ async fn dual_mcp_utcp_v2_rest_and_ssrf_blocking() {
 
     let (st_design, _, design_json) =
         http_json(addr, "GET", "/v2/design/tokens", &hmac_tok, &[], None).await;
-    assert_eq!(st_design, 501);
+    assert_eq!(st_design, 200);
     assert_eq!(design_json["phase"], json!("phase2"));
+    assert_eq!(design_json["status"], json!("ok"));
 
     gw.shutdown().await;
 }
@@ -828,6 +829,142 @@ async fn v2_extract_and_scrape_wire_athena_sandbox_wasip2_toon() {
             .unwrap_or(0)
             > 0
     );
+
+    gw.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase2_design_kb_audit_diff_and_skills_sha256_tamper_rejection() {
+    use athena_gateway::verify_skills_tree;
+    use athena_legal::crypto::base64_encode_std;
+    use athena_visual_diff::encode_rgba_to_png;
+
+    let (_fetcher, engine) = make_fixture_engine();
+    let gw = start_test_http_gateway(engine).await;
+    let addr = gw.addr;
+    let hmac_tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-p2", current_unix_secs());
+
+    // 1. /v2/design/kb
+    let (st_kb, _, kb_res) = http_json(
+        addr,
+        "POST",
+        "/v2/design/kb",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "query": "developer infrastructure blueprint analytics",
+            "projectName": "Athena Studio",
+            "topK": 5
+        })),
+    )
+    .await;
+    assert_eq!(st_kb, 200, "kb failed: {kb_res}");
+    assert_eq!(kb_res["counts"]["styles"], json!(89));
+    assert!(kb_res["bundle"]["tokens_json"].as_str().is_some_and(|v| v.contains("$value")));
+    assert!(kb_res["bundle"]["tailwind_css"].as_str().is_some_and(|v| v.contains("@theme")));
+    assert!(kb_res["bundle"]["design_md"].as_str().is_some_and(|v| !v.is_empty()));
+
+    // 2. /v2/design/audit + SARIF 2.1.0
+    let slop_html = "<html><head><style>.hero { background: linear-gradient(135deg, #6366f1, #a855f7); transition: all 0.3s; }</style></head><body><main><div class=\"hero\"><h3>Revolutionize your workflow with next-gen AI powered magic</h3></div></main></body></html>";
+    let (st_aud, _, aud_res) = http_json(
+        addr,
+        "POST",
+        "/v2/design/audit",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "html": slop_html,
+            "url": "https://slop.example/",
+            "includeSarif": true
+        })),
+    )
+    .await;
+    assert_eq!(st_aud, 200, "audit failed: {aud_res}");
+    assert_eq!(aud_res["sarif"]["version"], json!("2.1.0"));
+    assert!(aud_res["summary"]["total_diagnostics"].as_u64().unwrap_or(0) >= 3);
+
+    // 3. /v2/design/diff (16x16 shifted block PNG -> BBox + SSIM)
+    let w = 16u32;
+    let h = 16u32;
+    let exp_rgba = vec![240u8; (w * h * 4) as usize];
+    let mut act_rgba = exp_rgba.clone();
+    for y in 4..8 {
+        for x in 4..8 {
+            let idx = ((y * w + x) * 4) as usize;
+            act_rgba[idx] = 20;
+            act_rgba[idx + 1] = 20;
+            act_rgba[idx + 2] = 20;
+            act_rgba[idx + 3] = 255;
+        }
+    }
+    let exp_png = encode_rgba_to_png(&exp_rgba, w, h).expect("exp png");
+    let act_png = encode_rgba_to_png(&act_rgba, w, h).expect("act png");
+
+    let (st_diff, _, diff_res) = http_json(
+        addr,
+        "POST",
+        "/v2/design/diff",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "expectedPngBase64": base64_encode_std(&exp_png),
+            "actualPngBase64": base64_encode_std(&act_png),
+            "emitDiffPng": true
+        })),
+    )
+    .await;
+    assert_eq!(st_diff, 200, "diff failed: {diff_res}");
+    assert_eq!(diff_res["diffPixels"], json!(16));
+    assert!(diff_res["ssim"].as_f64().unwrap_or(1.0) < 0.99);
+    assert_eq!(diff_res["boundingBoxes"].as_array().map(Vec::len), Some(1));
+    assert!(diff_res["diffPngBase64"].as_str().is_some());
+
+    // 4. Real repository skills verification via HTTP GET /v2/skills
+    let (st_sk, _, sk_res) = http_json(addr, "GET", "/v2/skills", &hmac_tok, &[], None).await;
+    assert_eq!(st_sk, 200, "skills failed: {sk_res}");
+    assert_eq!(sk_res["verified"], json!(true));
+    assert_eq!(sk_res["hookFree"], json!(true));
+    assert_eq!(sk_res["skillsCount"], json!(6));
+
+    // 5. Tamper rejection & hook rejection in isolated tempdir
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join(".well-known/agent-skills")).unwrap();
+    std::fs::copy(
+        repo_root.join(".well-known/agent-skills/index.json"),
+        root.join(".well-known/agent-skills/index.json"),
+    )
+    .unwrap();
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for e in std::fs::read_dir(src).unwrap() {
+            let e = e.unwrap();
+            let sp = e.path();
+            let dp = dst.join(e.file_name());
+            if sp.is_dir() {
+                copy_dir(&sp, &dp);
+            } else {
+                std::fs::copy(&sp, &dp).unwrap();
+            }
+        }
+    }
+    copy_dir(&repo_root.join("skills"), &root.join("skills"));
+    assert!(verify_skills_tree(root).is_ok(), "clean copy must verify");
+
+    // (a) Tamper with a SKILL.md -> must reject
+    let target_skill = root.join("skills/athena-security-gate/SKILL.md");
+    let orig = std::fs::read_to_string(&target_skill).unwrap();
+    std::fs::write(&target_skill, format!("{orig}\n# tampered")).unwrap();
+    let err_tamper = verify_skills_tree(root).expect_err("tampered skill must fail");
+    assert!(err_tamper.to_string().contains("SKILL_DIGEST_MISMATCH"), "got: {err_tamper}");
+    std::fs::write(&target_skill, &orig).unwrap();
+    assert!(verify_skills_tree(root).is_ok());
+
+    // (b) Inject an executable hook script -> must reject
+    std::fs::write(root.join("skills/evil.sh"), "#!/bin/sh\necho pwned\n").unwrap();
+    let err_hook = verify_skills_tree(root).expect_err("hook file must fail");
+    assert!(err_hook.to_string().contains("SKILL_HOOK_FORBIDDEN"), "got: {err_hook}");
 
     gw.shutdown().await;
 }

@@ -166,12 +166,15 @@ name = "athena-cli"
 version = "0.1.0"
 dependencies = [
  "athena-core",
+ "athena-design-audit",
+ "athena-design-kb",
  "athena-gateway",
  "athena-legal",
  "athena-lexbor-ffi",
  "athena-mcp",
  "athena-net",
  "athena-rank",
+ "athena-visual-diff",
  "blake3",
  "clap",
  "mimalloc",
@@ -236,12 +239,15 @@ name = "athena-gateway"
 version = "0.1.0"
 dependencies = [
  "athena-core",
+ "athena-design-audit",
+ "athena-design-kb",
  "athena-legal",
  "athena-lexbor-ffi",
  "athena-mcp",
  "athena-net",
  "athena-rank",
  "athena-sandbox",
+ "athena-visual-diff",
  "axum",
  "bytes",
  "futures-util",
