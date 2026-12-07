@@ -12,6 +12,7 @@ members = [
     "athena-sandbox",
     "athena-design-kb",
     "athena-design-audit",
+    "athena-visual-diff",
 ]
 
 [workspace.package]
@@ -37,6 +38,9 @@ athena-legal = { path = "athena-legal", version = "=0.1.0" }
 athena-mcp = { path = "athena-mcp", version = "=0.1.0" }
 athena-gateway = { path = "athena-gateway", version = "=0.1.0" }
 athena-sandbox = { path = "athena-sandbox", version = "=0.1.0" }
+athena-design-kb = { path = "athena-design-kb", version = "=0.1.0" }
+athena-visual-diff = { path = "athena-visual-diff", version = "=0.1.0" }
+athena-design-audit = { path = "athena-design-audit", version = "=0.1.0" }
 
 # Core data, hashing, parsing & text normalization
 url = { version = "2.5.9", features = ["serde"] }
@@ -51,6 +55,8 @@ html5ever = "=0.39.0"
 scraper = "=0.27.0"
 encoding_rs = "0.8"
 unicode-normalization = "0.1"
+png = "0.18"
+rayon = "1.12"
 
 # Compression
 flate2 = "1.1"
