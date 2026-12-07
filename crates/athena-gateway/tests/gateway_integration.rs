@@ -1,0 +1,729 @@
+#![forbid(unsafe_code)]
+
+use athena_core::{
+    BoxFuture, CoreResult, OuterLayerProvenance, SearchHit, SearchProvider, SearchRequest,
+    SearchResponse,
+};
+use athena_gateway::{
+    FixturePageFetcher, GatewayEngine, GatewayHttpConfig, GatewayHttpHandle, UdsClient, UdsConfig,
+    UdsServerHandle, generate_a2ui_surface, validate_a2ui_messages, verify_socket_security,
+};
+use athena_mcp::{
+    AuthConfig, HostAllowlistPolicy, MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_COMPAT,
+    TimeoutPolicy, current_unix_secs, issue_hmac_bearer_token,
+};
+use serde_json::{Value, json};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const TEST_SECRET: &[u8] = b"athena-gateway-test-hmac-secret-32b!!";
+const STATIC_BEARER: &str = "athena-static-bearer-token-32bytes!!";
+
+fn short_temp_dir(label: &str) -> (TempDir, PathBuf) {
+    // Keep Unix sun_path < 104 bytes on macOS by anchoring in /tmp when env temp_dir is long.
+    let base = if std::env::temp_dir().as_os_str().len() > 32 {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let td = tempfile::Builder::new()
+        .prefix(&format!("agw-{label}-"))
+        .tempdir_in(base)
+        .expect("create short tempdir");
+    let sock = td.path().join("athenad.sock");
+    (td, sock)
+}
+
+fn make_fixture_engine() -> (Arc<FixturePageFetcher>, Arc<GatewayEngine>) {
+    let fetcher = Arc::new(FixturePageFetcher::new());
+    fetcher.insert_html(
+        "https://docs.example.org/guide",
+        r#"<html><head><title>Athena Guide</title></head><body><main><h1>Overview</h1><p>Athena gateway provides fast local UDS and multi-protocol HTTP access.</p><a href="https://docs.example.org/api">API Docs</a></main></body></html>"#,
+    );
+    fetcher.insert_html(
+        "https://docs.example.org/api",
+        r#"<html><head><title>Athena API</title></head><body><main><h2>Endpoints</h2><p>Supports markdown, toon, and aae-jsonl formats.</p></main></body></html>"#,
+    );
+    fetcher.disallow_prefix("https://docs.example.org/private");
+    fetcher.set_dns(
+        "rebind.example.org",
+        vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            80,
+        )],
+    );
+    let engine = Arc::new(GatewayEngine::new(Arc::clone(&fetcher) as _));
+    (fetcher, engine)
+}
+
+async fn start_test_http_gateway(engine: Arc<GatewayEngine>) -> GatewayHttpHandle {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let host_policy = HostAllowlistPolicy::new([addr.to_string()]).expect("host policy");
+    let auth = AuthConfig::new(TEST_SECRET, 300).expect("auth");
+    let mut cfg = GatewayHttpConfig::new(
+        addr.to_string(),
+        host_policy,
+        auth,
+        TimeoutPolicy::default(),
+    )
+    .expect("cfg");
+    cfg.static_bearer_token = Some(STATIC_BEARER.to_owned());
+    cfg.allow_test_fixtures = true;
+    GatewayHttpHandle::start_with_listener(listener, cfg, engine).expect("start http gateway")
+}
+
+async fn send_raw_http(addr: SocketAddr, raw_req: &str) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(raw_req.as_bytes()).await.expect("write");
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut resp)).await;
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_owned(), body.to_owned())
+}
+
+async fn http_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> (u16, String, Value) {
+    let host = addr.to_string();
+    let payload = body
+        .map(|b| serde_json::to_string(b).expect("json"))
+        .unwrap_or_default();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer}\r\nAccept: application/json\r\nConnection: close\r\n"
+    );
+    if !payload.is_empty() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&payload);
+
+    let (status, head, resp_body) = send_raw_http(addr, &req).await;
+    let parsed: Value = serde_json::from_str(&resp_body).unwrap_or(json!({ "raw": resp_body }));
+    (status, head, parsed)
+}
+
+#[tokio::test]
+async fn uds_0600_permissions_500x_roundtrip_p50_and_graceful_shutdown() {
+    let (_td, sock) = short_temp_dir("uds-bench");
+    let (_fetcher, engine) = make_fixture_engine();
+    let cfg = UdsConfig::new(sock.clone());
+    let pid_path = cfg.pid_file.clone().expect("pid file");
+
+    let mut srv = UdsServerHandle::start(cfg, engine)
+        .await
+        .expect("start uds");
+    assert_eq!(srv.socket_mode, 0o600);
+    let verified_mode = verify_socket_security(&sock).expect("verify 0600");
+    assert_eq!(verified_mode, 0o600);
+    assert!(pid_path.exists(), "PID file must exist while running");
+
+    let mut client = UdsClient::connect(&sock).await.expect("connect uds");
+
+    // Warm up connection & cache once before 500x roundtrip measurement.
+    let warm_ping = client.ping().await.expect("warm ping");
+    assert!(warm_ping.ok);
+    let html = "<html><head><title>Fast</title></head><body><p>Hello UDS</p></body></html>";
+    let warm_ext = client
+        .call(
+            "extract",
+            json!({
+                "html": html,
+                "base_url": "https://example.org/fast",
+                "format": "markdown"
+            }),
+        )
+        .await
+        .expect("warm extract");
+    assert!(warm_ext.ok);
+
+    // 500x ping roundtrip
+    let mut ping_us = Vec::with_capacity(500);
+    for _ in 0..500 {
+        let t0 = Instant::now();
+        let resp = client.ping().await.expect("ping");
+        let dt = t0.elapsed().as_nanos() as f64 / 1_000.0;
+        assert!(resp.ok);
+        ping_us.push(dt);
+    }
+    ping_us.sort_by(|a, b| a.total_cmp(b));
+    let ping_p50 = ping_us[ping_us.len() / 2];
+
+    // 500x extract roundtrip
+    let mut ext_us = Vec::with_capacity(500);
+    for _ in 0..500 {
+        let t0 = Instant::now();
+        let resp = client
+            .call(
+                "extract",
+                json!({
+                    "html": html,
+                    "base_url": "https://example.org/fast",
+                    "format": "markdown"
+                }),
+            )
+            .await
+            .expect("extract");
+        let dt = t0.elapsed().as_nanos() as f64 / 1_000.0;
+        assert!(resp.ok);
+        ext_us.push(dt);
+    }
+    ext_us.sort_by(|a, b| a.total_cmp(b));
+    let ext_p50 = ext_us[ext_us.len() / 2];
+
+    eprintln!("UDS_500X_BENCH ping_p50_us={ping_p50:.2} extract_p50_us={ext_p50:.2} mode=0600");
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            ping_p50 <= 50.0,
+            "UDS ping p50 {ping_p50:.2} us exceeded 50 us gate"
+        );
+        assert!(
+            ext_p50 <= 50.0,
+            "UDS extract p50 {ext_p50:.2} us exceeded 50 us gate"
+        );
+    }
+    #[cfg(debug_assertions)]
+    {
+        assert!(
+            ping_p50 <= 500.0 && ext_p50 <= 500.0,
+            "UDS debug p50 sanity gate failed: ping={ping_p50:.2} extract={ext_p50:.2}"
+        );
+    }
+
+    // Verify info, health, scrape, and shutdown RPCs
+    let info = client.info().await.expect("info");
+    assert!(info.ok);
+    let health = client.health().await.expect("health");
+    assert_eq!(
+        health.result.as_ref().and_then(|r| r["status"].as_str()),
+        Some("ok")
+    );
+    let scrape = client
+        .call(
+            "scrape",
+            json!({ "url": "https://docs.example.org/guide", "formats": ["markdown", "toon"] }),
+        )
+        .await
+        .expect("scrape");
+    assert!(scrape.ok);
+    assert!(
+        scrape.result.as_ref().unwrap()["toon"]
+            .as_str()
+            .unwrap()
+            .contains("chunks[")
+    );
+
+    // SSRF via UDS scrape must be blocked
+    let ssrf_uds = client
+        .call(
+            "scrape",
+            json!({ "url": "http://169.254.169.254/latest/meta-data" }),
+        )
+        .await
+        .expect("ssrf call");
+    assert!(!ssrf_uds.ok);
+    assert_eq!(
+        ssrf_uds.error.as_ref().map(|e| e.code.as_str()),
+        Some("SSRF_DENIED")
+    );
+
+    let shut = client.shutdown().await.expect("shutdown");
+    assert!(shut.ok);
+    srv.wait().await;
+    assert!(!sock.exists(), "socket file must be removed after shutdown");
+    assert!(
+        !pid_path.exists(),
+        "PID file must be removed after shutdown"
+    );
+}
+
+#[tokio::test]
+async fn uds_idle_timeout_cleans_up_socket_and_pid() {
+    let (_td, sock) = short_temp_dir("uds-idle");
+    let (_fetcher, engine) = make_fixture_engine();
+    let mut cfg = UdsConfig::new(sock.clone());
+    cfg.idle_timeout = Some(Duration::from_millis(120));
+    let pid_path = cfg.pid_file.clone().expect("pid");
+
+    let mut srv = UdsServerHandle::start(cfg, engine).await.expect("start");
+    assert!(sock.exists());
+    tokio::time::timeout(Duration::from_secs(3), srv.wait())
+        .await
+        .expect("idle shutdown must trigger");
+    assert!(!sock.exists(), "idle shutdown must remove socket");
+    assert!(!pid_path.exists(), "idle shutdown must remove PID file");
+}
+
+#[tokio::test]
+async fn dual_mcp_utcp_v2_rest_and_ssrf_blocking() {
+    let (_fetcher, engine) = make_fixture_engine();
+    let gw = start_test_http_gateway(engine).await;
+    let addr = gw.addr;
+    let hmac_tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-gw", current_unix_secs());
+
+    // 1. Auth + Origin security gates
+    let (st_unauth, _, _) = http_json(addr, "GET", "/v2/health", "invalid-token", &[], None).await;
+    assert_eq!(st_unauth, 401);
+    let (st_bad_origin, _, _) = http_json(
+        addr,
+        "GET",
+        "/v2/health",
+        &hmac_tok,
+        &[("Origin", "https://evil.attacker.invalid")],
+        None,
+    )
+    .await;
+    assert_eq!(st_bad_origin, 403);
+
+    // Static bearer token (constant-time subtle::ConstantTimeEq) works on gateway routes
+    let (st_static, _, v2_health) =
+        http_json(addr, "GET", "/v2/health", STATIC_BEARER, &[], None).await;
+    assert_eq!(st_static, 200);
+    assert_eq!(v2_health["status"], json!("ok"));
+
+    // 2. Dual MCP (2026-07-28 + 2025-11-25) with athena_extract, athena_scrape, athena_health
+    let (st_list, hdr_list, body_list) = http_json(
+        addr,
+        "POST",
+        "/mcp",
+        &hmac_tok,
+        &[],
+        Some(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })),
+    )
+    .await;
+    assert_eq!(st_list, 200);
+    assert!(hdr_list.contains(MCP_PROTOCOL_VERSION));
+    let tool_names: Vec<&str> = body_list["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"athena_extract"));
+    assert!(tool_names.contains(&"athena_scrape"));
+    assert!(tool_names.contains(&"athena_health"));
+
+    let (st_call_health, _, body_call_health) = http_json(
+        addr,
+        "POST",
+        "/mcp",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "athena_health", "arguments": {} }
+        })),
+    )
+    .await;
+    assert_eq!(st_call_health, 200);
+    assert_eq!(body_call_health["result"]["isError"], json!(false));
+
+    // Compat 2025-11-25 stateful initialize + session
+    let (st_init, hdr_init, _) = http_json(
+        addr,
+        "POST",
+        "/mcp",
+        &hmac_tok,
+        &[("Mcp-Protocol-Version", MCP_PROTOCOL_VERSION_COMPAT)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": { "protocolVersion": MCP_PROTOCOL_VERSION_COMPAT }
+        })),
+    )
+    .await;
+    assert_eq!(st_init, 200);
+    let sid = hdr_init
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("mcp-session-id") {
+                Some(v.trim().to_owned())
+            } else {
+                None
+            }
+        })
+        .expect("mcp-session-id header");
+
+    let (st_scrape_mcp, _, body_scrape_mcp) = http_json(
+        addr,
+        "POST",
+        "/mcp",
+        &hmac_tok,
+        &[
+            ("Mcp-Protocol-Version", MCP_PROTOCOL_VERSION_COMPAT),
+            ("Mcp-Session-Id", &sid),
+        ],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "athena_scrape",
+                "arguments": { "url": "https://docs.example.org/guide", "format": "toon" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_scrape_mcp, 200);
+    assert!(
+        body_scrape_mcp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Athena gateway provides fast local UDS")
+    );
+
+    // 3. UTCP Discovery & Execution
+    let (st_utcp_doc, _, utcp_doc) =
+        http_json(addr, "GET", "/.well-known/utcp.json", &hmac_tok, &[], None).await;
+    assert_eq!(st_utcp_doc, 200);
+    assert_eq!(utcp_doc["utcp_version"], json!("1.0"));
+    assert_eq!(utcp_doc["providers"].as_array().map(Vec::len), Some(3));
+
+    let (st_utcp_call, _, utcp_res) = http_json(
+        addr,
+        "POST",
+        "/utcp/call",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "tool_name": "athena_scrape",
+            "arguments": { "url": "https://docs.example.org/guide", "formats": ["markdown", "toon"] }
+        })),
+    )
+    .await;
+    assert_eq!(st_utcp_call, 200);
+    assert_eq!(utcp_res["ok"], json!(true));
+    assert!(utcp_res["result"]["toon"].as_str().is_some());
+
+    // 4. Firecrawl /v2/scrape, /v2/extract, /v2/crawl, /v2/map, /v2/design/*
+    let (st_scrape, _, scrape_json) = http_json(
+        addr,
+        "POST",
+        "/v2/scrape",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "url": "https://docs.example.org/guide",
+            "formats": ["markdown", "toon", "aae-jsonl"]
+        })),
+    )
+    .await;
+    assert_eq!(st_scrape, 200);
+    assert_eq!(scrape_json["success"], json!(true));
+    assert!(
+        scrape_json["data"]["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Athena Guide")
+    );
+    assert!(
+        scrape_json["data"]["toon"]
+            .as_str()
+            .unwrap()
+            .contains("chunks[")
+    );
+    assert!(
+        scrape_json["data"]["aaeJsonl"]
+            .as_str()
+            .unwrap()
+            .contains("\"aae/1\"")
+    );
+
+    // Robots-disallowed URL rejected with 403
+    let (st_robots, _, _) = http_json(
+        addr,
+        "POST",
+        "/v2/scrape",
+        &hmac_tok,
+        &[],
+        Some(&json!({ "url": "https://docs.example.org/private/secret" })),
+    )
+    .await;
+    assert_eq!(st_robots, 403);
+
+    // SSRF blocking (AWS IMDS 169.254.169.254, Azure WireServer 168.63.129.16, DNS rebinding)
+    for bad_url in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://168.63.129.16/machine?comp=goalstate",
+        "http://[::ffff:169.254.169.254]/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://rebind.example.org/steal",
+    ] {
+        let (st_ssrf, _, err_body) = http_json(
+            addr,
+            "POST",
+            "/v2/scrape",
+            &hmac_tok,
+            &[],
+            Some(&json!({ "url": bad_url })),
+        )
+        .await;
+        assert_eq!(st_ssrf, 403, "SSRF must block {bad_url}: {err_body}");
+        assert_eq!(err_body["error"]["code"], json!("SSRF_DENIED"));
+
+        let (st_ext_ssrf, _, _) = http_json(
+            addr,
+            "POST",
+            "/v2/extract",
+            &hmac_tok,
+            &[],
+            Some(&json!({ "urls": [bad_url] })),
+        )
+        .await;
+        assert_eq!(st_ext_ssrf, 403, "/v2/extract must block {bad_url}");
+    }
+
+    // /v2/extract, /v2/crawl, /v2/map, /v2/design/*
+    let (st_ext, _, ext_json) = http_json(
+        addr,
+        "POST",
+        "/v2/extract",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "urls": ["https://docs.example.org/guide"],
+            "formats": ["markdown", "toon"]
+        })),
+    )
+    .await;
+    assert_eq!(st_ext, 200);
+    assert_eq!(
+        ext_json["data"]["results"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let (st_crawl, _, crawl_json) = http_json(
+        addr,
+        "POST",
+        "/v2/crawl",
+        &hmac_tok,
+        &[],
+        Some(&json!({ "url": "https://docs.example.org/guide", "limit": 5, "maxDepth": 2 })),
+    )
+    .await;
+    assert_eq!(st_crawl, 200);
+    assert_eq!(crawl_json["completed"], json!(2));
+
+    let (st_map, _, map_json) = http_json(
+        addr,
+        "POST",
+        "/v2/map",
+        &hmac_tok,
+        &[],
+        Some(&json!({ "url": "https://docs.example.org/guide" })),
+    )
+    .await;
+    assert_eq!(st_map, 200);
+    assert!(
+        map_json["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u == "https://docs.example.org/api")
+    );
+
+    let (st_design, _, design_json) =
+        http_json(addr, "GET", "/v2/design/tokens", &hmac_tok, &[], None).await;
+    assert_eq!(st_design, 501);
+    assert_eq!(design_json["phase"], json!("phase2"));
+
+    gw.shutdown().await;
+}
+
+struct MockSearchProvider;
+
+impl SearchProvider for MockSearchProvider {
+    fn name(&self) -> &'static str {
+        "mock-search"
+    }
+
+    fn search<'a>(&'a self, request: SearchRequest) -> BoxFuture<'a, CoreResult<SearchResponse>> {
+        Box::pin(async move {
+            Ok(SearchResponse {
+                query: request.query,
+                hits: vec![SearchHit {
+                    rank: 1,
+                    url: url::Url::parse("https://docs.example.org/guide").expect("url"),
+                    title: "Athena Guide".to_owned(),
+                    snippet: Some("Fast local UDS".to_owned()),
+                    published_at_unix_ms: None,
+                    score: Some(0.99),
+                }],
+                total_estimated: Some(1),
+                provenance: OuterLayerProvenance {
+                    provider_id: "mock".to_owned(),
+                    ..OuterLayerProvenance::default()
+                },
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn v2_search_ag_ui_sse_and_a2ui_allowlist_and_injection_rejection() {
+    let fetcher = Arc::new(FixturePageFetcher::new());
+    fetcher.insert_html(
+        "https://docs.example.org/guide",
+        "<html><head><title>AG-UI Test</title></head><body><main><p>Streaming works.</p></main></body></html>",
+    );
+    let engine =
+        Arc::new(GatewayEngine::new(fetcher).with_search_provider(Arc::new(MockSearchProvider)));
+    let gw = start_test_http_gateway(engine).await;
+    let addr = gw.addr;
+    let hmac_tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-ui", current_unix_secs());
+
+    // 1. /v2/search with plugged SearchProvider
+    let (st_search, _, search_json) = http_json(
+        addr,
+        "POST",
+        "/v2/search",
+        &hmac_tok,
+        &[],
+        Some(&json!({ "query": "Athena UDS", "limit": 5 })),
+    )
+    .await;
+    assert_eq!(st_search, 200);
+    assert_eq!(search_json["data"][0]["title"], json!("Athena Guide"));
+
+    // 2. AG-UI SSE (/v2/ag-ui/stream)
+    let ag_payload = serde_json::to_string(&json!({
+        "threadId": "t-1",
+        "runId": "r-1",
+        "url": "https://docs.example.org/guide"
+    }))
+    .expect("json");
+    let raw_sse_req = format!(
+        "POST /v2/ag-ui/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {hmac_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ag_payload}",
+        ag_payload.len()
+    );
+    let (st_sse, head_sse, body_sse) = send_raw_http(addr, &raw_sse_req).await;
+    assert_eq!(st_sse, 200);
+    assert!(head_sse.to_ascii_lowercase().contains("text/event-stream"));
+
+    let event_types: Vec<&str> = body_sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("event: ").map(str::trim))
+        .collect();
+    assert_eq!(
+        event_types,
+        vec![
+            "RUN_STARTED",
+            "STEP_STARTED",
+            "TOOL_CALL_START",
+            "TOOL_CALL_ARGS",
+            "TOOL_CALL_END",
+            "TOOL_CALL_RESULT",
+            "STATE_DELTA",
+            "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT",
+            "TEXT_MESSAGE_END",
+            "STEP_FINISHED",
+            "RUN_FINISHED",
+        ]
+    );
+    assert!(body_sse.contains("Streaming works."));
+
+    // 3. Google A2UI valid surface generation + strict allowlist rejection
+    let (st_a2ui_ok, _, a2ui_ok) = http_json(
+        addr,
+        "POST",
+        "/v2/a2ui/surface",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "surfaceId": "surface-demo",
+            "url": "https://docs.example.org/guide"
+        })),
+    )
+    .await;
+    assert_eq!(st_a2ui_ok, 200);
+    assert_eq!(a2ui_ok["success"], json!(true));
+    assert_eq!(a2ui_ok["specVersion"], json!("0.8"));
+    let messages: Vec<Value> = serde_json::from_value(a2ui_ok["messages"].clone()).expect("msgs");
+    assert!(validate_a2ui_messages(&messages).is_ok());
+
+    let generated = generate_a2ui_surface("s1", "Title", "https://example.org/", "Hello")
+        .expect("valid surface");
+    assert_eq!(generated.validated_components, 6);
+
+    // Reject non-allowlisted component (`Script` / `Iframe` / `RawHtml`)
+    let (st_bad_comp, _, bad_comp) = http_json(
+        addr,
+        "POST",
+        "/v2/a2ui/surface",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "surfaceId": "evil-1",
+            "messages": [
+                {
+                    "surfaceUpdate": {
+                        "surfaceId": "evil-1",
+                        "components": [
+                            { "id": "c1", "component": { "RawHtml": { "html": "<b>x</b>" } } }
+                        ]
+                    }
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_bad_comp, 403,
+        "must reject non-allowlisted component: {bad_comp}"
+    );
+
+    // Reject script/XSS injection inside allowlisted Text component
+    let (st_bad_xss, _, bad_xss) = http_json(
+        addr,
+        "POST",
+        "/v2/a2ui/surface",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "surfaceId": "evil-2",
+            "messages": [
+                {
+                    "surfaceUpdate": {
+                        "surfaceId": "evil-2",
+                        "components": [
+                            { "id": "c1", "component": { "Text": { "text": { "literalString": "<script>alert(1)</script>" } } } }
+                        ]
+                    }
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_xss, 403, "must reject script injection: {bad_xss}");
+
+    gw.shutdown().await;
+}

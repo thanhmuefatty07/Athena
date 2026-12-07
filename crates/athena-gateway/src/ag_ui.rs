@@ -1,0 +1,293 @@
+#![forbid(unsafe_code)]
+
+use crate::engine::now_unix_ms;
+use crate::error::GatewayResult;
+use crate::http::GatewayHttpState;
+use crate::v2::{ExtractV2Request, ScrapeRequest, execute_extract, execute_scrape};
+use athena_mcp::AuthenticatedTenant;
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Extension, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use bytes::Bytes;
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::convert::Infallible;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AgUiStreamRequest {
+    #[serde(default, alias = "thread_id")]
+    pub thread_id: Option<String>,
+    #[serde(default, alias = "run_id")]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default, alias = "base_url")]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub formats: Vec<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgUiEvent {
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    #[serde(flatten)]
+    pub fields: Value,
+}
+
+impl AgUiEvent {
+    #[must_use]
+    pub fn to_sse_bytes(&self) -> Bytes {
+        let payload = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned());
+        Bytes::from(format!("event: {}\ndata: {payload}\n\n", self.event_type))
+    }
+}
+
+async fn build_ag_ui_events(
+    state: &GatewayHttpState,
+    tenant: &str,
+    req: AgUiStreamRequest,
+) -> GatewayResult<Vec<AgUiEvent>> {
+    let ts = now_unix_ms();
+    let thread_id = req.thread_id.unwrap_or_else(|| format!("thread-{ts}"));
+    let run_id = req.run_id.unwrap_or_else(|| format!("run-{ts}"));
+    let step_name = "athena_acquisition_and_projection";
+    let tool_call_id = format!("call-{ts}");
+    let message_id = format!("msg-{ts}");
+
+    let (tool_name, tool_args, tool_result_text, title, content_blake3) =
+        if let Some(ref url) = req.url {
+            let formats = if req.formats.is_empty() {
+                vec!["markdown".to_owned()]
+            } else {
+                req.formats.clone()
+            };
+            let data = execute_scrape(
+                &state.engine,
+                tenant,
+                ScrapeRequest {
+                    url: url.clone(),
+                    formats,
+                    only_main_content: Some(true),
+                    query: req.query.clone(),
+                    bypass_cache: false,
+                },
+            )
+            .await?;
+            let rendered = data
+                .markdown
+                .clone()
+                .or(data.toon.clone())
+                .or(data.aae_jsonl.clone())
+                .unwrap_or_default();
+            (
+                "athena_scrape",
+                json!({ "url": url, "query": req.query }),
+                rendered,
+                data.metadata.title,
+                Some(data.metadata.content_blake3),
+            )
+        } else if let Some(html) = req.html {
+            let base = req
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "https://example.invalid/".to_owned());
+            let formats = if req.formats.is_empty() {
+                vec!["markdown".to_owned()]
+            } else {
+                req.formats.clone()
+            };
+            let val = execute_extract(
+                &state.engine,
+                tenant,
+                ExtractV2Request {
+                    urls: Vec::new(),
+                    url: None,
+                    html: Some(html),
+                    base_url: Some(base.clone()),
+                    prompt: req.prompt.clone(),
+                    query: req.query.clone(),
+                    schema: None,
+                    formats,
+                    only_main_content: Some(true),
+                },
+            )
+            .await?;
+            let rendered = val
+                .get("markdown")
+                .and_then(Value::as_str)
+                .or_else(|| val.get("toon").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            let title = val.get("title").and_then(Value::as_str).map(str::to_owned);
+            let blake = val
+                .get("metadata")
+                .and_then(|m| m.get("contentBlake3"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            (
+                "athena_extract",
+                json!({ "base_url": base, "query": req.query }),
+                rendered,
+                title,
+                blake,
+            )
+        } else {
+            let info = state.engine.build_info_json();
+            (
+                "athena_health",
+                json!({}),
+                serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_owned()),
+                Some("Athena Gateway Status".to_owned()),
+                None,
+            )
+        };
+
+    let args_delta = serde_json::to_string(&tool_args).unwrap_or_else(|_| "{}".to_owned());
+    let summary_text = if tool_result_text.is_empty() {
+        "Completed Athena acquisition step.".to_owned()
+    } else {
+        tool_result_text.clone()
+    };
+
+    Ok(vec![
+        AgUiEvent {
+            event_type: "RUN_STARTED",
+            fields: json!({
+                "threadId": thread_id,
+                "runId": run_id,
+                "timestamp": ts
+            }),
+        },
+        AgUiEvent {
+            event_type: "STEP_STARTED",
+            fields: json!({
+                "stepName": step_name,
+                "timestamp": ts
+            }),
+        },
+        AgUiEvent {
+            event_type: "TOOL_CALL_START",
+            fields: json!({
+                "toolCallId": tool_call_id,
+                "toolCallName": tool_name,
+                "parentMessageId": message_id
+            }),
+        },
+        AgUiEvent {
+            event_type: "TOOL_CALL_ARGS",
+            fields: json!({
+                "toolCallId": tool_call_id,
+                "delta": args_delta
+            }),
+        },
+        AgUiEvent {
+            event_type: "TOOL_CALL_END",
+            fields: json!({
+                "toolCallId": tool_call_id
+            }),
+        },
+        AgUiEvent {
+            event_type: "TOOL_CALL_RESULT",
+            fields: json!({
+                "toolCallId": tool_call_id,
+                "messageId": message_id,
+                "role": "tool",
+                "content": tool_result_text
+            }),
+        },
+        AgUiEvent {
+            event_type: "STATE_DELTA",
+            fields: json!({
+                "delta": [
+                    { "op": "replace", "path": "/status", "value": "extracted" },
+                    { "op": "replace", "path": "/title", "value": title },
+                    { "op": "replace", "path": "/contentBlake3", "value": content_blake3 }
+                ]
+            }),
+        },
+        AgUiEvent {
+            event_type: "TEXT_MESSAGE_START",
+            fields: json!({
+                "messageId": message_id,
+                "role": "assistant"
+            }),
+        },
+        AgUiEvent {
+            event_type: "TEXT_MESSAGE_CONTENT",
+            fields: json!({
+                "messageId": message_id,
+                "delta": summary_text
+            }),
+        },
+        AgUiEvent {
+            event_type: "TEXT_MESSAGE_END",
+            fields: json!({
+                "messageId": message_id
+            }),
+        },
+        AgUiEvent {
+            event_type: "STEP_FINISHED",
+            fields: json!({
+                "stepName": step_name,
+                "timestamp": now_unix_ms()
+            }),
+        },
+        AgUiEvent {
+            event_type: "RUN_FINISHED",
+            fields: json!({
+                "threadId": thread_id,
+                "runId": run_id,
+                "timestamp": now_unix_ms()
+            }),
+        },
+    ])
+}
+
+fn events_to_sse_response(events: Vec<AgUiEvent>) -> Response {
+    let frames: Vec<Result<Bytes, Infallible>> =
+        events.into_iter().map(|e| Ok(e.to_sse_bytes())).collect();
+    let body = Body::from_stream(stream::iter(frames));
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    hdrs.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    hdrs.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
+}
+
+pub async fn handle_ag_ui_stream_post(
+    State(state): State<Arc<GatewayHttpState>>,
+    Extension(tenant): Extension<AuthenticatedTenant>,
+    Json(req): Json<AgUiStreamRequest>,
+) -> GatewayResult<Response> {
+    let events = build_ag_ui_events(&state, tenant.as_str(), req).await?;
+    Ok(events_to_sse_response(events))
+}
+
+pub async fn handle_ag_ui_stream_get(
+    State(state): State<Arc<GatewayHttpState>>,
+    Extension(tenant): Extension<AuthenticatedTenant>,
+    Query(req): Query<AgUiStreamRequest>,
+) -> GatewayResult<Response> {
+    let events = build_ag_ui_events(&state, tenant.as_str(), req).await?;
+    Ok(events_to_sse_response(events))
+}

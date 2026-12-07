@@ -1,0 +1,104 @@
+#![forbid(unsafe_code)]
+
+use athena_core::CoreError;
+use athena_mcp::McpError;
+use athena_net::ip_policy::SsrfError;
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::json;
+use thiserror::Error;
+
+pub type GatewayResult<T> = Result<T, GatewayError>;
+
+#[derive(Debug, Error)]
+pub enum GatewayError {
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("ssrf policy denied: {0}")]
+    SsrfDenied(#[from] SsrfError),
+
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
+
+    #[error("timeout: {0}")]
+    Timeout(String),
+
+    #[error("not implemented: {0}")]
+    NotImplemented(String),
+
+    #[error("core error: {0}")]
+    Core(#[from] CoreError),
+
+    #[error("mcp error: {0}")]
+    Mcp(#[from] McpError),
+
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl GatewayError {
+    #[must_use]
+    pub const fn status_code(&self) -> StatusCode {
+        match self {
+            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) | Self::SsrfDenied(_) => StatusCode::FORBIDDEN,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
+            Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
+            Self::Core(CoreError::BudgetExceeded { .. }) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Core(CoreError::InvalidUrl(_)) => StatusCode::BAD_REQUEST,
+            Self::Core(CoreError::PolicyDenied(_)) => StatusCode::FORBIDDEN,
+            Self::Core(_) | Self::Mcp(_) | Self::Io(_) | Self::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(_) => "INVALID_REQUEST",
+            Self::Unauthorized(_) => "UNAUTHORIZED",
+            Self::Forbidden(_) => "FORBIDDEN",
+            Self::SsrfDenied(_) => "SSRF_DENIED",
+            Self::NotFound(_) => "NOT_FOUND",
+            Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
+            Self::Timeout(_) => "TIMEOUT",
+            Self::NotImplemented(_) => "NOT_IMPLEMENTED",
+            Self::Core(_) => "CORE_ERROR",
+            Self::Mcp(_) => "MCP_ERROR",
+            Self::Io(_) => "IO_ERROR",
+            Self::Internal(_) => "INTERNAL_ERROR",
+        }
+    }
+}
+
+impl IntoResponse for GatewayError {
+    fn into_response(self) -> Response {
+        let status = self.status_code();
+        let body = json!({
+            "success": false,
+            "error": {
+                "code": self.error_code(),
+                "message": self.to_string()
+            }
+        });
+        (status, Json(body)).into_response()
+    }
+}

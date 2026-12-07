@@ -16,6 +16,7 @@ athena-rank = { workspace = true }
 athena-net = { workspace = true }
 athena-legal = { workspace = true }
 athena-mcp = { workspace = true }
+athena-gateway = { workspace = true }
 athena-lexbor-ffi = { workspace = true, optional = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -32,7 +33,7 @@ tikv-jemallocator = { workspace = true, optional = true }
 
 [features]
 default = ["alloc-jemalloc"]
-parser-lexbor = ["dep:athena-lexbor-ffi", "athena-lexbor-ffi/parser-lexbor"]
+parser-lexbor = ["dep:athena-lexbor-ffi", "athena-lexbor-ffi/parser-lexbor", "athena-gateway/parser-lexbor"]
 alloc-jemalloc = ["dep:tikv-jemallocator"]
 alloc-mimalloc = ["dep:mimalloc"]
 reranker-onnx = ["athena-rank/reranker-onnx"]

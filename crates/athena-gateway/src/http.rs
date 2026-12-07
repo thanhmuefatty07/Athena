@@ -1,0 +1,657 @@
+#![forbid(unsafe_code)]
+
+use crate::a2ui::handle_a2ui_surface;
+use crate::ag_ui::{handle_ag_ui_stream_get, handle_ag_ui_stream_post};
+use crate::design::{handle_design_compare, handle_design_extract, handle_design_tokens};
+use crate::engine::GatewayEngine;
+use crate::error::{GatewayError, GatewayResult};
+use crate::utcp::{handle_utcp_call, handle_utcp_manual};
+use crate::v2::{
+    ScrapeRequest, execute_scrape, handle_v2_crawl, handle_v2_extract, handle_v2_health,
+    handle_v2_map, handle_v2_scrape, handle_v2_search,
+};
+use athena_core::{BoxFuture, CoreError, CoreResult};
+use athena_mcp::{
+    AuthConfig, AuthenticatedTenant, BoundedTimeoutListener, CancellationToken, HardenedMcpConfig,
+    HostAllowlistPolicy, MCP_PROTOCOL_VERSION, McpRuntimeState, McpServerConfig, McpToolDescriptor,
+    McpToolExecutor, TimeoutPolicy, ToolExecutionOutput, constant_time_eq_sha256,
+    current_unix_secs, default_tool_descriptors, verify_transport_credentials,
+};
+use axum::body::{Body, to_bytes};
+use axum::extract::Request;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use subtle::{Choice, ConstantTimeEq};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+/// Full list of MCP tool descriptors exposed through Dual MCP (`athena-mcp` + gateway tools).
+#[must_use]
+pub fn gateway_mcp_tool_descriptors() -> Vec<Value> {
+    let mut entries: Vec<(String, Value)> = default_tool_descriptors()
+        .into_iter()
+        .map(|d: McpToolDescriptor| {
+            (
+                d.name.to_owned(),
+                json!({
+                    "name": d.name,
+                    "description": d.description,
+                    "inputSchema": d.input_schema()
+                }),
+            )
+        })
+        .collect();
+
+    entries.push((
+        "athena_scrape".to_owned(),
+        json!({
+            "name": "athena_scrape",
+            "description": "Scrape, SSRF-validate, check robots/rights, and extract Markdown/TOON/AAE-JSONL from a URL",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "format": "uri" },
+                    "formats": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["markdown", "toon", "aae-jsonl", "links"] }
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "toon", "aae-jsonl"],
+                        "default": "markdown"
+                    },
+                    "query": { "type": "string" },
+                    "only_main_content": { "type": "boolean", "default": true }
+                },
+                "required": ["url"]
+            }
+        }),
+    ));
+    entries.push((
+        "athena_health".to_owned(),
+        json!({
+            "name": "athena_health",
+            "description": "Report Athena gateway health, parser backend, TLS backend, and runtime uptime",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }),
+    ));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Bridges `athena-mcp`'s `McpToolExecutor` directly to `GatewayEngine`.
+pub struct GatewayMcpToolExecutor {
+    engine: Arc<GatewayEngine>,
+    allow_test_fixtures: bool,
+}
+
+impl GatewayMcpToolExecutor {
+    #[must_use]
+    pub fn new(engine: Arc<GatewayEngine>, allow_test_fixtures: bool) -> Self {
+        Self {
+            engine,
+            allow_test_fixtures,
+        }
+    }
+}
+
+impl McpToolExecutor for GatewayMcpToolExecutor {
+    fn execute<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments: &'a Value,
+        tenant: &'a AuthenticatedTenant,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, CoreResult<ToolExecutionOutput>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(CoreError::PolicyDenied("REQUEST_CANCELLED".to_owned()));
+            }
+            match tool_name {
+                "athena_extract" => {
+                    let html = arguments
+                        .get("html")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let base_url = arguments
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("https://example.invalid/")
+                        .to_owned();
+                    let query = arguments.get("query").and_then(Value::as_str);
+                    let fmt_str = arguments
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .unwrap_or("markdown");
+                    let formats = vec![fmt_str.to_owned()];
+                    match self
+                        .engine
+                        .extract_html(html, &base_url, &formats, query, true)
+                        .await
+                    {
+                        Ok(payload) => {
+                            let rendered = payload
+                                .markdown
+                                .as_ref()
+                                .or(payload.toon.as_ref())
+                                .or(payload.aae_jsonl.as_ref())
+                                .cloned()
+                                .unwrap_or_default();
+                            let cache_key = format!(
+                                "extract:{base_url}:{}:{fmt_str}:{}",
+                                payload.content_blake3,
+                                query.unwrap_or("")
+                            );
+                            Ok(ToolExecutionOutput {
+                                status_code: 200,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": rendered }],
+                                    "isError": false,
+                                    "meta": {
+                                        "tenant": tenant.as_str(),
+                                        "base_url": payload.url,
+                                        "raw_bytes": payload.raw_bytes,
+                                        "chunks": payload.chunks_count,
+                                        "tables": payload.tables_count,
+                                        "parser_backend": payload.parser_backend
+                                    }
+                                }),
+                                cache_key: Some(cache_key),
+                            })
+                        }
+                        Err(err) => Ok(ToolExecutionOutput {
+                            status_code: err.status_code().as_u16(),
+                            payload: json!({
+                                "content": [{ "type": "text", "text": err.to_string() }],
+                                "isError": true
+                            }),
+                            cache_key: None,
+                        }),
+                    }
+                }
+                "athena_scrape" | "athena_fetch" => {
+                    let url = arguments
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let query = arguments
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let only_main_content =
+                        arguments.get("only_main_content").and_then(Value::as_bool);
+                    let bypass_cache = arguments
+                        .get("bypass_cache")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let formats: Vec<String> = if let Some(arr) =
+                        arguments.get("formats").and_then(Value::as_array)
+                    {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    } else if let Some(single) = arguments.get("format").and_then(Value::as_str) {
+                        vec![single.to_owned()]
+                    } else {
+                        vec!["markdown".to_owned()]
+                    };
+
+                    match execute_scrape(
+                        &self.engine,
+                        tenant.as_str(),
+                        ScrapeRequest {
+                            url: url.clone(),
+                            formats: formats.clone(),
+                            only_main_content,
+                            query: query.clone(),
+                            bypass_cache,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(data) => {
+                            let text = data
+                                .markdown
+                                .as_ref()
+                                .or(data.toon.as_ref())
+                                .or(data.aae_jsonl.as_ref())
+                                .cloned()
+                                .unwrap_or_default();
+                            let cache_key = if bypass_cache {
+                                None
+                            } else {
+                                Some(format!(
+                                    "scrape:{url}:{}:{}",
+                                    data.metadata.content_blake3,
+                                    formats.join(",")
+                                ))
+                            };
+                            Ok(ToolExecutionOutput {
+                                status_code: 200,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": false,
+                                    "meta": data.metadata
+                                }),
+                                cache_key,
+                            })
+                        }
+                        Err(err) => Ok(ToolExecutionOutput {
+                            status_code: err.status_code().as_u16(),
+                            payload: json!({
+                                "content": [{ "type": "text", "text": err.to_string() }],
+                                "isError": true
+                            }),
+                            cache_key: None,
+                        }),
+                    }
+                }
+                "athena_health" => {
+                    let info = self.engine.build_info_json();
+                    let text = serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_owned());
+                    Ok(ToolExecutionOutput {
+                        status_code: 200,
+                        payload: json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false,
+                            "meta": info
+                        }),
+                        cache_key: None,
+                    })
+                }
+                "athena_fixture" if self.allow_test_fixtures => Ok(ToolExecutionOutput {
+                    status_code: 200,
+                    payload: json!({
+                        "content": [{ "type": "text", "text": "ok:fast" }],
+                        "isError": false
+                    }),
+                    cache_key: None,
+                }),
+                _ => Ok(ToolExecutionOutput {
+                    status_code: 404,
+                    payload: json!({
+                        "content": [{ "type": "text", "text": format!("UNKNOWN_TOOL:{tool_name}") }],
+                        "isError": true
+                    }),
+                    cache_key: None,
+                }),
+            }
+        })
+    }
+}
+
+/// Configuration for the HTTP/Loopback multi-protocol gateway.
+pub struct GatewayHttpConfig {
+    pub bind_addr: String,
+    pub host_policy: HostAllowlistPolicy,
+    pub auth: AuthConfig,
+    /// Optional static bearer token compared via `subtle::ConstantTimeEq` (`constant_time_eq_sha256`).
+    pub static_bearer_token: Option<String>,
+    pub timeouts: TimeoutPolicy,
+    pub max_connections: usize,
+    pub uds_socket_path: Option<PathBuf>,
+    pub allow_test_fixtures: bool,
+}
+
+impl GatewayHttpConfig {
+    pub fn new(
+        bind_addr: impl Into<String>,
+        host_policy: HostAllowlistPolicy,
+        auth: AuthConfig,
+        timeouts: TimeoutPolicy,
+    ) -> GatewayResult<Self> {
+        timeouts.validate()?;
+        Ok(Self {
+            bind_addr: bind_addr.into(),
+            host_policy,
+            auth,
+            static_bearer_token: None,
+            timeouts,
+            max_connections: 64,
+            uds_socket_path: None,
+            allow_test_fixtures: false,
+        })
+    }
+}
+
+/// Shared state across `/v2/*`, UTCP, AG-UI, A2UI, and mounted `athena-mcp` routes.
+pub struct GatewayHttpState {
+    pub engine: Arc<GatewayEngine>,
+    pub mcp_state: Arc<McpRuntimeState>,
+    pub host_policy: HostAllowlistPolicy,
+    pub auth: AuthConfig,
+    pub static_bearer_token: Option<String>,
+    pub max_body_bytes: usize,
+    pub uds_socket_path: Option<PathBuf>,
+}
+
+/// Builds the full multi-protocol `axum::Router` mounting `athena-mcp` + UTCP + `/v2` + AG-UI + A2UI.
+pub fn build_gateway_router(state: Arc<GatewayHttpState>) -> Router {
+    let mcp_router =
+        athena_mcp::build_router(Arc::clone(&state.mcp_state)).layer(middleware::from_fn({
+            let st = Arc::clone(&state);
+            move |req, next| augment_mcp_tools_list_middleware(Arc::clone(&st), req, next)
+        }));
+
+    let host_state = Arc::clone(&state);
+    let auth_state = Arc::clone(&state);
+
+    let gateway_routes = Router::new()
+        .route("/.well-known/utcp.json", get(handle_utcp_manual))
+        .route("/utcp/call", post(handle_utcp_call))
+        .route("/v2/health", get(handle_v2_health))
+        .route("/v2/scrape", post(handle_v2_scrape))
+        .route("/v2/crawl", post(handle_v2_crawl))
+        .route("/v2/map", post(handle_v2_map))
+        .route("/v2/search", post(handle_v2_search))
+        .route("/v2/extract", post(handle_v2_extract))
+        .route(
+            "/v2/ag-ui/stream",
+            post(handle_ag_ui_stream_post).get(handle_ag_ui_stream_get),
+        )
+        .route("/v2/a2ui/surface", post(handle_a2ui_surface))
+        .route("/v2/design/extract", post(handle_design_extract))
+        .route("/v2/design/tokens", get(handle_design_tokens))
+        .route("/v2/design/compare", post(handle_design_compare))
+        .with_state(Arc::clone(&state))
+        .layer(middleware::from_fn(move |req, next| {
+            let st = Arc::clone(&auth_state);
+            gateway_auth_middleware(st, req, next)
+        }))
+        .layer(middleware::from_fn(move |req, next| {
+            let st = Arc::clone(&host_state);
+            gateway_host_origin_middleware(st, req, next)
+        }));
+
+    gateway_routes.merge(mcp_router)
+}
+
+async fn gateway_host_origin_middleware(
+    state: Arc<GatewayHttpState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Err(reason) = state.host_policy.validate_headers(req.headers()) {
+        return GatewayError::Forbidden(reason.to_owned()).into_response();
+    }
+    next.run(req).await
+}
+
+fn constant_time_bearer_eq(provided: &[u8], expected: &[u8]) -> bool {
+    let sha_match = constant_time_eq_sha256(provided, expected);
+    let len_eq = Choice::from(u8::from(provided.len() == expected.len()));
+    let direct_match = if provided.len() == expected.len() {
+        provided.ct_eq(expected)
+    } else {
+        Choice::from(0u8)
+    };
+    sha_match && bool::from(len_eq & direct_match)
+}
+
+async fn gateway_auth_middleware(
+    state: Arc<GatewayHttpState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let now_s = current_unix_secs();
+    if let Ok(tenant) = verify_transport_credentials(req.headers(), &state.auth, now_s) {
+        req.extensions_mut().insert(tenant);
+        return next.run(req).await;
+    }
+
+    if let Some(ref static_tok) = state.static_bearer_token
+        && let Some(auth_hdr) = req.headers().get(header::AUTHORIZATION)
+        && let Ok(auth_str) = auth_hdr.to_str()
+        && let Some(bearer) = auth_str.strip_prefix("Bearer ")
+        && constant_time_bearer_eq(bearer.trim().as_bytes(), static_tok.as_bytes())
+    {
+        req.extensions_mut()
+            .insert(AuthenticatedTenant("default".to_owned()));
+        return next.run(req).await;
+    }
+
+    GatewayError::Unauthorized("missing or invalid bearer/HMAC credentials".to_owned())
+        .into_response()
+}
+
+/// Delegates `POST /mcp` directly through `athena-mcp` while appending gateway MCP tools
+/// (`athena_scrape`, `athena_health`) to `tools/list` responses in sorted order.
+async fn augment_mcp_tools_list_middleware(
+    state: Arc<GatewayHttpState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.uri().path() != "/mcp" || req.method() != axum::http::Method::POST {
+        return next.run(req).await;
+    }
+
+    let (mut parts, body) = req.into_parts();
+    let max_body = state.max_body_bytes.max(1024);
+    let Ok(raw_bytes) = to_bytes(body, max_body).await else {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32013, "message": "PAYLOAD_TOO_LARGE" }
+            })),
+        )
+            .into_response();
+    };
+
+    let parsed: Option<Value> = serde_json::from_slice(&raw_bytes).ok();
+    let hdr_method = parts
+        .headers
+        .get("mcp-method")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let body_method = parsed
+        .as_ref()
+        .and_then(|v| v.get("method"))
+        .and_then(Value::as_str);
+    let is_tools_list = body_method == Some("tools/list")
+        || (body_method.is_none() && hdr_method == Some("tools/list"));
+
+    if !is_tools_list {
+        let rebuilt = Request::from_parts(parts, Body::from(raw_bytes));
+        return next.run(rebuilt).await;
+    }
+
+    let mut requested_offset: Option<usize> = None;
+    let mut rewritten_bytes = raw_bytes.clone();
+    if let Some(mut val) = parsed {
+        let cursor_val = val.get("params").and_then(|p| p.get("cursor")).cloned();
+        if let Some(Value::String(ref c)) = cursor_val
+            && let Ok(n) = c.parse::<usize>()
+        {
+            requested_offset = Some(n);
+            if n >= 2
+                && let Some(params_obj) = val.get_mut("params").and_then(Value::as_object_mut)
+            {
+                params_obj.remove("cursor");
+                if let Ok(new_vec) = serde_json::to_vec(&val) {
+                    rewritten_bytes = Bytes::from(new_vec);
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                }
+            }
+        }
+    }
+
+    let rebuilt = Request::from_parts(parts, Body::from(rewritten_bytes));
+    let resp = next.run(rebuilt).await;
+    if resp.status() != StatusCode::OK {
+        return resp;
+    }
+
+    let (resp_parts, resp_body) = resp.into_parts();
+    let Ok(resp_bytes) = to_bytes(resp_body, max_body).await else {
+        return Response::from_parts(resp_parts, Body::empty());
+    };
+    let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_bytes) else {
+        return Response::from_parts(resp_parts, Body::from(resp_bytes));
+    };
+
+    let all_tools = gateway_mcp_tool_descriptors();
+    let offset = requested_offset.unwrap_or(0);
+    if offset > all_tools.len() {
+        let req_id = resp_json.get("id").cloned().unwrap_or(Value::Null);
+        let err_json = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32602, "message": "CURSOR_OUT_OF_RANGE" }
+        });
+        return (StatusCode::BAD_REQUEST, resp_parts.headers, Json(err_json)).into_response();
+    }
+
+    if let Some(result_obj) = resp_json.get_mut("result").and_then(Value::as_object_mut) {
+        result_obj.insert("tools".to_owned(), json!(all_tools[offset..]));
+    }
+    let final_bytes = serde_json::to_vec(&resp_json).unwrap_or_else(|_| resp_bytes.to_vec());
+    let mut final_parts = resp_parts;
+    final_parts.headers.remove(header::CONTENT_LENGTH);
+    final_parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(final_parts, Body::from(final_bytes))
+}
+
+/// Running handle to the multi-protocol HTTP/Loopback gateway.
+pub struct GatewayHttpHandle {
+    pub addr: SocketAddr,
+    pub state: Arc<GatewayHttpState>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+    heartbeat_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl GatewayHttpHandle {
+    pub async fn start(cfg: GatewayHttpConfig, engine: Arc<GatewayEngine>) -> GatewayResult<Self> {
+        let bind_addr = cfg.bind_addr.clone();
+        let listener = TcpListener::bind(&bind_addr).await?;
+        Self::start_with_listener(listener, cfg, engine)
+    }
+
+    pub fn start_with_listener(
+        listener: TcpListener,
+        cfg: GatewayHttpConfig,
+        engine: Arc<GatewayEngine>,
+    ) -> GatewayResult<Self> {
+        let addr = listener.local_addr()?;
+        let header_timeout = cfg.timeouts.header_read_timeout;
+        let keep_alive_timeout = cfg.timeouts.keep_alive_timeout;
+        let max_connections = cfg.max_connections.max(1);
+        let max_body_bytes = cfg.timeouts.max_request_body_bytes;
+
+        let mut mcp_cfg = HardenedMcpConfig::new(
+            McpServerConfig {
+                bind_addr: addr.to_string(),
+                max_concurrent_requests: max_connections,
+            },
+            cfg.host_policy.clone(),
+            cfg.auth.clone(),
+            cfg.timeouts,
+        )?;
+        mcp_cfg.max_connections = Some(max_connections);
+        mcp_cfg.allow_test_fixtures = cfg.allow_test_fixtures;
+        mcp_cfg.executor = Some(Arc::new(GatewayMcpToolExecutor::new(
+            Arc::clone(&engine),
+            cfg.allow_test_fixtures,
+        )));
+
+        let mcp_state = McpRuntimeState::from_config(mcp_cfg)?;
+        let state = Arc::new(GatewayHttpState {
+            engine,
+            mcp_state: Arc::clone(&mcp_state),
+            host_policy: cfg.host_policy,
+            auth: cfg.auth,
+            static_bearer_token: cfg.static_bearer_token,
+            max_body_bytes,
+            uds_socket_path: cfg.uds_socket_path,
+        });
+
+        let app = build_gateway_router(Arc::clone(&state));
+        let bounded_listener = BoundedTimeoutListener::with_max_connections(
+            listener,
+            header_timeout,
+            keep_alive_timeout,
+            max_connections,
+        );
+
+        let mcp_hb = Arc::clone(&mcp_state);
+        let heartbeat_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+            loop {
+                interval.tick().await;
+                if mcp_hb.is_draining() {
+                    break;
+                }
+                mcp_hb.watchdog.record_heartbeat();
+            }
+        });
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let mcp_srv = Arc::clone(&mcp_state);
+        let join_handle = tokio::spawn(async move {
+            let _ = axum::serve(bounded_listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                    mcp_srv.begin_drain();
+                })
+                .await;
+        });
+
+        Ok(Self {
+            addr,
+            state,
+            shutdown_tx: Some(shutdown_tx),
+            join_handle: Some(join_handle),
+            heartbeat_handle: Some(heartbeat_handle),
+        })
+    }
+
+    #[must_use]
+    pub fn protocol_version(&self) -> &'static str {
+        MCP_PROTOCOL_VERSION
+    }
+
+    pub async fn shutdown(mut self) {
+        self.state.mcp_state.begin_drain();
+        if let Some(hb) = self.heartbeat_handle.take() {
+            hb.abort();
+        }
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.join_handle.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h).await;
+        }
+    }
+}
+
+impl Drop for GatewayHttpHandle {
+    fn drop(&mut self) {
+        self.state.mcp_state.begin_drain();
+        if let Some(hb) = self.heartbeat_handle.take() {
+            hb.abort();
+        }
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}

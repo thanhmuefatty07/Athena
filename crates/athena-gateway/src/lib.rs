@@ -1,0 +1,48 @@
+#![forbid(unsafe_code)]
+//! Athena vNext `athenad` daemon (`AF_UNIX 0600` UDS) and multi-protocol HTTP/Loopback gateway:
+//! - `AF_UNIX` UDS NDJSON RPC listener (`ping`, `info`, `extract`, `scrape`, `health`, `shutdown`)
+//! - Dual MCP (`2026-07-28` + `2025-11-25`) delegated through `athena-mcp`
+//! - UTCP discovery & execution (`/.well-known/utcp.json` + `/utcp/call`)
+//! - Firecrawl-compatible `/v2` REST (`/v2/scrape`, `/v2/crawl`, `/v2/map`, `/v2/search`, `/v2/extract`, `/v2/health`)
+//! - Typed Phase 2 `/v2/design/*` placeholder models & routes
+//! - AG-UI SSE (`/v2/ag-ui/stream`)
+//! - Google A2UI (`/v2/a2ui/surface`) generator & strict allowlist validator
+
+pub mod a2ui;
+pub mod ag_ui;
+pub mod design;
+pub mod engine;
+pub mod error;
+pub mod http;
+pub mod uds;
+pub mod utcp;
+pub mod v2;
+
+pub use a2ui::{
+    A2UI_SPEC_VERSION, A2uiSurfaceRequest, A2uiSurfaceResponse, ALLOWED_A2UI_COMPONENTS,
+    generate_a2ui_surface, validate_a2ui_messages,
+};
+pub use ag_ui::{AgUiEvent, AgUiStreamRequest};
+pub use design::{
+    DesignCompareRequest, DesignCompareResponse, DesignExtractRequest, DesignExtractResponse,
+    DesignTokenBundle,
+};
+pub use engine::{
+    AcquirerPageFetcher, ExtractionResultPayload, FetchedPage, FixturePageFetcher, GatewayEngine,
+    PageFetcher, active_parser_backend,
+};
+pub use error::{GatewayError, GatewayResult};
+pub use http::{
+    GatewayHttpConfig, GatewayHttpHandle, GatewayHttpState, GatewayMcpToolExecutor,
+    build_gateway_router, gateway_mcp_tool_descriptors,
+};
+pub use uds::{
+    DEFAULT_UDS_MAX_CONNECTIONS, MAX_UDS_FRAME_BYTES, UdsClient, UdsConfig, UdsRpcError,
+    UdsRpcResponse, UdsServerHandle, current_effective_uid, default_lock_path, default_pid_path,
+    default_runtime_dir, default_socket_path, verify_socket_security,
+};
+pub use utcp::{UtcpCallRequest, build_utcp_manual};
+pub use v2::{
+    CrawlRequest, ExtractV2Request, MapRequest, ScrapeDocumentData, ScrapeMetadata, ScrapeRequest,
+    SearchV2Request,
+};

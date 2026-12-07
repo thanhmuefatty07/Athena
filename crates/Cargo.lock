@@ -167,6 +167,7 @@ name = "athena-cli"
 version = "0.1.0"
 dependencies = [
  "athena-core",
+ "athena-gateway",
  "athena-legal",
  "athena-lexbor-ffi",
  "athena-mcp",
@@ -204,6 +205,29 @@ dependencies = [
  "thiserror",
  "tracing",
  "unicode-normalization",
+ "url",
+]
+
+[[package]]
+name = "athena-gateway"
+version = "0.1.0"
+dependencies = [
+ "athena-core",
+ "athena-legal",
+ "athena-lexbor-ffi",
+ "athena-mcp",
+ "athena-net",
+ "athena-rank",
+ "axum",
+ "bytes",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
  "url",
 ]
 
