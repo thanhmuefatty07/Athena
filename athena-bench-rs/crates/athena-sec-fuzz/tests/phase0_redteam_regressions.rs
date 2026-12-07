@@ -479,8 +479,20 @@ Disallow: /private-after-delay
 #[tokio::test(flavor = "current_thread")]
 async fn ath01_ath31_and_ath27_ssrf_imds_6to4_nat64_azure_metadata_and_origin_scheme() {
     // ATH-01 & ATH-31: IP-level checks in athena_net::ip_policy.
-    let denied_ips: [IpAddr; 8] = [
+    let denied_ips: [IpAddr; 12] = [
         IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
+        IpAddr::V6(Ipv4Addr::new(168, 63, 129, 16).to_ipv6_mapped()),
+        IpAddr::V6(
+            "2002:a83f:8110::"
+                .parse::<Ipv6Addr>()
+                .expect("6to4 azure wireserver"),
+        ),
+        IpAddr::V6(
+            "64:ff9b::168.63.129.16"
+                .parse::<Ipv6Addr>()
+                .expect("nat64 azure wireserver"),
+        ),
         IpAddr::V6("2002:a9fe:a9fe::".parse::<Ipv6Addr>().expect("6to4 imds")),
         IpAddr::V6("2002:0808:0808::".parse::<Ipv6Addr>().expect("6to4 public")),
         IpAddr::V6(
@@ -513,6 +525,10 @@ async fn ath01_ath31_and_ath27_ssrf_imds_6to4_nat64_azure_metadata_and_origin_sc
     let ssrf_urls = [
         "http://169.254.169.254/latest/meta-data/",
         "https://169.254.169.254/latest/meta-data/",
+        "http://168.63.129.16/machine/plugins",
+        "https://168.63.129.16/machine/plugins",
+        "https://[64:ff9b::168.63.129.16]/machine/plugins",
+        "https://[2002:a83f:8110::]/machine/plugins",
         "https://[2002:a9fe:a9fe::]/",
         "https://[64:ff9b::169.254.169.254]/",
         "https://[fd00:ec2::254]/latest/meta-data/",
@@ -531,6 +547,7 @@ async fn ath01_ath31_and_ath27_ssrf_imds_6to4_nat64_azure_metadata_and_origin_sc
     let loopback_policy = SsrfPolicy::loopback_for_tests(false);
     for bad_ip in [
         IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         IpAddr::V6("2002:a9fe:a9fe::".parse::<Ipv6Addr>().expect("6to4")),
         IpAddr::V6(

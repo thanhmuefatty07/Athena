@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 use athena_legal::{
-    AcquisitionStatus, BoundedNonceReplayCache, FetchOptions, LegalPolicyConfig,
-    PreferenceSignals, Purpose, RightsLedger, RightsState, RobotsTxtPolicy, UrlValidationPolicy,
-    ZeroBypassAcquirer, classify_rights_state, evaluate_ai_preferences, sign_rfc9421_web_bot_auth,
+    AcquisitionStatus, BoundedNonceReplayCache, FetchOptions, LegalPolicyConfig, PreferenceSignals,
+    Purpose, RightsLedger, RightsState, RobotsTxtPolicy, UrlValidationPolicy, ZeroBypassAcquirer,
+    classify_rights_state, evaluate_ai_preferences, sign_rfc9421_web_bot_auth,
     validate_acquisition_url, verify_rfc9421_web_bot_auth, verify_rfc9421_web_bot_auth_with_cache,
 };
 use athena_net::NetConfig;
@@ -84,10 +84,19 @@ async fn ath_25_27_29_30_five_live_loopback_robots_cases() {
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
                 if path == "/robots.txt" {
                     let body = b"\xEF\xBB\xBFUser-agent: *\nDisallow: /\n";
-                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
                     let _ = s.write_all(hdr.as_bytes()).await;
                     let _ = s.write_all(body).await;
                 } else {
@@ -116,7 +125,13 @@ async fn ath_25_27_29_30_five_live_loopback_robots_cases() {
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
                 let resp: Vec<u8> = match path {
                     "/robots.txt" => b"HTTP/1.1 301 Moved Permanently\r\nLocation: /robots-v2.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                     "/robots-v2.txt" => b"HTTP/1.1 302 Found\r\nLocation: /robots-final.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
@@ -158,7 +173,8 @@ Disallow: /\n\
 \n\
 User-agent: athena-bot\n\
 Disallow: /wrong-ua\n";
-    let pol_custom = RobotsTxtPolicy::from_http_response_for_agent(200, robots_group, "CustomBot/2.0");
+    let pol_custom =
+        RobotsTxtPolicy::from_http_response_for_agent(200, robots_group, "CustomBot/2.0");
     assert!(
         pol_custom.is_allowed("/"),
         "Crawl-delay/Sitemap/Content-Signal must isolate custombot group from otherbot Disallow: /"
@@ -181,13 +197,27 @@ Disallow: /wrong-ua\n";
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
                 if path == "/robots.txt" {
                     let b = b"User-agent: *\nDisallow: /caf%C3%A9\n";
-                    let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), String::from_utf8_lossy(b));
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        String::from_utf8_lossy(b)
+                    );
                     let _ = s.write_all(r.as_bytes()).await;
                 } else {
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
                 }
             });
         }
@@ -210,10 +240,20 @@ Disallow: /wrong-ua\n";
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
                 if path == "/robots.txt" {
                     let b = b"User-agent: *\nAllow: /\n";
-                    let r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), String::from_utf8_lossy(b));
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        String::from_utf8_lossy(b)
+                    );
                     let _ = s.write_all(r.as_bytes()).await;
                 } else {
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 27\r\nConnection: close\r\n\r\n<html><body>A</body></html>").await;
@@ -229,10 +269,20 @@ Disallow: /wrong-ua\n";
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
                 if path == "/robots.txt" {
                     let b = b"User-agent: *\nDisallow: /doc\n";
-                    let r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), String::from_utf8_lossy(b));
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        String::from_utf8_lossy(b)
+                    );
                     let _ = s.write_all(r.as_bytes()).await;
                 } else {
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 27\r\nConnection: close\r\n\r\n<html><body>B</body></html>").await;
@@ -242,11 +292,17 @@ Disallow: /wrong-ua\n";
     });
     let acq5 = real_loopback_acquirer("AthenaBot/0.1");
     let ra = acq5
-        .fetch(&format!("http://{aa}/doc"), FetchOptions::new(Purpose::Search, "port_a"))
+        .fetch(
+            &format!("http://{aa}/doc"),
+            FetchOptions::new(Purpose::Search, "port_a"),
+        )
         .await;
     assert_eq!(ra.status, AcquisitionStatus::Ok);
     let rb = acq5
-        .fetch(&format!("http://{ab}/doc"), FetchOptions::new(Purpose::Search, "port_b"))
+        .fetch(
+            &format!("http://{ab}/doc"),
+            FetchOptions::new(Purpose::Search, "port_b"),
+        )
         .await;
     assert_eq!(
         rb.status,
@@ -265,26 +321,41 @@ async fn ath_08_37_non_utf8_meta_and_datadome_cloudflare_soft_blocks() {
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
                 match path {
                     "/robots.txt" => {
                         let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     }
                     "/latin1-noai" => {
                         let body = b"<html><head><meta name=\"robots\" content=\"noai\"></head><body>caf\xE9</body></html>";
-                        let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=windows-1252\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=windows-1252\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
                         let _ = s.write_all(hdr.as_bytes()).await;
                         let _ = s.write_all(body).await;
                     }
                     "/datadome" => {
                         let body = b"<html><body><main>ok</main></body></html>";
-                        let hdr = format!("HTTP/1.1 200 OK\r\nX-DataDome: protected\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nX-DataDome: protected\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
                         let _ = s.write_all(hdr.as_bytes()).await;
                         let _ = s.write_all(body).await;
                     }
                     _ => {
                         let body = b"<html><title>Just a moment...</title><body>Enable JavaScript and cookies to continue</body></html>";
-                        let hdr = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let hdr = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
                         let _ = s.write_all(hdr.as_bytes()).await;
                         let _ = s.write_all(body).await;
                     }
@@ -340,17 +411,31 @@ async fn ath_28_33_26_aimd_crawl_delay_and_tracked_source_cache_rfc9111() {
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
                 if path == "/robots.txt" {
                     let b = b"User-agent: *\nCrawl-delay: 0.15\nAllow: /\n";
-                    let r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), String::from_utf8_lossy(b));
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        String::from_utf8_lossy(b)
+                    );
                     let _ = s.write_all(r.as_bytes()).await;
                     return;
                 }
                 hits.fetch_add(1, Ordering::SeqCst);
                 if path == "/no-cache" {
                     let b = b"<html><body>Fresh</body></html>";
-                    let r = format!("HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nETag: \"nc1\"\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), String::from_utf8_lossy(b));
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nETag: \"nc1\"\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        String::from_utf8_lossy(b)
+                    );
                     let _ = s.write_all(r.as_bytes()).await;
                 } else if path == "/vary-lang" {
                     let lang = req
@@ -360,11 +445,18 @@ async fn ath_28_33_26_aimd_crawl_delay_and_tracked_source_cache_rfc9111() {
                         .map(|(_, v)| v.trim().to_owned())
                         .unwrap_or_else(|| "default".to_owned());
                     let body = format!("<html><body>lang:{lang}</body></html>");
-                    let r = format!("HTTP/1.1 200 OK\r\nVary: Accept-Language\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nVary: Accept-Language\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
                     let _ = s.write_all(r.as_bytes()).await;
                 } else {
                     let b = b"<html><body>OK</body></html>";
-                    let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), String::from_utf8_lossy(b));
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        String::from_utf8_lossy(b)
+                    );
                     let _ = s.write_all(r.as_bytes()).await;
                 }
             });
@@ -375,12 +467,18 @@ async fn ath_28_33_26_aimd_crawl_delay_and_tracked_source_cache_rfc9111() {
 
     // 1. Crawl-delay: 0.15s paces sequential fetches to /p1 and /p2
     let r1 = acq
-        .fetch(&format!("http://{addr}/p1"), FetchOptions::new(Purpose::Search, "cd1"))
+        .fetch(
+            &format!("http://{addr}/p1"),
+            FetchOptions::new(Purpose::Search, "cd1"),
+        )
         .await;
     assert_eq!(r1.status, AcquisitionStatus::Ok);
     let t0 = Instant::now();
     let r2 = acq
-        .fetch(&format!("http://{addr}/p2"), FetchOptions::new(Purpose::Search, "cd2"))
+        .fetch(
+            &format!("http://{addr}/p2"),
+            FetchOptions::new(Purpose::Search, "cd2"),
+        )
         .await;
     assert_eq!(r2.status, AcquisitionStatus::Ok);
     assert!(
@@ -392,23 +490,37 @@ async fn ath_28_33_26_aimd_crawl_delay_and_tracked_source_cache_rfc9111() {
     // 2. Cache-Control: no-cache MUST NOT return FreshHit without origin revalidation!
     let before = origin_hits.load(Ordering::SeqCst);
     let _ = acq
-        .fetch(&format!("http://{addr}/no-cache"), FetchOptions::new(Purpose::Search, "nc1"))
+        .fetch(
+            &format!("http://{addr}/no-cache"),
+            FetchOptions::new(Purpose::Search, "nc1"),
+        )
         .await;
     let _ = acq
-        .fetch(&format!("http://{addr}/no-cache"), FetchOptions::new(Purpose::Search, "nc2"))
+        .fetch(
+            &format!("http://{addr}/no-cache"),
+            FetchOptions::new(Purpose::Search, "nc2"),
+        )
         .await;
     let after = origin_hits.load(Ordering::SeqCst);
-    assert_eq!(after - before, 2, "no-cache MUST hit origin for revalidation on second request");
+    assert_eq!(
+        after - before,
+        2,
+        "no-cache MUST hit origin for revalidation on second request"
+    );
 
     // 3. Vary: Accept-Language MUST isolate cached variants!
     let mut en_opts = FetchOptions::new(Purpose::Search, "vary_en");
     en_opts.extra_headers = vec![("Accept-Language".to_owned(), "en-US".to_owned())];
-    let en_res = acq.fetch(&format!("http://{addr}/vary-lang"), en_opts).await;
+    let en_res = acq
+        .fetch(&format!("http://{addr}/vary-lang"), en_opts)
+        .await;
     assert!(String::from_utf8_lossy(&en_res.body).contains("lang:en-US"));
 
     let mut fr_opts = FetchOptions::new(Purpose::Search, "vary_fr");
     fr_opts.extra_headers = vec![("Accept-Language".to_owned(), "fr-FR".to_owned())];
-    let fr_res = acq.fetch(&format!("http://{addr}/vary-lang"), fr_opts).await;
+    let fr_res = acq
+        .fetch(&format!("http://{addr}/vary-lang"), fr_opts)
+        .await;
     assert!(
         String::from_utf8_lossy(&fr_res.body).contains("lang:fr-FR"),
         "Vary: Accept-Language MUST NOT serve en-US cached body to fr-FR"
@@ -422,8 +534,11 @@ fn ath_32_dom_meta_ignores_comments_scripts_and_handles_past_64kib() {
         <script>const decoy = '<meta name="robots" content="noindex">';</script>
         <title>Safe</title>
     </head><body>Real content</body></html>"#;
-    let sigs_ok =
-        PreferenceSignals::from_headers_and_html(true, &HashMap::new(), Some(html_comment_and_script));
+    let sigs_ok = PreferenceSignals::from_headers_and_html(
+        true,
+        &HashMap::new(),
+        Some(html_comment_and_script),
+    );
     assert!(
         evaluate_ai_preferences(&sigs_ok, Purpose::AiTrain).0,
         "commented/scripted decoy <meta> MUST be ignored"
@@ -509,7 +624,10 @@ fn ath_36_forged_wba_signature_must_not_poison_nonce_cache_and_checks_tag_create
     let mut forged = valid_hdrs.clone();
     forged.insert(
         "signature".to_owned(),
-        format!("sig1=:{}:", athena_legal::crypto::base64_encode_std(&[0u8; 64])),
+        format!(
+            "sig1=:{}:",
+            athena_legal::crypto::base64_encode_std(&[0u8; 64])
+        ),
     );
     let mut seen = HashSet::new();
     let mut bounded = BoundedNonceReplayCache::new(4);
@@ -611,7 +729,10 @@ async fn ath_28_29_25_cwnd_concurrency_cap_over5_robots_redirects_and_content_si
     });
     let acq_loop = real_loopback_acquirer("AthenaBot/0.1");
     let res_loop = acq_loop
-        .fetch(&format!("http://{a_loop}/page"), FetchOptions::new(Purpose::Search, "r_loop"))
+        .fetch(
+            &format!("http://{a_loop}/page"),
+            FetchOptions::new(Purpose::Search, "r_loop"),
+        )
         .await;
     assert_eq!(res_loop.status, AcquisitionStatus::RobotsDisallowed);
 
@@ -624,14 +745,28 @@ async fn ath_28_29_25_cwnd_concurrency_cap_over5_robots_redirects_and_content_si
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
                 if path == "/robots.txt" {
                     let b = b"User-agent: *\nContent-Signal: search=yes, ai-input=yes, ai-train=no\nAllow: /\n";
-                    let r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), String::from_utf8_lossy(b));
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        String::from_utf8_lossy(b)
+                    );
                     let _ = s.write_all(r.as_bytes()).await;
                 } else {
                     let b = b"<html><body>RAG OK</body></html>";
-                    let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), String::from_utf8_lossy(b));
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        String::from_utf8_lossy(b)
+                    );
                     let _ = s.write_all(r.as_bytes()).await;
                 }
             });
@@ -639,12 +774,18 @@ async fn ath_28_29_25_cwnd_concurrency_cap_over5_robots_redirects_and_content_si
     });
     let acq_cs = real_loopback_acquirer("AthenaBot/0.1");
     let train_res = acq_cs
-        .fetch(&format!("http://{a_cs}/doc"), FetchOptions::new(Purpose::AiTrain, "cs_train"))
+        .fetch(
+            &format!("http://{a_cs}/doc"),
+            FetchOptions::new(Purpose::AiTrain, "cs_train"),
+        )
         .await;
     assert_eq!(train_res.status, AcquisitionStatus::PolicyDenied);
     assert!(train_res.body.is_empty());
     let rag_res = acq_cs
-        .fetch(&format!("http://{a_cs}/doc"), FetchOptions::new(Purpose::AiInput, "cs_rag"))
+        .fetch(
+            &format!("http://{a_cs}/doc"),
+            FetchOptions::new(Purpose::AiInput, "cs_rag"),
+        )
         .await;
     assert_eq!(rag_res.status, AcquisitionStatus::Ok);
     assert_eq!(rag_res.rights_state, RightsState::R2AiInputRagOnly);
@@ -664,7 +805,13 @@ async fn ath_28_29_25_cwnd_concurrency_cap_over5_robots_redirects_and_content_si
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
                 if path == "/robots.txt" {
                     let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
@@ -680,7 +827,10 @@ async fn ath_28_29_25_cwnd_concurrency_cap_over5_robots_redirects_and_content_si
     let acq_cwnd = Arc::new(real_loopback_acquirer("AthenaBot/0.1"));
     // Prime robots.txt cache first so all 6 target fetches share initial cwnd=2
     let _ = acq_cwnd
-        .fetch(&format!("http://{a_cwnd}/warm"), FetchOptions::new(Purpose::Search, "cw0"))
+        .fetch(
+            &format!("http://{a_cwnd}/warm"),
+            FetchOptions::new(Purpose::Search, "cw0"),
+        )
         .await;
     active.store(0, Ordering::SeqCst);
     max_active.store(0, Ordering::SeqCst);

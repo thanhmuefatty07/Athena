@@ -391,7 +391,8 @@ impl CachedSource {
         rights_tag: Option<String>,
     ) -> Self {
         let freshness = parse_rfc9111_freshness(&response_headers, observed_at_ms);
-        let request_vary_headers = extract_vary_snapshot(freshness.vary.as_deref(), request_headers);
+        let request_vary_headers =
+            extract_vary_snapshot(freshness.vary.as_deref(), request_headers);
         let hdr_bytes: usize = response_headers
             .iter()
             .map(|(k, v)| k.len().saturating_add(v.len()))
@@ -717,19 +718,13 @@ impl CacheShard {
             }
             CachePolicy::WTinyLfu => {
                 // Evict window queue front first if non-empty, otherwise main queue LRU victim.
-                if let Some(pos) = self
-                    .small_queue
-                    .iter()
-                    .position(|k| protect_key != Some(k))
+                if let Some(pos) = self.small_queue.iter().position(|k| protect_key != Some(k))
                     && let Some(k) = self.small_queue.remove(pos)
                     && let Some(slot) = self.entries.remove(&k)
                 {
                     return Some((k, slot));
                 }
-                if let Some(pos) = self
-                    .main_queue
-                    .iter()
-                    .position(|k| protect_key != Some(k))
+                if let Some(pos) = self.main_queue.iter().position(|k| protect_key != Some(k))
                     && let Some(k) = self.main_queue.remove(pos)
                     && let Some(slot) = self.entries.remove(&k)
                 {
@@ -1307,7 +1302,6 @@ impl TrackedSourceCache {
     }
 }
 
-
 /// Parsed RFC 9111 response caching directives (`Cache-Control`, `Expires`, `Vary`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rfc9111Freshness {
@@ -1319,10 +1313,7 @@ pub struct Rfc9111Freshness {
 
 /// Parses RFC 9111 `Cache-Control`, `Expires`, `Date`, `Vary`, and private-response headers.
 #[must_use]
-pub fn parse_rfc9111_freshness(
-    headers: &[(String, String)],
-    now_unix_ms: u64,
-) -> Rfc9111Freshness {
+pub fn parse_rfc9111_freshness(headers: &[(String, String)], now_unix_ms: u64) -> Rfc9111Freshness {
     let mut storeable = true;
     let mut must_revalidate = false;
     let mut max_age_s: Option<u64> = None;

@@ -573,7 +573,7 @@ jobs:
           run_asan_step athena_sec_fuzz cargo test --locked --target x86_64-unknown-linux-gnu \
             --manifest-path athena-bench-rs/Cargo.toml \
             -p athena-sec-fuzz --test adversarial_suite --test phase0_redteam_regressions
-      - name: Run ThreadSanitizer on SingleFlight, SourceCache, and Bandit concurrency primitives
+      - name: Run ThreadSanitizer on SingleFlight, SourceCache, Bandit, and Lexbor FFI concurrency primitives
         shell: bash
         env:
           CC: clang
@@ -588,6 +588,10 @@ jobs:
           cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- singleflight
           cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- bandit
           cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- orchestrator
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu \
+            --manifest-path crates/Cargo.toml -p athena-lexbor-ffi --features parser-lexbor --all-targets
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu \
+            --manifest-path crates/Cargo.toml -p athena-net --lib -- singleflight
       - name: Run pure-Rust Miri undefined-behavior gate
         shell: bash
         run: |
