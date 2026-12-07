@@ -1,0 +1,35 @@
+[package]
+name = "athena-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Athena vNext daemon (athenad AF_UNIX UDS) and multi-protocol HTTP/Loopback gateway (Dual MCP, UTCP, /v2 REST, AG-UI SSE, A2UI)"
+
+[dependencies]
+athena-core = { workspace = true }
+athena-rank = { workspace = true }
+athena-net = { workspace = true }
+athena-legal = { workspace = true }
+athena-mcp = { workspace = true }
+athena-lexbor-ffi = { workspace = true, optional = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+default = []
+parser-lexbor = ["dep:athena-lexbor-ffi", "athena-lexbor-ffi/parser-lexbor"]
+
+[lints]
+workspace = true

@@ -25,6 +25,11 @@ use athena_core::{
     ProjectionOptions, QueryMode, decode_html_whatwg, export_jsonl_with_highlights,
     render_projected_markdown_with_limit,
 };
+use athena_gateway::{
+    AcquirerPageFetcher, DEFAULT_UDS_MAX_CONNECTIONS, GatewayEngine, GatewayHttpConfig,
+    GatewayHttpHandle, UdsClient, UdsConfig, UdsServerHandle, default_lock_path, default_pid_path,
+    default_socket_path, verify_socket_security,
+};
 use athena_legal::crypto::blake3_hex;
 use athena_legal::{
     AcquisitionResult, AcquisitionStatus, FetchOptions, LegalPolicyConfig, Purpose, RightsState,
@@ -47,12 +52,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Default maximum input HTML size (`4 MiB`), matching `ParseBudget::default().max_html_bytes`.
@@ -188,6 +193,14 @@ enum Commands {
         /// Reject non-UTF-8 inputs with exit code 5 instead of WHATWG encoding_rs decoding.
         #[arg(long, default_value_t = false)]
         strict_utf8: bool,
+
+        /// Route extraction through a running `athenad` Unix domain socket (falling back cleanly to local `athena-core`).
+        #[arg(long, default_value_t = false)]
+        via_daemon: bool,
+
+        /// Override Unix domain socket path used by `--via-daemon`.
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
 
     /// Start the hardened MCP Streamable HTTP (`2026-07-28`) server.
@@ -246,8 +259,140 @@ enum Commands {
         max_body_bytes: usize,
     },
 
+    /// Manage the `athenad` `AF_UNIX` daemon (`start | status | stop | serve`).
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommands,
+    },
+
+    /// Start the hardened multi-protocol HTTP/Loopback gateway (Dual MCP, UTCP, /v2 REST, AG-UI, A2UI).
+    Gateway {
+        /// Socket address to bind (default `127.0.0.1:0` or explicit host:port).
+        #[arg(long, default_value = "127.0.0.1:0")]
+        bind: String,
+
+        /// Exact `host:port` allowlist entries (repeatable; defaults to bound loopback address).
+        #[arg(long = "allowed-host")]
+        allowed_hosts: Vec<String>,
+
+        /// Environment variable containing the HMAC-SHA256 authentication secret (`>= 16` bytes).
+        #[arg(long = "auth-secret-env")]
+        auth_secret_env: Option<String>,
+
+        /// Path to a file containing the HMAC-SHA256 authentication secret (`>= 16` bytes).
+        #[arg(long = "auth-secret-file")]
+        auth_secret_file: Option<PathBuf>,
+
+        /// Read the HMAC-SHA256 authentication secret from standard input (`>= 16` bytes).
+        #[arg(long = "auth-secret-stdin", default_value_t = false)]
+        auth_secret_stdin: bool,
+
+        /// Optional environment variable containing a static Bearer token (constant-time verified).
+        #[arg(long = "bearer-token-env")]
+        bearer_token_env: Option<String>,
+
+        /// Optional `AF_UNIX` UDS socket to serve alongside the HTTP gateway.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// Explicitly permit gated capped `raw_html` responses.
+        #[arg(long = "allow-raw-html", default_value_t = false)]
+        allow_raw_html: bool,
+
+        /// Maximum concurrent HTTP connections and tool calls.
+        #[arg(long, default_value_t = 64)]
+        max_concurrent: usize,
+
+        /// HTTP header read timeout in milliseconds.
+        #[arg(long, default_value_t = 5_000)]
+        header_timeout_ms: u64,
+
+        /// HTTP body read timeout in milliseconds.
+        #[arg(long, default_value_t = 5_000)]
+        body_timeout_ms: u64,
+
+        /// HTTP keep-alive idle timeout in milliseconds.
+        #[arg(long, default_value_t = 15_000)]
+        keep_alive_timeout_ms: u64,
+
+        /// Backend execution timeout in milliseconds.
+        #[arg(long, default_value_t = 10_000)]
+        backend_timeout_ms: u64,
+
+        /// Maximum HTTP request body size in bytes.
+        #[arg(long, default_value_t = DEFAULT_MAX_INPUT_BYTES)]
+        max_body_bytes: usize,
+    },
+
     /// Print compiled build capabilities (allocator, parser feature, reranker feature, rustc/version).
     Info,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommands {
+    /// Start `athenad` in the background (or attach safely if already running).
+    Start {
+        /// Unix domain socket path (default `<runtime_dir>/athenad.sock`).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// PID file path (default `<socket>.pid`).
+        #[arg(long)]
+        pid_file: Option<PathBuf>,
+
+        /// Maximum concurrent UDS connections.
+        #[arg(long, default_value_t = DEFAULT_UDS_MAX_CONNECTIONS)]
+        max_connections: usize,
+
+        /// Idle shutdown timeout in seconds (0 disables idle shutdown).
+        #[arg(long, default_value_t = 0)]
+        idle_timeout_secs: u64,
+
+        /// Startup readiness wait timeout in milliseconds.
+        #[arg(long, default_value_t = 5_000)]
+        wait_timeout_ms: u64,
+    },
+
+    /// Query `athenad` health and build info over `AF_UNIX` UDS.
+    Status {
+        /// Unix domain socket path (default `<runtime_dir>/athenad.sock`).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Perform clean UDS `shutdown` and verify the daemon process exited (`0` orphans).
+    Stop {
+        /// Unix domain socket path (default `<runtime_dir>/athenad.sock`).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// PID file path (default `<socket>.pid`).
+        #[arg(long)]
+        pid_file: Option<PathBuf>,
+
+        /// Shutdown verification timeout in milliseconds.
+        #[arg(long, default_value_t = 5_000)]
+        timeout_ms: u64,
+    },
+
+    /// Run `athenad` `AF_UNIX` UDS server in the foreground.
+    Serve {
+        /// Unix domain socket path (default `<runtime_dir>/athenad.sock`).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// PID file path (default `<socket>.pid`).
+        #[arg(long)]
+        pid_file: Option<PathBuf>,
+
+        /// Maximum concurrent UDS connections.
+        #[arg(long, default_value_t = DEFAULT_UDS_MAX_CONNECTIONS)]
+        max_connections: usize,
+
+        /// Idle shutdown timeout in seconds (0 disables idle shutdown).
+        #[arg(long, default_value_t = 0)]
+        idle_timeout_secs: u64,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -898,6 +1043,7 @@ fn derive_ed25519_seed_from_secret(secret: &[u8]) -> [u8; 32] {
     blake3::derive_key("athena-vnext-ed25519-receipt-seed-v1", secret)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_extract(
     input: &str,
     base_url: &str,
@@ -905,6 +1051,8 @@ fn run_extract(
     query: Option<&str>,
     max_bytes: usize,
     strict_utf8: bool,
+    via_daemon: bool,
+    socket: Option<PathBuf>,
 ) -> Result<(), CliError> {
     if max_bytes == 0 || max_bytes > HARD_MAX_INPUT_BYTES {
         return Err(CliError::BudgetOverrun {
@@ -933,6 +1081,18 @@ fn run_extract(
         (decoded.text, decoded.resolved_charset)
     };
 
+    if via_daemon {
+        let socket_path = socket.unwrap_or_else(default_socket_path);
+        if let Some(rendered) =
+            try_extract_via_daemon(&socket_path, &html, parsed_url.as_str(), format, query)
+        {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{rendered}")
+                .map_err(|e| CliError::Io(format!("failed writing stdout: {e}")))?;
+            return Ok(());
+        }
+    }
+
     let budget = ParseBudget {
         max_html_bytes: max_bytes.max(html.len()),
         ..ParseBudget::default()
@@ -953,6 +1113,47 @@ fn run_extract(
     writeln!(stdout, "{}", doc.rendered)
         .map_err(|e| CliError::Io(format!("failed writing stdout: {e}")))?;
     Ok(())
+}
+
+fn try_extract_via_daemon(
+    socket_path: &Path,
+    html: &str,
+    base_url: &str,
+    format: CliOutputFormat,
+    query: Option<&str>,
+) -> Option<String> {
+    if verify_socket_security(socket_path).is_err() {
+        return None;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(async move {
+        let mut client = UdsClient::connect(socket_path).await.ok()?;
+        let resp = client
+            .call(
+                "extract",
+                json!({
+                    "html": html,
+                    "base_url": base_url,
+                    "format": format.as_str(),
+                    "query": query
+                }),
+            )
+            .await
+            .ok()?;
+        if !resp.ok {
+            return None;
+        }
+        let result = resp.result?;
+        let key = match format {
+            CliOutputFormat::Markdown => "markdown",
+            CliOutputFormat::Toon => "toon",
+            CliOutputFormat::AaeJsonl => "aae_jsonl",
+        };
+        result.get(key).and_then(Value::as_str).map(str::to_owned)
+    })
 }
 
 fn load_auth_secret(
@@ -1122,6 +1323,456 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn build_default_gateway_engine(
+    seed: [u8; 32],
+    max_body_bytes: usize,
+    backend_timeout_ms: u64,
+    allow_raw_html: bool,
+) -> Arc<GatewayEngine> {
+    let fetcher = Arc::new(AcquirerPageFetcher::default_production(
+        seed,
+        max_body_bytes,
+        Duration::from_millis(backend_timeout_ms),
+    ));
+    let budget = ParseBudget {
+        max_html_bytes: max_body_bytes.min(HARD_MAX_INPUT_BYTES),
+        ..ParseBudget::default()
+    };
+    Arc::new(
+        GatewayEngine::new(fetcher)
+            .with_budget(budget)
+            .with_raw_html(allow_raw_html),
+    )
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| CliError::Io(format!("create runtime dir `{}`: {e}", parent.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+fn query_daemon_ping_and_info(socket_path: &Path) -> Result<(u32, Value, Value), CliError> {
+    let mode = verify_socket_security(socket_path).map_err(|e| CliError::Server(e.to_string()))?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::Server(format!("tokio runtime: {e}")))?;
+    rt.block_on(async move {
+        let mut client = UdsClient::connect(socket_path).await.map_err(|e| {
+            CliError::Server(format!("connect UDS `{}`: {e}", socket_path.display()))
+        })?;
+        let ping = client
+            .ping()
+            .await
+            .map_err(|e| CliError::Server(format!("UDS ping failed: {e}")))?;
+        let info = client
+            .info()
+            .await
+            .map_err(|e| CliError::Server(format!("UDS info failed: {e}")))?;
+        Ok((
+            mode,
+            ping.result.unwrap_or(Value::Null),
+            info.result.unwrap_or(Value::Null),
+        ))
+    })
+}
+
+fn run_daemon_serve(
+    socket: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
+    max_connections: usize,
+    idle_timeout_secs: u64,
+) -> Result<(), CliError> {
+    let socket_path = socket.unwrap_or_else(default_socket_path);
+    let mut cfg = UdsConfig::new(socket_path);
+    if let Some(pf) = pid_file {
+        cfg.pid_file = Some(pf);
+    }
+    cfg.max_connections = max_connections.max(1);
+    cfg.idle_timeout = if idle_timeout_secs > 0 {
+        Some(Duration::from_secs(idle_timeout_secs))
+    } else {
+        None
+    };
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(io::stderr)
+        .try_init();
+
+    let engine = build_default_gateway_engine(
+        *blake3::hash(b"athenad-local-ephemeral-seed").as_bytes(),
+        DEFAULT_MAX_INPUT_BYTES,
+        10_000,
+        false,
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::Server(format!("failed starting tokio runtime: {e}")))?;
+
+    rt.block_on(async move {
+        let mut handle = UdsServerHandle::start(cfg, engine)
+            .await
+            .map_err(|e| CliError::Server(e.to_string()))?;
+        let ready = json!({
+            "level": "info",
+            "event": "athenad_ready",
+            "socket": handle.socket_path.to_string_lossy(),
+            "pid_file": handle.pid_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "mode": format!("{:04o}", handle.socket_mode),
+            "pid": std::process::id()
+        });
+        let _ = writeln!(io::stderr(), "{ready}");
+        tokio::select! {
+            _ = handle.wait() => {}
+            _ = wait_for_shutdown_signal() => {
+                handle.shutdown().await;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn run_daemon_start(
+    socket: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
+    max_connections: usize,
+    idle_timeout_secs: u64,
+    wait_timeout_ms: u64,
+) -> Result<(), CliError> {
+    let socket_path = socket.unwrap_or_else(default_socket_path);
+    let pid_path = pid_file.unwrap_or_else(|| default_pid_path(&socket_path));
+    ensure_parent_dir(&socket_path)?;
+
+    let mut start_lock_os = socket_path.as_os_str().to_os_string();
+    start_lock_os.push(".start.lock");
+    let start_lock_path = PathBuf::from(start_lock_os);
+    let start_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&start_lock_path)
+        .map_err(|e| {
+            CliError::Io(format!(
+                "open start lock `{}`: {e}",
+                start_lock_path.display()
+            ))
+        })?;
+    start_lock
+        .lock()
+        .map_err(|e| CliError::Io(format!("lock start lock: {e}")))?;
+
+    if let Ok((mode, ping, info)) = query_daemon_ping_and_info(&socket_path) {
+        let out = json!({
+            "status": "already_running",
+            "socket": socket_path.to_string_lossy(),
+            "mode": format!("{mode:04o}"),
+            "pid": ping.get("pid").or_else(|| info.get("pid")),
+            "info": info
+        });
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "{out}");
+        let _ = start_lock.unlock();
+        return Ok(());
+    }
+
+    let exe = env::current_exe()
+        .map_err(|e| CliError::Server(format!("resolve current executable: {e}")))?;
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "daemon",
+        "serve",
+        "--socket",
+        socket_path
+            .to_str()
+            .ok_or_else(|| CliError::InvalidArgument("non-UTF-8 socket path".to_owned()))?,
+        "--pid-file",
+        pid_path
+            .to_str()
+            .ok_or_else(|| CliError::InvalidArgument("non-UTF-8 pid path".to_owned()))?,
+        "--max-connections",
+        &max_connections.to_string(),
+        "--idle-timeout-secs",
+        &idle_timeout_secs.to_string(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CliError::Server(format!("failed spawning athenad: {e}")))?;
+
+    let deadline = Instant::now() + Duration::from_millis(wait_timeout_ms.max(100));
+    loop {
+        if let Ok(Some(exit)) = child.try_wait() {
+            let _ = start_lock.unlock();
+            return Err(CliError::Server(format!(
+                "athenad exited prematurely with status {exit}"
+            )));
+        }
+        if let Ok((mode, ping, _info)) = query_daemon_ping_and_info(&socket_path) {
+            let out = json!({
+                "status": "started",
+                "socket": socket_path.to_string_lossy(),
+                "pid_file": pid_path.to_string_lossy(),
+                "mode": format!("{mode:04o}"),
+                "pid": ping.get("pid").and_then(Value::as_u64).unwrap_or(u64::from(child.id()))
+            });
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{out}").map_err(|e| CliError::Io(format!("write stdout: {e}")))?;
+            let _ = start_lock.unlock();
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = start_lock.unlock();
+            return Err(CliError::Server(format!(
+                "timed out waiting for athenad socket `{}`",
+                socket_path.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn run_daemon_status(socket: Option<PathBuf>) -> Result<(), CliError> {
+    let socket_path = socket.unwrap_or_else(default_socket_path);
+    let (mode, ping, info) = query_daemon_ping_and_info(&socket_path)?;
+    let out = json!({
+        "running": true,
+        "socket": socket_path.to_string_lossy(),
+        "mode": format!("{mode:04o}"),
+        "ping": ping,
+        "info": info
+    });
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{out}").map_err(|e| CliError::Io(format!("write stdout: {e}")))?;
+    Ok(())
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn run_daemon_stop(
+    socket: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
+    timeout_ms: u64,
+) -> Result<(), CliError> {
+    let socket_path = socket.unwrap_or_else(default_socket_path);
+    let pid_path = pid_file.unwrap_or_else(|| default_pid_path(&socket_path));
+    let lock_path = default_lock_path(&socket_path);
+
+    let pid_from_file = fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+
+    verify_socket_security(&socket_path).map_err(|e| CliError::Server(e.to_string()))?;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::Server(format!("tokio runtime: {e}")))?;
+
+    let resp = rt.block_on(async {
+        let mut client = UdsClient::connect(&socket_path).await.map_err(|e| {
+            CliError::Server(format!("connect UDS `{}`: {e}", socket_path.display()))
+        })?;
+        client
+            .shutdown()
+            .await
+            .map_err(|e| CliError::Server(format!("UDS shutdown RPC failed: {e}")))
+    })?;
+
+    if !resp.ok {
+        return Err(CliError::Server(format!(
+            "athenad shutdown returned error: {:?}",
+            resp.error
+        )));
+    }
+
+    let pid_from_rpc = resp
+        .result
+        .as_ref()
+        .and_then(|r| r.get("pid"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let target_pid = pid_from_rpc.or(pid_from_file);
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(200));
+    loop {
+        let lock_released = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => {
+                    let _ = f.unlock();
+                    true
+                }
+                Err(_) => false,
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        let socket_gone = !socket_path.exists();
+        let proc_exited = target_pid.is_none_or(|p| !is_pid_alive(p));
+        if lock_released && socket_gone && proc_exited {
+            let _ = fs::remove_file(&lock_path);
+            let out = json!({
+                "status": "stopped",
+                "socket": socket_path.to_string_lossy(),
+                "pid": target_pid,
+                "orphans": 0
+            });
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{out}").map_err(|e| CliError::Io(format!("write stdout: {e}")))?;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(CliError::Server(format!(
+                "athenad failed to exit cleanly within {timeout_ms}ms (pid={target_pid:?})"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gateway(
+    bind: String,
+    allowed_hosts: Vec<String>,
+    auth_secret_env: Option<String>,
+    auth_secret_file: Option<PathBuf>,
+    auth_secret_stdin: bool,
+    bearer_token_env: Option<String>,
+    socket: Option<PathBuf>,
+    allow_raw_html: bool,
+    max_concurrent: usize,
+    header_timeout_ms: u64,
+    body_timeout_ms: u64,
+    keep_alive_timeout_ms: u64,
+    backend_timeout_ms: u64,
+    max_body_bytes: usize,
+) -> Result<(), CliError> {
+    let secret = load_auth_secret(auth_secret_env, auth_secret_file, auth_secret_stdin)?;
+    let ed25519_seed = derive_ed25519_seed_from_secret(secret.as_bytes());
+    let auth = AuthConfig::new(secret.into_bytes(), 300)
+        .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+    let static_bearer_token = match bearer_token_env {
+        Some(var) => Some(env::var(&var).map_err(|_| {
+            CliError::InvalidArgument(format!("required bearer token env `{var}` is not set"))
+        })?),
+        None => None,
+    };
+
+    let timeouts = TimeoutPolicy {
+        header_read_timeout: Duration::from_millis(header_timeout_ms),
+        body_read_timeout: Duration::from_millis(body_timeout_ms),
+        keep_alive_timeout: Duration::from_millis(keep_alive_timeout_ms),
+        backend_execution_timeout: Duration::from_millis(backend_timeout_ms),
+        max_request_body_bytes: max_body_bytes,
+    };
+    timeouts
+        .validate()
+        .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(io::stderr)
+        .try_init();
+
+    let engine = build_default_gateway_engine(
+        ed25519_seed,
+        max_body_bytes,
+        backend_timeout_ms,
+        allow_raw_html,
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::Server(format!("failed starting tokio runtime: {e}")))?;
+
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(&bind)
+            .await
+            .map_err(|e| CliError::Server(format!("failed binding `{bind}`: {e}")))?;
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|e| CliError::Server(format!("local_addr failed: {e}")))?;
+
+        let host_entries = if allowed_hosts.is_empty() {
+            vec![bound_addr.to_string()]
+        } else {
+            allowed_hosts
+        };
+        let host_policy = HostAllowlistPolicy::new(host_entries)
+            .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+
+        let mut uds_handle = if let Some(ref sock_path) = socket {
+            let mut uds_cfg = UdsConfig::new(sock_path.clone());
+            uds_cfg.max_connections = max_concurrent.max(1);
+            Some(
+                UdsServerHandle::start(uds_cfg, Arc::clone(&engine))
+                    .await
+                    .map_err(|e| CliError::Server(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let mut gw_cfg = GatewayHttpConfig::new(bound_addr.to_string(), host_policy, auth, timeouts)
+            .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+        gw_cfg.static_bearer_token = static_bearer_token;
+        gw_cfg.max_connections = max_concurrent.max(1);
+        gw_cfg.uds_socket_path = socket.clone();
+
+        let http_handle = GatewayHttpHandle::start_with_listener(listener, gw_cfg, engine)
+            .map_err(|e| CliError::Server(e.to_string()))?;
+
+        let ready = json!({
+            "level": "info",
+            "event": "gateway_ready",
+            "bind_addr": http_handle.addr.to_string(),
+            "uds_socket": socket.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "protocols": ["mcp-2026-07-28", "mcp-2025-11-25", "utcp-1.0", "firecrawl-v2", "ag-ui-sse", "a2ui-0.8"],
+            "allocator": active_allocator(),
+            "parser_backend": build_info().parser_feature
+        });
+        let _ = writeln!(io::stderr(), "{ready}");
+
+        wait_for_shutdown_signal().await;
+        http_handle.shutdown().await;
+        if let Some(uds) = uds_handle.take() {
+            uds.shutdown().await;
+        }
+        Ok(())
+    })
+}
+
 fn run_info() -> Result<(), CliError> {
     let info = build_info();
     let json_str = serde_json::to_string_pretty(&info)
@@ -1153,6 +1804,8 @@ fn run() -> Result<(), CliError> {
             query,
             max_bytes,
             strict_utf8,
+            via_daemon,
+            socket,
         } => run_extract(
             &input,
             &base_url,
@@ -1160,6 +1813,66 @@ fn run() -> Result<(), CliError> {
             query.as_deref(),
             max_bytes,
             strict_utf8,
+            via_daemon,
+            socket,
+        ),
+        Commands::Daemon { action } => match action {
+            DaemonCommands::Serve {
+                socket,
+                pid_file,
+                max_connections,
+                idle_timeout_secs,
+            } => run_daemon_serve(socket, pid_file, max_connections, idle_timeout_secs),
+            DaemonCommands::Start {
+                socket,
+                pid_file,
+                max_connections,
+                idle_timeout_secs,
+                wait_timeout_ms,
+            } => run_daemon_start(
+                socket,
+                pid_file,
+                max_connections,
+                idle_timeout_secs,
+                wait_timeout_ms,
+            ),
+            DaemonCommands::Status { socket } => run_daemon_status(socket),
+            DaemonCommands::Stop {
+                socket,
+                pid_file,
+                timeout_ms,
+            } => run_daemon_stop(socket, pid_file, timeout_ms),
+        },
+        Commands::Gateway {
+            bind,
+            allowed_hosts,
+            auth_secret_env,
+            auth_secret_file,
+            auth_secret_stdin,
+            bearer_token_env,
+            socket,
+            allow_raw_html,
+            max_concurrent,
+            header_timeout_ms,
+            body_timeout_ms,
+            keep_alive_timeout_ms,
+            backend_timeout_ms,
+            max_body_bytes,
+        } => run_gateway(
+            bind,
+            allowed_hosts,
+            auth_secret_env,
+            auth_secret_file,
+            auth_secret_stdin,
+            bearer_token_env,
+            socket,
+            allow_raw_html,
+            max_concurrent,
+            header_timeout_ms,
+            body_timeout_ms,
+            keep_alive_timeout_ms,
+            backend_timeout_ms,
+            max_body_bytes,
         ),
         Commands::ServeMcp {
             bind,

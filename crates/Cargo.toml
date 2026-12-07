@@ -7,6 +7,7 @@ members = [
     "athena-net",
     "athena-legal",
     "athena-mcp",
+    "athena-gateway",
     "athena-cli",
 ]
 
@@ -31,6 +32,7 @@ athena-rank = { path = "athena-rank", version = "=0.1.0" }
 athena-net = { path = "athena-net", version = "=0.1.0" }
 athena-legal = { path = "athena-legal", version = "=0.1.0" }
 athena-mcp = { path = "athena-mcp", version = "=0.1.0" }
+athena-gateway = { path = "athena-gateway", version = "=0.1.0" }
 
 # Core data, hashing, parsing & text normalization
 url = { version = "2.5.9", features = ["serde"] }

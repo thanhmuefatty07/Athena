@@ -309,3 +309,146 @@ fn ath_09_11_serve_mcp_loads_secret_from_file_and_drains_cleanly_on_sigterm() {
         "expected mcp_server_draining event, got: {drain_line}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_daemon_start_status_extract_via_daemon_and_stop_zero_orphans() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let run_dir = std::path::PathBuf::from(format!("/tmp/athena-cli-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&run_dir);
+    std::fs::create_dir_all(&run_dir).expect("create run_dir");
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    let sock = run_dir.join("athenad.sock");
+    let sock_str = sock.to_str().expect("utf8 sock");
+
+    // 1. `extract --via-daemon` when daemon is NOT running falls back cleanly to local `athena-core`
+    let html = b"<html><head><title>Daemon Fallback</title></head><body><main><p>Clean local fallback works.</p></main></body></html>";
+    let mut fb = Command::new(athena_bin())
+        .args([
+            "extract",
+            "-",
+            "--base-url",
+            "https://example.org/fb",
+            "--via-daemon",
+            "--socket",
+            sock_str,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fallback extract");
+    fb.stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(html)
+        .expect("write");
+    let fb_out = fb.wait_with_output().expect("wait fallback");
+    assert!(
+        fb_out.status.success(),
+        "fallback stderr: {}",
+        String::from_utf8_lossy(&fb_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&fb_out.stdout).contains("Clean local fallback works."));
+
+    // 2. `athena daemon start` starts athenad safely and enforces 0600 socket mode
+    let start_out = Command::new(athena_bin())
+        .args(["daemon", "start", "--socket", sock_str])
+        .output()
+        .expect("daemon start");
+    assert!(
+        start_out.status.success(),
+        "daemon start stderr: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).expect("start json");
+    assert_eq!(start_json["status"].as_str(), Some("started"));
+    assert_eq!(start_json["mode"].as_str(), Some("0600"));
+    let pid = start_json["pid"].as_u64().expect("pid");
+
+    let sock_meta = std::fs::symlink_metadata(&sock).expect("socket metadata");
+    assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
+
+    // Calling `daemon start` a second time attaches safely without launching a duplicate
+    let start_again = Command::new(athena_bin())
+        .args(["daemon", "start", "--socket", sock_str])
+        .output()
+        .expect("daemon start idempotent");
+    assert!(start_again.status.success());
+    let again_json: Value = serde_json::from_slice(&start_again.stdout).expect("again json");
+    assert_eq!(again_json["status"].as_str(), Some("already_running"));
+    assert_eq!(again_json["pid"].as_u64(), Some(pid));
+
+    // 3. `athena daemon status` queries ping/info over AF_UNIX UDS
+    let status_out = Command::new(athena_bin())
+        .args(["daemon", "status", "--socket", sock_str])
+        .output()
+        .expect("daemon status");
+    assert!(status_out.status.success());
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("status json");
+    assert_eq!(status_json["running"].as_bool(), Some(true));
+    assert_eq!(status_json["mode"].as_str(), Some("0600"));
+    assert_eq!(status_json["ping"]["pong"].as_bool(), Some(true));
+
+    // 4. `athena extract --via-daemon` uses fast UDS path when athenad is running
+    let mut via = Command::new(athena_bin())
+        .args([
+            "extract",
+            "-",
+            "--base-url",
+            "https://example.org/uds",
+            "--via-daemon",
+            "--socket",
+            sock_str,
+            "--format",
+            "toon",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn via-daemon extract");
+    via.stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"<html><head><title>UDS Fast</title></head><body><main><p>Extracted via athenad UDS.</p></main></body></html>")
+        .expect("write");
+    let via_out = via.wait_with_output().expect("wait via");
+    assert!(
+        via_out.status.success(),
+        "via stderr: {}",
+        String::from_utf8_lossy(&via_out.stderr)
+    );
+    let via_stdout = String::from_utf8_lossy(&via_out.stdout);
+    assert!(via_stdout.contains("Extracted via athenad UDS."));
+    assert!(via_stdout.contains("chunks["));
+
+    // 5. `athena daemon stop` performs clean UDS shutdown and leaves 0 orphan processes
+    let stop_out = Command::new(athena_bin())
+        .args(["daemon", "stop", "--socket", sock_str])
+        .output()
+        .expect("daemon stop");
+    assert!(
+        stop_out.status.success(),
+        "daemon stop stderr: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stop_json: Value = serde_json::from_slice(&stop_out.stdout).expect("stop json");
+    assert_eq!(stop_json["status"].as_str(), Some("stopped"));
+    assert_eq!(stop_json["orphans"].as_u64(), Some(0));
+    assert!(!sock.exists(), "socket must be cleaned up on stop");
+
+    let alive = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("kill -0");
+    assert!(
+        !alive.success(),
+        "daemon pid {pid} must not remain as orphan"
+    );
+
+    let _ = std::fs::remove_dir_all(&run_dir);
+}
