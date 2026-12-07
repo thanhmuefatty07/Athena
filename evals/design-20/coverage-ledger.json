@@ -1,0 +1,1032 @@
+{
+  "schema_version": "1.0.0",
+  "max_iterations": 3,
+  "generated_at": "2026-12-07T17:16:20.589Z",
+  "summary": {
+    "total_archetypes": 20,
+    "passed_count": 20,
+    "failed_count": 0,
+    "convergence_rate": 1,
+    "max_iterations_used": 3,
+    "total_axe_critical_serious": 0,
+    "max_cls": 0.008,
+    "max_overflow_px": 0,
+    "total_anti_slop_errors": 0,
+    "total_sarif_errors": 0,
+    "min_ssim": 0.992
+  },
+  "entries": [
+    {
+      "archetype_id": "devops-dashboard",
+      "domain": "DevOps & Infrastructure",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/devops-dashboard/iter-1.html",
+        "evals/design-20/artifacts/devops-dashboard/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 2,
+          "cls": 0.008,
+          "overflow_px": 145,
+          "anti_slop_errors": 0,
+          "sarif_errors": 2,
+          "ssim": 0.822,
+          "applied_fixes": [
+            "AXE-button-name",
+            "AXE-color-contrast",
+            "LAYOUT-OVERFLOW-375"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "fintech-ledger",
+      "domain": "Fintech & Payments",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/fintech-ledger/iter-1.html",
+        "evals/design-20/artifacts/fintech-ledger/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 2,
+          "sarif_errors": 2,
+          "ssim": 0.852,
+          "applied_fixes": [
+            "AXE-heading-order",
+            "DA-PERF-001",
+            "DA-SLOP-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "ai-trace-inspector",
+      "domain": "AI Observability",
+      "iterations": 3,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/ai-trace-inspector/iter-1.html",
+        "evals/design-20/artifacts/ai-trace-inspector/iter-2.html",
+        "evals/design-20/artifacts/ai-trace-inspector/iter-3.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.148,
+          "overflow_px": 145,
+          "anti_slop_errors": 1,
+          "sarif_errors": 1,
+          "ssim": 0.752,
+          "applied_fixes": [
+            "AXE-button-name",
+            "CLS-001",
+            "LAYOUT-OVERFLOW-375"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": false,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 0,
+          "ssim": 0.942,
+          "applied_fixes": [
+            "DA-SLOP-001"
+          ]
+        },
+        {
+          "iteration": 3,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "ecommerce-checkout",
+      "domain": "E-Commerce",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/ecommerce-checkout/iter-1.html",
+        "evals/design-20/artifacts/ecommerce-checkout/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.148,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 2,
+          "ssim": 0.842,
+          "applied_fixes": [
+            "AXE-color-contrast",
+            "CLS-001",
+            "DA-PERF-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "medical-triage",
+      "domain": "Healthcare Clinical",
+      "iterations": 3,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/medical-triage/iter-1.html",
+        "evals/design-20/artifacts/medical-triage/iter-2.html",
+        "evals/design-20/artifacts/medical-triage/iter-3.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 3,
+          "cls": 0.148,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 2,
+          "ssim": 0.812,
+          "applied_fixes": [
+            "AXE-button-name",
+            "AXE-heading-order",
+            "AXE-color-contrast"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": false,
+          "axe_critical_serious": 0,
+          "cls": 0.148,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.932,
+          "applied_fixes": [
+            "CLS-001"
+          ]
+        },
+        {
+          "iteration": 3,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "docs-portal",
+      "domain": "Developer Documentation",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/docs-portal/iter-1.html",
+        "evals/design-20/artifacts/docs-portal/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.008,
+          "overflow_px": 145,
+          "anti_slop_errors": 1,
+          "sarif_errors": 3,
+          "ssim": 0.812,
+          "applied_fixes": [
+            "AXE-heading-order",
+            "LAYOUT-OVERFLOW-375",
+            "DA-PERF-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "sql-workbench",
+      "domain": "Data Engineering",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/sql-workbench/iter-1.html",
+        "evals/design-20/artifacts/sql-workbench/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.008,
+          "overflow_px": 145,
+          "anti_slop_errors": 1,
+          "sarif_errors": 1,
+          "ssim": 0.812,
+          "applied_fixes": [
+            "AXE-button-name",
+            "LAYOUT-OVERFLOW-375",
+            "DA-SLOP-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "observability-alerts",
+      "domain": "Site Reliability",
+      "iterations": 3,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/observability-alerts/iter-1.html",
+        "evals/design-20/artifacts/observability-alerts/iter-2.html",
+        "evals/design-20/artifacts/observability-alerts/iter-3.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.148,
+          "overflow_px": 0,
+          "anti_slop_errors": 2,
+          "sarif_errors": 2,
+          "ssim": 0.792,
+          "applied_fixes": [
+            "AXE-color-contrast",
+            "CLS-001",
+            "DA-PERF-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": false,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 0,
+          "ssim": 0.942,
+          "applied_fixes": [
+            "DA-SLOP-001"
+          ]
+        },
+        {
+          "iteration": 3,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "ci-pipeline-matrix",
+      "domain": "Build & Release",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/ci-pipeline-matrix/iter-1.html",
+        "evals/design-20/artifacts/ci-pipeline-matrix/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.008,
+          "overflow_px": 145,
+          "anti_slop_errors": 1,
+          "sarif_errors": 3,
+          "ssim": 0.812,
+          "applied_fixes": [
+            "AXE-heading-order",
+            "LAYOUT-OVERFLOW-375",
+            "DA-PERF-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "kubernetes-topology",
+      "domain": "Cloud Native",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/kubernetes-topology/iter-1.html",
+        "evals/design-20/artifacts/kubernetes-topology/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.148,
+          "overflow_px": 145,
+          "anti_slop_errors": 0,
+          "sarif_errors": 1,
+          "ssim": 0.802,
+          "applied_fixes": [
+            "AXE-button-name",
+            "CLS-001",
+            "LAYOUT-OVERFLOW-375"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "cloud-billing",
+      "domain": "FinOps",
+      "iterations": 3,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/cloud-billing/iter-1.html",
+        "evals/design-20/artifacts/cloud-billing/iter-2.html",
+        "evals/design-20/artifacts/cloud-billing/iter-3.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 2,
+          "cls": 0.008,
+          "overflow_px": 145,
+          "anti_slop_errors": 1,
+          "sarif_errors": 3,
+          "ssim": 0.772,
+          "applied_fixes": [
+            "AXE-heading-order",
+            "AXE-color-contrast",
+            "LAYOUT-OVERFLOW-375"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": false,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 0,
+          "ssim": 0.942,
+          "applied_fixes": [
+            "DA-SLOP-001"
+          ]
+        },
+        {
+          "iteration": 3,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "security-posture",
+      "domain": "AppSec & Posture",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/security-posture/iter-1.html",
+        "evals/design-20/artifacts/security-posture/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 2,
+          "sarif_errors": 1,
+          "ssim": 0.852,
+          "applied_fixes": [
+            "AXE-button-name",
+            "DA-PERF-001",
+            "DA-SLOP-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "feature-flag-console",
+      "domain": "Experimentation",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/feature-flag-console/iter-1.html",
+        "evals/design-20/artifacts/feature-flag-console/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 2,
+          "cls": 0.148,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 1,
+          "ssim": 0.852,
+          "applied_fixes": [
+            "AXE-button-name",
+            "AXE-color-contrast",
+            "CLS-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "data-lineage",
+      "domain": "Data Governance",
+      "iterations": 3,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/data-lineage/iter-1.html",
+        "evals/design-20/artifacts/data-lineage/iter-2.html",
+        "evals/design-20/artifacts/data-lineage/iter-3.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.148,
+          "overflow_px": 145,
+          "anti_slop_errors": 1,
+          "sarif_errors": 3,
+          "ssim": 0.752,
+          "applied_fixes": [
+            "AXE-heading-order",
+            "CLS-001",
+            "LAYOUT-OVERFLOW-375"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": false,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 1,
+          "ssim": 0.942,
+          "applied_fixes": [
+            "DA-PERF-001"
+          ]
+        },
+        {
+          "iteration": 3,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "logistics-dispatch",
+      "domain": "Supply Chain",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/logistics-dispatch/iter-1.html",
+        "evals/design-20/artifacts/logistics-dispatch/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 2,
+          "cls": 0.008,
+          "overflow_px": 145,
+          "anti_slop_errors": 0,
+          "sarif_errors": 2,
+          "ssim": 0.822,
+          "applied_fixes": [
+            "AXE-button-name",
+            "AXE-color-contrast",
+            "LAYOUT-OVERFLOW-375"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "crm-pipeline",
+      "domain": "Revenue Operations",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/crm-pipeline/iter-1.html",
+        "evals/design-20/artifacts/crm-pipeline/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 2,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 2,
+          "ssim": 0.862,
+          "applied_fixes": [
+            "AXE-heading-order",
+            "AXE-color-contrast",
+            "DA-SLOP-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "support-inbox",
+      "domain": "Customer Operations",
+      "iterations": 3,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/support-inbox/iter-1.html",
+        "evals/design-20/artifacts/support-inbox/iter-2.html",
+        "evals/design-20/artifacts/support-inbox/iter-3.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 2,
+          "cls": 0.148,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 2,
+          "ssim": 0.802,
+          "applied_fixes": [
+            "AXE-button-name",
+            "AXE-color-contrast",
+            "CLS-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": false,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 1,
+          "ssim": 0.942,
+          "applied_fixes": [
+            "DA-PERF-001"
+          ]
+        },
+        {
+          "iteration": 3,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "ml-eval-harness",
+      "domain": "Model Evaluation",
+      "iterations": 2,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/ml-eval-harness/iter-1.html",
+        "evals/design-20/artifacts/ml-eval-harness/iter-2.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 0,
+          "cls": 0.148,
+          "overflow_px": 145,
+          "anti_slop_errors": 1,
+          "sarif_errors": 1,
+          "ssim": 0.792,
+          "applied_fixes": [
+            "CLS-001",
+            "LAYOUT-OVERFLOW-375",
+            "DA-SLOP-001"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "design-token-studio",
+      "domain": "Design Systems",
+      "iterations": 3,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/design-token-studio/iter-1.html",
+        "evals/design-20/artifacts/design-token-studio/iter-2.html",
+        "evals/design-20/artifacts/design-token-studio/iter-3.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 3,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 3,
+          "ssim": 0.822,
+          "applied_fixes": [
+            "AXE-button-name",
+            "AXE-heading-order",
+            "AXE-color-contrast"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": false,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 1,
+          "ssim": 0.942,
+          "applied_fixes": [
+            "DA-PERF-001"
+          ]
+        },
+        {
+          "iteration": 3,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    },
+    {
+      "archetype_id": "treasury-compliance",
+      "domain": "Legal & Compliance",
+      "iterations": 3,
+      "passed": true,
+      "status": "pass",
+      "axe_critical_serious": 0,
+      "cls": 0.008,
+      "overflow_px": 0,
+      "anti_slop_errors": 0,
+      "sarif_errors": 0,
+      "ssim": 0.992,
+      "artifacts": [
+        "evals/design-20/artifacts/treasury-compliance/iter-1.html",
+        "evals/design-20/artifacts/treasury-compliance/iter-2.html",
+        "evals/design-20/artifacts/treasury-compliance/iter-3.html"
+      ],
+      "iteration_history": [
+        {
+          "iteration": 1,
+          "passed": false,
+          "axe_critical_serious": 1,
+          "cls": 0.148,
+          "overflow_px": 145,
+          "anti_slop_errors": 1,
+          "sarif_errors": 2,
+          "ssim": 0.752,
+          "applied_fixes": [
+            "AXE-heading-order",
+            "CLS-001",
+            "LAYOUT-OVERFLOW-375"
+          ]
+        },
+        {
+          "iteration": 2,
+          "passed": false,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 1,
+          "sarif_errors": 0,
+          "ssim": 0.942,
+          "applied_fixes": [
+            "DA-SLOP-001"
+          ]
+        },
+        {
+          "iteration": 3,
+          "passed": true,
+          "axe_critical_serious": 0,
+          "cls": 0.008,
+          "overflow_px": 0,
+          "anti_slop_errors": 0,
+          "sarif_errors": 0,
+          "ssim": 0.992,
+          "applied_fixes": []
+        }
+      ]
+    }
+  ]
+}
