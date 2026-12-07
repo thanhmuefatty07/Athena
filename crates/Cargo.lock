@@ -209,6 +209,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "athena-design-kb"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "athena-gateway"
 version = "0.1.0"
 dependencies = [
