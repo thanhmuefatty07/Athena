@@ -1,0 +1,46 @@
+package athena:sandbox@0.1.0;
+
+interface toon-filter {
+    record doc-record {
+        id: string,
+        title: string,
+        url: string,
+        raw-bytes: u64,
+        score: f32,
+        text: string,
+    }
+
+    record filter-options {
+        min-score: f32,
+        max-title-chars: u32,
+        max-snippet-chars: u32,
+        include-snippet: bool,
+    }
+
+    /// Filter and format a single document record into compact TOON.
+    filter-doc: func(doc: doc-record, opts: filter-options) -> string;
+
+    /// Filter, score-threshold, and format a batch of document records into tabular TOON.
+    filter-batch: func(docs: list<doc-record>, opts: filter-options) -> string;
+}
+
+interface trap-suite {
+    /// 1. Infinite loop -> caught deterministically by fuel exhaustion.
+    trap-infinite-loop: func() -> string;
+    /// 2. Slow/blocking spin -> caught deterministically by epoch interruption deadline.
+    trap-blocking-spin: func() -> string;
+    /// 3. Memory bomb (>64 MiB) -> caught deterministically by StoreLimits.
+    trap-memory-bomb: func() -> string;
+    /// 4. Unauthorized filesystem open (/etc/passwd) -> denied (0 preopens).
+    trap-fs-open: func() -> result<string, string>;
+    /// 5. Unauthorized network connect (169.254.169.254 / 127.0.0.1) -> denied (0 sockets).
+    trap-net-connect: func() -> result<string, string>;
+}
+
+world sandbox-filter {
+    export toon-filter;
+}
+
+world sandbox-traps {
+    export trap-suite;
+}

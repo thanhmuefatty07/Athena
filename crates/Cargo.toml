@@ -8,6 +8,7 @@ members = [
     "athena-legal",
     "athena-mcp",
     "athena-cli",
+    "athena-sandbox",
 ]
 
 [workspace.package]
@@ -73,6 +74,10 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 clap = { version = "4.6", features = ["derive"] }
+
+# WASI-P2 in-process sandbox runtime
+wasmtime = { version = "51.0.0", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "pooling-allocator", "cache", "std", "parallel-compilation"] }
+wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p2"] }
 
 # Optional neural reranking (pure rustls, zero native-tls)
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
