@@ -9,9 +9,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use url::Url;
 
-pub use athena_net::ip_policy::{
-    is_denied_metadata_hostname, is_public_candidate as is_public_ip,
-};
+pub use athena_net::ip_policy::{is_denied_metadata_hostname, is_public_candidate as is_public_ip};
 
 /// Headers allowed to survive into a denied (`R0`) response (`F-LEGAL-01`).
 pub const SAFE_DENIED_HEADERS: [&str; 2] = ["retry-after", "content-type"];
@@ -163,8 +161,8 @@ pub fn validate_acquisition_url(
     raw_url: &str,
     policy: &UrlValidationPolicy,
 ) -> LegalResult<(Url, String)> {
-    let target = validate_and_canonicalize_url(raw_url, &policy.to_ssrf_policy())
-        .map_err(map_ssrf_error)?;
+    let target =
+        validate_and_canonicalize_url(raw_url, &policy.to_ssrf_policy()).map_err(map_ssrf_error)?;
     let authority_host = if matches!(target.literal_ip, Some(IpAddr::V6(_))) {
         format!("[{}]", target.host)
     } else {

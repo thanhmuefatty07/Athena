@@ -66,9 +66,8 @@ impl WalSink {
             Ok(())
         })();
         let unlock_res = self.file.unlock();
-        write_res.map_err(|e| {
-            LegalError::Ledger(format!("write WAL `{}`: {e}", self.path.display()))
-        })?;
+        write_res
+            .map_err(|e| LegalError::Ledger(format!("write WAL `{}`: {e}", self.path.display())))?;
         unlock_res.map_err(|e| {
             LegalError::Ledger(format!("unlock WAL `{}`: {e}", self.path.display()))
         })?;
@@ -147,9 +146,7 @@ impl RightsLedger {
             .write(true)
             .truncate(false)
             .open(&path_buf)
-            .map_err(|e| {
-                LegalError::Ledger(format!("open WAL `{}`: {e}", path_buf.display()))
-            })?;
+            .map_err(|e| LegalError::Ledger(format!("open WAL `{}`: {e}", path_buf.display())))?;
 
         file.lock()
             .map_err(|e| LegalError::Ledger(format!("lock WAL on open: {e}")))?;

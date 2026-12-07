@@ -34,6 +34,7 @@ fn ath_01_31_metadata_azure_internal_local_home_arpa_blocked_even_in_domain() {
         "https://metadata.tencentyun.com/latest/meta-data/",
         "https://metadata.packet.net/metadata",
         "https://sub.metadata.azure.internal/",
+        "https://168.63.129.16/machine?comp=goalstate",
     ] {
         assert!(
             validate_and_canonicalize_url(bad, &policy).is_err(),
@@ -45,6 +46,10 @@ fn ath_01_31_metadata_azure_internal_local_home_arpa_blocked_even_in_domain() {
     for bad in [
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://metadata.azure.internal/metadata/instance",
+        "http://168.63.129.16/machine?comp=goalstate",
+        "http://[::ffff:168.63.129.16]/",
+        "http://[64:ff9b::168.63.129.16]/",
+        "http://[2002:a83f:8110::1]/",
         "http://169.254.169.254/latest/meta-data/",
         "http://[fe80::1]/",
         "http://[fd00:ec2::254]/",
@@ -83,10 +88,9 @@ async fn ath_35_async_dns_respects_deadline_and_populates_bounded_ttl_cache() {
 
     // Valid deadline resolves localhost async and populates bounded TTL cache
     let ok_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let pinned =
-        resolve_and_pin_target_with_deadline(&target, &policy, ok_deadline, Some(&cache))
-            .await
-            .expect("resolve localhost");
+    let pinned = resolve_and_pin_target_with_deadline(&target, &policy, ok_deadline, Some(&cache))
+        .await
+        .expect("resolve localhost");
     assert!(!pinned.resolved_addrs.is_empty());
     assert_eq!(cache.len(), 1);
 }
@@ -114,11 +118,15 @@ async fn ath_18_deduplicates_accept_and_if_none_match_and_enforces_single_total_
                 if first_line.contains("/dedup") {
                     cap.lock().unwrap().push(req_str);
                     let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
                         .await;
                 } else if first_line.contains("/slow-drip") {
                     let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                        )
                         .await;
                     for _ in 0..10 {
                         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -211,23 +219,58 @@ async fn ath_02_quinn_pooling_reuses_single_udp_port_and_cuts_p50_latency_10x() 
 
     for args in [
         vec![
-            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-nodes", "-days", "1", "-subj", "/CN=Athena Test CA",
-            "-keyout", ca_key.to_str().unwrap(), "-out", ca_pem.to_str().unwrap(),
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Athena Test CA",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_pem.to_str().unwrap(),
         ],
         vec![
-            "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-nodes", "-subj", "/CN=localhost",
-            "-keyout", srv_key.to_str().unwrap(), "-out", srv_csr.to_str().unwrap(),
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            srv_key.to_str().unwrap(),
+            "-out",
+            srv_csr.to_str().unwrap(),
         ],
         vec![
-            "x509", "-req", "-in", srv_csr.to_str().unwrap(),
-            "-CA", ca_pem.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(),
-            "-CAcreateserial", "-out", srv_pem.to_str().unwrap(), "-days", "1",
-            "-extfile", ext.to_str().unwrap(),
+            "x509",
+            "-req",
+            "-in",
+            srv_csr.to_str().unwrap(),
+            "-CA",
+            ca_pem.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            srv_pem.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            ext.to_str().unwrap(),
         ],
     ] {
-        let status = Command::new("openssl").args(args).status().expect("openssl");
+        let status = Command::new("openssl")
+            .args(args)
+            .status()
+            .expect("openssl");
         assert!(status.success());
     }
 
@@ -235,13 +278,14 @@ async fn ath_02_quinn_pooling_reuses_single_udp_port_and_cuts_p50_latency_10x() 
     let srv_der = CertificateDer::from_pem_file(&srv_pem).expect("srv");
     let key_der = PrivateKeyDer::from_pem_file(&srv_key).expect("key");
 
-    let mut server_tls =
-        quinn::rustls::ServerConfig::builder_with_provider(athena_net::http::active_rustls_provider())
-            .with_safe_default_protocol_versions()
-            .expect("tls versions")
-            .with_no_client_auth()
-            .with_single_cert(vec![srv_der, ca_der.clone()], key_der)
-            .expect("single cert");
+    let mut server_tls = quinn::rustls::ServerConfig::builder_with_provider(
+        athena_net::http::active_rustls_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_no_client_auth()
+    .with_single_cert(vec![srv_der, ca_der.clone()], key_der)
+    .expect("single cert");
     server_tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic_srv_crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).expect("quic srv crypto");
@@ -276,7 +320,8 @@ async fn ath_02_quinn_pooling_reuses_single_udp_port_and_cuts_p50_latency_10x() 
                             tokio::spawn(async move {
                                 if let Ok((_req, mut stream)) = resolver.resolve_request().await {
                                     let _ = stream.send_response(Default::default()).await;
-                                    let _ = stream.send_data(Bytes::from_static(b"H3_POOLED")).await;
+                                    let _ =
+                                        stream.send_data(Bytes::from_static(b"H3_POOLED")).await;
                                     let _ = stream.finish().await;
                                 }
                             });
@@ -334,12 +379,18 @@ async fn ath_02_quinn_pooling_reuses_single_udp_port_and_cuts_p50_latency_10x() 
             .await
             .expect("pooled h3");
         assert_eq!(resp.body.as_ref(), b"H3_POOLED");
-        assert_eq!(resp.tls_backend.as_deref(), Some(active_tls_backend().as_str()));
+        assert_eq!(
+            resp.tls_backend.as_deref(),
+            Some(active_tls_backend().as_str())
+        );
         warm_us.push(t0.elapsed().as_micros());
     }
 
     let unique_ports = observed_ports.lock().unwrap().len();
-    assert_eq!(unique_ports, 1, "expected 1 pooled UDP port across 20 reqs, got {unique_ports}");
+    assert_eq!(
+        unique_ports, 1,
+        "expected 1 pooled UDP port across 20 reqs, got {unique_ports}"
+    );
     assert_eq!(transport.h3_pool_len(), 1);
 
     raw_cold_us.sort_unstable();
@@ -363,8 +414,14 @@ async fn ath_02_quinn_pooling_reuses_single_udp_port_and_cuts_p50_latency_10x() 
     bad_policy.allowed_hosts = None;
     let bad_transport = HardenedHttpTransport::new(NetConfig::default(), bad_policy)
         .with_custom_root_cert_der(ca_der.as_ref().to_vec());
-    let bad_url = Url::parse(&format!("https://wrong.example.org:{}/", server_addr.port())).unwrap();
-    let bad_res = bad_transport.fetch_http3_pinned(get_request(bad_url), server_addr).await;
+    let bad_url = Url::parse(&format!(
+        "https://wrong.example.org:{}/",
+        server_addr.port()
+    ))
+    .unwrap();
+    let bad_res = bad_transport
+        .fetch_http3_pinned(get_request(bad_url), server_addr)
+        .await;
     assert!(bad_res.is_err(), "H3 MUST reject mismatched TLS SAN");
 
     server_task.abort();
@@ -422,8 +479,14 @@ fn ath_17_33_rfc9111_no_cache_max_age_0_expires_and_vary() {
         Some("text/html".to_owned()),
         None,
         vec![
-            ("date".to_owned(), "Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),
-            ("expires".to_owned(), "Wed, 21 Oct 2015 07:27:00 GMT".to_owned()),
+            (
+                "date".to_owned(),
+                "Wed, 21 Oct 2015 07:28:00 GMT".to_owned(),
+            ),
+            (
+                "expires".to_owned(),
+                "Wed, 21 Oct 2015 07:27:00 GMT".to_owned(),
+            ),
         ],
         &[],
         Bytes::from_static(b"old"),
@@ -442,8 +505,14 @@ fn ath_17_33_rfc9111_no_cache_max_age_0_expires_and_vary() {
         Some("text/html".to_owned()),
         None,
         vec![
-            ("date".to_owned(), "Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),
-            ("expires".to_owned(), "Wed, 21 Oct 2015 07:30:00 GMT".to_owned()),
+            (
+                "date".to_owned(),
+                "Wed, 21 Oct 2015 07:28:00 GMT".to_owned(),
+            ),
+            (
+                "expires".to_owned(),
+                "Wed, 21 Oct 2015 07:30:00 GMT".to_owned(),
+            ),
         ],
         &[],
         Bytes::from_static(b"fresh"),
@@ -470,11 +539,19 @@ fn ath_17_33_rfc9111_no_cache_max_age_0_expires_and_vary() {
     );
     cache.insert(k_vary.clone(), src_vary, 1_000);
     assert!(matches!(
-        cache.lookup_rfc9111(&k_vary, &[("accept-language".to_owned(), "en-US".to_owned())], 1_001),
+        cache.lookup_rfc9111(
+            &k_vary,
+            &[("accept-language".to_owned(), "en-US".to_owned())],
+            1_001
+        ),
         LookupResult::FreshHit(_)
     ));
     assert!(matches!(
-        cache.lookup_rfc9111(&k_vary, &[("accept-language".to_owned(), "fr-FR".to_owned())], 1_001),
+        cache.lookup_rfc9111(
+            &k_vary,
+            &[("accept-language".to_owned(), "fr-FR".to_owned())],
+            1_001
+        ),
         LookupResult::Miss
     ));
 
@@ -492,17 +569,34 @@ fn ath_17_33_rfc9111_no_cache_max_age_0_expires_and_vary() {
         let mut idx = 1usize;
         while c.shard_index(&k_other) == s_protect {
             idx += 1;
-            k_other = SourceKey::new(format!("https://example.org/other-{idx}"), "t", "p", false, false);
+            k_other = SourceKey::new(
+                format!("https://example.org/other-{idx}"),
+                "t",
+                "p",
+                false,
+                false,
+            );
         }
 
-        c.insert(k_protect.clone(), CachedSource::with_exact_base_bytes(None, 1, 150), 1);
-        c.insert(k_other.clone(), CachedSource::with_exact_base_bytes(None, 2, 200), 2);
+        c.insert(
+            k_protect.clone(),
+            CachedSource::with_exact_base_bytes(None, 1, 150),
+            1,
+        );
+        c.insert(
+            k_other.clone(),
+            CachedSource::with_exact_base_bytes(None, 2, 200),
+            2,
+        );
         assert!(matches!(c.lookup(&k_other, 3), LookupResult::FreshHit(_)));
 
         let outcome = c.get_or_init_prepared_rank(&k_protect, 4, |_| {
             PreparedRank::with_retained_bytes(2, 250)
         });
-        assert!(matches!(outcome, PreparedRankInitOutcome::InitializedAndAccounted { .. }));
+        assert!(matches!(
+            outcome,
+            PreparedRankInitOutcome::InitializedAndAccounted { .. }
+        ));
         assert!(matches!(c.lookup(&k_protect, 5), LookupResult::FreshHit(_)));
         let snap = c.accounting_snapshot();
         assert_eq!(snap.entries, snap.exact_entry_count);
@@ -531,5 +625,41 @@ fn ath_37_soft_block_detector_catches_403_cloudflare_body_and_datadome() {
             1,
         ),
         FetchOutcomeKind::SoftBlockChallenge
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ath_35_hickory_async_dns_cancels_cleanly_at_deadline_on_blackhole_udp() {
+    use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
+    use tokio::net::UdpSocket;
+
+    let blackhole = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp");
+    let ns_addr = blackhole.local_addr().expect("udp addr");
+    let mut conn = ConnectionConfig::udp();
+    conn.port = ns_addr.port();
+    let ns = NameServerConfig::new(ns_addr.ip(), true, vec![conn]);
+    let resolver_cfg = ResolverConfig::from_parts(None, Vec::new(), vec![ns]);
+
+    let policy = SsrfPolicy::strict();
+    let target = validate_and_canonicalize_url("https://unresponsive.example.com/doc", &policy)
+        .expect("valid target");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+    let t0 = Instant::now();
+    let res = athena_net::ip_policy::resolve_and_pin_target_with_config_and_deadline(
+        &target,
+        &policy,
+        deadline,
+        None,
+        Some(resolver_cfg),
+    )
+    .await;
+    assert!(
+        matches!(res, Err(SsrfError::DnsTimeout(_))),
+        "unresponsive UDP nameserver MUST cancel cleanly with DnsTimeout, got {res:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(300),
+        "async DNS cancellation took too long: {:?}",
+        t0.elapsed()
     );
 }

@@ -605,8 +605,7 @@ impl HardenedHttpTransport {
         let deadline = tokio::time::Instant::now() + timeout;
 
         let target = validate_and_canonicalize_url(req.url.as_str(), &self.ssrf_policy)?;
-        let pool_key =
-            validate_resolved_addrs(&target, &[pinned_addr], &self.ssrf_policy)?;
+        let pool_key = validate_resolved_addrs(&target, &[pinned_addr], &self.ssrf_policy)?;
         let dial_addr = pool_key.resolved_addrs[0];
         let max_body = req.max_body_bytes.min(self.config.max_body_bytes).max(1);
 
@@ -635,9 +634,7 @@ impl HardenedHttpTransport {
             let mut attempt = 0u8;
             let mut req_stream = loop {
                 attempt += 1;
-                let mut send_request = self
-                    .acquire_h3_sender(&h3_key, timeout, deadline)
-                    .await?;
+                let mut send_request = self.acquire_h3_sender(&h3_key, timeout, deadline).await?;
                 let http_req = http_req_template.clone();
 
                 match send_request.send_request(http_req).await {

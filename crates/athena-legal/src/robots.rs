@@ -24,10 +24,12 @@ pub fn robots_origin_key(url: &Url) -> String {
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let port = url.port_or_known_default().unwrap_or(match scheme.as_str() {
-        "http" => 80,
-        _ => 443,
-    });
+    let port = url
+        .port_or_known_default()
+        .unwrap_or(match scheme.as_str() {
+            "http" => 80,
+            _ => 443,
+        });
     format!("{scheme}://{host}:{port}")
 }
 

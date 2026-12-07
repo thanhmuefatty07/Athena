@@ -620,7 +620,13 @@ impl ZeroBypassAcquirer {
         self.robots_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .put(&origin_key, policy.clone(), ttl_ms, self.now_ms(), is_negative);
+            .put(
+                &origin_key,
+                policy.clone(),
+                ttl_ms,
+                self.now_ms(),
+                is_negative,
+            );
 
         policy
     }

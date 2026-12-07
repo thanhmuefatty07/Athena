@@ -59,6 +59,7 @@ rustls = { version = "0.23.48", default-features = false, features = ["std", "tl
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
+hickory-resolver = "0.26"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio", "query"] }
 
 # Cryptography, randomness, allocators, errors, observability & CLI

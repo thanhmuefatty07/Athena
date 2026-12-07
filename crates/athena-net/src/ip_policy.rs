@@ -157,6 +157,7 @@ pub fn is_unconditionally_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             prefix4(v4, [0, 0, 0, 0], 8)
+                || prefix4(v4, [168, 63, 129, 16], 32) // Azure WireServer metadata
                 || prefix4(v4, [169, 254, 0, 0], 16)
                 || prefix4(v4, [192, 88, 99, 0], 24)
                 || prefix4(v4, [224, 0, 0, 0], 4)
@@ -225,24 +226,25 @@ pub fn is_public_candidate(ip: IpAddr) -> bool {
 #[must_use]
 pub fn public_ipv4(ip: Ipv4Addr) -> bool {
     const DENY: &[([u8; 4], u32)] = &[
-        ([0, 0, 0, 0], 8),       // "This host on this network" (RFC 1122)
-        ([10, 0, 0, 0], 8),      // Private-Use RFC 1918
-        ([100, 64, 0, 0], 10),   // Shared Address Space / CGNAT (RFC 6598) + Alibaba IMDS
-        ([127, 0, 0, 0], 8),     // Loopback
-        ([169, 254, 0, 0], 16),  // Link-Local + AWS/GCP/Azure IMDS (169.254.169.254)
-        ([172, 16, 0, 0], 12),   // Private-Use RFC 1918
-        ([192, 0, 0, 0], 24),    // IETF Protocol Assignments
-        ([192, 0, 2, 0], 24),    // TEST-NET-1
-        ([192, 31, 196, 0], 24), // AS112-v4
-        ([192, 52, 193, 0], 24), // AMT
-        ([192, 88, 99, 0], 24),  // Deprecated 6to4 Relay Anycast
-        ([192, 168, 0, 0], 16),  // Private-Use RFC 1918
-        ([192, 175, 48, 0], 24), // Direct Delegation AS112
-        ([198, 18, 0, 0], 15),   // Benchmarking (RFC 2544)
-        ([198, 51, 100, 0], 24), // TEST-NET-2
-        ([203, 0, 113, 0], 24),  // TEST-NET-3
-        ([224, 0, 0, 0], 4),     // Multicast
-        ([240, 0, 0, 0], 4),     // Reserved + Limited Broadcast 255.255.255.255
+        ([0, 0, 0, 0], 8),        // "This host on this network" (RFC 1122)
+        ([10, 0, 0, 0], 8),       // Private-Use RFC 1918
+        ([100, 64, 0, 0], 10),    // Shared Address Space / CGNAT (RFC 6598) + Alibaba IMDS
+        ([127, 0, 0, 0], 8),      // Loopback
+        ([168, 63, 129, 16], 32), // Azure WireServer metadata
+        ([169, 254, 0, 0], 16),   // Link-Local + AWS/GCP/Azure IMDS (169.254.169.254)
+        ([172, 16, 0, 0], 12),    // Private-Use RFC 1918
+        ([192, 0, 0, 0], 24),     // IETF Protocol Assignments
+        ([192, 0, 2, 0], 24),     // TEST-NET-1
+        ([192, 31, 196, 0], 24),  // AS112-v4
+        ([192, 52, 193, 0], 24),  // AMT
+        ([192, 88, 99, 0], 24),   // Deprecated 6to4 Relay Anycast
+        ([192, 168, 0, 0], 16),   // Private-Use RFC 1918
+        ([192, 175, 48, 0], 24),  // Direct Delegation AS112
+        ([198, 18, 0, 0], 15),    // Benchmarking (RFC 2544)
+        ([198, 51, 100, 0], 24),  // TEST-NET-2
+        ([203, 0, 113, 0], 24),   // TEST-NET-3
+        ([224, 0, 0, 0], 4),      // Multicast
+        ([240, 0, 0, 0], 4),      // Reserved + Limited Broadcast 255.255.255.255
     ];
     !DENY.iter().any(|&(base, bits)| prefix4(ip, base, bits))
 }
@@ -290,6 +292,7 @@ pub fn is_denied_metadata_hostname(host_lower: &str) -> bool {
             | "metadata.tencentyun.com"
             | "metadata.packet.net"
             | "169.254.169.254"
+            | "168.63.129.16"
             | "ip6-localhost"
             | "ip6-loopback"
             | "internal"
@@ -686,15 +689,28 @@ impl BoundedDnsCache {
     }
 }
 
-/// Performs true async DNS resolution via `tokio::net::lookup_host` strictly inside `deadline`
-/// with an optional bounded TTL DNS cache (`ATH-35`), validates EVERY returned address against
-/// [`SsrfPolicy`], and returns the canonical pinned [`ClientPoolKey`].
 #[cfg(not(loom))]
-pub async fn resolve_and_pin_target_with_deadline(
+fn build_async_hickory_resolver(host: &str) -> Result<hickory_resolver::TokioResolver, SsrfError> {
+    let builder = hickory_resolver::TokioResolver::builder_tokio().unwrap_or_else(|_| {
+        hickory_resolver::TokioResolver::builder_with_config(
+            hickory_resolver::config::ResolverConfig::default(),
+            hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+        )
+    });
+    builder
+        .build()
+        .map_err(|_| SsrfError::DnsResolveFailed(host.to_owned()))
+}
+
+/// Performs true non-blocking async DNS resolution using an explicit `hickory_resolver::config::ResolverConfig`
+/// strictly bounded by `deadline` (`ATH-35`).
+#[cfg(not(loom))]
+pub async fn resolve_and_pin_target_with_config_and_deadline(
     target: &ValidatedTarget,
     policy: &SsrfPolicy,
     deadline: tokio::time::Instant,
     dns_cache: Option<&BoundedDnsCache>,
+    resolver_config: Option<hickory_resolver::config::ResolverConfig>,
 ) -> Result<ClientPoolKey, SsrfError> {
     if let Some(ip) = target.literal_ip {
         return validate_resolved_addrs(target, &[SocketAddr::new(ip, target.port)], policy);
@@ -706,11 +722,28 @@ pub async fn resolve_and_pin_target_with_deadline(
         return validate_resolved_addrs(target, &cached_addrs, policy);
     }
 
-    let lookup_fut = tokio::net::lookup_host((target.host.as_str(), target.port));
-    let raw_addrs: Vec<SocketAddr> = tokio::time::timeout_at(deadline, lookup_fut)
+    if tokio::time::Instant::now() >= deadline {
+        return Err(SsrfError::DnsTimeout(target.host.clone()));
+    }
+
+    let resolver = match resolver_config {
+        Some(cfg) => hickory_resolver::TokioResolver::builder_with_config(
+            cfg,
+            hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+        )
+        .build()
+        .map_err(|_| SsrfError::DnsResolveFailed(target.host.clone()))?,
+        None => build_async_hickory_resolver(&target.host)?,
+    };
+
+    let lookup_ip = tokio::time::timeout_at(deadline, resolver.lookup_ip(target.host.as_str()))
         .await
         .map_err(|_| SsrfError::DnsTimeout(target.host.clone()))?
-        .map_err(|_| SsrfError::DnsResolveFailed(target.host.clone()))?
+        .map_err(|e| SsrfError::DnsResolveFailed(format!("{}: {e}", target.host)))?;
+
+    let raw_addrs: Vec<SocketAddr> = lookup_ip
+        .iter()
+        .map(|ip| SocketAddr::new(ip, target.port))
         .collect();
 
     if let Some(cache) = dns_cache
@@ -720,6 +753,19 @@ pub async fn resolve_and_pin_target_with_deadline(
     }
 
     validate_resolved_addrs(target, &raw_addrs, policy)
+}
+
+/// Performs true non-blocking async DNS resolution via `hickory_resolver::TokioResolver`
+/// strictly inside `deadline` with an optional bounded TTL DNS cache (`ATH-35`), validates EVERY
+/// returned address against [`SsrfPolicy`], and returns the canonical pinned [`ClientPoolKey`].
+#[cfg(not(loom))]
+pub async fn resolve_and_pin_target_with_deadline(
+    target: &ValidatedTarget,
+    policy: &SsrfPolicy,
+    deadline: tokio::time::Instant,
+    dns_cache: Option<&BoundedDnsCache>,
+) -> Result<ClientPoolKey, SsrfError> {
+    resolve_and_pin_target_with_config_and_deadline(target, policy, deadline, dns_cache, None).await
 }
 
 /// Convenience async DNS resolution with a default 5s deadline.
@@ -745,6 +791,7 @@ mod tests {
             "100.64.0.1",
             "100.100.100.200",
             "127.0.0.1",
+            "168.63.129.16",
             "169.254.169.254",
             "172.16.0.1",
             "172.31.255.254",
@@ -832,6 +879,10 @@ mod tests {
         let mut both = loopback_only;
         both.allow_private_ips = true;
         for always_blocked in [
+            "http://168.63.129.16/machine?comp=goalstate",
+            "http://[::ffff:168.63.129.16]/",
+            "http://[64:ff9b::168.63.129.16]/",
+            "http://[2002:a83f:8110::1]/",
             "http://169.254.169.254/latest/meta-data/",
             "http://[fe80::1]/",
             "http://[fd00:ec2::254]/",
