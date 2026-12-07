@@ -1,0 +1,126 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #F9F9F9;
+  --color-elevated: #FFFFFF;
+  --color-subtle: #F2F2F2;
+  --color-ink: #0A0A0A;
+  --color-ink-muted: #4A4A4A;
+  --color-hairline: #E5E5E5;
+  --color-accent: #FA5D19;
+  --color-accent-text: #C23E05;
+  --font-sans: "IBM Plex Sans", "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #F9F9F9;
+  --bg-elevated: #FFFFFF;
+  --bg-subtle: #F2F2F2;
+  --text-primary: #0A0A0A;
+  --text-secondary: #4A4A4A;
+  --border-hairline: #E5E5E5;
+  --accent-primary: #FA5D19;
+  --accent-ink: #0A0A0A;
+  --accent-text: #C23E05;
+  --status-pass-bg: #DCFCE7;
+  --status-pass-ink: #166534;
+  --status-warn-bg: #FEF3C7;
+  --status-warn-ink: #92400E;
+  --status-err-bg: #FEE2E2;
+  --status-err-ink: #991B1B;
+  --blueprint-grid: rgba(10, 10, 10, 0.035);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg-canvas: #0A0A0A;
+    --bg-elevated: #141414;
+    --bg-subtle: #1B1B1B;
+    --text-primary: #F9F9F9;
+    --text-secondary: #A3A3A3;
+    --border-hairline: #262626;
+    --accent-primary: #FA5D19;
+    --accent-ink: #0A0A0A;
+    --accent-text: #FA5D19;
+    --status-pass-bg: #052E16;
+    --status-pass-ink: #4ADE80;
+    --status-warn-bg: #451A03;
+    --status-warn-ink: #FBBF24;
+    --status-err-bg: #450A0A;
+    --status-err-ink: #F87171;
+    --blueprint-grid: rgba(249, 249, 249, 0.04);
+  }
+}
+
+:root[data-theme="dark"],
+.dark {
+  color-scheme: dark;
+  --bg-canvas: #0A0A0A;
+  --bg-elevated: #141414;
+  --bg-subtle: #1B1B1B;
+  --text-primary: #F9F9F9;
+  --text-secondary: #A3A3A3;
+  --border-hairline: #262626;
+  --accent-primary: #FA5D19;
+  --accent-ink: #0A0A0A;
+  --accent-text: #FA5D19;
+  --status-pass-bg: #052E16;
+  --status-pass-ink: #4ADE80;
+  --status-warn-bg: #451A03;
+  --status-warn-ink: #FBBF24;
+  --status-err-bg: #450A0A;
+  --status-err-ink: #F87171;
+  --blueprint-grid: rgba(249, 249, 249, 0.04);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+.blueprint-grid-bg {
+  background-color: var(--bg-canvas);
+  background-image:
+    linear-gradient(to right, var(--blueprint-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--blueprint-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.studio-transition {
+  transition-property: color, background-color, border-color, opacity, transform;
+  transition-duration: 160ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
