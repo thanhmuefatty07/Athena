@@ -217,6 +217,7 @@ dependencies = [
  "ahash",
  "athena-core",
  "memchr",
+ "proptest",
  "serde",
  "serde_json",
  "smallvec",

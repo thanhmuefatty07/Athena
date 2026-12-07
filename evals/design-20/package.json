@@ -1,0 +1,20 @@
+{
+  "name": "athena-design-20-eval",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "eval": "node run_eval.mjs",
+    "test": "vitest run",
+    "storybook": "storybook dev -p 6006",
+    "build-storybook": "storybook build"
+  },
+  "devDependencies": {
+    "@storybook/html-vite": "^11.0.3",
+    "jsdom": "^28.1.0",
+    "storybook": "^11.0.3",
+    "vite": "^7.3.8",
+    "vitest": "^5.1.2"
+  }
+}

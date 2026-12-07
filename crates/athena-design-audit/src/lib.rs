@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 //! Clean-room Apache-2.0 design math, depth-bounded anti-slop & accessibility
 //! heuristics over [`athena_core::flat_dom::SlabDom`], numeric design scorecard,
-//! and SARIF v2.1.0 reporting.
+//! SARIF v2.1.0 reporting, isolated adversarial critic, and coverage ledger.
 
+pub mod critic;
 pub mod css;
+pub mod ledger;
 pub mod math;
 pub mod rules;
 pub mod sarif;
@@ -14,6 +16,17 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use thiserror::Error;
 
+pub use critic::{
+    AxeImpact, AxeViolation, CaptureTheme, CriticBoundingBox, CriticDiagnostic, CriticFix,
+    CriticInput, CriticIsolationError, CriticThresholds, CriticVerdict, DEFAULT_MAX_CLS,
+    DEFAULT_MAX_MISMATCH_RATIO, DEFAULT_MAX_OVERFLOW_PX, DEFAULT_MIN_SSIM, DesignAuditSummaryInput,
+    FORBIDDEN_ISOLATION_KEYS, FixCategory, FixSeverity, MAX_CRITIC_ITERATIONS, VerdictStatus,
+    ViewportCapture, VisualDiffMetrics, evaluate_critic, evaluate_critic_with_thresholds,
+};
+pub use ledger::{
+    ArchetypeLedgerEntry, CoverageLedger, IterationSnapshot, LEDGER_SCHEMA_VERSION, LedgerError,
+    LedgerStatus, LedgerSummary, MAX_LEDGER_ITERATIONS,
+};
 pub use rules::{
     ALL_RULES, AuditOptions, AuditSummary, CategoryScores, DesignScorecard, Diagnostic,
     RuleCategory, RuleMeta, Severity, evaluate_slab_dom, find_rule_meta,

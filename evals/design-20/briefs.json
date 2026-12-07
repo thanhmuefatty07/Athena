@@ -1,0 +1,182 @@
+[
+  {
+    "archetype_id": "devops-dashboard",
+    "domain": "DevOps & Infrastructure",
+    "title": "Cluster Telemetry & Deployment Control",
+    "primary_metric": "99.98% uptime",
+    "cta_label": "Trigger Canary Rollout",
+    "palette": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "muted": "#475569", "accent": "#0f766e", "border": "#cbd5e1" },
+    "injected_defects": ["low_contrast", "unnamed_button", "overflow_375"]
+  },
+  {
+    "archetype_id": "fintech-ledger",
+    "domain": "Fintech & Payments",
+    "title": "Real-Time Settlement Ledger",
+    "primary_metric": "$4.82M cleared",
+    "cta_label": "Reconcile Batch",
+    "palette": { "bg": "#f9fafb", "surface": "#ffffff", "ink": "#111827", "muted": "#4b5563", "accent": "#1d4ed8", "border": "#d1d5db" },
+    "injected_defects": ["purple_gradient", "transition_all", "heading_skip"]
+  },
+  {
+    "archetype_id": "ai-trace-inspector",
+    "domain": "AI Observability",
+    "title": "Agent Span & Token Trace Inspector",
+    "primary_metric": "142ms p95 span",
+    "cta_label": "Compare Trace Baseline",
+    "palette": { "bg": "#f4f4f5", "surface": "#ffffff", "ink": "#18181b", "muted": "#52525b", "accent": "#0369a1", "border": "#d4d4d8" },
+    "injected_defects": ["high_cls_media", "unnamed_button", "purple_gradient", "overflow_375"]
+  },
+  {
+    "archetype_id": "ecommerce-checkout",
+    "domain": "E-Commerce",
+    "title": "Express Order & Tax Checkout",
+    "primary_metric": "$184.50 total",
+    "cta_label": "Complete Purchase",
+    "palette": { "bg": "#fafaf9", "surface": "#ffffff", "ink": "#1c1917", "muted": "#57534e", "accent": "#b45309", "border": "#d6d3d1" },
+    "injected_defects": ["low_contrast", "high_cls_media", "transition_all"]
+  },
+  {
+    "archetype_id": "medical-triage",
+    "domain": "Healthcare Clinical",
+    "title": "ED Patient Triage Priority Queue",
+    "primary_metric": "6 min median intake",
+    "cta_label": "Assign Attending",
+    "palette": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "muted": "#334155", "accent": "#0e7490", "border": "#cbd5e1" },
+    "injected_defects": ["unnamed_button", "heading_skip", "low_contrast", "high_cls_media"]
+  },
+  {
+    "archetype_id": "docs-portal",
+    "domain": "Developer Documentation",
+    "title": "Gateway REST & MCP API Reference",
+    "primary_metric": "v2.4 OpenAPI",
+    "cta_label": "Copy cURL Example",
+    "palette": { "bg": "#ffffff", "surface": "#f8fafc", "ink": "#0f172a", "muted": "#475569", "accent": "#1e40af", "border": "#e2e8f0" },
+    "injected_defects": ["heading_skip", "overflow_375", "transition_all"]
+  },
+  {
+    "archetype_id": "sql-workbench",
+    "domain": "Data Engineering",
+    "title": "Columnar Warehouse SQL Workbench",
+    "primary_metric": "1.2B rows scanned",
+    "cta_label": "Execute Query",
+    "palette": { "bg": "#f1f5f9", "surface": "#ffffff", "ink": "#0f172a", "muted": "#475569", "accent": "#0f766e", "border": "#cbd5e1" },
+    "injected_defects": ["overflow_375", "unnamed_button", "purple_gradient"]
+  },
+  {
+    "archetype_id": "observability-alerts",
+    "domain": "Site Reliability",
+    "title": "SLO Burn Rate & Incident Console",
+    "primary_metric": "2 active SEV-2",
+    "cta_label": "Acknowledge Alert",
+    "palette": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#09090b", "muted": "#3f3f46", "accent": "#be123c", "border": "#d4d4d8" },
+    "injected_defects": ["low_contrast", "purple_gradient", "high_cls_media", "transition_all"]
+  },
+  {
+    "archetype_id": "ci-pipeline-matrix",
+    "domain": "Build & Release",
+    "title": "Multi-Arch Release Pipeline Matrix",
+    "primary_metric": "18/18 checks green",
+    "cta_label": "Promote Artifact",
+    "palette": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "muted": "#475569", "accent": "#15803d", "border": "#cbd5e1" },
+    "injected_defects": ["overflow_375", "transition_all", "heading_skip"]
+  },
+  {
+    "archetype_id": "kubernetes-topology",
+    "domain": "Cloud Native",
+    "title": "Namespace Pod & Ingress Topology",
+    "primary_metric": "64 healthy pods",
+    "cta_label": "Drain Node",
+    "palette": { "bg": "#f9fafb", "surface": "#ffffff", "ink": "#111827", "muted": "#4b5563", "accent": "#0369a1", "border": "#d1d5db" },
+    "injected_defects": ["high_cls_media", "overflow_375", "unnamed_button"]
+  },
+  {
+    "archetype_id": "cloud-billing",
+    "domain": "FinOps",
+    "title": "Compute & Egress Cost Breakdown",
+    "primary_metric": "$12,480 MTD",
+    "cta_label": "Export Cost CSV",
+    "palette": { "bg": "#fafaf9", "surface": "#ffffff", "ink": "#1c1917", "muted": "#57534e", "accent": "#0f766e", "border": "#e7e5e4" },
+    "injected_defects": ["low_contrast", "heading_skip", "purple_gradient", "overflow_375"]
+  },
+  {
+    "archetype_id": "security-posture",
+    "domain": "AppSec & Posture",
+    "title": "SBOM & Secret Exposure Triage",
+    "primary_metric": "0 critical CVEs",
+    "cta_label": "Rotate Credential",
+    "palette": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "muted": "#334155", "accent": "#1d4ed8", "border": "#cbd5e1" },
+    "injected_defects": ["unnamed_button", "purple_gradient", "transition_all"]
+  },
+  {
+    "archetype_id": "feature-flag-console",
+    "domain": "Experimentation",
+    "title": "Progressive Rollout & Guardrails",
+    "primary_metric": "25% canary traffic",
+    "cta_label": "Pause Rollout",
+    "palette": { "bg": "#f4f4f5", "surface": "#ffffff", "ink": "#18181b", "muted": "#52525b", "accent": "#0e7490", "border": "#d4d4d8" },
+    "injected_defects": ["low_contrast", "unnamed_button", "high_cls_media"]
+  },
+  {
+    "archetype_id": "data-lineage",
+    "domain": "Data Governance",
+    "title": "Upstream DAG & Schema Lineage",
+    "primary_metric": "42 verified tables",
+    "cta_label": "Inspect Contract",
+    "palette": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "muted": "#475569", "accent": "#1e40af", "border": "#cbd5e1" },
+    "injected_defects": ["overflow_375", "high_cls_media", "heading_skip", "transition_all"]
+  },
+  {
+    "archetype_id": "logistics-dispatch",
+    "domain": "Supply Chain",
+    "title": "Regional Fleet Dispatch Board",
+    "primary_metric": "97.4% on-time ETA",
+    "cta_label": "Dispatch Route",
+    "palette": { "bg": "#fafaf9", "surface": "#ffffff", "ink": "#1c1917", "muted": "#44403c", "accent": "#b45309", "border": "#d6d3d1" },
+    "injected_defects": ["overflow_375", "low_contrast", "unnamed_button"]
+  },
+  {
+    "archetype_id": "crm-pipeline",
+    "domain": "Revenue Operations",
+    "title": "Enterprise Renewal Pipeline",
+    "primary_metric": "$1.94M Q4 commit",
+    "cta_label": "Log Executive Brief",
+    "palette": { "bg": "#f9fafb", "surface": "#ffffff", "ink": "#111827", "muted": "#4b5563", "accent": "#0f766e", "border": "#d1d5db" },
+    "injected_defects": ["purple_gradient", "low_contrast", "heading_skip"]
+  },
+  {
+    "archetype_id": "support-inbox",
+    "domain": "Customer Operations",
+    "title": "Priority SLA Support Desk",
+    "primary_metric": "11m first response",
+    "cta_label": "Escalate Ticket",
+    "palette": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "muted": "#475569", "accent": "#0369a1", "border": "#cbd5e1" },
+    "injected_defects": ["unnamed_button", "high_cls_media", "transition_all", "low_contrast"]
+  },
+  {
+    "archetype_id": "ml-eval-harness",
+    "domain": "Model Evaluation",
+    "title": "Benchmark Matrix & Calibration",
+    "primary_metric": "0.942 macro-F1",
+    "cta_label": "Run Regression Slice",
+    "palette": { "bg": "#f4f4f5", "surface": "#ffffff", "ink": "#18181b", "muted": "#52525b", "accent": "#15803d", "border": "#d4d4d8" },
+    "injected_defects": ["overflow_375", "purple_gradient", "high_cls_media"]
+  },
+  {
+    "archetype_id": "design-token-studio",
+    "domain": "Design Systems",
+    "title": "W3C DTCG Token & Contrast Matrix",
+    "primary_metric": "48 AA/AAA pairs",
+    "cta_label": "Publish Token Bundle",
+    "palette": { "bg": "#ffffff", "surface": "#f8fafc", "ink": "#0f172a", "muted": "#334155", "accent": "#1d4ed8", "border": "#cbd5e1" },
+    "injected_defects": ["low_contrast", "transition_all", "heading_skip", "unnamed_button"]
+  },
+  {
+    "archetype_id": "treasury-compliance",
+    "domain": "Legal & Compliance",
+    "title": "Immutable Audit & Retention Vault",
+    "primary_metric": "100% SHA-256 verified",
+    "cta_label": "Download Attestation",
+    "palette": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "muted": "#334155", "accent": "#1e3a8a", "border": "#cbd5e1" },
+    "injected_defects": ["purple_gradient", "heading_skip", "high_cls_media", "overflow_375"]
+  }
+]
