@@ -192,7 +192,8 @@ jobs:
             cloud_experiments/lexbor_adapter/Cargo.toml \
             cloud_experiments/mcp_sdk/rust/Cargo.toml \
             cloud_experiments/athena_cloudbench/Cargo.toml \
-            cloud_experiments/h2_torture_origin/Cargo.toml; do
+            cloud_experiments/h2_torture_origin/Cargo.toml \
+            apps/athena-studio/src-tauri/Cargo.toml; do
             cargo fmt --manifest-path "${manifest}" --all -- --check
           done
           rustfmt --edition 2024 --check \
@@ -245,8 +246,9 @@ jobs:
             cloud_experiments/mcp_sdk/rust/Cargo.toml \
             cloud_experiments/athena_cloudbench/Cargo.toml \
             cloud_experiments/h2_torture_origin/Cargo.toml; do
-            cargo deny --manifest-path "${manifest}" check advisories bans licenses sources
+            cargo deny --manifest-path "${manifest}" --locked check advisories bans licenses sources
           done
+          cargo deny --config deny.toml --manifest-path apps/athena-studio/src-tauri/Cargo.toml --locked check advisories bans licenses sources
           # Extend root deny.toml ephemerally for athena-bench-rs with OSI-approved Zlib (foldhash)
           # and CDLA-Permissive-2.0 (athena-arena webpki-roots), and warn-only internal path wildcards.
           python3 - <<'PY'
@@ -262,7 +264,7 @@ jobs:
           PY
           cargo deny --config /tmp/athena-bench-deny.toml \
             --manifest-path athena-bench-rs/Cargo.toml \
-            check -W wildcard advisories bans licenses sources
+            --locked check -W wildcard advisories bans licenses sources
           rm -f /tmp/athena-bench-deny.toml
       - name: Run cargo-audit vulnerability checks across Cargo lockfiles
         shell: bash
@@ -273,6 +275,7 @@ jobs:
           # chrono 0.4.45 (RUSTSEC-2026-0543) & paste 1.0.15 (RUSTSEC-2024-0436).
           cargo audit --file crates/Cargo.lock \
             --ignore RUSTSEC-2024-0436
+          cargo audit --no-fetch --file apps/athena-studio/src-tauri/Cargo.lock
           cargo audit --no-fetch --file athena-bench-rs/Cargo.lock \
             --ignore RUSTSEC-2026-0543 \
             --ignore RUSTSEC-2024-0436
@@ -291,6 +294,34 @@ jobs:
               --ignore RUSTSEC-2026-0462 \
               --ignore RUSTSEC-2026-0543
           done
+
+      - name: Verify Agent Skills RFC integrity (.well-known/agent-skills + SHA-256 + 0 hooks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 -c skills/digests.sha256
+          else
+            sha256sum -c skills/digests.sha256
+          fi
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          index_path = pathlib.Path(".well-known/agent-skills/index.json")
+          doc = json.loads(index_path.read_text(encoding="utf-8"))
+          skills = doc.get("skills", [])
+          assert isinstance(skills, list) and len(skills) >= 6, f"expected >=6 skills, got {len(skills)}"
+          for entry in skills:
+              p = pathlib.Path(entry["path"])
+              assert p.is_file(), f"missing skill file: {p}"
+              actual = hashlib.sha256(p.read_bytes()).hexdigest()
+              assert actual == entry["sha256"], f"sha256 mismatch for {p}: {actual} != {entry['sha256']}"
+          hook_files = [
+              p for p in pathlib.Path("skills").rglob("*")
+              if "hook" in p.name.lower() and p.is_file()
+          ]
+          assert not hook_files and not pathlib.Path("hooks").exists(), f"unexpected hooks: {hook_files}"
+          print(f"SKILLS_INTEGRITY_OK: skills={len(skills)} hooks=0")
+          PY
 
   linux-x86_64-fast-gate:
     runs-on: ubuntu-24.04
@@ -642,3 +673,75 @@ jobs:
             "${bin}" "${corpus}" -runs=0
           done
           echo "FUZZ_SEED_CORPUS_REPLAY_OK: targets=5 seeds=${total_seeds}"
+
+  design-20-eval:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: evals/design-20/package-lock.json
+      - name: Run Design-20 bounded convergence eval and Vitest suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd evals/design-20
+          npm ci
+          node run_eval.mjs
+          npm test
+      - name: Run QA driver non-browser unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -x "${ATHENA_AGENT_BROWSER:-/tmp/athena_gap_bench/browser_e2e/target/release/agent-browser}" ] && [ -x "${ATHENA_CHROME_BIN:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}" ]; then
+            node --test qa-driver/test/qa_driver.test.mjs
+          else
+            node --test --test-name-pattern='^(projectCompactUid|shifts\.cjs)' qa-driver/test/qa_driver.test.mjs
+          fi
+
+  athena-studio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Build, typecheck, test, and Storybook-build Athena Studio
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f apps/athena-studio/package.json
+          cd apps/athena-studio
+          npm ci
+          npm run typecheck
+          npm run build
+          npm run test
+          npm run build-storybook
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master reviewed 2026-10-24
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: athena-studio-tauri-1.100.1
+          workspaces: apps/athena-studio/src-tauri
+      - name: Verify optional standalone Tauri v2 Linux shell (src-tauri)
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: '1.100.1'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+          cargo fmt --manifest-path apps/athena-studio/src-tauri/Cargo.toml --all -- --check
+          cargo check --manifest-path apps/athena-studio/src-tauri/Cargo.toml --locked
+          cargo clippy --manifest-path apps/athena-studio/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path apps/athena-studio/src-tauri/Cargo.toml --locked
