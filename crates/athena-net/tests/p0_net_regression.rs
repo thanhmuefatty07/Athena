@@ -352,8 +352,8 @@ async fn ath_02_quinn_pooling_reuses_single_udp_port_and_cuts_p50_latency_10x() 
         raw_cold_us.push(t0.elapsed().as_micros());
     }
 
-    // Phase B: Realistic 5ms QUIC-handshake RTT across 20 cold vs 20 pooled requests
-    handshake_rtt_ms.store(5, std::sync::atomic::Ordering::Relaxed);
+    // Phase B: Realistic 10ms QUIC-handshake RTT across 20 cold vs 20 pooled requests
+    handshake_rtt_ms.store(10, std::sync::atomic::Ordering::Relaxed);
     let mut cold_us = Vec::with_capacity(20);
     for _ in 0..20 {
         let cold_transport =

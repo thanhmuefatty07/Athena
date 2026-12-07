@@ -262,11 +262,23 @@ pub async fn execute_extract(
                 false,
             )
             .await?;
+        let sandbox_out = if use_sandbox {
+            Some(engine.sandbox_filter_payload(&payload).await?)
+        } else {
+            None
+        };
         items.push(json!({
             "url": payload.url,
             "title": payload.title,
             "markdown": payload.markdown,
             "toon": payload.toon,
+            "sandboxToon": sandbox_out.as_ref().map(|o| &o.toon),
+            "sandboxMetrics": sandbox_out.as_ref().map(|o| json!({
+                "fuelConsumed": o.fuel_consumed,
+                "tokenReductionPct": o.token_reduction_pct_4char,
+                "inputTokensEst": o.estimated_raw_tokens_4char,
+                "outputTokensEst": o.estimated_toon_tokens_4char
+            })),
             "aaeJsonl": payload.aae_jsonl,
             "links": payload.links,
             "chunks": payload.document.chunks,

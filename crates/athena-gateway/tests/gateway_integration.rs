@@ -801,5 +801,33 @@ async fn v2_extract_and_scrape_wire_athena_sandbox_wasip2_toon() {
             .is_some_and(|t| t.contains("docs[1]"))
     );
 
+    let (st3, _, ext_url_res) = http_json(
+        addr,
+        "POST",
+        "/v2/extract",
+        &hmac_tok,
+        &[],
+        Some(&json!({
+            "urls": ["https://sandbox-demo.example/article"],
+            "formats": ["toon", "toon-sandbox"],
+            "sandbox": true
+        })),
+    )
+    .await;
+    assert_eq!(st3, 200, "extract urls failed: {ext_url_res}");
+    let item0 = &ext_url_res["data"]["results"][0];
+    assert!(
+        item0["sandboxToon"]
+            .as_str()
+            .is_some_and(|t| t.contains("docs[1]")),
+        "missing url sandboxToon: {ext_url_res}"
+    );
+    assert!(
+        item0["sandboxMetrics"]["fuelConsumed"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
     gw.shutdown().await;
 }

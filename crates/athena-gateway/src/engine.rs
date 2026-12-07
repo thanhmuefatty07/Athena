@@ -761,7 +761,6 @@ fn project_html_with_backend(
 
     #[cfg(feature = "parser-lexbor")]
     {
-        use athena_core::HtmlParserBackend;
         athena_lexbor_ffi::LexborParserBackend::new().parse_projected(html, parsed_url, &opts)
     }
     #[cfg(not(feature = "parser-lexbor"))]
