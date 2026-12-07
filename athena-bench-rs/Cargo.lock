@@ -595,12 +595,13 @@ dependencies = [
  "athena-net",
  "athena-rank",
  "axum",
- "futures-util",
+ "blake3",
+ "rand 0.9.5",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror",
  "tokio",
- "tower",
  "tracing",
 ]
 
@@ -5899,10 +5900,8 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
- "tokio-util",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]

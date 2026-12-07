@@ -653,10 +653,12 @@ impl HardenedHttpTransport {
                 }
             };
 
-            req_stream
-                .finish()
-                .await
-                .map_err(|e| TransportError::Http3(format!("h3 finish: {e}")))?;
+            match req_stream.finish().await {
+                Ok(()) => {}
+                Err(h3::error::StreamError::RemoteTerminate { code, .. })
+                    if code.value() == 0 || code == h3::error::Code::H3_NO_ERROR => {}
+                Err(e) => return Err(TransportError::Http3(format!("h3 finish: {e}"))),
+            }
 
             let resp = req_stream
                 .recv_response()

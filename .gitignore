@@ -12,3 +12,4 @@ results/
 .env
 
 /crates/target/
+athena-bench-rs/crates/athena-sec-fuzz/fuzz/target/
