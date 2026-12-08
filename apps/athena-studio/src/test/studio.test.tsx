@@ -120,4 +120,62 @@ describe('Athena Blueprint Studio', () => {
     expect(errorSpy).not.toHaveBeenCalled();
     errorSpy.mockRestore();
   });
+
+
+  it('normalizes live camelCase /v2/skills and Rust DesignScorecard gateway payloads', async () => {
+    const { fetchSkillsReport, runDesignAudit } = await import('../lib/gateway');
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.endsWith('/v2/skills')) {
+        return new Response(
+          JSON.stringify({
+            verified: true,
+            hookFree: true,
+            skillsCount: 6,
+            digestsChecked: 12,
+            index: { skills: [] },
+            checkedFiles: [{ path: 'skills/README.md', sha256: 'abc', bytes: 1380 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          scorecard: {
+            composite: 98,
+            categories: {
+              typography: 100,
+              contrast: 97,
+              accessibility: 99,
+              layout: 96,
+              motion: 100,
+              originality: 95,
+            },
+          },
+          summary: { total_nodes: 42, max_observed_depth: 5, error_count: 0, warning_count: 1, note_count: 0 },
+          diagnostics: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const sk = await fetchSkillsReport();
+      expect(sk.mode).toBe('live');
+      expect(sk.data.hook_free).toBe(true);
+      expect(sk.data.skills_count).toBe(6);
+      expect(sk.data.digests_checked).toBe(12);
+      expect(sk.data.checked_files?.[0]?.bytes).toBe(1380);
+
+      const aud = await runDesignAudit('<html><body><h1>Hi</h1></body></html>');
+      expect(aud.mode).toBe('live');
+      expect(aud.data.scorecard?.composite_score).toBe(98);
+      expect(aud.data.scorecard?.categories?.contrast_color).toBe(97);
+      expect(aud.data.scorecard?.categories?.ai_slop).toBe(95);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

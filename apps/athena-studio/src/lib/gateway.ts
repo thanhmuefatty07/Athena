@@ -179,13 +179,90 @@ export async function fetchDesignTokens(): Promise<{ mode: GatewayMode; data: De
   return { mode: 'demo', data: DEMO_DESIGN_KB };
 }
 
+function normalizeScorecard(raw: unknown): DesignAuditResponse['scorecard'] | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const sc = raw as Record<string, unknown>;
+  const cats = (sc.categories && typeof sc.categories === 'object'
+    ? (sc.categories as Record<string, unknown>)
+    : undefined);
+  const compositeScore = Number(sc.composite_score ?? sc.composite ?? 100);
+  return {
+    composite_score: compositeScore,
+    categories: cats
+      ? {
+          typography: Number(cats.typography ?? 100),
+          contrast_color: Number(cats.contrast_color ?? cats.contrast ?? 100),
+          a11y_interaction: Number(cats.a11y_interaction ?? cats.accessibility ?? 100),
+          layout_spacing: Number(cats.layout_spacing ?? cats.layout ?? 100),
+          performance_motion: Number(cats.performance_motion ?? cats.motion ?? 100),
+          ai_slop: Number(cats.ai_slop ?? cats.originality ?? 100),
+        }
+      : undefined,
+    typography: sc.typography !== undefined ? Number(sc.typography) : undefined,
+    contrast_color: sc.contrast_color !== undefined ? Number(sc.contrast_color) : undefined,
+    a11y_interaction: sc.a11y_interaction !== undefined ? Number(sc.a11y_interaction) : undefined,
+    layout_spacing: sc.layout_spacing !== undefined ? Number(sc.layout_spacing) : undefined,
+    performance_motion: sc.performance_motion !== undefined ? Number(sc.performance_motion) : undefined,
+    ai_slop: sc.ai_slop !== undefined ? Number(sc.ai_slop) : undefined,
+  };
+}
+
+function normalizeDesignAudit(raw: Record<string, unknown>): DesignAuditResponse {
+  const diagnostics = Array.isArray(raw.diagnostics) ? raw.diagnostics : [];
+  const rawSummary = (raw.summary && typeof raw.summary === 'object'
+    ? (raw.summary as Record<string, unknown>)
+    : {});
+  const antiSlopCount =
+    rawSummary.anti_slop_errors !== undefined
+      ? Number(rawSummary.anti_slop_errors)
+      : diagnostics.filter((d) => {
+          const item = d as Record<string, unknown>;
+          return item.category === 'ai_slop' && item.severity !== 'note';
+        }).length;
+  return {
+    ...(raw as unknown as DesignAuditResponse),
+    scorecard: normalizeScorecard(raw.scorecard),
+    summary: {
+      total_nodes: Number(rawSummary.total_nodes ?? 0),
+      max_depth_seen: Number(rawSummary.max_depth_seen ?? rawSummary.max_observed_depth ?? 0),
+      error_count: Number(rawSummary.error_count ?? 0),
+      warning_count: Number(rawSummary.warning_count ?? 0),
+      note_count: Number(rawSummary.note_count ?? 0),
+      anti_slop_errors: antiSlopCount,
+    },
+    diagnostics: diagnostics as DesignAuditResponse['diagnostics'],
+  };
+}
+
+function normalizeSkillsReport(raw: Record<string, unknown>): SkillsReportResponse {
+  const idx = raw.index as SkillsReportResponse['index'] | undefined;
+  const checked = (raw.checked_files ?? raw.checkedFiles) as
+    | SkillsReportResponse['checked_files']
+    | undefined;
+  const skillsCount = Number(
+    raw.skills_count ?? raw.skillsCount ?? idx?.skills?.length ?? 0,
+  );
+  const digestsChecked = Number(
+    raw.digests_checked ?? raw.digestsChecked ?? checked?.length ?? 0,
+  );
+  return {
+    success: raw.success !== undefined ? Boolean(raw.success) : true,
+    verified: Boolean(raw.verified),
+    hook_free: Boolean(raw.hook_free ?? raw.hookFree ?? false),
+    skills_count: skillsCount,
+    digests_checked: digestsChecked,
+    index: idx,
+    checked_files: checked,
+  };
+}
+
 export async function runDesignAudit(html: string): Promise<{ mode: GatewayMode; data: DesignAuditResponse }> {
-  const res = await safeJsonFetch<DesignAuditResponse>('/v2/design/audit', {
+  const res = await safeJsonFetch<Record<string, unknown> & { gatewayOffline?: boolean; success?: boolean }>('/v2/design/audit', {
     method: 'POST',
     body: JSON.stringify({ html, includeSarif: false }),
   });
   if (res.mode === 'live' && res.data && res.data.success) {
-    return { mode: 'live', data: res.data };
+    return { mode: 'live', data: normalizeDesignAudit(res.data) };
   }
   return { mode: 'demo', data: DEMO_AUDIT };
 }
@@ -214,7 +291,11 @@ export async function runQaStaticCheck(html: string): Promise<{ mode: GatewayMod
     }),
   });
   if (res.mode === 'live' && res.data && res.data.success) {
-    return { mode: 'live', data: res.data };
+    const iters = (res.data.iterations || []).map((it) => ({
+      ...it,
+      scorecard: normalizeScorecard(it.scorecard),
+    }));
+    return { mode: 'live', data: { ...res.data, iterations: iters } };
   }
   return {
     mode: 'demo',
@@ -230,9 +311,9 @@ export async function runQaStaticCheck(html: string): Promise<{ mode: GatewayMod
 }
 
 export async function fetchSkillsReport(): Promise<{ mode: GatewayMode; data: SkillsReportResponse }> {
-  const res = await safeJsonFetch<SkillsReportResponse>('/v2/skills');
+  const res = await safeJsonFetch<Record<string, unknown> & { gatewayOffline?: boolean }>('/v2/skills');
   if (res.mode === 'live' && res.data && res.data.verified !== undefined) {
-    return { mode: 'live', data: res.data };
+    return { mode: 'live', data: normalizeSkillsReport(res.data) };
   }
   return { mode: 'demo', data: DEMO_SKILLS_REPORT };
 }
