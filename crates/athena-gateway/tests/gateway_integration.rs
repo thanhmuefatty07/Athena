@@ -860,9 +860,21 @@ async fn phase2_design_kb_audit_diff_and_skills_sha256_tamper_rejection() {
     .await;
     assert_eq!(st_kb, 200, "kb failed: {kb_res}");
     assert_eq!(kb_res["counts"]["styles"], json!(89));
-    assert!(kb_res["bundle"]["tokens_json"].as_str().is_some_and(|v| v.contains("$value")));
-    assert!(kb_res["bundle"]["tailwind_css"].as_str().is_some_and(|v| v.contains("@theme")));
-    assert!(kb_res["bundle"]["design_md"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(
+        kb_res["bundle"]["tokens_json"]
+            .as_str()
+            .is_some_and(|v| v.contains("$value"))
+    );
+    assert!(
+        kb_res["bundle"]["tailwind_css"]
+            .as_str()
+            .is_some_and(|v| v.contains("@theme"))
+    );
+    assert!(
+        kb_res["bundle"]["design_md"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    );
 
     // 2. /v2/design/audit + SARIF 2.1.0
     let slop_html = "<html><head><style>.hero { background: linear-gradient(135deg, #6366f1, #a855f7); transition: all 0.3s; }</style></head><body><main><div class=\"hero\"><h3>Revolutionize your workflow with next-gen AI powered magic</h3></div></main></body></html>";
@@ -881,7 +893,12 @@ async fn phase2_design_kb_audit_diff_and_skills_sha256_tamper_rejection() {
     .await;
     assert_eq!(st_aud, 200, "audit failed: {aud_res}");
     assert_eq!(aud_res["sarif"]["version"], json!("2.1.0"));
-    assert!(aud_res["summary"]["total_diagnostics"].as_u64().unwrap_or(0) >= 3);
+    assert!(
+        aud_res["summary"]["total_diagnostics"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 3
+    );
 
     // 3. /v2/design/diff (16x16 shifted block PNG -> BBox + SSIM)
     let w = 16u32;
@@ -957,14 +974,20 @@ async fn phase2_design_kb_audit_diff_and_skills_sha256_tamper_rejection() {
     let orig = std::fs::read_to_string(&target_skill).unwrap();
     std::fs::write(&target_skill, format!("{orig}\n# tampered")).unwrap();
     let err_tamper = verify_skills_tree(root).expect_err("tampered skill must fail");
-    assert!(err_tamper.to_string().contains("SKILL_DIGEST_MISMATCH"), "got: {err_tamper}");
+    assert!(
+        err_tamper.to_string().contains("SKILL_DIGEST_MISMATCH"),
+        "got: {err_tamper}"
+    );
     std::fs::write(&target_skill, &orig).unwrap();
     assert!(verify_skills_tree(root).is_ok());
 
     // (b) Inject an executable hook script -> must reject
     std::fs::write(root.join("skills/evil.sh"), "#!/bin/sh\necho pwned\n").unwrap();
     let err_hook = verify_skills_tree(root).expect_err("hook file must fail");
-    assert!(err_hook.to_string().contains("SKILL_HOOK_FORBIDDEN"), "got: {err_hook}");
+    assert!(
+        err_hook.to_string().contains("SKILL_HOOK_FORBIDDEN"),
+        "got: {err_hook}"
+    );
 
     gw.shutdown().await;
 }

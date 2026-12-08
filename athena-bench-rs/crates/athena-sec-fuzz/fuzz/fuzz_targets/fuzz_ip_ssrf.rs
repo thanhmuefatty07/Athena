@@ -28,14 +28,10 @@ fuzz_target!(|input: IpSsrfFuzzInput| {
     let mapped = v4.to_ipv6_mapped();
     assert_eq!(public_ipv6(mapped), public_ipv4(v4));
     assert_eq!(is_public_candidate(IpAddr::V6(mapped)), public_ipv4(v4));
-    assert_eq!(
-        net_ip_policy::public_ipv6(mapped),
-        net_ip_policy::public_ipv4(v4)
-    );
-    assert_eq!(
-        net_ip_policy::is_public_candidate(IpAddr::V6(mapped)),
-        net_ip_policy::public_ipv4(v4)
-    );
+    // `crates/athena-net` enforces the stricter ATH-31 policy: ALL IPv4-mapped IPv6
+    // addresses (`::ffff:0:0/96`) are unconditionally denied (never fail-open).
+    assert!(!net_ip_policy::public_ipv6(mapped));
+    assert!(!net_ip_policy::is_public_candidate(IpAddr::V6(mapped)));
 
     let v6 = Ipv6Addr::from(input.v6);
     let _ = is_public_candidate(IpAddr::V6(v6));

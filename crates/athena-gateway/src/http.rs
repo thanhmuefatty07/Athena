@@ -2,11 +2,14 @@
 
 use crate::a2ui::handle_a2ui_surface;
 use crate::ag_ui::{handle_ag_ui_stream_get, handle_ag_ui_stream_post};
-use crate::design::{handle_design_audit, handle_design_compare, handle_design_diff, handle_design_extract, handle_design_kb, handle_design_tokens, handle_design_tokens_post};
-use crate::qa_loop::{QaCoverageLedger, handle_qa_ledger, handle_qa_run};
-use crate::skills_verify::{handle_skills_list, handle_skills_verify};
+use crate::design::{
+    handle_design_audit, handle_design_compare, handle_design_diff, handle_design_extract,
+    handle_design_kb, handle_design_tokens, handle_design_tokens_post,
+};
 use crate::engine::GatewayEngine;
 use crate::error::{GatewayError, GatewayResult};
+use crate::qa_loop::{QaCoverageLedger, handle_qa_ledger, handle_qa_run};
+use crate::skills_verify::{handle_skills_list, handle_skills_verify};
 use crate::utcp::{handle_utcp_call, handle_utcp_manual};
 use crate::v2::{
     ScrapeRequest, execute_scrape, handle_v2_crawl, handle_v2_extract, handle_v2_health,
@@ -376,7 +379,10 @@ pub fn build_gateway_router(state: Arc<GatewayHttpState>) -> Router {
         .route("/v2/a2ui/surface", post(handle_a2ui_surface))
         .route("/v2/design/kb", post(handle_design_kb))
         .route("/v2/design/extract", post(handle_design_extract))
-        .route("/v2/design/tokens", get(handle_design_tokens).post(handle_design_tokens_post))
+        .route(
+            "/v2/design/tokens",
+            get(handle_design_tokens).post(handle_design_tokens_post),
+        )
         .route("/v2/design/audit", post(handle_design_audit))
         .route("/v2/design/diff", post(handle_design_diff))
         .route("/v2/design/compare", post(handle_design_compare))
@@ -599,7 +605,9 @@ impl GatewayHttpHandle {
             static_bearer_token: cfg.static_bearer_token,
             max_body_bytes,
             uds_socket_path: cfg.uds_socket_path,
-            qa_ledger: Arc::new(std::sync::RwLock::new(QaCoverageLedger::new(cfg.qa_ledger_path))),
+            qa_ledger: Arc::new(std::sync::RwLock::new(QaCoverageLedger::new(
+                cfg.qa_ledger_path,
+            ))),
             qa_driver_script: cfg.qa_driver_script,
         });
 

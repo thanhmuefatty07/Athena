@@ -31,13 +31,6 @@ pub use design::{
     DesignKbRequest, DesignKbResponse, DesignTokenBundle, DesignTokensRequest,
     run_design_audit_sync, run_design_diff_sync, run_design_kb_sync,
 };
-pub use qa_loop::{
-    DEFAULT_QA_CLS_TARGET, MAX_LEDGER_ENTRIES, MAX_QA_ITERATIONS, MIN_UID_REDUCTION_PCT,
-    QaCoverageLedger, QaIterationReport, QaLedgerEntry, QaLedgerResponse, QaLedgerSummary,
-    QaRunMode, QaRunRequest, QaRunResponse, QaVisualDiffSummary, execute_qa_run_with_ledger,
-    read_qa_ledger_file,
-};
-pub use skills_verify::{SkillVerificationReport, discover_skills_root, verify_skills_tree};
 pub use engine::{
     AcquirerPageFetcher, ExtractionResultPayload, FetchedPage, FixturePageFetcher, GatewayEngine,
     PageFetcher, active_parser_backend,
@@ -47,6 +40,13 @@ pub use http::{
     GatewayHttpConfig, GatewayHttpHandle, GatewayHttpState, GatewayMcpToolExecutor,
     build_gateway_router, gateway_mcp_tool_descriptors,
 };
+pub use qa_loop::{
+    DEFAULT_QA_CLS_TARGET, MAX_LEDGER_ENTRIES, MAX_QA_ITERATIONS, MIN_UID_REDUCTION_PCT,
+    QaCoverageLedger, QaIterationReport, QaLedgerEntry, QaLedgerResponse, QaLedgerSummary,
+    QaRunMode, QaRunRequest, QaRunResponse, QaVisualDiffSummary, execute_qa_run_with_ledger,
+    read_qa_ledger_file,
+};
+pub use skills_verify::{SkillVerificationReport, discover_skills_root, verify_skills_tree};
 pub use uds::{
     DEFAULT_UDS_MAX_CONNECTIONS, MAX_UDS_FRAME_BYTES, UdsClient, UdsConfig, UdsRpcError,
     UdsRpcResponse, UdsServerHandle, current_effective_uid, default_lock_path, default_pid_path,

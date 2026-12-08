@@ -28,11 +28,11 @@ use athena_core::{
 use athena_design_audit::audit_html;
 use athena_design_kb::DesignKb;
 use athena_gateway::{
-    QaRunMode, QaRunRequest, execute_qa_run_with_ledger, read_qa_ledger_file,
-    SkillVerificationReport, discover_skills_root, verify_skills_tree,
     AcquirerPageFetcher, DEFAULT_UDS_MAX_CONNECTIONS, GatewayEngine, GatewayHttpConfig,
-    GatewayHttpHandle, UdsClient, UdsConfig, UdsServerHandle, default_lock_path, default_pid_path,
-    default_socket_path, verify_socket_security,
+    GatewayHttpHandle, QaRunMode, QaRunRequest, SkillVerificationReport, UdsClient, UdsConfig,
+    UdsServerHandle, default_lock_path, default_pid_path, default_socket_path,
+    discover_skills_root, execute_qa_run_with_ledger, read_qa_ledger_file, verify_skills_tree,
+    verify_socket_security,
 };
 use athena_legal::crypto::{base64_encode_std, blake3_hex};
 use athena_legal::{
@@ -2247,7 +2247,8 @@ fn run_qa_run(
 }
 
 fn run_qa_ledger(ledger: Option<PathBuf>) -> Result<(), CliError> {
-    let resp = read_qa_ledger_file(ledger.as_deref()).map_err(|e| CliError::Server(e.to_string()))?;
+    let resp =
+        read_qa_ledger_file(ledger.as_deref()).map_err(|e| CliError::Server(e.to_string()))?;
     println!(
         "{}",
         serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned())

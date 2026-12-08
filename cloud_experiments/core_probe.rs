@@ -2317,8 +2317,8 @@ fn extract_structured_table_cells_from_document(
                 .rev()
                 .find_map(|col| grid.slots[r][col].filter(|&idx| parsed_cells[idx].is_header));
             let mut col_header_indices = Vec::new();
-            for row_idx in 0..r {
-                if let Some(idx) = grid.slots[row_idx][c]
+            for slot_row in grid.slots.iter().take(r) {
+                if let Some(idx) = slot_row[c]
                     && parsed_cells[idx].is_header
                     && col_header_indices.last() != Some(&idx)
                 {

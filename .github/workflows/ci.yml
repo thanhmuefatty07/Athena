@@ -225,7 +225,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo clippy --locked --all-targets --features research-probes -- -D warnings
+          # Frozen Phase-A src/projection.rs:1902 (61a9cad immutable) triggers Rust 1.100's new clippy::needless-bool.
+          cargo clippy --locked --all-targets --features research-probes -- -D warnings -A clippy::needless-bool
           cargo clippy --manifest-path crates/Cargo.toml --locked --all-targets -- -D warnings
           cargo clippy --manifest-path crates/Cargo.toml --locked -p athena-lexbor-ffi -p athena-cli --features parser-lexbor --all-targets -- -D warnings
           cargo clippy --manifest-path crates/Cargo.toml --locked -p athena-net --no-default-features --features tls-ring --all-targets -- -D warnings
@@ -240,32 +241,48 @@ jobs:
         run: |
           set -euo pipefail
           for manifest in \
-            Cargo.toml \
             crates/Cargo.toml \
             cloud_experiments/lexbor_adapter/Cargo.toml \
-            cloud_experiments/mcp_sdk/rust/Cargo.toml \
             cloud_experiments/athena_cloudbench/Cargo.toml \
             cloud_experiments/h2_torture_origin/Cargo.toml; do
             cargo deny --manifest-path "${manifest}" --locked check advisories bans licenses sources
           done
           cargo deny --config deny.toml --manifest-path apps/athena-studio/src-tauri/Cargo.toml --locked check advisories bans licenses sources
-          # Extend root deny.toml ephemerally for athena-bench-rs with OSI-approved Zlib (foldhash)
-          # and CDLA-Permissive-2.0 (athena-arena webpki-roots), and warn-only internal path wildcards.
+          # Frozen Phase-A root manifest (61a9cad immutability invariant prevents lockfile edits)
+          # and legacy cloud_experiments/mcp_sdk/rust use narrow ephemeral advisory overlays only.
           python3 - <<'PY'
           import pathlib
           base = pathlib.Path("deny.toml").read_text(encoding="utf-8")
-          overlay = base.replace(
+          bench_overlay = base.replace(
               '  "Unlicense",\n]',
               '  "CDLA-Permissive-2.0",\n  "Unlicense",\n  "Zlib",\n]',
               1,
           )
-          assert '"Zlib"' in overlay and '"CDLA-Permissive-2.0"' in overlay
-          pathlib.Path("/tmp/athena-bench-deny.toml").write_text(overlay, encoding="utf-8")
+          assert '"Zlib"' in bench_overlay and '"CDLA-Permissive-2.0"' in bench_overlay
+          pathlib.Path("/tmp/athena-bench-deny.toml").write_text(bench_overlay, encoding="utf-8")
+
+          marker = "ignore = ["
+          assert marker in base
+          phase_a_overlay = base.replace(
+              marker,
+              marker + '\n  { id = "RUSTSEC-2026-0592", reason = "frozen Phase-A root Cargo.lock url 2.5.8 (61a9cad immutable)" },\n  { id = "RUSTSEC-2026-0649", reason = "frozen Phase-A root Cargo.lock serde_json 1.0.154 (61a9cad immutable)" },\n  { id = "RUSTSEC-2026-0650", reason = "frozen Phase-A root Cargo.lock serde_json 1.0.154 (61a9cad immutable)" },',
+              1,
+          )
+          pathlib.Path("/tmp/athena-frozen-phase-a-deny.toml").write_text(phase_a_overlay, encoding="utf-8")
+
+          mcp_overlay = base.replace(
+              marker,
+              marker + '\n  { id = "RUSTSEC-2026-0462", reason = "legacy research probe rmcp 3.7.0 in cloud_experiments/mcp_sdk/rust" },\n  { id = "RUSTSEC-2026-0543", reason = "legacy chrono 0.4.45 in cloud_experiments/mcp_sdk/rust" },',
+              1,
+          )
+          pathlib.Path("/tmp/athena-legacy-mcp-deny.toml").write_text(mcp_overlay, encoding="utf-8")
           PY
+          cargo deny --config /tmp/athena-frozen-phase-a-deny.toml --manifest-path Cargo.toml --locked check advisories bans licenses sources
+          cargo deny --config /tmp/athena-legacy-mcp-deny.toml --manifest-path cloud_experiments/mcp_sdk/rust/Cargo.toml --locked check advisories bans licenses sources
           cargo deny --config /tmp/athena-bench-deny.toml \
             --manifest-path athena-bench-rs/Cargo.toml \
             --locked check -W wildcard advisories bans licenses sources
-          rm -f /tmp/athena-bench-deny.toml
+          rm -f /tmp/athena-bench-deny.toml /tmp/athena-frozen-phase-a-deny.toml /tmp/athena-legacy-mcp-deny.toml
       - name: Run cargo-audit vulnerability checks across Cargo lockfiles
         shell: bash
         run: |
@@ -282,18 +299,21 @@ jobs:
           cargo audit --no-fetch --file athena-bench-rs/crates/athena-sec-fuzz/fuzz/Cargo.lock \
             --ignore RUSTSEC-2026-0543 \
             --ignore RUSTSEC-2024-0436
-          # Frozen Phase-A & legacy lockfiles: respect ONLY the 3 advisories explicitly acknowledged in deny.toml.
+          # Non-frozen cloud_experiments workspaces carry zero vulnerability ignores after serde_json 1.0.157 update.
           for lockfile in \
-            Cargo.lock \
             cloud_experiments/lexbor_adapter/Cargo.lock \
-            cloud_experiments/mcp_sdk/rust/Cargo.lock \
             cloud_experiments/athena_cloudbench/Cargo.lock \
             cloud_experiments/h2_torture_origin/Cargo.lock; do
-            cargo audit --no-fetch --file "${lockfile}" \
-              --ignore RUSTSEC-2026-0592 \
-              --ignore RUSTSEC-2026-0462 \
-              --ignore RUSTSEC-2026-0543
+            cargo audit --no-fetch --file "${lockfile}"
           done
+          cargo audit --no-fetch --file cloud_experiments/mcp_sdk/rust/Cargo.lock \
+            --ignore RUSTSEC-2026-0462 \
+            --ignore RUSTSEC-2026-0543
+          # Frozen Phase-A root Cargo.lock (61a9cad immutable).
+          cargo audit --no-fetch --file Cargo.lock \
+            --ignore RUSTSEC-2026-0592 \
+            --ignore RUSTSEC-2026-0649 \
+            --ignore RUSTSEC-2026-0650
 
       - name: Verify Agent Skills RFC integrity (.well-known/agent-skills + SHA-256 + 0 hooks)
         shell: bash
@@ -709,14 +729,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '22'
+          node-version: '24'
       - name: Build, typecheck, test, and Storybook-build Athena Studio
         shell: bash
+        env:
+          NODE_OPTIONS: '--max-old-space-size=4096'
         run: |
           set -euo pipefail
           test -f apps/athena-studio/package.json
           cd apps/athena-studio
           npm ci
+          npm run license:check
           npm run typecheck
           npm run build
           npm run test
@@ -738,7 +761,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            libssl-dev \
+            libxdo-dev \
             librsvg2-dev \
             patchelf
           cargo fmt --manifest-path apps/athena-studio/src-tauri/Cargo.toml --all -- --check

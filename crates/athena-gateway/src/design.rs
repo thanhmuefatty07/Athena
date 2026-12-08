@@ -2,7 +2,9 @@
 
 use crate::error::{GatewayError, GatewayResult};
 use crate::http::GatewayHttpState;
-use athena_design_audit::{AuditOptions, AuditSummary, DesignScorecard, Diagnostic, audit_html_with_options};
+use athena_design_audit::{
+    AuditOptions, AuditSummary, DesignScorecard, Diagnostic, audit_html_with_options,
+};
 use athena_design_kb::{DatasetCounts, DesignBundle, DesignKb, SearchHit};
 use athena_legal::crypto::{base64_decode_std, base64_encode_std};
 use athena_visual_diff::{DiffBoundingBox, VisualDiff, VisualDiffConfig};
@@ -197,7 +199,9 @@ pub struct DesignCompareResponse {
 
 pub fn run_design_kb_sync(req: &DesignKbRequest) -> GatewayResult<DesignKbResponse> {
     if req.query.trim().is_empty() {
-        return Err(GatewayError::InvalidRequest("`query` must be non-empty".to_owned()));
+        return Err(GatewayError::InvalidRequest(
+            "`query` must be non-empty".to_owned(),
+        ));
     }
     let kb = DesignKb::global();
     let hits = kb.search(&req.query, req.top_k.clamp(1, 50));
@@ -224,13 +228,14 @@ pub fn run_design_audit_sync(
         ..AuditOptions::default()
     };
     let report = audit_html_with_options(html, &opts)?;
-    let sarif = if include_sarif {
-        Some(serde_json::to_value(report.to_sarif()).map_err(|e| {
-            GatewayError::Internal(format!("SARIF JSON conversion failed: {e}"))
-        })?)
-    } else {
-        None
-    };
+    let sarif =
+        if include_sarif {
+            Some(serde_json::to_value(report.to_sarif()).map_err(|e| {
+                GatewayError::Internal(format!("SARIF JSON conversion failed: {e}"))
+            })?)
+        } else {
+            None
+        };
     Ok(DesignAuditResponse {
         success: true,
         phase: "phase2",
@@ -280,9 +285,7 @@ pub fn run_design_diff_sync(req: &DesignDiffRequest) -> GatewayResult<DesignDiff
         ));
     };
 
-    let diff_png_base64 = report
-        .encode_diff_png()?
-        .map(|png| base64_encode_std(&png));
+    let diff_png_base64 = report.encode_diff_png()?.map(|png| base64_encode_std(&png));
 
     Ok(DesignDiffResponse {
         success: true,
@@ -320,8 +323,8 @@ pub async fn handle_design_tokens() -> GatewayResult<(axum::http::StatusCode, Js
     })
     .await
     .map_err(|e| GatewayError::Internal(format!("design tokens join error: {e}")))??;
-    let tokens_val: Value = serde_json::from_str(&payload.bundle.tokens_json)
-        .unwrap_or_else(|_| json!({}));
+    let tokens_val: Value =
+        serde_json::from_str(&payload.bundle.tokens_json).unwrap_or_else(|_| json!({}));
     Ok((
         axum::http::StatusCode::OK,
         Json(json!({
@@ -356,8 +359,8 @@ pub async fn handle_design_tokens_post(
     let payload = tokio::task::spawn_blocking(move || run_design_kb_sync(&kb_req))
         .await
         .map_err(|e| GatewayError::Internal(format!("design tokens join error: {e}")))??;
-    let tokens_val: Value = serde_json::from_str(&payload.bundle.tokens_json)
-        .unwrap_or_else(|_| json!({}));
+    let tokens_val: Value =
+        serde_json::from_str(&payload.bundle.tokens_json).unwrap_or_else(|_| json!({}));
     Ok(Json(json!({
         "success": true,
         "phase": "phase2",
@@ -375,11 +378,22 @@ pub async fn handle_design_audit(
     Json(req): Json<DesignAuditRequest>,
 ) -> GatewayResult<Json<DesignAuditResponse>> {
     let (html, uri) = if let Some(h) = req.html {
-        (h, req.url.unwrap_or_else(|| "inline://document.html".to_owned()))
+        (
+            h,
+            req.url
+                .unwrap_or_else(|| "inline://document.html".to_owned()),
+        )
     } else if let Some(u) = req.url {
         let (page, _) = state
             .engine
-            .scrape_url(&u, "design-audit", &["markdown".to_owned()], None, false, false)
+            .scrape_url(
+                &u,
+                "design-audit",
+                &["markdown".to_owned()],
+                None,
+                false,
+                false,
+            )
             .await?;
         let text = String::from_utf8_lossy(&page.body).into_owned();
         (text, page.final_url)
@@ -421,9 +435,19 @@ pub async fn handle_design_extract(
     } else if !req.url.trim().is_empty() {
         let (page, _) = state
             .engine
-            .scrape_url(&req.url, "design-extract", &["markdown".to_owned()], None, false, false)
+            .scrape_url(
+                &req.url,
+                "design-extract",
+                &["markdown".to_owned()],
+                None,
+                false,
+                false,
+            )
             .await?;
-        (String::from_utf8_lossy(&page.body).into_owned(), page.final_url)
+        (
+            String::from_utf8_lossy(&page.body).into_owned(),
+            page.final_url,
+        )
     } else {
         return Err(GatewayError::InvalidRequest(
             "provide `html` or `url` to `/v2/design/extract`".to_owned(),
@@ -448,9 +472,18 @@ pub async fn handle_design_extract(
         phase: "phase2",
         status: "ok",
         tokens: DesignTokenBundle {
-            colors: vec!["#F9F9F9".to_owned(), "#0A0A0A".to_owned(), "#FA5D19".to_owned()],
+            colors: vec![
+                "#F9F9F9".to_owned(),
+                "#0A0A0A".to_owned(),
+                "#FA5D19".to_owned(),
+            ],
             font_families: vec![kb_res.bundle.font_pairing_name.clone()],
-            spacing_scale: vec!["4px".to_owned(), "8px".to_owned(), "16px".to_owned(), "24px".to_owned()],
+            spacing_scale: vec![
+                "4px".to_owned(),
+                "8px".to_owned(),
+                "16px".to_owned(),
+                "24px".to_owned(),
+            ],
             radii: vec!["6px".to_owned(), "8px".to_owned()],
         },
         bundle: kb_res.bundle,

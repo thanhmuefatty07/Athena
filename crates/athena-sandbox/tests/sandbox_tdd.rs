@@ -36,7 +36,11 @@ fn cache_key_namespaces_blake3_version_and_target_and_writes_cwasm() {
 
     let k1 = CacheKey::from_wasm_bytes(TOON_FILTER_WASM);
     let k2 = CacheKey::with_metadata(TOON_FILTER_WASM, "50.0.4", &k1.target_triple);
-    let alt_target = if k1.target_triple == "x86_64-linux" { "aarch64-linux" } else { "x86_64-linux" };
+    let alt_target = if k1.target_triple == "x86_64-linux" {
+        "aarch64-linux"
+    } else {
+        "x86_64-linux"
+    };
     let k3 = CacheKey::with_metadata(TOON_FILTER_WASM, &k1.wasmtime_version, alt_target);
     let k4 = CacheKey::from_wasm_bytes(b"different-wasm");
     assert_ne!(k1, k2);

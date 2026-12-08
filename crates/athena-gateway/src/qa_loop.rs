@@ -4,10 +4,10 @@ use crate::design::{DesignDiffRequest, run_design_audit_sync, run_design_diff_sy
 use crate::error::{GatewayError, GatewayResult};
 use crate::http::GatewayHttpState;
 use athena_design_audit::{
-    AuditSummary, AxeImpact, AxeViolation, CaptureTheme, CriticBoundingBox,
-    CriticDiagnostic, CriticInput, CriticThresholds, CriticVerdict,
-    DesignAuditSummaryInput, DesignScorecard, Diagnostic, RuleCategory, Severity,
-    VerdictStatus, ViewportCapture, VisualDiffMetrics, evaluate_critic_with_thresholds,
+    AuditSummary, AxeImpact, AxeViolation, CaptureTheme, CriticBoundingBox, CriticDiagnostic,
+    CriticInput, CriticThresholds, CriticVerdict, DesignAuditSummaryInput, DesignScorecard,
+    Diagnostic, RuleCategory, Severity, VerdictStatus, ViewportCapture, VisualDiffMetrics,
+    evaluate_critic_with_thresholds,
 };
 use athena_legal::crypto::base64_encode_std;
 use athena_visual_diff::DiffBoundingBox;
@@ -374,9 +374,9 @@ fn run_browser_driver_blocking(
         cmd.arg("--milestone-lighthouse");
     }
 
-    let output = cmd.output().map_err(|e| {
-        GatewayError::QaDriver(format!("failed launching node qa-driver: {e}"))
-    })?;
+    let output = cmd
+        .output()
+        .map_err(|e| GatewayError::QaDriver(format!("failed launching node qa-driver: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(GatewayError::QaDriver(format!(
@@ -387,9 +387,8 @@ fn run_browser_driver_blocking(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str::<Value>(stdout.trim()).map_err(|e| {
-        GatewayError::QaDriver(format!("qa-driver emitted invalid JSON: {e}"))
-    })
+    serde_json::from_str::<Value>(stdout.trim())
+        .map_err(|e| GatewayError::QaDriver(format!("qa-driver emitted invalid JSON: {e}")))
 }
 
 fn apply_static_remediation(html: &str) -> String {
@@ -412,10 +411,12 @@ fn apply_static_remediation(html: &str) -> String {
     fixed = fixed.replace("transition:all", "transition:opacity,transform");
     fixed = fixed.replace("outline: none", "outline: 2px solid currentColor");
     fixed = fixed.replace("outline:none", "outline:2px solid currentColor");
-    fixed = fixed.replace("<button></button>", "<button aria-label=\"Action\">Action</button>");
+    fixed = fixed.replace(
+        "<button></button>",
+        "<button aria-label=\"Action\">Action</button>",
+    );
     fixed
 }
-
 
 fn parse_axe_impact(raw: Option<&str>) -> AxeImpact {
     match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
@@ -503,8 +504,14 @@ fn build_isolated_critic_input(ctx: &QaCriticSnapshot<'_>) -> CriticInput {
         .and_then(Value::as_array)
     {
         for shot in shots {
-            let width = shot.get("css_width").and_then(Value::as_u64).unwrap_or(1440) as u32;
-            let height = shot.get("css_height").and_then(Value::as_u64).unwrap_or(900) as u32;
+            let width = shot
+                .get("css_width")
+                .and_then(Value::as_u64)
+                .unwrap_or(1440) as u32;
+            let height = shot
+                .get("css_height")
+                .and_then(Value::as_u64)
+                .unwrap_or(900) as u32;
             let theme = match shot.get("theme").and_then(Value::as_str) {
                 Some("dark") => CaptureTheme::Dark,
                 _ => CaptureTheme::Light,
@@ -529,7 +536,11 @@ fn build_isolated_critic_input(ctx: &QaCriticSnapshot<'_>) -> CriticInput {
                 theme,
                 png_path,
                 sha256,
-                visual_diff: if attach_here { diff_metrics.clone() } else { None },
+                visual_diff: if attach_here {
+                    diff_metrics.clone()
+                } else {
+                    None
+                },
             });
         }
     }
@@ -596,8 +607,7 @@ fn validate_qa_request(req: &QaRunRequest) -> GatewayResult<()> {
             "`visualThreshold` must be finite in 0.0..=1.0".to_owned(),
         ));
     }
-    if !req.max_mismatch_percent.is_finite() || !(0.0..=100.0).contains(&req.max_mismatch_percent)
-    {
+    if !req.max_mismatch_percent.is_finite() || !(0.0..=100.0).contains(&req.max_mismatch_percent) {
         return Err(GatewayError::InvalidRequest(
             "`maxMismatchPercent` must be finite in 0.0..=100.0".to_owned(),
         ));
@@ -752,13 +762,9 @@ pub async fn execute_qa_run_with_ledger(
             && let Some(ref driver_path) = resolved_driver
         {
             let target_url = req.url.clone().unwrap_or_default();
-            let base_out = req
-                .out_dir
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!("athena-qa-run-{}", current_unix_secs()))
-                });
+            let base_out = req.out_dir.as_ref().map(PathBuf::from).unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("athena-qa-run-{}", current_unix_secs()))
+            });
             let iter_out = base_out.join(format!("iter-{iter_idx}"));
             let script = driver_path.clone();
             let lighthouse = req.milestone_lighthouse && iter_idx == max_iterations;
@@ -925,7 +931,8 @@ pub async fn execute_qa_run_with_ledger(
             }
         }
 
-        let iter_passed = blocking_reasons.is_empty() && critic_verdict.status == VerdictStatus::Pass;
+        let iter_passed =
+            blocking_reasons.is_empty() && critic_verdict.status == VerdictStatus::Pass;
         final_passed = iter_passed;
         final_reasons = blocking_reasons.clone();
 
@@ -995,7 +1002,9 @@ pub async fn execute_qa_run_with_ledger(
             .as_ref()
             .map(PathBuf::from)
             .or_else(|| ledger.file_path.clone());
-        let snapshot_resp = target_path.as_ref().map(|p| (p.clone(), ledger.to_response()));
+        let snapshot_resp = target_path
+            .as_ref()
+            .map(|p| (p.clone(), ledger.to_response()));
         (entry, summary, snapshot_resp)
     } else {
         let mut ledger = QaCoverageLedger::new(req.ledger_path.as_ref().map(PathBuf::from));
@@ -1022,7 +1031,10 @@ pub async fn execute_qa_run_with_ledger(
         };
         ledger.record(entry.clone());
         let summary = ledger.summary();
-        let snapshot_resp = ledger.file_path.as_ref().map(|p| (p.clone(), ledger.to_response()));
+        let snapshot_resp = ledger
+            .file_path
+            .as_ref()
+            .map(|p| (p.clone(), ledger.to_response()));
         (entry, summary, snapshot_resp)
     };
 

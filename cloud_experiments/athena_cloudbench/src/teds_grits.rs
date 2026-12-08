@@ -172,8 +172,7 @@ impl PostorderTree {
 
         // Compute LR_keyroots: for each distinct leftmost[i], keep the largest postorder i
         let mut max_for_left = vec![0usize; n + 1];
-        for i in 1..=n {
-            let l = tree.leftmost[i];
+        for (i, &l) in tree.leftmost.iter().enumerate().take(n + 1).skip(1) {
             if i > max_for_left[l] {
                 max_for_left[l] = i;
             }

@@ -84,9 +84,8 @@ fn scan_for_hooks(dir: &Path, root: &Path) -> GatewayResult<()> {
         GatewayError::Forbidden(format!("SKILL_DIR_UNREADABLE: {}: {e}", dir.display()))
     })?;
     for entry in entries {
-        let entry = entry.map_err(|e| {
-            GatewayError::Forbidden(format!("SKILL_DIR_ENTRY_ERROR: {e}"))
-        })?;
+        let entry =
+            entry.map_err(|e| GatewayError::Forbidden(format!("SKILL_DIR_ENTRY_ERROR: {e}")))?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|e| {
             GatewayError::Forbidden(format!("SKILL_METADATA_ERROR: {}: {e}", path.display()))
@@ -106,7 +105,10 @@ fn scan_for_hooks(dir: &Path, root: &Path) -> GatewayResult<()> {
             }
             scan_for_hooks(&path, root)?;
         } else {
-            if name_lower == "postinstall" || name_lower == "preinstall" || name_lower == "pre-commit" {
+            if name_lower == "postinstall"
+                || name_lower == "preinstall"
+                || name_lower == "pre-commit"
+            {
                 return Err(GatewayError::Forbidden(format!(
                     "SKILL_HOOK_FORBIDDEN: disallowed hook file `{name_lower}`"
                 )));
@@ -153,7 +155,10 @@ pub fn discover_skills_root() -> Option<PathBuf> {
 /// SHA-256 digests of every listed file, and absence of any hooks/scripts.
 pub fn verify_skills_tree(repo_root: &Path) -> GatewayResult<SkillVerificationReport> {
     let canonical_root = fs::canonicalize(repo_root).map_err(|e| {
-        GatewayError::NotFound(format!("skills root `{}` not found: {e}", repo_root.display()))
+        GatewayError::NotFound(format!(
+            "skills root `{}` not found: {e}",
+            repo_root.display()
+        ))
     })?;
     let skills_dir = canonical_root.join("skills");
     if !skills_dir.is_dir() {
@@ -166,7 +171,10 @@ pub fn verify_skills_tree(repo_root: &Path) -> GatewayResult<SkillVerificationRe
 
     let digests_path = skills_dir.join("digests.sha256");
     let digests_raw = fs::read_to_string(&digests_path).map_err(|e| {
-        GatewayError::Forbidden(format!("SKILL_DIGESTS_MISSING: {}: {e}", digests_path.display()))
+        GatewayError::Forbidden(format!(
+            "SKILL_DIGESTS_MISSING: {}: {e}",
+            digests_path.display()
+        ))
     })?;
 
     let mut digest_map: BTreeMap<String, String> = BTreeMap::new();
@@ -192,17 +200,15 @@ pub fn verify_skills_tree(repo_root: &Path) -> GatewayResult<SkillVerificationRe
         let rel = rest.trim_start().trim_start_matches('*');
         let safe_rel = validate_safe_rel_path(rel)?;
         let full_path = canonical_root.join(&safe_rel);
-        let canonical_file = fs::canonicalize(&full_path).map_err(|e| {
-            GatewayError::Forbidden(format!("SKILL_FILE_MISSING: `{rel}`: {e}"))
-        })?;
+        let canonical_file = fs::canonicalize(&full_path)
+            .map_err(|e| GatewayError::Forbidden(format!("SKILL_FILE_MISSING: `{rel}`: {e}")))?;
         if !canonical_file.starts_with(&canonical_root) {
             return Err(GatewayError::Forbidden(format!(
                 "SKILL_PATH_ESCAPE: `{rel}` escapes root"
             )));
         }
-        let bytes = fs::read(&canonical_file).map_err(|e| {
-            GatewayError::Forbidden(format!("SKILL_FILE_UNREADABLE: `{rel}`: {e}"))
-        })?;
+        let bytes = fs::read(&canonical_file)
+            .map_err(|e| GatewayError::Forbidden(format!("SKILL_FILE_UNREADABLE: `{rel}`: {e}")))?;
         let actual_hex = hex_encode(&sha256(&bytes));
         if !constant_time_eq(actual_hex.as_bytes(), expected_hex.as_bytes()) {
             return Err(GatewayError::Forbidden(format!(
@@ -229,12 +235,10 @@ pub fn verify_skills_tree(repo_root: &Path) -> GatewayResult<SkillVerificationRe
             "SKILL_INDEX_UNPINNED: `{index_rel}` is missing from skills/digests.sha256"
         )));
     }
-    let index_raw = fs::read_to_string(canonical_root.join(index_rel)).map_err(|e| {
-        GatewayError::Forbidden(format!("SKILL_INDEX_MISSING: {e}"))
-    })?;
-    let index: AgentSkillsIndex = serde_json::from_str(&index_raw).map_err(|e| {
-        GatewayError::Forbidden(format!("SKILL_INDEX_INVALID_JSON: {e}"))
-    })?;
+    let index_raw = fs::read_to_string(canonical_root.join(index_rel))
+        .map_err(|e| GatewayError::Forbidden(format!("SKILL_INDEX_MISSING: {e}")))?;
+    let index: AgentSkillsIndex = serde_json::from_str(&index_raw)
+        .map_err(|e| GatewayError::Forbidden(format!("SKILL_INDEX_INVALID_JSON: {e}")))?;
 
     if index.skills.is_empty() {
         return Err(GatewayError::Forbidden(
