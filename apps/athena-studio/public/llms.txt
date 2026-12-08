@@ -1,0 +1,9 @@
+# Athena Blueprint Studio
+
+> Clean-room Rust web intelligence workbench, W3C DTCG design token registry, isolated visual QA critic, and SHA-256 verified agent skills gate.
+
+## Endpoints
+
+- [Gateway Health](/v2/health): Runtime parser and TLS backend telemetry
+- [Design Tokens](/v2/design/tokens): W3C DTCG and Tailwind v4 @theme bundle
+- [Agent Skills Index](/.well-known/agent-skills/index.json): Zero-hook SHA-256 manifest

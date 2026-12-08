@@ -22,6 +22,7 @@ import {
   runDesignAudit,
   runQaStaticCheck,
 } from '../../lib/gateway';
+import type { StudioTheme } from '../../lib/theme';
 import type {
   CriticVerdict,
   DesignAuditResponse,
@@ -38,6 +39,7 @@ import {
 
 export interface VisualQaViewProps {
   theme: 'light' | 'dark';
+  studioTheme?: StudioTheme;
   onModeDetected?: (mode: GatewayMode) => void;
 }
 
@@ -48,8 +50,8 @@ const DEFAULT_AUDIT_HTML = `<!doctype html>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Blueprint Audit Probe</title>
     <style>
-      body { background: #F9F9F9; color: #0A0A0A; font-family: system-ui, sans-serif; font-size: 16px; line-height: 1.5; }
-      h1 { font-size: 28px; }
+      body { background: #F8F8F7; color: #141417; font-family: system-ui, sans-serif; font-size: 16px; line-height: 1.5; }
+      h1 { font-size: 32px; }
     </style>
   </head>
   <body>
@@ -60,7 +62,7 @@ const DEFAULT_AUDIT_HTML = `<!doctype html>
   </body>
 </html>`;
 
-export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
+export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: VisualQaViewProps) {
   const [auditHtml, setAuditHtml] = useState(DEFAULT_AUDIT_HTML);
   const [auditRes, setAuditRes] = useState<DesignAuditResponse>(DEMO_AUDIT);
   const [diffRes] = useState<DesignDiffResponse>(DEMO_DIFF);
@@ -73,6 +75,11 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
   const echartsRef = useRef<HTMLDivElement | null>(null);
   const isJsdom =
     typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
+
+  const chartAccent = theme === 'dark' ? '#60A5FA' : studioTheme === 'cobalt' ? '#1235B8' : '#1D4ED8';
+  const chartEmber = theme === 'dark' ? '#FB923C' : '#C2410C';
+  const axisColor = theme === 'dark' ? '#A4AEBE' : '#4A4A52';
+  const gridStroke = theme === 'dark' ? '#232B3A' : '#E4E4E2';
 
   useEffect(() => {
     let active = true;
@@ -98,8 +105,6 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
         width: isJsdom ? 360 : undefined,
         height: isJsdom ? 220 : undefined,
       });
-      const axisInk = theme === 'dark' ? '#A3A3A3' : '#4A4A4A';
-      const gridLine = theme === 'dark' ? '#262626' : '#E5E5E5';
       chart.setOption({
         animation: false,
         grid: { left: 42, right: 42, top: 24, bottom: 28 },
@@ -107,8 +112,8 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
         xAxis: {
           type: 'category',
           data: ledgerEntries.map((e) => e.runId),
-          axisLabel: { color: axisInk, fontSize: 11 },
-          axisLine: { lineStyle: { color: gridLine } },
+          axisLabel: { color: axisColor, fontSize: 11 },
+          axisLine: { lineStyle: { color: gridStroke } },
         },
         yAxis: [
           {
@@ -116,15 +121,15 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
             name: 'SSIM',
             min: 0.95,
             max: 1.0,
-            axisLabel: { color: axisInk, fontSize: 11 },
-            splitLine: { lineStyle: { color: gridLine } },
+            axisLabel: { color: axisColor, fontSize: 11 },
+            splitLine: { lineStyle: { color: gridStroke } },
           },
           {
             type: 'value',
             name: 'Diff %',
             min: 0,
             max: 1.0,
-            axisLabel: { color: axisInk, fontSize: 11 },
+            axisLabel: { color: axisColor, fontSize: 11 },
             splitLine: { show: false },
           },
         ],
@@ -133,8 +138,8 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
             name: 'SSIM',
             type: 'line',
             data: ledgerEntries.map((e) => e.ssim ?? 0.99),
-            lineStyle: { color: '#FA5D19', width: 2 },
-            itemStyle: { color: '#FA5D19' },
+            lineStyle: { color: chartAccent, width: 2 },
+            itemStyle: { color: chartAccent },
           },
           {
             name: 'Mismatch %',
@@ -142,7 +147,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
             yAxisIndex: 1,
             barWidth: 16,
             data: ledgerEntries.map((e) => e.mismatchPercent ?? 0.05),
-            itemStyle: { color: theme === 'dark' ? '#F9F9F9' : '#0A0A0A' },
+            itemStyle: { color: chartEmber },
           },
         ],
       });
@@ -158,7 +163,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
       window.removeEventListener('resize', handleResize);
       chart?.dispose();
     };
-  }, [isJsdom, ledgerEntries, theme]);
+  }, [axisColor, chartAccent, chartEmber, gridStroke, isJsdom, ledgerEntries]);
 
   const categoryChartData = useMemo(() => {
     const cats = auditRes.scorecard?.categories;
@@ -212,21 +217,28 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
     }
   }
 
-  const axisColor = theme === 'dark' ? '#A3A3A3' : '#4A4A4A';
-  const gridStroke = theme === 'dark' ? '#262626' : '#E5E5E5';
-
   return (
-    <div className="space-y-4 min-w-0">
+    <div className="space-y-5 min-w-0">
+      <div className="stage-surface flex flex-wrap items-end justify-between gap-3 pb-1">
+        <div>
+          <h1 className="font-editorial font-normal text-[clamp(2rem,3.6vw,3rem)] leading-[1.06] tracking-[-0.02em] text-[var(--stage-ink)] m-0">
+            Visual Diff &amp; Isolated QA Critic
+          </h1>
+          <p className="m-0 mt-1 text-sm text-[var(--stage-ink-muted)] max-w-[64ch]">
+            Deterministic 34-rule HTML audit, SSIM perceptual diff bounding boxes, and bounded convergence ledger.
+          </p>
+        </div>
+        <BlueprintBadge tone={critic.status === 'pass' ? 'pass' : 'error'}>
+          {critic.status.toUpperCase()} · {auditRes.scorecard?.composite_score ?? 96}/100
+        </BlueprintBadge>
+      </div>
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
         <div className="lg:col-span-6 min-w-0">
           <BlueprintPanel
             title="Design Audit & Isolated QA Critic"
             subtitle="Live /v2/design/audit + /v2/qa/run (34 anti-slop & WCAG/APCA rules)"
-            actions={
-              <BlueprintBadge tone={critic.status === 'pass' ? 'pass' : 'error'}>
-                {critic.status.toUpperCase()} · {auditRes.scorecard?.composite_score ?? 96}/100
-              </BlueprintBadge>
-            }
+            coord="34 RULES"
           >
             <form onSubmit={handleRunQa} className="space-y-3">
               <BlueprintTextarea
@@ -237,7 +249,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
                 onChange={(e) => setAuditHtml(e.target.value)}
               />
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono text-xs text-[var(--text-secondary)]">
+                <span className="font-mono text-xs text-[var(--text-muted-mono)]">
                   errors={auditRes.summary?.error_count ?? 0} · warnings=
                   {auditRes.summary?.warning_count ?? 0} · anti_slop=
                   {auditRes.summary?.anti_slop_errors ?? 0}
@@ -255,7 +267,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
                   <ShieldCheck className="w-4 h-4 text-[var(--status-pass-ink)]" aria-hidden="true" />
                   <span>Isolated CriticVerdict</span>
                 </span>
-                <span className="font-mono text-xs text-[var(--text-secondary)]">
+                <span className="font-mono text-[11px] text-[var(--text-muted-mono)]">
                   ZERO_PROMPT / ZERO_COT BOUNDARY
                 </span>
               </div>
@@ -282,6 +294,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
           <BlueprintPanel
             title="Category Scores (Recharts)"
             subtitle="Normalized 0-100 design scorecard across 6 orthogonal dimensions"
+            coord="SCORECARD"
           >
             <div className="h-56 w-full min-w-0">
               {isJsdom ? (
@@ -290,7 +303,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
                   <XAxis dataKey="category" stroke={axisColor} fontSize={11} />
                   <YAxis domain={[0, 100]} stroke={axisColor} fontSize={11} />
                   <Tooltip />
-                  <Bar dataKey="score" fill="#FA5D19" radius={[2, 2, 0, 0]} />
+                  <Bar dataKey="score" fill={chartAccent} radius={[2, 2, 0, 0]} />
                 </BarChart>
               ) : (
                 <ResponsiveContainer width="100%" height={220} minWidth={200}>
@@ -299,7 +312,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
                     <XAxis dataKey="category" stroke={axisColor} fontSize={11} />
                     <YAxis domain={[0, 100]} stroke={axisColor} fontSize={11} />
                     <Tooltip />
-                    <Bar dataKey="score" fill="#FA5D19" radius={[2, 2, 0, 0]} />
+                    <Bar dataKey="score" fill={chartAccent} radius={[2, 2, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               )}
@@ -314,7 +327,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
             title="SSIM & Pixel Mismatch Telemetry (ECharts)"
             subtitle="Per-run perceptual similarity (SSIM >= 0.95) and mismatch % (/v2/qa/ledger)"
           >
-            <div ref={echartsRef} className="h-56 w-full min-w-0" aria-label="SSIM telemetry chart" />
+            <div ref={echartsRef} role="img" className="h-56 w-full min-w-0" aria-label="SSIM telemetry chart" />
           </BlueprintPanel>
         </div>
 
@@ -325,7 +338,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
           >
             <svg
               viewBox="0 0 420 262"
-              className="w-full h-auto border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-sm"
+              className="w-full h-auto border border-[var(--border-hairline)] bg-[var(--bg-input)] rounded-[4px]"
               role="img"
               aria-label="D3 spatial bounding-box visual diff map"
             >
@@ -341,8 +354,8 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
                     y={b.y}
                     width={b.w}
                     height={b.h}
-                    fill="rgba(250, 93, 25, 0.22)"
-                    stroke="#FA5D19"
+                    fill={theme === 'dark' ? 'rgba(251, 146, 60, 0.22)' : 'rgba(194, 65, 12, 0.18)'}
+                    stroke={chartEmber}
                     strokeWidth="1.5"
                   />
                   <text
@@ -365,7 +378,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
         title="QA Coverage Ledger (/v2/qa/ledger)"
         subtitle="Bounded <= 3 iterations convergence records"
         actions={
-          <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-secondary)]">
+          <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-muted-mono)]">
             <Activity className="w-3.5 h-3.5" aria-hidden="true" />
             <span>{ledgerEntries.length} runs</span>
           </span>
@@ -374,7 +387,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
         <div tabIndex={0} role="region" aria-label="QA coverage ledger table" className="overflow-x-auto">
           <table className="w-full border-collapse text-xs">
             <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-left font-mono text-[var(--text-secondary)]">
+              <tr className="border-b border-[var(--border-hairline)] text-left font-mono text-[var(--text-muted-mono)]">
                 <th className="py-2 pr-3">Run ID</th>
                 <th className="py-2 px-3">Archetype</th>
                 <th className="py-2 px-3">Status</th>
@@ -386,7 +399,7 @@ export function VisualQaView({ theme, onModeDetected }: VisualQaViewProps) {
             </thead>
             <tbody>
               {ledgerEntries.map((row) => (
-                <tr key={row.runId} className="border-b border-[var(--border-hairline)]">
+                <tr key={row.runId} className="border-b border-[var(--border-hairline)] last:border-b-0">
                   <td className="py-2 pr-3 font-mono font-medium">{row.runId}</td>
                   <td className="py-2 px-3">{row.archetypeId}</td>
                   <td className="py-2 px-3 font-mono">

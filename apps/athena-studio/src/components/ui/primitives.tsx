@@ -10,7 +10,7 @@ export function cn(...inputs: ClassValue[]): string {
 
 export interface BlueprintButtonProps
   extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: 'primary' | 'secondary' | 'ghost';
+  variant?: 'primary' | 'ember' | 'secondary' | 'ghost';
   size?: 'sm' | 'md';
 }
 
@@ -21,12 +21,14 @@ export const BlueprintButton = React.forwardRef<HTMLButtonElement, BlueprintButt
         ref={ref}
         type={type}
         className={cn(
-          'studio-transition inline-flex items-center justify-center gap-2 rounded-sm font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
-          size === 'sm' ? 'min-h-9 px-3 text-xs' : 'min-h-10 px-4 text-sm',
+          'studio-transition tactile-press inline-flex items-center justify-center gap-2 rounded-[4px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed select-none',
+          size === 'sm' ? 'min-h-11 sm:min-h-9 px-3 text-xs' : 'min-h-11 px-4 text-sm',
           variant === 'primary' &&
-            'bg-[var(--accent-primary)] text-[var(--accent-ink)] border border-[var(--accent-primary)] hover:opacity-90 font-semibold',
+            'bg-[var(--accent-primary)] text-[var(--accent-ink)] border border-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] font-semibold',
+          variant === 'ember' &&
+            'bg-[var(--accent-ember)] text-[var(--accent-ember-ink)] border border-[var(--accent-ember)] hover:opacity-92 font-semibold',
           variant === 'secondary' &&
-            'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-hairline)] hover:border-[var(--accent-primary)]',
+            'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]',
           variant === 'ghost' &&
             'bg-transparent text-[var(--text-primary)] border border-transparent hover:bg-[var(--bg-subtle)]',
           className,
@@ -41,6 +43,7 @@ BlueprintButton.displayName = 'BlueprintButton';
 export interface BlueprintPanelProps {
   title?: string;
   subtitle?: string;
+  coord?: string;
   actions?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
@@ -49,6 +52,7 @@ export interface BlueprintPanelProps {
 export function BlueprintPanel({
   title,
   subtitle,
+  coord,
   actions,
   children,
   className,
@@ -56,20 +60,30 @@ export function BlueprintPanel({
   return (
     <section
       className={cn(
-        'bg-[var(--bg-elevated)] border border-[var(--border-hairline)] rounded-sm min-w-0',
+        'elevated-sheet bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-hairline)] rounded-[4px] min-w-0',
         className,
       )}
+      style={{ boxShadow: 'var(--card-shadow)' }}
     >
       {(title || actions) && (
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border-hairline)]">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 border-b border-[var(--border-hairline)]">
           <div className="min-w-0">
-            {title && (
-              <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)] m-0">
-                {title}
-              </h2>
-            )}
+            <div className="flex items-center gap-2 min-w-0">
+              {title && (
+                <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] m-0 leading-snug">
+                  {title}
+                </h2>
+              )}
+              {coord && (
+                <span className="font-mono text-[11px] text-[var(--text-muted-mono)] shrink-0">
+                  {coord}
+                </span>
+              )}
+            </div>
             {subtitle && (
-              <p className="text-xs text-[var(--text-secondary)] m-0 mt-0.5">{subtitle}</p>
+              <p className="text-xs text-[var(--text-secondary)] m-0 mt-0.5 leading-relaxed">
+                {subtitle}
+              </p>
             )}
           </div>
           {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
@@ -81,20 +95,23 @@ export function BlueprintPanel({
 }
 
 export interface BlueprintBadgeProps {
-  tone?: 'neutral' | 'pass' | 'warn' | 'error' | 'accent';
+  tone?: 'neutral' | 'pass' | 'warn' | 'error' | 'accent' | 'ember';
   children: React.ReactNode;
   className?: string;
+  'data-testid'?: string;
 }
 
 export function BlueprintBadge({
   tone = 'neutral',
   children,
   className,
+  'data-testid': testId,
 }: BlueprintBadgeProps) {
   return (
     <span
+      data-testid={testId}
       className={cn(
-        'inline-flex items-center gap-1.5 rounded-sm px-2 py-0.5 font-mono text-xs font-medium border',
+        'inline-flex items-center gap-1.5 rounded-[3px] px-2 py-0.5 font-mono text-xs font-medium border leading-5',
         tone === 'neutral' &&
           'bg-[var(--bg-subtle)] text-[var(--text-primary)] border-[var(--border-hairline)]',
         tone === 'pass' &&
@@ -105,6 +122,8 @@ export function BlueprintBadge({
           'bg-[var(--status-err-bg)] text-[var(--status-err-ink)] border-transparent',
         tone === 'accent' &&
           'bg-[var(--accent-primary)] text-[var(--accent-ink)] border-[var(--accent-primary)] font-semibold',
+        tone === 'ember' &&
+          'bg-[var(--accent-ember)] text-[var(--accent-ember-ink)] border-[var(--accent-ember)] font-semibold',
         className,
       )}
     >
@@ -124,14 +143,14 @@ export function BlueprintInput({ label, id, className, ...props }: BlueprintInpu
     <div className="flex flex-col gap-1.5 min-w-0">
       <label
         htmlFor={id}
-        className="text-xs font-medium uppercase tracking-wider text-[var(--text-secondary)]"
+        className="text-xs font-medium tracking-[0.02em] text-[var(--text-secondary)]"
       >
         {label}
       </label>
       <BaseInput
         id={id}
         className={cn(
-          'studio-transition min-h-10 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]',
+          'studio-transition min-h-11 sm:min-h-10 w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-input)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted-mono)] hover:border-[var(--border-strong)]',
           className,
         )}
         {...props}
@@ -156,14 +175,14 @@ export function BlueprintTextarea({
     <div className="flex flex-col gap-1.5 min-w-0">
       <label
         htmlFor={id}
-        className="text-xs font-medium uppercase tracking-wider text-[var(--text-secondary)]"
+        className="text-xs font-medium tracking-[0.02em] text-[var(--text-secondary)]"
       >
         {label}
       </label>
       <textarea
         id={id}
         className={cn(
-          'studio-transition w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]',
+          'studio-transition w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-input)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted-mono)] hover:border-[var(--border-strong)]',
           className,
         )}
         {...props}
@@ -190,14 +209,14 @@ export function BlueprintSelect({
     <div className="flex flex-col gap-1.5 min-w-0">
       <label
         htmlFor={id}
-        className="text-xs font-medium uppercase tracking-wider text-[var(--text-secondary)]"
+        className="text-xs font-medium tracking-[0.02em] text-[var(--text-secondary)]"
       >
         {label}
       </label>
       <select
         id={id}
         className={cn(
-          'studio-transition min-h-10 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)]',
+          'studio-transition min-h-11 sm:min-h-10 w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-input)] px-3 py-2 text-sm text-[var(--text-primary)] hover:border-[var(--border-strong)] cursor-pointer',
           className,
         )}
         {...props}

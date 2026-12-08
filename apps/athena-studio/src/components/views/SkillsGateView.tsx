@@ -15,6 +15,7 @@ import { ArrowDown, ArrowUp, ArrowUpDown, RefreshCw, ShieldCheck } from 'lucide-
 import { DEMO_SKILLS_REPORT } from '../../lib/demo-data';
 import { fetchSkillsReport } from '../../lib/gateway';
 import type { GatewayMode, SkillsReportResponse } from '../../lib/types';
+import { TelemetryOdometer } from '../craft/TelemetryOdometer';
 import {
   BlueprintBadge,
   BlueprintButton,
@@ -53,7 +54,7 @@ const columns = columnHelper.columns([
   columnHelper.accessor('category', {
     header: 'Type',
     cell: (info) => (
-      <span className="font-mono text-xs uppercase text-[var(--text-secondary)]">
+      <span className="font-mono text-xs uppercase text-[var(--text-muted-mono)]">
         {info.getValue()}
       </span>
     ),
@@ -194,36 +195,45 @@ export function SkillsGateView({
   }
 
   return (
-    <div className="space-y-4 min-w-0">
+    <div className="space-y-5 min-w-0">
+      <div className="stage-surface flex flex-wrap items-end justify-between gap-3 pb-1">
+        <div>
+          <h1 className="font-editorial font-normal text-[clamp(2rem,3.6vw,3rem)] leading-[1.06] tracking-[-0.02em] text-[var(--stage-ink)] m-0">
+            Skills Manifest &amp; Security Gate
+          </h1>
+          <p className="m-0 mt-1 text-sm text-[var(--stage-ink-muted)] max-w-[64ch]">
+            Cryptographic SHA-256 digest verification across agent skills with strict zero-hook enforcement.
+          </p>
+        </div>
+        <BlueprintBadge tone={report.hook_free ? 'pass' : 'error'}>
+          {report.hook_free ? '0 HOOKS' : 'HOOKS DETECTED'}
+        </BlueprintBadge>
+      </div>
+
       <BlueprintPanel
         title="Skills & Security Gate Ledger (/v2/skills)"
         subtitle="SHA-256 verified skills/digests.sha256 & .well-known/agent-skills/index.json"
         actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <BlueprintBadge tone={report.hook_free ? 'pass' : 'error'}>
-              {report.hook_free ? '0 HOOKS' : 'HOOKS DETECTED'}
-            </BlueprintBadge>
-            <BlueprintButton size="sm" onClick={handleReverify} disabled={refreshing}>
-              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Verify Digests</span>
-            </BlueprintButton>
-          </div>
+          <BlueprintButton size="sm" onClick={handleReverify} disabled={refreshing}>
+            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Verify Digests</span>
+          </BlueprintButton>
         }
       >
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
-          <div className="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-sm p-3">
+          <div className="border border-[var(--border-hairline)] bg-[var(--bg-input)] rounded-[4px] p-3">
             <div className="text-xs text-[var(--text-secondary)]">Skills Indexed</div>
-            <div className="font-mono text-lg font-semibold tabular-nums">
-              {report.skills_count}
+            <div className="text-lg font-semibold text-[var(--text-primary)]">
+              <TelemetryOdometer value={report.skills_count} />
             </div>
           </div>
-          <div className="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-sm p-3">
+          <div className="border border-[var(--border-hairline)] bg-[var(--bg-input)] rounded-[4px] p-3">
             <div className="text-xs text-[var(--text-secondary)]">SHA-256 Digests Checked</div>
-            <div className="font-mono text-lg font-semibold tabular-nums">
-              {report.digests_checked}
+            <div className="text-lg font-semibold text-[var(--text-primary)]">
+              <TelemetryOdometer value={report.digests_checked} />
             </div>
           </div>
-          <div className="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-sm p-3 flex items-center justify-between">
+          <div className="border border-[var(--border-hairline)] bg-[var(--bg-input)] rounded-[4px] p-3 flex items-center justify-between">
             <div>
               <div className="text-xs text-[var(--text-secondary)]">Execution Hooks</div>
               <div className="font-mono text-lg font-semibold text-[var(--status-pass-ink)]">
@@ -244,7 +254,12 @@ export function SkillsGateView({
           />
         </div>
 
-        <div tabIndex={0} role="region" aria-label="Skills digest verification table" className="overflow-x-auto border border-[var(--border-hairline)] rounded-sm">
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label="Skills digest verification table"
+          className="overflow-x-auto border border-[var(--border-hairline)] rounded-[4px]"
+        >
           <table className="w-full border-collapse text-xs">
             <thead>
               {table.getHeaderGroups().map((headerGroup) => (
@@ -265,13 +280,13 @@ export function SkillsGateView({
                               ? 'descending'
                               : 'none'
                         }
-                        className="py-2.5 px-3 font-mono text-[var(--text-secondary)]"
+                        className="py-2.5 px-3 font-mono text-[var(--text-muted-mono)]"
                       >
                         {header.isPlaceholder ? null : canSort ? (
                           <button
                             type="button"
                             onClick={header.column.getToggleSortingHandler()}
-                            className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-[var(--text-primary)] bg-transparent border-0 p-0 cursor-pointer"
+                            className="inline-flex items-center gap-1 min-h-8 font-mono text-xs font-semibold text-[var(--text-primary)] bg-transparent border-0 p-0 cursor-pointer"
                           >
                             <table.FlexRender header={header} />
                             {sorted === 'asc' ? (
@@ -296,7 +311,7 @@ export function SkillsGateView({
                 <tr>
                   <td
                     colSpan={columns.length}
-                    className="py-4 px-3 text-center text-[var(--text-secondary)] font-mono"
+                    className="py-4 px-3 text-center text-[var(--text-muted-mono)] font-mono"
                   >
                     No matching skill digests found.
                   </td>

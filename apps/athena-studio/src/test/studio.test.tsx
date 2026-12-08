@@ -4,6 +4,20 @@ import { A2UI_PRESET_VALID, A2UI_PRESET_XSS_ATTACK } from '../lib/demo-data';
 import { validateA2uiSurfaceMessages } from '../lib/a2ui';
 import { A2uiRenderer } from '../components/A2uiRenderer';
 import { SkillsGateView } from '../components/views/SkillsGateView';
+import { ScrambleTelemetryTag } from '../components/craft/ScrambleTelemetryTag';
+import { TelemetryOdometer } from '../components/craft/TelemetryOdometer';
+import { BeamCommandInput } from '../components/craft/BeamCommandInput';
+import { AgentSetupBar } from '../components/craft/AgentSetupBar';
+import { AsciiByteStreamCanvas } from '../components/art/AsciiByteStreamCanvas';
+import { PerspectiveWireframeCanvas } from '../components/art/PerspectiveWireframeCanvas';
+import {
+  DotIconExtract,
+  DotIconFlow,
+  DotIconQa,
+  DotIconSearch,
+  DotIconSkills,
+  DotIconTokens,
+} from '../components/art/DotMatrixIcons';
 import { App } from '../App';
 
 describe('Athena Blueprint Studio', () => {
@@ -121,7 +135,6 @@ describe('Athena Blueprint Studio', () => {
     errorSpy.mockRestore();
   });
 
-
   it('normalizes live camelCase /v2/skills and Rust DesignScorecard gateway payloads', async () => {
     const { fetchSkillsReport, runDesignAudit } = await import('../lib/gateway');
     const origFetch = globalThis.fetch;
@@ -176,6 +189,132 @@ describe('Athena Blueprint Studio', () => {
       expect(aud.data.scorecard?.categories?.ai_slop).toBe(95);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('switches cleanly across all 3 accessible themes (Blueprint Light, Obsidian Dark, Cobalt Studio) and swaps procedural art canvas', async () => {
+    render(<App />);
+
+    // Default Blueprint Light renders ASCII byte-stream canvas
+    expect(screen.getByTestId('ascii-bytestream-canvas')).toBeInTheDocument();
+    expect(screen.queryByTestId('perspective-wireframe-canvas')).not.toBeInTheDocument();
+
+    // Switch to Cobalt Studio -> renders 3D perspective wireframe chamber canvas
+    const cobaltBtn = screen.getByTestId('theme-option-cobalt');
+    fireEvent.click(cobaltBtn);
+    expect(cobaltBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('cobalt');
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+    expect(screen.getByTestId('perspective-wireframe-canvas')).toBeInTheDocument();
+
+    // Switch back to Blueprint Light
+    const lightBtn = screen.getByTestId('theme-option-light');
+    fireEvent.click(lightBtn);
+    expect(lightBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(screen.getByTestId('ascii-bytestream-canvas')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('gateway-health-pill')).toBeInTheDocument());
+  });
+
+  it('enforces exactly one H1 heading on every active Studio tab', async () => {
+    const { container } = render(<App />);
+    expect(container.querySelectorAll('h1')).toHaveLength(1);
+
+    for (const tabName of [/Tokens/i, /QA Critic/i, /Agent Flow/i, /Skills Gate/i, /Workbench/i]) {
+      fireEvent.click(screen.getByRole('tab', { name: tabName }));
+      await waitFor(() => {
+        expect(container.querySelectorAll('h1')).toHaveLength(1);
+      });
+    }
+  });
+
+  it('renders deterministic ScrambleTelemetryTag with fixed width and instant resolution under reduced motion', () => {
+    render(<ScrambleTelemetryTag label="32B ARENA" data-testid="tag-arena" />);
+    const tag = screen.getByTestId('tag-arena');
+    expect(tag).toHaveAttribute('data-resolved-label', '32B ARENA');
+    expect(tag.textContent).toContain('32B ARENA');
+    expect(tag.style.minWidth).toBe('13ch');
+  });
+
+  it('renders TelemetryOdometer with honest offline fallback (—) and tabular numeric output', () => {
+    const { rerender } = render(<TelemetryOdometer value={null} offlineLabel="— (offline)" />);
+    expect(screen.getByText('— (offline)')).toBeInTheDocument();
+
+    rerender(<TelemetryOdometer value={4426} suffix=" records" />);
+    expect(screen.getByText('4,426 records')).toBeInTheDocument();
+  });
+
+  it('tracks input value, focus beam caret, and accessible label in BeamCommandInput', () => {
+    const onChange = vi.fn();
+    render(
+      <BeamCommandInput
+        id="probe-cmd"
+        label="Probe target URL"
+        value=""
+        onChange={onChange}
+        placeholder="https://example.org"
+      />,
+    );
+    const input = screen.getByLabelText('Probe target URL');
+    expect(screen.queryByTestId('beam-caret-indicator')).not.toBeInTheDocument();
+
+    fireEvent.focus(input);
+    expect(screen.getByTestId('beam-caret-indicator')).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: 'https://athena.dev' } });
+    expect(onChange).toHaveBeenCalledWith('https://athena.dev');
+
+    fireEvent.blur(input);
+    expect(screen.queryByTestId('beam-caret-indicator')).not.toBeInTheDocument();
+  });
+
+  it('switches agent setup protocols (MCP / CLI / cURL / Skill), toggles preview, and confirms copy', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    render(<AgentSetupBar />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'CLI' }));
+    fireEvent.click(screen.getByRole('button', { name: /Inspect agent setup snippet/i }));
+    const preview = screen.getByTestId('agent-setup-preview');
+    expect(preview.textContent).toContain('athena extract');
+
+    fireEvent.click(screen.getByTestId('agent-setup-copy-btn'));
+    await waitFor(() => expect(screen.getByText('Copied')).toBeInTheDocument());
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('athena extract'));
+  });
+
+  it('renders intrinsic-dimension zero-CLS procedural art canvases and aria-hidden 5x5 dot-matrix icons', () => {
+    const { container } = render(
+      <div>
+        <AsciiByteStreamCanvas theme="light" />
+        <PerspectiveWireframeCanvas />
+        <DotIconSearch />
+        <DotIconExtract />
+        <DotIconTokens />
+        <DotIconQa />
+        <DotIconFlow />
+        <DotIconSkills />
+      </div>,
+    );
+
+    const asciiCanvas = screen.getByTestId('ascii-bytestream-canvas');
+    expect(asciiCanvas).toHaveAttribute('width', '1200');
+    expect(asciiCanvas).toHaveAttribute('height', '420');
+    expect(asciiCanvas).toHaveAttribute('aria-hidden', 'true');
+
+    const wireframeCanvas = screen.getByTestId('perspective-wireframe-canvas');
+    expect(wireframeCanvas).toHaveAttribute('width', '1200');
+    expect(wireframeCanvas).toHaveAttribute('height', '420');
+    expect(wireframeCanvas).toHaveAttribute('aria-hidden', 'true');
+
+    const svgs = container.querySelectorAll('svg');
+    expect(svgs.length).toBe(6);
+    for (const svg of svgs) {
+      expect(svg).toHaveAttribute('aria-hidden', 'true');
     }
   });
 });

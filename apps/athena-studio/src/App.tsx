@@ -1,25 +1,34 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import { Tabs as BaseTabs } from '@base-ui/react/tabs';
 import { MotionConfig, motion } from 'motion/react';
-import {
-  Activity,
-  Compass,
-  GitBranch,
-  Layers,
-  Moon,
-  RefreshCw,
-  ShieldCheck,
-  Sun,
-} from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { DEMO_HEALTH } from './lib/demo-data';
 import { fetchGatewayHealth } from './lib/gateway';
+import { STUDIO_THEMES, toBinaryChartTheme, type StudioTheme } from './lib/theme';
 import type { GatewayMode, HealthResponse } from './lib/types';
-import { BlueprintBadge, BlueprintButton } from './components/ui/primitives';
+import { BlueprintBadge, cn } from './components/ui/primitives';
+import {
+  AthenaEmblemSvg,
+  DotIconFlow,
+  DotIconQa,
+  DotIconSearch,
+  DotIconSkills,
+  DotIconTokens,
+} from './components/art/DotMatrixIcons';
 import { WorkbenchView } from './components/views/WorkbenchView';
-import { DesignTokensView } from './components/views/DesignTokensView';
-import { VisualQaView } from './components/views/VisualQaView';
-import { AgentFlowView } from './components/views/AgentFlowView';
-import { SkillsGateView } from './components/views/SkillsGateView';
+
+const LazyDesignTokensView = React.lazy(() =>
+  import('./components/views/DesignTokensView').then((m) => ({ default: m.DesignTokensView })),
+);
+const LazyVisualQaView = React.lazy(() =>
+  import('./components/views/VisualQaView').then((m) => ({ default: m.VisualQaView })),
+);
+const LazyAgentFlowView = React.lazy(() =>
+  import('./components/views/AgentFlowView').then((m) => ({ default: m.AgentFlowView })),
+);
+const LazySkillsGateView = React.lazy(() =>
+  import('./components/views/SkillsGateView').then((m) => ({ default: m.SkillsGateView })),
+);
 
 type StudioTab = 'workbench' | 'tokens' | 'qa' | 'flow' | 'skills';
 
@@ -27,27 +36,40 @@ const TAB_ITEMS: Array<{
   id: StudioTab;
   label: string;
   shortLabel: string;
-  Icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean | 'true' | 'false' }>;
+  Icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'workbench', label: 'Workbench / Extract', shortLabel: 'Workbench', Icon: Compass },
-  { id: 'tokens', label: 'Design Tokens', shortLabel: 'Tokens', Icon: Layers },
-  { id: 'qa', label: 'Visual Diff & QA Critic', shortLabel: 'QA Critic', Icon: Activity },
-  { id: 'flow', label: 'Agent Flow & Canvas', shortLabel: 'Agent Flow', Icon: GitBranch },
-  { id: 'skills', label: 'Skills & Security Gate', shortLabel: 'Skills Gate', Icon: ShieldCheck },
+  { id: 'workbench', label: 'Workbench / Extract', shortLabel: 'Workbench', Icon: DotIconSearch },
+  { id: 'tokens', label: 'Design Tokens', shortLabel: 'Tokens', Icon: DotIconTokens },
+  { id: 'qa', label: 'Visual Diff & QA Critic', shortLabel: 'QA Critic', Icon: DotIconQa },
+  { id: 'flow', label: 'Agent Flow & Canvas', shortLabel: 'Agent Flow', Icon: DotIconFlow },
+  { id: 'skills', label: 'Skills & Security Gate', shortLabel: 'Skills Gate', Icon: DotIconSkills },
 ];
 
-function getSystemTheme(): 'light' | 'dark' {
+function getSystemTheme(): StudioTheme {
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
   return 'light';
 }
 
+function ViewLoadingFallback({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="elevated-sheet min-h-[320px] rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-6 flex items-center justify-center font-mono text-xs text-[var(--text-muted-mono)]"
+    >
+      Loading {label}...
+    </div>
+  );
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<StudioTab>('workbench');
-  const [theme, setTheme] = useState<'light' | 'dark'>(getSystemTheme);
+  const [theme, setTheme] = useState<StudioTheme>(getSystemTheme);
   const [manualThemePinned, setManualThemePinned] = useState(false);
   const [gatewayMode, setGatewayMode] = useState<GatewayMode>('demo');
+  const [healthChecked, setHealthChecked] = useState(false);
   const [health, setHealth] = useState<HealthResponse>(DEMO_HEALTH);
 
   useEffect(() => {
@@ -58,6 +80,13 @@ export function App() {
     } else {
       root.removeAttribute('data-theme');
       root.classList.toggle('dark', theme === 'dark');
+    }
+    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeColorMeta) {
+      const activeMeta = STUDIO_THEMES.find((t) => t.id === theme);
+      if (activeMeta) {
+        themeColorMeta.setAttribute('content', activeMeta.canvasHex);
+      }
     }
   }, [theme, manualThemePinned]);
 
@@ -76,72 +105,104 @@ export function App() {
     const res = await fetchGatewayHealth();
     setGatewayMode(res.mode);
     setHealth(res.data);
+    setHealthChecked(true);
   }, []);
 
   useEffect(() => {
     void refreshHealth();
   }, [refreshHealth]);
 
-  const handleToggleTheme = () => {
+  const handleSelectTheme = (next: StudioTheme) => {
     setManualThemePinned(true);
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+    if (next === 'dark') {
+      setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+      return;
+    }
+    setTheme(next);
   };
+
+  const binaryChartTheme = toBinaryChartTheme(theme);
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen blueprint-grid-bg text-[var(--text-primary)] flex flex-col min-w-0">
-        <header className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] sticky top-0 z-20">
-          <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
+      <div className="min-h-[100dvh] blueprint-grid-bg text-[var(--text-primary)] flex flex-col min-w-0">
+        <header className="stage-chrome border-b border-[var(--stage-border)] bg-[var(--bg-chrome)] backdrop-blur-md sticky top-0 z-30">
+          <div className="max-w-7xl mx-auto px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
               <div
-                className="w-8 h-8 rounded-sm bg-[var(--accent-primary)] text-[var(--accent-ink)] font-mono font-bold text-sm flex items-center justify-center shrink-0"
+                className="w-8 h-8 rounded-[4px] bg-[var(--stage-pill-active-bg)] text-[var(--stage-pill-active-ink)] flex items-center justify-center shrink-0"
                 aria-hidden="true"
               >
-                A4
+                <AthenaEmblemSvg className="w-6 h-6" />
               </div>
               <div className="min-w-0">
-                <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-[var(--text-primary)] m-0 leading-tight">
-                  Athena Blueprint Studio
-                </h1>
-                <p className="font-mono text-xs text-[var(--text-secondary)] m-0 truncate">
-                  CLEAN-ROOM ARCHITECTURAL WORKBENCH · {health.parser_backend || 'lexbor-simd'}
+                <div className="flex items-center gap-2">
+                  <span className="text-[15px] sm:text-base font-semibold tracking-[-0.02em] text-[var(--stage-ink)] leading-tight truncate">
+                    Athena Blueprint Studio
+                  </span>
+                </div>
+                <p className="font-mono text-[11px] text-[var(--stage-mono)] m-0 truncate">
+                  {health.parser_backend || 'lexbor-simd'} · {health.tls_backend || 'rustls'}
                 </p>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
               <BlueprintBadge
                 tone={gatewayMode === 'live' ? 'pass' : 'warn'}
                 data-testid="gateway-health-pill"
               >
                 {gatewayMode === 'live'
                   ? `LIVE · ${health.tls_backend || 'rustls'}`
-                  : 'DEMO / GATEWAY OFFLINE'}
+                  : 'DEMO / OFFLINE'}
               </BlueprintBadge>
 
-              <BlueprintButton
-                size="sm"
+              <button
+                type="button"
                 onClick={() => void refreshHealth()}
                 aria-label="Re-check gateway health"
+                className="studio-transition tactile-press inline-flex items-center justify-center gap-1.5 min-h-11 sm:min-h-9 min-w-11 sm:min-w-0 px-2.5 sm:px-3 rounded-[4px] border border-[var(--stage-border)] bg-transparent text-xs font-medium text-[var(--stage-ink)] hover:border-[var(--stage-accent)] cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                 <span className="hidden sm:inline">Health</span>
-              </BlueprintButton>
+              </button>
 
-              <BlueprintButton
-                size="sm"
-                onClick={handleToggleTheme}
-                aria-pressed={theme === 'dark'}
-                aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
-                data-testid="theme-toggle-button"
+              <div
+                role="group"
+                aria-label="Studio color theme"
+                className="inline-flex items-center rounded-[4px] border border-[var(--stage-border)] bg-[var(--stage-surface)] p-0.5 gap-0.5"
               >
-                {theme === 'dark' ? (
-                  <Sun className="w-3.5 h-3.5" aria-hidden="true" />
-                ) : (
-                  <Moon className="w-3.5 h-3.5" aria-hidden="true" />
-                )}
-                <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
-              </BlueprintButton>
+                {STUDIO_THEMES.map((item) => {
+                  const active = theme === item.id;
+                  const testId =
+                    item.id === 'dark'
+                      ? 'theme-toggle-button'
+                      : `theme-option-${item.id}`;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-testid={testId}
+                      aria-pressed={active}
+                      aria-label={`Switch to ${item.label} theme`}
+                      onClick={() => handleSelectTheme(item.id)}
+                      className={cn(
+                        'studio-transition min-h-11 sm:min-h-8 px-2 sm:px-2.5 rounded-[3px] text-xs font-medium cursor-pointer border-0 inline-flex items-center gap-1.5',
+                        active
+                          ? 'bg-[var(--stage-pill-active-bg)] text-[var(--stage-pill-active-ink)] font-semibold'
+                          : 'bg-transparent text-[var(--stage-ink-muted)] hover:text-[var(--stage-ink)]',
+                      )}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="hidden sm:inline-block w-2 h-2 rounded-full border border-current"
+                        style={{ backgroundColor: item.canvasHex }}
+                      />
+                      <span>{item.shortLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -149,18 +210,18 @@ export function App() {
             value={activeTab}
             onValueChange={(val) => setActiveTab(val as StudioTab)}
           >
-            <div className="max-w-7xl mx-auto px-4 border-t border-[var(--border-hairline)]">
+            <div className="max-w-7xl mx-auto px-4 border-t border-[var(--stage-border)] overflow-x-auto">
               <BaseTabs.List
                 aria-label="Athena Studio Views"
-                className="flex flex-wrap sm:flex-nowrap items-center gap-1 py-1.5"
+                className="flex items-center gap-1 min-w-max"
               >
                 {TAB_ITEMS.map(({ id, label, shortLabel, Icon }) => (
                   <BaseTabs.Tab
                     key={id}
                     value={id}
-                    className="studio-transition min-h-10 px-2.5 sm:px-3 py-1.5 rounded-sm inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] data-[active]:text-[var(--text-primary)] data-[active]:bg-[var(--bg-subtle)] data-[active]:border-b-2 data-[active]:border-[var(--accent-primary)] cursor-pointer whitespace-nowrap"
+                    className="studio-transition relative min-h-11 px-3 py-2 inline-flex items-center gap-2 text-xs sm:text-[13px] font-medium text-[var(--stage-ink-muted)] hover:text-[var(--stage-ink)] data-[active]:text-[var(--stage-ink)] data-[active]:font-semibold border-b-2 border-transparent data-[active]:border-[var(--stage-accent)] cursor-pointer whitespace-nowrap bg-transparent"
                   >
-                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden={true} />
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
                     <span className="hidden md:inline">{label}</span>
                     <span className="md:hidden">{shortLabel}</span>
                   </BaseTabs.Tab>
@@ -171,16 +232,16 @@ export function App() {
         </header>
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-5 min-w-0">
-          {gatewayMode === 'demo' && (
+          {healthChecked && gatewayMode === 'demo' && (
             <div
               role="status"
-              className="mb-4 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2"
+              className="stage-surface mb-4 rounded-[4px] border border-[var(--stage-border)] bg-[var(--stage-surface)] px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2"
             >
-              <span className="text-[var(--text-secondary)]">
-                Gateway <code className="font-mono text-[var(--text-primary)]">/v2/health</code>{' '}
+              <span className="text-[var(--stage-ink-muted)]">
+                Gateway <code className="font-mono text-[var(--stage-ink)]">/v2/health</code>{' '}
                 not detected on proxy upstream — displaying verified clean-room demo telemetry.
               </span>
-              <span className="font-mono text-[var(--accent-text)]">
+              <span className="font-mono text-[11px] uppercase tracking-[0.04em] text-[var(--stage-accent)]">
                 ZERO-ERROR OFFLINE FALLBACK
               </span>
             </div>
@@ -194,17 +255,36 @@ export function App() {
             className="min-w-0"
           >
             {activeTab === 'workbench' && (
-              <WorkbenchView onModeDetected={setGatewayMode} />
+              <WorkbenchView
+                theme={theme}
+                gatewayMode={gatewayMode}
+                health={health}
+                onModeDetected={setGatewayMode}
+              />
             )}
             {activeTab === 'tokens' && (
-              <DesignTokensView onModeDetected={setGatewayMode} />
+              <Suspense fallback={<ViewLoadingFallback label="Design Tokens Registry" />}>
+                <LazyDesignTokensView onModeDetected={setGatewayMode} />
+              </Suspense>
             )}
             {activeTab === 'qa' && (
-              <VisualQaView theme={theme} onModeDetected={setGatewayMode} />
+              <Suspense fallback={<ViewLoadingFallback label="Visual Diff & QA Critic" />}>
+                <LazyVisualQaView
+                  theme={binaryChartTheme}
+                  studioTheme={theme}
+                  onModeDetected={setGatewayMode}
+                />
+              </Suspense>
             )}
-            {activeTab === 'flow' && <AgentFlowView theme={theme} />}
+            {activeTab === 'flow' && (
+              <Suspense fallback={<ViewLoadingFallback label="Agent Flow & Canvas" />}>
+                <LazyAgentFlowView theme={binaryChartTheme} studioTheme={theme} />
+              </Suspense>
+            )}
             {activeTab === 'skills' && (
-              <SkillsGateView onModeDetected={setGatewayMode} />
+              <Suspense fallback={<ViewLoadingFallback label="Skills & Security Gate" />}>
+                <LazySkillsGateView onModeDetected={setGatewayMode} />
+              </Suspense>
             )}
           </motion.div>
         </main>

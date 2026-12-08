@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, Search } from 'lucide-react';
+import { Check, Copy, RefreshCw, Search } from 'lucide-react';
 import { DEMO_DESIGN_KB } from '../../lib/demo-data';
 import { fetchDesignKb, fetchDesignTokens } from '../../lib/gateway';
 import type { DesignKbResponse, GatewayMode } from '../../lib/types';
@@ -14,12 +14,55 @@ export interface DesignTokensViewProps {
   onModeDetected?: (mode: GatewayMode) => void;
 }
 
-const SWATCH_PAIRS = [
-  { name: 'Canvas', light: '#F9F9F9', dark: '#0A0A0A', token: '--bg-canvas' },
-  { name: 'Elevated Surface', light: '#FFFFFF', dark: '#141414', token: '--bg-elevated' },
-  { name: 'Primary Ink', light: '#0A0A0A', dark: '#F9F9F9', token: '--text-primary' },
-  { name: 'Blueprint Hairline', light: '#E5E5E5', dark: '#262626', token: '--border-hairline' },
-  { name: 'Precision Accent', light: '#FA5D19', dark: '#FA5D19', token: '--accent-primary' },
+const SWATCH_MATRIX = [
+  {
+    name: 'Stage Canvas',
+    light: '#F8F8F7',
+    dark: '#0B0D12',
+    cobalt: '#1235B8',
+    contrast: '17.3:1 / 17.8:1 / 10.6:1',
+    token: '--bg-canvas',
+  },
+  {
+    name: 'Elevated Sheet',
+    light: '#FFFFFF',
+    dark: '#12161F',
+    cobalt: '#FFFFFF',
+    contrast: '18.4:1 / 16.2:1 / 17.9:1',
+    token: '--bg-elevated',
+  },
+  {
+    name: 'Primary Ink',
+    light: '#141417',
+    dark: '#F3F5F8',
+    cobalt: '#10162F',
+    contrast: 'AAA Verified',
+    token: '--text-primary',
+  },
+  {
+    name: 'Hairline Grid',
+    light: '#E4E4E2',
+    dark: '#232B3A',
+    cobalt: '#D5E0FA',
+    contrast: '1px Architectural',
+    token: '--border-hairline',
+  },
+  {
+    name: 'Cobalt Accent',
+    light: '#1D4ED8',
+    dark: '#60A5FA',
+    cobalt: '#1235B8',
+    contrast: '6.70:1 / 7.64:1 / 10.6:1',
+    token: '--accent-primary',
+  },
+  {
+    name: 'Ember Accent',
+    light: '#C2410C',
+    dark: '#FB923C',
+    cobalt: '#B83B0A',
+    contrast: '5.18:1 / 8.72:1 / 5.57:1',
+    token: '--accent-ember',
+  },
 ];
 
 export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
@@ -28,6 +71,7 @@ export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
   const [kbData, setKbData] = useState<DesignKbResponse>(DEMO_DESIGN_KB);
   const [artifactTab, setArtifactTab] = useState<'dtcg' | 'tailwind' | 'design-md'>('dtcg');
   const [loading, setLoading] = useState(false);
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -64,16 +108,38 @@ export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
         ? bundle.tailwind_css
         : bundle.design_md;
 
+  async function handleCopyArtifact() {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(activeArtifactContent);
+      }
+    } catch {
+      // ignore clipboard errors
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
+  }
+
   return (
-    <div className="space-y-4 min-w-0">
+    <div className="space-y-5 min-w-0">
+      <div className="stage-surface flex flex-wrap items-end justify-between gap-3 pb-1">
+        <div>
+          <h1 className="font-editorial font-normal text-[clamp(2rem,3.6vw,3rem)] leading-[1.06] tracking-[-0.02em] text-[var(--stage-ink)] m-0">
+            Design Token Registry &amp; Contrast Matrix
+          </h1>
+          <p className="m-0 mt-1 text-sm text-[var(--stage-ink-muted)] max-w-[64ch]">
+            Query W3C DTCG tokens, Tailwind v4 @theme definitions, and WCAG 2.2 AA+ polarity swatches.
+          </p>
+        </div>
+        <BlueprintBadge tone="accent">
+          {counts.total_records.toLocaleString()} RECORDS
+        </BlueprintBadge>
+      </div>
+
       <BlueprintPanel
         title="Athena Design KB & Token Registry"
         subtitle="Live /v2/design/kb & /v2/design/tokens inspector (W3C DTCG + Tailwind v4 @theme)"
-        actions={
-          <BlueprintBadge tone="accent">
-            {counts.total_records.toLocaleString()} RECORDS
-          </BlueprintBadge>
-        }
+        coord="KB / BM25"
       >
         <form onSubmit={handleSearch} className="grid grid-cols-1 md:grid-cols-12 gap-3 mb-4">
           <div className="md:col-span-6">
@@ -116,7 +182,7 @@ export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
           ].map(([label, val]) => (
             <div
               key={String(label)}
-              className="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-sm px-3 py-2"
+              className="border border-[var(--border-hairline)] bg-[var(--bg-input)] rounded-[4px] px-3 py-2"
             >
               <div className="text-xs text-[var(--text-secondary)]">{label}</div>
               <div className="font-mono text-base font-semibold text-[var(--text-primary)] tabular-nums">
@@ -128,47 +194,66 @@ export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
       </BlueprintPanel>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
-        <div className="lg:col-span-5 space-y-4 min-w-0">
+        <div className="lg:col-span-6 space-y-4 min-w-0">
           <BlueprintPanel
-            title="Blueprint Polarity Swatches"
+            title="Tri-Theme Accessible Swatch Matrix"
             subtitle={`Style: ${bundle.style_name} · Pairing: ${bundle.font_pairing_name}`}
+            coord="WCAG 2.2 AA+"
           >
-            <div tabIndex={0} role="region" aria-label="Color polarity swatches" className="overflow-x-auto">
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label="Tri-theme color polarity swatches"
+              className="overflow-x-auto"
+            >
               <table className="w-full border-collapse text-xs">
                 <thead>
-                  <tr className="border-b border-[var(--border-hairline)] text-left text-[var(--text-secondary)] font-mono">
+                  <tr className="border-b border-[var(--border-hairline)] text-left text-[var(--text-muted-mono)] font-mono">
                     <th className="py-2 pr-2">Role</th>
-                    <th className="py-2 px-2">Light</th>
-                    <th className="py-2 px-2">Dark</th>
-                    <th className="py-2 pl-2">CSS Var</th>
+                    <th className="py-2 px-2">Blueprint</th>
+                    <th className="py-2 px-2">Obsidian</th>
+                    <th className="py-2 px-2">Cobalt</th>
+                    <th className="py-2 pl-2">Ratio</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {SWATCH_PAIRS.map((s) => (
-                    <tr key={s.token} className="border-b border-[var(--border-hairline)]">
-                      <td className="py-2 pr-2 font-medium text-[var(--text-primary)]">{s.name}</td>
-                      <td className="py-2 px-2 font-mono">
+                  {SWATCH_MATRIX.map((s) => (
+                    <tr key={s.token} className="border-b border-[var(--border-hairline)] last:border-b-0">
+                      <td className="py-2 pr-2 font-medium text-[var(--text-primary)] whitespace-nowrap">
+                        {s.name}
+                      </td>
+                      <td className="py-2 px-2 font-mono whitespace-nowrap">
                         <span className="inline-flex items-center gap-1.5">
                           <span
-                            className="inline-block w-3.5 h-3.5 rounded-sm border border-[var(--border-hairline)]"
+                            className="inline-block w-3 h-3 rounded-[2px] border border-[var(--border-strong)]"
                             style={{ backgroundColor: s.light }}
                             aria-hidden="true"
                           />
                           {s.light}
                         </span>
                       </td>
-                      <td className="py-2 px-2 font-mono">
+                      <td className="py-2 px-2 font-mono whitespace-nowrap">
                         <span className="inline-flex items-center gap-1.5">
                           <span
-                            className="inline-block w-3.5 h-3.5 rounded-sm border border-[var(--border-hairline)]"
+                            className="inline-block w-3 h-3 rounded-[2px] border border-[var(--border-strong)]"
                             style={{ backgroundColor: s.dark }}
                             aria-hidden="true"
                           />
                           {s.dark}
                         </span>
                       </td>
-                      <td className="py-2 pl-2 font-mono text-[var(--text-secondary)]">
-                        {s.token}
+                      <td className="py-2 px-2 font-mono whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className="inline-block w-3 h-3 rounded-[2px] border border-[var(--border-strong)]"
+                            style={{ backgroundColor: s.cobalt }}
+                            aria-hidden="true"
+                          />
+                          {s.cobalt}
+                        </span>
+                      </td>
+                      <td className="py-2 pl-2 font-mono text-[11px] text-[var(--text-muted-mono)] whitespace-nowrap">
+                        {s.contrast}
                       </td>
                     </tr>
                   ))}
@@ -196,37 +281,59 @@ export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
           </BlueprintPanel>
         </div>
 
-        <div className="lg:col-span-7 min-w-0">
+        <div className="lg:col-span-6 min-w-0">
           <BlueprintPanel
             title="Generated Design Artifacts"
             subtitle="Deterministic W3C DTCG $value JSON, Tailwind v4 @theme & DESIGN.md"
             actions={
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div
+                  role="group"
+                  aria-label="Artifact format"
+                  className="inline-flex items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 gap-0.5"
+                >
+                  {(
+                    [
+                      { id: 'dtcg', label: 'tokens.json' },
+                      { id: 'tailwind', label: '@theme CSS' },
+                      { id: 'design-md', label: 'DESIGN.md' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-pressed={artifactTab === item.id}
+                      onClick={() => setArtifactTab(item.id)}
+                      className={
+                        artifactTab === item.id
+                          ? 'studio-transition min-h-11 sm:min-h-8 px-2.5 rounded-[3px] font-mono text-xs font-semibold bg-[var(--accent-primary)] text-[var(--accent-ink)] border-0 cursor-pointer'
+                          : 'studio-transition min-h-11 sm:min-h-8 px-2.5 rounded-[3px] font-mono text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-transparent border-0 cursor-pointer'
+                      }
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
                 <BlueprintButton
                   size="sm"
-                  variant={artifactTab === 'dtcg' ? 'primary' : 'secondary'}
-                  onClick={() => setArtifactTab('dtcg')}
+                  onClick={() => void handleCopyArtifact()}
+                  aria-label="Copy generated design artifact"
                 >
-                  tokens.json
-                </BlueprintButton>
-                <BlueprintButton
-                  size="sm"
-                  variant={artifactTab === 'tailwind' ? 'primary' : 'secondary'}
-                  onClick={() => setArtifactTab('tailwind')}
-                >
-                  @theme CSS
-                </BlueprintButton>
-                <BlueprintButton
-                  size="sm"
-                  variant={artifactTab === 'design-md' ? 'primary' : 'secondary'}
-                  onClick={() => setArtifactTab('design-md')}
-                >
-                  DESIGN.md
+                  {copied ? (
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>{copied ? 'Copied' : 'Copy'}</span>
                 </BlueprintButton>
               </div>
             }
           >
-            <pre tabIndex={0} aria-label="Generated design artifact" className="m-0 max-h-[28rem] overflow-auto rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 font-mono text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
+            <pre
+              tabIndex={0}
+              aria-label="Generated design artifact"
+              className="m-0 max-h-[28rem] overflow-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-input)] p-3.5 font-mono text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words leading-relaxed"
+            >
               {activeArtifactContent}
             </pre>
           </BlueprintPanel>

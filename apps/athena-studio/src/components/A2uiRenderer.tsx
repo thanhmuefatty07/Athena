@@ -88,7 +88,7 @@ function renderA2uiNode({
       return (
         <div
           key={id}
-          className="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-sm p-3 min-w-0"
+          className="border border-[var(--border-hairline)] bg-[var(--bg-input)] rounded-sm p-3 min-w-0"
         >
           {childIds.map((cid) => renderChild(cid))}
         </div>

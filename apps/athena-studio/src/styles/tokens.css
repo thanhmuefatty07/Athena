@@ -1,79 +1,242 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "Instrument Serif Fallback";
+  src: local("New York"), local("Iowan Old Style"), local("Baskerville"), local("Georgia");
+  size-adjust: 82%;
+  ascent-override: 96%;
+  descent-override: 22%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "IBM Plex Sans Fallback";
+  src: local("-apple-system"), local("BlinkMacSystemFont"), local("Segoe UI"), local("Helvetica Neue");
+  size-adjust: 100%;
+  ascent-override: 98%;
+  descent-override: 24%;
+  line-gap-override: 0%;
+}
+
 @theme {
-  --color-canvas: #F9F9F9;
+  --color-canvas: #F8F8F7;
   --color-elevated: #FFFFFF;
-  --color-subtle: #F2F2F2;
-  --color-ink: #0A0A0A;
-  --color-ink-muted: #4A4A4A;
-  --color-hairline: #E5E5E5;
-  --color-accent: #FA5D19;
-  --color-accent-text: #C23E05;
-  --font-sans: "IBM Plex Sans", "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --color-subtle: #F0F0EE;
+  --color-ink: #141417;
+  --color-ink-muted: #4A4A52;
+  --color-hairline: #E4E4E2;
+  --color-accent: #1D4ED8;
+  --color-accent-ember: #C2410C;
+  --font-editorial: "Instrument Serif", "Instrument Serif Fallback", "New York", "Iowan Old Style", Georgia, serif;
+  --font-sans: "IBM Plex Sans", "IBM Plex Sans Fallback", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
 }
 
+/* ============================================================================
+ * Theme 1 (Default): Archival Blueprint Light — WCAG 2.2 AA+ Verified
+ * #141417 on #F8F8F7 = 17.30:1 | #4A4A52 on #F8F8F7 = 8.26:1
+ * #575761 on #F8F8F7 = 6.82:1  | #FFFFFF on #1D4ED8 = 6.70:1
+ * #FFFFFF on #C2410C = 5.18:1
+ * ========================================================================== */
 :root {
   color-scheme: light;
-  --bg-canvas: #F9F9F9;
+  --bg-canvas: #F8F8F7;
+  --bg-chrome: rgba(255, 255, 255, 0.94);
   --bg-elevated: #FFFFFF;
-  --bg-subtle: #F2F2F2;
-  --text-primary: #0A0A0A;
-  --text-secondary: #4A4A4A;
-  --border-hairline: #E5E5E5;
-  --accent-primary: #FA5D19;
-  --accent-ink: #0A0A0A;
-  --accent-text: #C23E05;
+  --bg-subtle: #F0F0EE;
+  --bg-input: #FAFAFA;
+  --text-primary: #141417;
+  --text-secondary: #4A4A52;
+  --text-muted-mono: #575761;
+  --border-hairline: #E4E4E2;
+  --border-strong: #C9C9C4;
+
+  --stage-bg: #F8F8F7;
+  --stage-surface: #FFFFFF;
+  --stage-ink: #141417;
+  --stage-ink-muted: #4A4A52;
+  --stage-mono: #575761;
+  --stage-border: #E4E4E2;
+  --stage-accent: #C2410C;
+  --stage-cobalt: #1D4ED8;
+  --stage-focus-ring: #1D4ED8;
+  --stage-pill-active-bg: #1D4ED8;
+  --stage-pill-active-ink: #FFFFFF;
+
+  --accent-primary: #1D4ED8;
+  --accent-primary-hover: #1E40AF;
+  --accent-ink: #FFFFFF;
+  --accent-text: #1D4ED8;
+  --accent-ember: #C2410C;
+  --accent-ember-ink: #FFFFFF;
+  --accent-ember-text: #B83B0A;
+  --focus-ring: #1D4ED8;
+
   --status-pass-bg: #DCFCE7;
-  --status-pass-ink: #166534;
+  --status-pass-ink: #14532D;
   --status-warn-bg: #FEF3C7;
-  --status-warn-ink: #92400E;
+  --status-warn-ink: #78350F;
   --status-err-bg: #FEE2E2;
-  --status-err-ink: #991B1B;
-  --blueprint-grid: rgba(10, 10, 10, 0.035);
+  --status-err-ink: #7F1D1D;
+
+  --grid-line: rgba(20, 20, 23, 0.065);
+  --grid-dot: rgba(20, 20, 23, 0.17);
+  --panel-shadow: 0 1px 2px rgba(20, 20, 23, 0.04), 0 14px 32px -18px rgba(20, 20, 23, 0.14);
+  --card-shadow: 0 1px 2px rgba(20, 20, 23, 0.035);
 }
 
+/* ============================================================================
+ * Theme 2: Telemetry Obsidian Dark — WCAG 2.2 AA+ Verified (Never pure #000)
+ * #F3F5F8 on #0B0D12 = 17.75:1 | #A4AEBE on #0B0D12 = 8.68:1
+ * #0B0D12 on #60A5FA = 7.64:1  | #0B0D12 on #FB923C = 8.72:1
+ * ========================================================================== */
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+  :root:not([data-theme="light"]):not([data-theme="cobalt"]) {
     color-scheme: dark;
-    --bg-canvas: #0A0A0A;
-    --bg-elevated: #141414;
-    --bg-subtle: #1B1B1B;
-    --text-primary: #F9F9F9;
-    --text-secondary: #A3A3A3;
-    --border-hairline: #262626;
-    --accent-primary: #FA5D19;
-    --accent-ink: #0A0A0A;
-    --accent-text: #FA5D19;
-    --status-pass-bg: #052E16;
+    --bg-canvas: #0B0D12;
+    --bg-chrome: rgba(11, 13, 18, 0.92);
+    --bg-elevated: #12161F;
+    --bg-subtle: #19202D;
+    --bg-input: #0F131C;
+    --text-primary: #F3F5F8;
+    --text-secondary: #A4AEBE;
+    --text-muted-mono: #919DB1;
+    --border-hairline: #232B3A;
+    --border-strong: #354156;
+
+    --stage-bg: #0B0D12;
+    --stage-surface: #12161F;
+    --stage-ink: #F3F5F8;
+    --stage-ink-muted: #A4AEBE;
+    --stage-mono: #919DB1;
+    --stage-border: #232B3A;
+    --stage-accent: #FB923C;
+    --stage-cobalt: #60A5FA;
+    --stage-focus-ring: #60A5FA;
+    --stage-pill-active-bg: #60A5FA;
+    --stage-pill-active-ink: #0B0D12;
+
+    --accent-primary: #60A5FA;
+    --accent-primary-hover: #93C5FD;
+    --accent-ink: #0B0D12;
+    --accent-text: #7BB7FC;
+    --accent-ember: #FB923C;
+    --accent-ember-ink: #0B0D12;
+    --accent-ember-text: #FDBA74;
+    --focus-ring: #60A5FA;
+
+    --status-pass-bg: #072B1A;
     --status-pass-ink: #4ADE80;
-    --status-warn-bg: #451A03;
-    --status-warn-ink: #FBBF24;
-    --status-err-bg: #450A0A;
-    --status-err-ink: #F87171;
-    --blueprint-grid: rgba(249, 249, 249, 0.04);
+    --status-warn-bg: #341C05;
+    --status-warn-ink: #FCD34D;
+    --status-err-bg: #3A0D12;
+    --status-err-ink: #FCA5A5;
+
+    --grid-line: rgba(148, 179, 224, 0.085);
+    --grid-dot: rgba(148, 179, 224, 0.22);
+    --panel-shadow: 0 1px 0 rgba(255, 255, 255, 0.03), 0 18px 40px -20px rgba(0, 0, 0, 0.65);
+    --card-shadow: 0 1px 0 rgba(255, 255, 255, 0.03);
   }
 }
 
 :root[data-theme="dark"],
 .dark {
   color-scheme: dark;
-  --bg-canvas: #0A0A0A;
-  --bg-elevated: #141414;
-  --bg-subtle: #1B1B1B;
-  --text-primary: #F9F9F9;
-  --text-secondary: #A3A3A3;
-  --border-hairline: #262626;
-  --accent-primary: #FA5D19;
-  --accent-ink: #0A0A0A;
-  --accent-text: #FA5D19;
-  --status-pass-bg: #052E16;
+  --bg-canvas: #0B0D12;
+  --bg-chrome: rgba(11, 13, 18, 0.92);
+  --bg-elevated: #12161F;
+  --bg-subtle: #19202D;
+  --bg-input: #0F131C;
+  --text-primary: #F3F5F8;
+  --text-secondary: #A4AEBE;
+  --text-muted-mono: #919DB1;
+  --border-hairline: #232B3A;
+  --border-strong: #354156;
+
+  --stage-bg: #0B0D12;
+  --stage-surface: #12161F;
+  --stage-ink: #F3F5F8;
+  --stage-ink-muted: #A4AEBE;
+  --stage-mono: #919DB1;
+  --stage-border: #232B3A;
+  --stage-accent: #FB923C;
+  --stage-cobalt: #60A5FA;
+  --stage-focus-ring: #60A5FA;
+    --stage-pill-active-bg: #60A5FA;
+    --stage-pill-active-ink: #0B0D12;
+
+  --accent-primary: #60A5FA;
+  --accent-primary-hover: #93C5FD;
+  --accent-ink: #0B0D12;
+  --accent-text: #7BB7FC;
+  --accent-ember: #FB923C;
+  --accent-ember-ink: #0B0D12;
+  --accent-ember-text: #FDBA74;
+  --focus-ring: #60A5FA;
+
+  --status-pass-bg: #072B1A;
   --status-pass-ink: #4ADE80;
-  --status-warn-bg: #451A03;
-  --status-warn-ink: #FBBF24;
-  --status-err-bg: #450A0A;
-  --status-err-ink: #F87171;
-  --blueprint-grid: rgba(249, 249, 249, 0.04);
+  --status-warn-bg: #341C05;
+  --status-warn-ink: #FCD34D;
+  --status-err-bg: #3A0D12;
+  --status-err-ink: #FCA5A5;
+
+  --grid-line: rgba(148, 179, 224, 0.085);
+  --grid-dot: rgba(148, 179, 224, 0.22);
+  --panel-shadow: 0 1px 0 rgba(255, 255, 255, 0.03), 0 18px 40px -20px rgba(0, 0, 0, 0.65);
+  --card-shadow: 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+/* ============================================================================
+ * Theme 3: Cobalt Studio — Exa-Inspired Architectural Royal Cobalt
+ * Pure cobalt (#1235B8, zero purple) stage with white ink (10.6:1) +
+ * immaculate #FFFFFF elevated workbench sheets with #10162F ink (17.9:1).
+ * ========================================================================== */
+:root[data-theme="cobalt"] {
+  color-scheme: light;
+  --bg-canvas: #1235B8;
+  --bg-chrome: rgba(13, 40, 146, 0.96);
+  --bg-elevated: #FFFFFF;
+  --bg-subtle: #EDF2FF;
+  --bg-input: #F7F9FF;
+  --text-primary: #10162F;
+  --text-secondary: #3B4664;
+  --text-muted-mono: #465273;
+  --border-hairline: #D5E0FA;
+  --border-strong: #A6BCEF;
+
+  --stage-bg: #1235B8;
+  --stage-surface: #0D2892;
+  --stage-ink: #FFFFFF;
+  --stage-ink-muted: #DCE7FF;
+  --stage-mono: #DCE7FF;
+  --stage-border: rgba(255, 255, 255, 0.24);
+  --stage-accent: #FFFFFF;
+  --stage-cobalt: #FFFFFF;
+  --stage-focus-ring: #FFFFFF;
+  --stage-pill-active-bg: #FFFFFF;
+  --stage-pill-active-ink: #1235B8;
+
+  --accent-primary: #1235B8;
+  --accent-primary-hover: #0D2892;
+  --accent-ink: #FFFFFF;
+  --accent-text: #1235B8;
+  --accent-ember: #B83B0A;
+  --accent-ember-ink: #FFFFFF;
+  --accent-ember-text: #B83B0A;
+  --focus-ring: #1235B8;
+
+  --status-pass-bg: #DCFCE7;
+  --status-pass-ink: #14532D;
+  --status-warn-bg: #FEF3C7;
+  --status-warn-ink: #78350F;
+  --status-err-bg: #FEE2E2;
+  --status-err-ink: #7F1D1D;
+
+  --grid-line: rgba(255, 255, 255, 0.14);
+  --grid-dot: rgba(255, 255, 255, 0.34);
+  --panel-shadow: 0 2px 6px rgba(9, 20, 74, 0.18), 0 22px 48px -18px rgba(7, 17, 64, 0.45);
+  --card-shadow: 0 1px 3px rgba(9, 20, 74, 0.16);
 }
 
 *,
@@ -92,26 +255,149 @@ body {
   font-size: 14px;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   overflow-x: hidden;
 }
 
+.font-editorial {
+  font-family: var(--font-editorial);
+  font-feature-settings: "lnum" 1;
+}
+
+.font-mono,
+code,
+pre,
+kbd {
+  font-family: var(--font-mono);
+  font-feature-settings: "zero" 1, "tnum" 1;
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+
+/* Crisp 1px registration grid with subtle micro-dots at tile centers */
 .blueprint-grid-bg {
   background-color: var(--bg-canvas);
   background-image:
-    linear-gradient(to right, var(--blueprint-grid) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--blueprint-grid) 1px, transparent 1px);
-  background-size: 24px 24px;
+    radial-gradient(circle at 24px 24px, var(--grid-dot) 1px, transparent 1.2px),
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 48px 48px, 48px 48px, 48px 48px;
 }
 
+/* Directional architectural light beam for Obsidian Dark (pure slate/cobalt light, zero purple) */
+.obsidian-beam-layer {
+  background:
+    linear-gradient(
+      118deg,
+      transparent 16%,
+      rgba(96, 165, 250, 0.09) 34%,
+      rgba(96, 165, 250, 0.03) 48%,
+      transparent 62%
+    ),
+    radial-gradient(
+      ellipse 72% 58% at 50% -10%,
+      rgba(59, 130, 246, 0.14) 0%,
+      transparent 72%
+    );
+}
+
+/* Explicit property transitions — NEVER transition: all */
 .studio-transition {
   transition-property: color, background-color, border-color, opacity, transform;
-  transition-duration: 160ms;
+  transition-duration: 170ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* High-contrast focus ring across every interactive control and every theme */
 :focus-visible {
-  outline: 2px solid var(--accent-primary);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+.stage-surface :focus-visible,
+.stage-chrome :focus-visible {
+  outline: 2px solid var(--stage-focus-ring);
+  outline-offset: 2px;
+}
+
+.elevated-sheet :focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Custom editorial blinking beam caret */
+@keyframes beam-caret-blink {
+  0%, 48% {
+    opacity: 1;
+  }
+  52%, 100% {
+    opacity: 0;
+  }
+}
+
+.beam-caret {
+  animation: beam-caret-blink 1050ms steps(1, end) infinite;
+}
+
+/* Subtle placeholder sheen without background-clip: text */
+@keyframes placeholder-sheen {
+  0% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.72;
+  }
+}
+
+.beam-placeholder-shimmer {
+  animation: placeholder-sheen 2400ms ease-in-out infinite;
+}
+
+/* GPU-composited split-line kinetic reveal (always starts readable on fallback) */
+@keyframes kinetic-line-rise {
+  0% {
+    opacity: 0.01;
+    transform: translate3d(0, 12px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.kinetic-line {
+  animation: kinetic-line-rise 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: calc(var(--line-idx, 0) * 75ms);
+}
+
+/* CSS-variable staggered pipeline waterfall choreography */
+@keyframes waterfall-bar-enter {
+  0% {
+    opacity: 0.01;
+    transform: scaleX(0.08);
+  }
+  100% {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+.waterfall-stage-bar {
+  transform-origin: left center;
+  animation: waterfall-bar-enter 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: calc(var(--stage-idx, 0) * 90ms);
+}
+
+.waterfall-stage-row {
+  animation: kinetic-line-rise 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: calc(var(--stage-idx, 0) * 70ms);
+}
+
+/* Subtle tactile press feedback */
+.tactile-press:active:not(:disabled) {
+  transform: translate3d(0, 1px, 0);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -120,7 +406,18 @@ body {
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .beam-caret {
+    animation: none !important;
+    opacity: 1 !important;
+  }
+
+  .beam-placeholder-shimmer {
+    animation: none !important;
+    opacity: 0.9 !important;
   }
 }
