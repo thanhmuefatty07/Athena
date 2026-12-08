@@ -1068,7 +1068,11 @@ static lexbor_action_t athena_walk_node(lxb_dom_node_t *node, void *opaque) {
             unsigned char distilled_style[ATHENA_DISTILLED_STYLE_BUF_LEN];
             static const lxb_char_t k_fail_closed_style[] = "display:none";
             if (context->attr_profile == ATHENA_LEXBOR_ATTR_STAGE_IR) {
-                if (!athena_stage_ir_attribute(attribute_name, attribute_name_len)) {
+                int allow_meta_attr = athena_ascii_case_equal(name, name_len, "meta", 4)
+                    && (athena_ascii_case_equal(attribute_name, attribute_name_len, "name", 4)
+                        || athena_ascii_case_equal(attribute_name, attribute_name_len, "property", 8)
+                        || athena_ascii_case_equal(attribute_name, attribute_name_len, "content", 7));
+                if (!allow_meta_attr && !athena_stage_ir_attribute(attribute_name, attribute_name_len)) {
                     continue;
                 }
                 if (athena_ascii_case_equal(attribute_name, attribute_name_len, "style", 5)) {

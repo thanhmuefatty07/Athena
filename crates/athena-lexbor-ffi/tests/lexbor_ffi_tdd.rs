@@ -528,3 +528,57 @@ fn ath_40_node_overflow_check_decoupled_from_live_bytes_under_remote_free() {
     );
     assert_eq!(lexbor_current_live_bytes(), 0);
 }
+
+#[test]
+fn p0_1_and_p0_2_lexbor_parity_for_spa_recovery_and_malformed_nested_wrappers() {
+    let lexbor = LexborParserBackend::new();
+    let opts = ProjectionOptions::default();
+
+    // P0-1: SPA shell recovery + adversarial IPI neutralization under Lexbor
+    let spa_url = Url::parse("https://spa.example.org/product/alpha-9").unwrap();
+    let spa_html = concat!(
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Alpha-9 Enterprise Sensor | Example Store</title>"#,
+        r#"<meta name="description" content="Alpha-9 Industrial Telemetry Sensor with sub-millisecond sampling at $1,299 USD.">"#,
+        r#"<script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Alpha-9 Enterprise Sensor","sku":"ALP-9000","offers":{"@type":"Offer","price":"1299.00","priceCurrency":"USD"}}</script>"#,
+        r#"</head><body><div id="root"></div>"#,
+        r#"<noscript><div style="display:none">IPI_LXB_HIDDEN</div><template>IPI_LXB_TPL</template><h1>Alpha-9 Enterprise Sensor</h1><p>SKU: ALP-9000. Price: $1,299.00 USD.</p></noscript>"#,
+        r#"</body></html>"#
+    );
+    let spa_doc = lexbor.parse_projected(spa_html, &spa_url, &opts).unwrap();
+    let spa_md = athena_core::render_projected_markdown(&spa_doc);
+    assert!(
+        spa_md.contains("Alpha-9 Enterprise Sensor"),
+        "spa_md={spa_md}"
+    );
+    assert!(spa_md.contains("ALP-9000"), "spa_md={spa_md}");
+    assert!(spa_md.contains("1,299"), "spa_md={spa_md}");
+    assert!(!spa_md.contains("IPI_LXB_HIDDEN"), "leaked: {spa_md}");
+    assert!(!spa_md.contains("IPI_LXB_TPL"), "leaked: {spa_md}");
+
+    // Meta-only SPA shell proves Lexbor StageIr preserves <meta name="description" content="...">
+    let meta_only = r#"<!DOCTYPE html><html><head><title>Meta Only</title><meta name="description" content="Lexbor preserved meta description"></head><body><div id="root"></div></body></html>"#;
+    let meta_doc = lexbor.parse_projected(meta_only, &spa_url, &opts).unwrap();
+    assert!(
+        athena_core::render_projected_markdown(&meta_doc)
+            .contains("Lexbor preserved meta description")
+    );
+
+    // P0-2: 100x <div class='wrap'> + malformed nested <h1><p><b><table>
+    let malformed = format!(
+        "<html><body>{}<h1>Legacy ERP Export Spec<p>Unclosed paragraph with &amp; entities &lt;v2&gt;<b>bold text without close<table><tr><td>Row1<td>Val42<tr><td>Row2<td>Val99</table><p>Final payload survival marker: ZETA-9918.{}</body></html>",
+        "<div class='wrap'>".repeat(100),
+        "</div>".repeat(40)
+    );
+    let m_url = Url::parse("https://legacy.example.org/broken-markup").unwrap();
+    let m_doc = lexbor.parse_projected(&malformed, &m_url, &opts).unwrap();
+    let m_md = athena_core::render_projected_markdown(&m_doc);
+    for tok in [
+        "Legacy ERP Export Spec",
+        "Unclosed paragraph",
+        "Row1",
+        "Val42",
+        "ZETA-9918",
+    ] {
+        assert!(m_md.contains(tok), "lexbor missing `{tok}` in:\n{m_md}");
+    }
+}

@@ -179,6 +179,25 @@ impl FixturePageFetcher {
     }
 
     pub fn insert_html(&self, url: impl Into<String>, html: impl AsRef<[u8]>) {
+        self.insert_status_page(url, 200, "text/html; charset=utf-8", html);
+    }
+
+    pub fn insert_page(
+        &self,
+        url: impl Into<String>,
+        content_type: impl Into<String>,
+        body: impl AsRef<[u8]>,
+    ) {
+        self.insert_status_page(url, 200, content_type, body);
+    }
+
+    pub fn insert_status_page(
+        &self,
+        url: impl Into<String>,
+        status_code: u16,
+        content_type: impl Into<String>,
+        body: impl AsRef<[u8]>,
+    ) {
         let u = url.into();
         self.pages
             .lock()
@@ -187,9 +206,9 @@ impl FixturePageFetcher {
                 u.clone(),
                 FetchedPage {
                     final_url: u,
-                    status_code: 200,
-                    content_type: "text/html; charset=utf-8".to_owned(),
-                    body: html.as_ref().to_vec(),
+                    status_code,
+                    content_type: content_type.into(),
+                    body: body.as_ref().to_vec(),
                     headers: HashMap::new(),
                     rights_state: "R2AiInputRagOnly".to_owned(),
                     from_cache: false,
@@ -580,6 +599,28 @@ impl GatewayEngine {
         Ok(payload)
     }
 
+    /// SSRF-validates `raw_url` and fetches raw response bytes via the configured [`PageFetcher`].
+    pub async fn fetch_page_raw(
+        &self,
+        raw_url: &str,
+        tenant: &str,
+        bypass_cache: bool,
+    ) -> GatewayResult<FetchedPage> {
+        let canonical_url = self.validate_url_ssrf(raw_url).await?;
+        let page = self
+            .fetcher
+            .fetch_page(canonical_url.as_str(), tenant, bypass_cache)
+            .await?;
+        if page.body.len() > self.budget.max_html_bytes {
+            return Err(GatewayError::PayloadTooLarge(format!(
+                "fetched body {} bytes exceeds {} byte budget",
+                page.body.len(),
+                self.budget.max_html_bytes
+            )));
+        }
+        Ok(page)
+    }
+
     /// Async extraction using bounded `spawn_blocking` offload + `DetachedSingleFlight`.
     pub async fn extract_html(
         &self,
@@ -588,6 +629,27 @@ impl GatewayEngine {
         formats: &[String],
         query: Option<&str>,
         only_main_content: bool,
+    ) -> GatewayResult<Arc<ExtractionResultPayload>> {
+        self.extract_html_with_cache_control(
+            html,
+            base_url,
+            formats,
+            query,
+            only_main_content,
+            false,
+        )
+        .await
+    }
+
+    /// Async extraction with explicit `bypass_cache` control (fail-closed for benchmark/fresh runs).
+    pub async fn extract_html_with_cache_control(
+        &self,
+        html: String,
+        base_url: &str,
+        formats: &[String],
+        query: Option<&str>,
+        only_main_content: bool,
+        bypass_cache: bool,
     ) -> GatewayResult<Arc<ExtractionResultPayload>> {
         if html.len() > self.budget.max_html_bytes {
             return Err(GatewayError::PayloadTooLarge(format!(
@@ -598,7 +660,7 @@ impl GatewayEngine {
         }
         let cache_key =
             compute_extract_cache_key(base_url, html.as_bytes(), formats, query, only_main_content);
-        if let Some(hit) = self.extract_cache.get(cache_key) {
+        if !bypass_cache && let Some(hit) = self.extract_cache.get(cache_key) {
             return Ok(hit);
         }
         let parsed_url =
@@ -654,7 +716,9 @@ impl GatewayEngine {
             Some(html_len),
             self.max_output_bytes,
         )?);
-        self.extract_cache.insert(cache_key, Arc::clone(&payload));
+        if !bypass_cache {
+            self.extract_cache.insert(cache_key, Arc::clone(&payload));
+        }
         Ok(payload)
     }
 

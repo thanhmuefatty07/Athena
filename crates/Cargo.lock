@@ -250,7 +250,9 @@ dependencies = [
  "athena-sandbox",
  "athena-visual-diff",
  "axum",
+ "blake3",
  "bytes",
+ "clap",
  "futures-util",
  "serde",
  "serde_json",
@@ -259,6 +261,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 

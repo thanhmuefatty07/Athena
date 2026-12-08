@@ -991,3 +991,391 @@ async fn phase2_design_kb_audit_diff_and_skills_sha256_tamper_rejection() {
 
     gw.shutdown().await;
 }
+
+#[tokio::test]
+async fn v2_map_bounded_sitemap_discovery_enforces_same_host_ssrf_rfc9309_and_caps() {
+    let fetcher = Arc::new(FixturePageFetcher::new());
+    fetcher.insert_html(
+        "https://docs.example.org/guide",
+        r#"<html><head><title>Guide</title></head><body><main><p>Intro</p>
+        <a href="https://docs.example.org/api">API</a>
+        <a href="https://docs.example.org/secret/internal">Secret</a>
+        <a href="https://evil.example.net/offsite">Offsite</a>
+        </main></body></html>"#,
+    );
+    fetcher.insert_page(
+        "https://docs.example.org/robots.txt",
+        "text/plain",
+        concat!(
+            "User-agent: *\n",
+            "Disallow: /secret/\n",
+            "Sitemap: https://docs.example.org/sm-index.xml\n",
+            "Sitemap: https://evil.example.net/offsite-sm.xml\n"
+        ),
+    );
+    fetcher.insert_page(
+        "https://docs.example.org/sm-index.xml",
+        "application/xml",
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
+            r#"<sitemap><loc>https://docs.example.org/sm-hop1.xml</loc></sitemap>"#,
+            r#"<sitemap><loc>https://evil.example.net/cross-host.xml</loc></sitemap>"#,
+            r#"<sitemap><loc>https://docs.example.org/sm-oversized.xml</loc></sitemap>"#,
+            r#"</sitemapindex>"#
+        ),
+    );
+    fetcher.insert_page(
+        "https://docs.example.org/sm-hop1.xml",
+        "application/xml",
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<sitemapindex><sitemap><loc>https://docs.example.org/sm-hop2.xml</loc></sitemap></sitemapindex>"#,
+            r#"<urlset>"#,
+            r#"<url><loc>https://docs.example.org/pages/alpha?a=1&amp;b=2</loc></url>"#,
+            r#"<url><loc>https://docs.example.org/secret/vault</loc></url>"#,
+            r#"<url><loc>https://rebind.example.org/imds</loc></url>"#,
+            r#"</urlset>"#
+        ),
+    );
+    fetcher.insert_page(
+        "https://docs.example.org/sm-hop2.xml",
+        "application/xml",
+        concat!(
+            r#"<sitemapindex><sitemap><loc>https://docs.example.org/sm-hop3-too-deep.xml</loc></sitemap></sitemapindex>"#,
+            r#"<urlset><url><loc>https://docs.example.org/pages/beta</loc></url></urlset>"#
+        ),
+    );
+    fetcher.insert_page(
+        "https://docs.example.org/sm-hop3-too-deep.xml",
+        "application/xml",
+        r#"<urlset><url><loc>https://docs.example.org/pages/should-not-reach</loc></url></urlset>"#,
+    );
+    // Oversized XML > 512 KiB MUST be rejected safely without emitting its URLs.
+    let mut oversized =
+        String::from("<urlset><url><loc>https://docs.example.org/oversized-hit</loc></url>");
+    oversized.push_str(&" ".repeat(athena_gateway::MAX_SITEMAP_XML_BYTES + 128));
+    oversized.push_str("</urlset>");
+    fetcher.insert_page(
+        "https://docs.example.org/sm-oversized.xml",
+        "application/xml",
+        oversized,
+    );
+
+    // Default /sitemap.xml with 600 URLs tests the strict `<= 500` cap.
+    let mut big_sm = String::from("<urlset>");
+    for i in 0..600 {
+        big_sm.push_str(&format!(
+            "<url><loc>https://docs.example.org/bulk/item-{i}</loc></url>"
+        ));
+    }
+    big_sm.push_str("</urlset>");
+    fetcher.insert_page(
+        "https://docs.example.org/sitemap.xml",
+        "application/xml",
+        big_sm,
+    );
+
+    fetcher.set_dns(
+        "rebind.example.org",
+        vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            80,
+        )],
+    );
+
+    let engine = Arc::new(GatewayEngine::new(fetcher));
+    let gw = start_test_http_gateway(engine).await;
+    let addr = gw.addr;
+    let hmac_tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-map", current_unix_secs());
+
+    // 1. Request limit=9999 -> strictly capped at <= 500 links; same-host, robots, hop, and size caps enforced.
+    let (st, _, body) = http_json(
+        addr,
+        "POST",
+        "/v2/map",
+        &hmac_tok,
+        &[],
+        Some(&json!({ "url": "https://docs.example.org/guide", "limit": 9999 })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let links: Vec<&str> = body["links"]
+        .as_array()
+        .expect("links")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(links.len(), 500, "hard 500-link cap must hold");
+    assert!(links.contains(&"https://docs.example.org/api"));
+    assert!(links.contains(&"https://docs.example.org/pages/alpha?a=1&b=2"));
+    assert!(links.contains(&"https://docs.example.org/pages/beta"));
+    assert!(!links.iter().any(|u| u.contains("/secret/")));
+    assert!(!links.iter().any(|u| u.contains("evil.example.net")));
+    assert!(!links.iter().any(|u| u.contains("rebind.example.org")));
+    assert!(!links.iter().any(|u| u.contains("oversized-hit")));
+    assert!(!links.iter().any(|u| u.contains("should-not-reach")));
+
+    // 2. Search filter narrows sitemap + page links deterministically.
+    let (st_f, _, body_f) = http_json(
+        addr,
+        "POST",
+        "/v2/map",
+        &hmac_tok,
+        &[],
+        Some(&json!({ "url": "https://docs.example.org/guide", "search": "/pages/" })),
+    )
+    .await;
+    assert_eq!(st_f, 200);
+    let flinks: Vec<&str> = body_f["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(flinks.len(), 2);
+    assert!(flinks.contains(&"https://docs.example.org/pages/alpha?a=1&b=2"));
+    assert!(flinks.contains(&"https://docs.example.org/pages/beta"));
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn all_23_live_http_routes_enforce_fail_closed_host_origin_and_auth() {
+    let (_fetcher, engine) = make_fixture_engine();
+    let gw = start_test_http_gateway(engine).await;
+    let addr = gw.addr;
+    let hmac_tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-sec", current_unix_secs());
+
+    let routes: &[(&str, &str)] = &[
+        ("GET", "/.well-known/utcp.json"),
+        ("POST", "/utcp/call"),
+        ("GET", "/v2/health"),
+        ("POST", "/v2/scrape"),
+        ("POST", "/v2/crawl"),
+        ("POST", "/v2/map"),
+        ("POST", "/v2/search"),
+        ("POST", "/v2/extract"),
+        ("GET", "/v2/ag-ui/stream"),
+        ("POST", "/v2/ag-ui/stream"),
+        ("POST", "/v2/a2ui/surface"),
+        ("POST", "/v2/design/kb"),
+        ("POST", "/v2/design/extract"),
+        ("GET", "/v2/design/tokens"),
+        ("POST", "/v2/design/tokens"),
+        ("POST", "/v2/design/audit"),
+        ("POST", "/v2/design/diff"),
+        ("POST", "/v2/design/compare"),
+        ("GET", "/v2/skills"),
+        ("POST", "/v2/skills/verify"),
+        ("POST", "/v2/qa/run"),
+        ("GET", "/v2/qa/ledger"),
+        ("POST", "/mcp"),
+    ];
+    assert_eq!(routes.len(), 23);
+
+    for &(method, path) in routes {
+        let body = if method == "POST" {
+            Some(json!({}))
+        } else {
+            None
+        };
+        // Missing/invalid credentials => 401 Unauthorized
+        let (st_unauth, _, _) =
+            http_json(addr, method, path, "invalid-token", &[], body.as_ref()).await;
+        assert_eq!(
+            st_unauth, 401,
+            "{method} {path} must reject invalid auth with 401"
+        );
+
+        // Evil Origin header => 403 Forbidden
+        let (st_origin, _, _) = http_json(
+            addr,
+            method,
+            path,
+            &hmac_tok,
+            &[("Origin", "https://evil.attacker.invalid")],
+            body.as_ref(),
+        )
+        .await;
+        assert_eq!(
+            st_origin, 403,
+            "{method} {path} must reject disallowed Origin with 403"
+        );
+    }
+
+    // Verify 4-tool MCP surface + bypass_cache=true => 0 cache hits
+    let (st_list, _, list_json) = http_json(
+        addr,
+        "POST",
+        "/mcp",
+        &hmac_tok,
+        &[],
+        Some(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st_list, 200);
+    let names: Vec<&str> = list_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "athena_extract",
+            "athena_fetch",
+            "athena_health",
+            "athena_scrape"
+        ]
+    );
+    let min_bytes = serde_json::to_vec(&list_json["result"]).unwrap().len();
+    assert!(
+        min_bytes <= 2_400,
+        "tools/list minified bytes bloated: {min_bytes}"
+    );
+
+    for i in 0..3 {
+        let (st_call, _, _) = http_json(
+            addr,
+            "POST",
+            "/mcp",
+            &hmac_tok,
+            &[],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 10 + i,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_extract",
+                    "arguments": {
+                        "html": "<main><h1>Bypass</h1><p>Fresh run</p></main>",
+                        "base_url": "https://docs.example.org/bypass",
+                        "format": "markdown",
+                        "bypass_cache": true
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_call, 200);
+    }
+    let (st_diag, _, diag_json) =
+        http_json(addr, "GET", "/mcp/diagnostics", &hmac_tok, &[], None).await;
+    assert_eq!(st_diag, 200);
+    assert_eq!(diag_json["cache_hits"].as_u64(), Some(0));
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn athenad_standalone_binary_http_auth_mcp_4tools_and_clean_sigterm_shutdown() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+    let port = probe.local_addr().expect("local addr").port();
+    drop(probe);
+    let bind = format!("127.0.0.1:{port}");
+    let addr: SocketAddr = bind.parse().expect("socket addr");
+
+    let secret = "athenad-bin-test-hmac-secret-32b!!";
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_athenad"))
+        .args([
+            "--bind",
+            &bind,
+            "--allowed-host",
+            &bind,
+            "--auth-secret-env",
+            "ATHENAD_TEST_SECRET",
+        ])
+        .env("ATHENAD_TEST_SECRET", secret)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn athenad binary");
+
+    // Wait for loopback listener readiness
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "athenad exited prematurely"
+        );
+        assert!(Instant::now() < deadline, "athenad failed to bind {bind}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let hmac_tok = issue_hmac_bearer_token(secret.as_bytes(), "athenad-qa", current_unix_secs());
+
+    // Missing auth => 401
+    let (st_401, _, _) = http_json(addr, "GET", "/v2/health", "bad-token", &[], None).await;
+    assert_eq!(st_401, 401);
+
+    // Bad Host => 403
+    let bad_host_req = format!(
+        "GET /v2/health HTTP/1.1\r\nHost: evil.attacker.invalid:{port}\r\nAuthorization: Bearer {hmac_tok}\r\nConnection: close\r\n\r\n"
+    );
+    let (st_403, _, _) = send_raw_http(addr, &bad_host_req).await;
+    assert_eq!(st_403, 403);
+
+    // Authenticated /v2/health => 200
+    let (st_200, _, health) = http_json(addr, "GET", "/v2/health", &hmac_tok, &[], None).await;
+    assert_eq!(st_200, 200);
+    assert_eq!(health["status"], json!("ok"));
+
+    // Authenticated /mcp tools/list => 4-tool surface
+    let (st_mcp, _, mcp_body) = http_json(
+        addr,
+        "POST",
+        "/mcp",
+        &hmac_tok,
+        &[],
+        Some(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st_mcp, 200);
+    let tool_names: Vec<&str> = mcp_body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "athena_extract",
+            "athena_fetch",
+            "athena_health",
+            "athena_scrape"
+        ]
+    );
+
+    // Graceful SIGTERM shutdown => exit 0, zero orphan processes
+    #[cfg(unix)]
+    {
+        let status_kill = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("send SIGTERM");
+        assert!(status_kill.success());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let exit_status = loop {
+        if let Some(st) = child.try_wait().expect("wait athenad") {
+            break st;
+        }
+        assert!(Instant::now() < exit_deadline, "athenad hung on SIGTERM");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        exit_status.success(),
+        "athenad must exit cleanly on SIGTERM: {exit_status}"
+    );
+}

@@ -10,11 +10,13 @@
 
 pub mod a2ui;
 pub mod ag_ui;
+pub mod daemon;
 pub mod design;
 pub mod engine;
 pub mod error;
 pub mod http;
 pub mod qa_loop;
+pub mod router;
 pub mod skills_verify;
 pub mod uds;
 pub mod utcp;
@@ -25,6 +27,11 @@ pub use a2ui::{
     generate_a2ui_surface, validate_a2ui_messages,
 };
 pub use ag_ui::{AgUiEvent, AgUiStreamRequest};
+pub use daemon::{
+    AthenadCli, DEFAULT_GATEWAY_MAX_BODY_BYTES, GatewayDaemonConfig, HARD_GATEWAY_MAX_BODY_BYTES,
+    build_default_gateway_engine, derive_ed25519_seed_from_secret, load_auth_secret,
+    run_athenad_cli, run_gateway_server, run_uds_daemon_server, wait_for_shutdown_signal,
+};
 pub use design::{
     DesignAuditRequest, DesignAuditResponse, DesignCompareRequest, DesignCompareResponse,
     DesignDiffRequest, DesignDiffResponse, DesignExtractRequest, DesignExtractResponse,
@@ -46,6 +53,12 @@ pub use qa_loop::{
     QaRunMode, QaRunRequest, QaRunResponse, QaVisualDiffSummary, execute_qa_run_with_ledger,
     read_qa_ledger_file,
 };
+pub use router::{
+    AcquisitionTier, BrowserFallbackTier2Adapter, RoutedAcquisitionRequest,
+    RoutedAcquisitionResult, RouterCostPolicy, RouterCostSnapshot, Tier2BrowserProvider,
+    Tier2BrowserRequest, Tier2BrowserResponse, Tier3ExternalProvider, Tier3ExternalRequest,
+    Tier3ExternalResponse, TierAttemptRecord, TieredAcquisitionRouter,
+};
 pub use skills_verify::{SkillVerificationReport, discover_skills_root, verify_skills_tree};
 pub use uds::{
     DEFAULT_UDS_MAX_CONNECTIONS, MAX_UDS_FRAME_BYTES, UdsClient, UdsConfig, UdsRpcError,
@@ -54,6 +67,7 @@ pub use uds::{
 };
 pub use utcp::{UtcpCallRequest, build_utcp_manual};
 pub use v2::{
-    CrawlRequest, ExtractV2Request, MapRequest, ScrapeDocumentData, ScrapeMetadata, ScrapeRequest,
-    SearchV2Request,
+    CrawlRequest, ExtractV2Request, MAX_MAP_LINKS, MAX_SITEMAP_FETCHES, MAX_SITEMAP_HOPS,
+    MAX_SITEMAP_XML_BYTES, MapRequest, ParsedSitemapXml, ScrapeDocumentData, ScrapeMetadata,
+    ScrapeRequest, SearchV2Request, extract_robots_sitemaps, parse_sitemap_xml_bounded,
 };

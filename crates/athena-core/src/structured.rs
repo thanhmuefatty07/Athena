@@ -14,6 +14,55 @@ use url::Url;
 
 const MAX_MATH_NODES: usize = 32_768;
 
+/// Maximum consecutive trivial pass-through `<div>`/`<span>` wrappers collapsed per logical depth step.
+pub(crate) const MAX_TRIVIAL_WRAPPER_COLLAPSE_PER_STEP: usize = 64;
+
+/// Returns `true` when an element carries security, visibility, or semantic attributes that
+/// must prevent trivial wrapper-collapse from eliding the element boundary.
+#[inline]
+pub(crate) fn is_security_or_semantic_wrapper_attr<D: DomAdapter>(dom: &D, id: D::NodeId) -> bool {
+    dom.attr(id, "hidden").is_some()
+        || dom.attr(id, "aria-hidden").is_some()
+        || dom.attr(id, "inert").is_some()
+        || dom.attr(id, "style").is_some()
+        || dom.attr(id, "role").is_some()
+        || dom.attr(id, "data-latex").is_some()
+        || dom.attr(id, "data-tex").is_some()
+        || dom.attr(id, "data-mw").is_some()
+}
+
+/// Returns `Some(only_element_child)` iff `id` is a single-element pass-through container
+/// (exactly one `Element` child and zero non-whitespace `Text` children).
+#[inline]
+pub(crate) fn single_element_child_if_passthrough<D: DomAdapter>(
+    dom: &D,
+    id: D::NodeId,
+) -> Option<D::NodeId> {
+    let mut sole_elem: Option<D::NodeId> = None;
+    let mut ch = dom.first_child(id);
+    while let Some(child) = ch {
+        match dom.kind(child) {
+            DomNodeKind::Element => {
+                if sole_elem.is_some() {
+                    return None;
+                }
+                sole_elem = Some(child);
+            }
+            DomNodeKind::Text => {
+                if dom
+                    .text(child)
+                    .is_some_and(|t| t.bytes().any(|b| !b.is_ascii_whitespace()))
+                {
+                    return None;
+                }
+            }
+            DomNodeKind::Document | DomNodeKind::Other => {}
+        }
+        ch = dom.next_sibling(child);
+    }
+    sole_elem
+}
+
 /// Block-level and structural container tag classifier shared by projection and inline extraction.
 #[inline]
 pub fn is_block_tag(name: &str) -> bool {
@@ -1091,9 +1140,59 @@ pub fn extract_rich_inline_from_nodes_with_sanitizer<D: DomAdapter>(
                 }
 
                 let next_in_link = in_link || name == "a";
-                let mut ch = dom.last_child(node);
+                // Strictly iterative trivial pass-through `<span>` (and non-stopping `<div>`)
+                // wrapper collapse preserving sanitizer, background color, and hard depth caps.
+                let mut target_node = node;
+                let mut target_bg = child_bg;
+                let mut collapsed_hidden = false;
+                let mut collapse_steps = 0usize;
+                while collapse_steps < MAX_TRIVIAL_WRAPPER_COLLAPSE_PER_STEP {
+                    let tname = dom.element_name(target_node).unwrap_or("");
+                    let collapsible_tag =
+                        tname == "span" || (!opts.stop_at_blocks && tname == "div");
+                    if !collapsible_tag
+                        || is_security_or_semantic_wrapper_attr(dom, target_node)
+                        || is_visual_math_duplicate(dom, target_node)
+                        || is_canonical_mathml_a11y_wrapper(dom, target_node)
+                    {
+                        break;
+                    }
+                    let Some(only_child) = single_element_child_if_passthrough(dom, target_node)
+                    else {
+                        break;
+                    };
+                    let cname = dom.element_name(only_child).unwrap_or("");
+                    let child_collapsible =
+                        cname == "span" || (!opts.stop_at_blocks && cname == "div");
+                    if !child_collapsible
+                        || is_security_or_semantic_wrapper_attr(dom, only_child)
+                        || is_visual_math_duplicate(dom, only_child)
+                        || is_canonical_mathml_a11y_wrapper(dom, only_child)
+                    {
+                        break;
+                    }
+                    if opts.strip_cloaked_ipi {
+                        let san = sanitizer.inspect_element(dom, only_child, target_bg);
+                        if san.hidden {
+                            ipi_blocked += 1;
+                            collapsed_hidden = true;
+                            break;
+                        }
+                        if san.child_bg != target_bg {
+                            break;
+                        }
+                        target_bg = san.child_bg;
+                    }
+                    target_node = only_child;
+                    collapse_steps += 1;
+                }
+                if collapsed_hidden {
+                    continue;
+                }
+
+                let mut ch = dom.last_child(target_node);
                 while let Some(child) = ch {
-                    stack.push((child, depth + 1, next_in_link, child_bg));
+                    stack.push((child, depth + 1, next_in_link, target_bg));
                     ch = dom.prev_sibling(child);
                 }
             }

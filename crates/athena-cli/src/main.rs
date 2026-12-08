@@ -28,11 +28,10 @@ use athena_core::{
 use athena_design_audit::audit_html;
 use athena_design_kb::DesignKb;
 use athena_gateway::{
-    AcquirerPageFetcher, DEFAULT_UDS_MAX_CONNECTIONS, GatewayEngine, GatewayHttpConfig,
-    GatewayHttpHandle, QaRunMode, QaRunRequest, SkillVerificationReport, UdsClient, UdsConfig,
-    UdsServerHandle, default_lock_path, default_pid_path, default_socket_path,
-    discover_skills_root, execute_qa_run_with_ledger, read_qa_ledger_file, verify_skills_tree,
-    verify_socket_security,
+    DEFAULT_UDS_MAX_CONNECTIONS, GatewayDaemonConfig, QaRunMode, QaRunRequest,
+    SkillVerificationReport, UdsClient, default_lock_path, default_pid_path, default_socket_path,
+    discover_skills_root, execute_qa_run_with_ledger, read_qa_ledger_file, run_gateway_server,
+    run_uds_daemon_server, verify_skills_tree, verify_socket_security, wait_for_shutdown_signal,
 };
 use athena_legal::crypto::{base64_encode_std, blake3_hex};
 use athena_legal::{
@@ -1422,49 +1421,6 @@ fn run_serve_mcp(
     })
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
-fn build_default_gateway_engine(
-    seed: [u8; 32],
-    max_body_bytes: usize,
-    backend_timeout_ms: u64,
-    allow_raw_html: bool,
-) -> Arc<GatewayEngine> {
-    let fetcher = Arc::new(AcquirerPageFetcher::default_production(
-        seed,
-        max_body_bytes,
-        Duration::from_millis(backend_timeout_ms),
-    ));
-    let budget = ParseBudget {
-        max_html_bytes: max_body_bytes.min(HARD_MAX_INPUT_BYTES),
-        ..ParseBudget::default()
-    };
-    Arc::new(
-        GatewayEngine::new(fetcher)
-            .with_budget(budget)
-            .with_raw_html(allow_raw_html),
-    )
-}
-
 fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -1510,56 +1466,8 @@ fn run_daemon_serve(
     max_connections: usize,
     idle_timeout_secs: u64,
 ) -> Result<(), CliError> {
-    let socket_path = socket.unwrap_or_else(default_socket_path);
-    let mut cfg = UdsConfig::new(socket_path);
-    if let Some(pf) = pid_file {
-        cfg.pid_file = Some(pf);
-    }
-    cfg.max_connections = max_connections.max(1);
-    cfg.idle_timeout = if idle_timeout_secs > 0 {
-        Some(Duration::from_secs(idle_timeout_secs))
-    } else {
-        None
-    };
-
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(io::stderr)
-        .try_init();
-
-    let engine = build_default_gateway_engine(
-        *blake3::hash(b"athenad-local-ephemeral-seed").as_bytes(),
-        DEFAULT_MAX_INPUT_BYTES,
-        10_000,
-        false,
-    );
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Server(format!("failed starting tokio runtime: {e}")))?;
-
-    rt.block_on(async move {
-        let mut handle = UdsServerHandle::start(cfg, engine)
-            .await
-            .map_err(|e| CliError::Server(e.to_string()))?;
-        let ready = json!({
-            "level": "info",
-            "event": "athenad_ready",
-            "socket": handle.socket_path.to_string_lossy(),
-            "pid_file": handle.pid_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            "mode": format!("{:04o}", handle.socket_mode),
-            "pid": std::process::id()
-        });
-        let _ = writeln!(io::stderr(), "{ready}");
-        tokio::select! {
-            _ = handle.wait() => {}
-            _ = wait_for_shutdown_signal() => {
-                handle.shutdown().await;
-            }
-        }
-        Ok(())
-    })
+    run_uds_daemon_server(socket, pid_file, max_connections, idle_timeout_secs)
+        .map_err(|e| CliError::Server(e.to_string()))
 }
 
 fn run_daemon_start(
@@ -1797,99 +1705,27 @@ fn run_gateway(
     backend_timeout_ms: u64,
     max_body_bytes: usize,
 ) -> Result<(), CliError> {
-    let secret = load_auth_secret(auth_secret_env, auth_secret_file, auth_secret_stdin)?;
-    let ed25519_seed = derive_ed25519_seed_from_secret(secret.as_bytes());
-    let auth = AuthConfig::new(secret.into_bytes(), 300)
-        .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
-    let static_bearer_token = match bearer_token_env {
-        Some(var) => Some(env::var(&var).map_err(|_| {
-            CliError::InvalidArgument(format!("required bearer token env `{var}` is not set"))
-        })?),
-        None => None,
-    };
-
-    let timeouts = TimeoutPolicy {
-        header_read_timeout: Duration::from_millis(header_timeout_ms),
-        body_read_timeout: Duration::from_millis(body_timeout_ms),
-        keep_alive_timeout: Duration::from_millis(keep_alive_timeout_ms),
-        backend_execution_timeout: Duration::from_millis(backend_timeout_ms),
-        max_request_body_bytes: max_body_bytes,
-    };
-    timeouts
-        .validate()
-        .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
-
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(io::stderr)
-        .try_init();
-
-    let engine = build_default_gateway_engine(
-        ed25519_seed,
-        max_body_bytes,
-        backend_timeout_ms,
+    let cfg = GatewayDaemonConfig {
+        bind,
+        allowed_hosts,
+        auth_secret_env,
+        auth_secret_file,
+        auth_secret_stdin,
+        bearer_token_env,
+        socket,
+        pid_file: None,
         allow_raw_html,
-    );
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Server(format!("failed starting tokio runtime: {e}")))?;
-
-    rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(&bind)
-            .await
-            .map_err(|e| CliError::Server(format!("failed binding `{bind}`: {e}")))?;
-        let bound_addr = listener
-            .local_addr()
-            .map_err(|e| CliError::Server(format!("local_addr failed: {e}")))?;
-
-        let host_entries = if allowed_hosts.is_empty() {
-            vec![bound_addr.to_string()]
-        } else {
-            allowed_hosts
-        };
-        let host_policy = HostAllowlistPolicy::new(host_entries)
-            .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
-
-        let mut uds_handle = if let Some(ref sock_path) = socket {
-            let mut uds_cfg = UdsConfig::new(sock_path.clone());
-            uds_cfg.max_connections = max_concurrent.max(1);
-            Some(
-                UdsServerHandle::start(uds_cfg, Arc::clone(&engine))
-                    .await
-                    .map_err(|e| CliError::Server(e.to_string()))?,
-            )
-        } else {
-            None
-        };
-
-        let mut gw_cfg = GatewayHttpConfig::new(bound_addr.to_string(), host_policy, auth, timeouts)
-            .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
-        gw_cfg.static_bearer_token = static_bearer_token;
-        gw_cfg.max_connections = max_concurrent.max(1);
-        gw_cfg.uds_socket_path = socket.clone();
-
-        let http_handle = GatewayHttpHandle::start_with_listener(listener, gw_cfg, engine)
-            .map_err(|e| CliError::Server(e.to_string()))?;
-
-        let ready = json!({
-            "level": "info",
-            "event": "gateway_ready",
-            "bind_addr": http_handle.addr.to_string(),
-            "uds_socket": socket.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            "protocols": ["mcp-2026-07-28", "mcp-2025-11-25", "utcp-1.0", "firecrawl-v2", "ag-ui-sse", "a2ui-0.8"],
-            "allocator": active_allocator(),
-            "parser_backend": build_info().parser_feature
-        });
-        let _ = writeln!(io::stderr(), "{ready}");
-
-        wait_for_shutdown_signal().await;
-        http_handle.shutdown().await;
-        if let Some(uds) = uds_handle.take() {
-            uds.shutdown().await;
-        }
-        Ok(())
+        max_concurrent,
+        header_timeout_ms,
+        body_timeout_ms,
+        keep_alive_timeout_ms,
+        backend_timeout_ms,
+        max_body_bytes,
+        allocator_label: Some(active_allocator()),
+    };
+    run_gateway_server(cfg).map_err(|e| match e {
+        athena_gateway::GatewayError::InvalidRequest(msg) => CliError::InvalidArgument(msg),
+        other => CliError::Server(other.to_string()),
     })
 }
 

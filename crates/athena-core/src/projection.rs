@@ -3,18 +3,26 @@ use crate::dom::{
     DomAdapter, DomNodeKind, ScraperDom, parse_html_document_bounded, unwrap_comments_stateful,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::flat_dom::parse_flat_dom_with_depth;
+use crate::flat_dom::{parse_flat_dom_html5ever_scripting_disabled, parse_flat_dom_with_depth};
 use crate::parser::{ParsedDocument, decode_html_whatwg, normalize_nfc_full, normalize_nfkc_full};
 use crate::sanitizer::{
     CssColor, SanitizerContext, SanitizerOptions, is_canonical_mathml_a11y_wrapper,
     is_visual_math_duplicate, strip_invisible_unicode_ipi,
 };
+use crate::spa::{
+    MAX_SPA_FRAGMENT_BYTES, MAX_SPA_JSONLD_NODES, MAX_SPA_META_DESCRIPTION_BYTES,
+    MAX_SPA_NOSCRIPT_NODES, ancestor_visibility_for_spa_node, collect_raw_text_bounded,
+    contains_metadata_ipi_pattern, extract_whitelisted_jsonld_fields, is_already_covered_in_chunks,
+    is_jsonld_script_element, needs_spa_recovery, truncate_utf8_bytes,
+};
 use crate::structured::{
-    InlineExtractOptions, LinkRegistry, TableExtractionOutcome, collect_plain_text_iterative,
-    convert_mathml_iterative_with_sanitizer, extract_code_block_with_prose_guard_with_sanitizer,
+    InlineExtractOptions, LinkRegistry, MAX_TRIVIAL_WRAPPER_COLLAPSE_PER_STEP,
+    TableExtractionOutcome, collect_plain_text_iterative, convert_mathml_iterative_with_sanitizer,
+    extract_code_block_with_prose_guard_with_sanitizer,
     extract_math_from_a11y_wrapper_with_sanitizer, extract_math_script_payload,
     extract_rich_inline_children_with_sanitizer, extract_rich_inline_from_nodes_with_sanitizer,
-    extract_table_or_degrade_with_sanitizer, is_block_tag, is_skipped_subtree_tag,
+    extract_table_or_degrade_with_sanitizer, is_block_tag, is_security_or_semantic_wrapper_attr,
+    is_skipped_subtree_tag, single_element_child_if_passthrough,
 };
 use crate::table::CompactGroundedTable;
 use crate::types::{Chunk, ChunkRole};
@@ -218,6 +226,9 @@ struct PrecomputedDocContext<N: Eq + std::hash::Hash> {
     title: Option<String>,
     nav_tables: Option<AHashSet<N>>,
     sanitizer: SanitizerContext,
+    noscript_nodes: Vec<N>,
+    jsonld_nodes: Vec<N>,
+    meta_description: Option<String>,
 }
 
 fn is_unconditional_screen_media(media_attr: Option<&str>) -> bool {
@@ -229,14 +240,19 @@ fn is_unconditional_screen_media(media_attr: Option<&str>) -> bool {
 }
 
 /// Consolidated single `O(N)` iterative pre-pass extracting `<title>`, `<style>` cloaking rules,
-/// React Flight `<template id="B:...">` markers, and bottom-up nav layout tables (`ATH-20`).
+/// React Flight `<template id="B:...">` markers, bounded SPA fallback candidates, and bottom-up
+/// nav layout tables (`ATH-20`), collapsing trivial pass-through `<div>`/`<span>` wrappers.
+#[allow(clippy::too_many_arguments)]
 fn precompute_doc_context<D: DomAdapter>(
     dom: &D,
     max_depth: usize,
+    max_nodes: usize,
     compute_nav_tables: bool,
     strip_ipi: bool,
     norm_mode: NormalizeMode,
     allow_scroll_reveal: bool,
+    collect_spa_candidates: bool,
+    inherited_sanitizer: Option<&SanitizerContext>,
 ) -> PrecomputedDocContext<D::NodeId> {
     let hint = dom.node_count_hint();
     let mut order: Vec<(D::NodeId, bool)> = if compute_nav_tables {
@@ -244,19 +260,45 @@ fn precompute_doc_context<D: DomAdapter>(
     } else {
         Vec::new()
     };
-    let mut sanitizer = SanitizerContext::new(SanitizerOptions {
-        allow_scroll_reveal,
+    let mut sanitizer = inherited_sanitizer.cloned().unwrap_or_else(|| {
+        SanitizerContext::new(SanitizerOptions {
+            allow_scroll_reveal,
+        })
     });
     let mut title: Option<String> = None;
+    let mut noscript_nodes: Vec<D::NodeId> = Vec::new();
+    let mut jsonld_nodes: Vec<D::NodeId> = Vec::new();
+    let mut meta_description: Option<String> = None;
+    let mut meta_og_description: Option<String> = None;
     let mut saw_outside_table = false;
-    let mut stack = vec![(dom.root(), false, 0usize)];
+    let mut visited = 0usize;
+    let mut stack = vec![(dom.root(), false, false, 0usize)];
 
-    while let Some((node, in_main, depth)) = stack.pop() {
-        if depth > max_depth {
+    while let Some((mut node, in_main, in_table, depth)) = stack.pop() {
+        if depth > max_depth || visited >= max_nodes {
             continue;
         }
+        visited += 1;
+
+        if !in_table && dom.kind(node) == DomNodeKind::Element {
+            let mut steps = 0usize;
+            while steps < MAX_TRIVIAL_WRAPPER_COLLAPSE_PER_STEP && visited < max_nodes {
+                let n = dom.element_name(node).unwrap_or("");
+                if !matches!(n, "div" | "span") || is_security_or_semantic_wrapper_attr(dom, node) {
+                    break;
+                }
+                let Some(only_child) = single_element_child_if_passthrough(dom, node) else {
+                    break;
+                };
+                node = only_child;
+                steps += 1;
+                visited += 1;
+            }
+        }
+
         let name = dom.element_name(node).unwrap_or("");
         let next_in_main = in_main || matches!(name, "main" | "article");
+        let next_in_table = in_table || name == "table";
         if compute_nav_tables {
             if name == "table" && !in_main {
                 saw_outside_table = true;
@@ -289,12 +331,44 @@ fn precompute_doc_context<D: DomAdapter>(
             && let Some(id_attr) = dom.attr(node, "id")
         {
             sanitizer.register_flight_template_id(id_attr);
+        } else if collect_spa_candidates && name == "noscript" {
+            if noscript_nodes.len() < MAX_SPA_NOSCRIPT_NODES {
+                noscript_nodes.push(node);
+            }
+            continue;
+        } else if collect_spa_candidates && name == "script" && is_jsonld_script_element(dom, node)
+        {
+            if jsonld_nodes.len() < MAX_SPA_JSONLD_NODES {
+                jsonld_nodes.push(node);
+            }
+            continue;
+        } else if collect_spa_candidates
+            && name == "meta"
+            && let Some(content_raw) = dom.attr(node, "content")
+        {
+            let trimmed = content_raw.trim();
+            if !trimmed.is_empty() {
+                let capped = truncate_utf8_bytes(trimmed, MAX_SPA_META_DESCRIPTION_BYTES);
+                if meta_description.is_none()
+                    && dom
+                        .attr(node, "name")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("description"))
+                {
+                    meta_description = Some(capped.to_owned());
+                } else if meta_og_description.is_none()
+                    && dom
+                        .attr(node, "property")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("og:description"))
+                {
+                    meta_og_description = Some(capped.to_owned());
+                }
+            }
         }
 
         let mut ch = dom.last_child(node);
         while let Some(child) = ch {
             if dom.kind(child) == DomNodeKind::Element {
-                stack.push((child, next_in_main, depth + 1));
+                stack.push((child, next_in_main, next_in_table, depth + 1));
             }
             ch = dom.prev_sibling(child);
         }
@@ -397,6 +471,9 @@ fn precompute_doc_context<D: DomAdapter>(
         title,
         nav_tables,
         sanitizer,
+        noscript_nodes,
+        jsonld_nodes,
+        meta_description: meta_description.or(meta_og_description),
     }
 }
 
@@ -475,13 +552,194 @@ fn is_orphan_inline_container(name: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_nested_blocks_in_inlines<D: DomAdapter>(
+    dom: &D,
+    start_nodes: &[D::NodeId],
+    remaining_depth: usize,
+    max_nodes: usize,
+    visited_nodes: &mut usize,
+    strip_ipi: bool,
+    sanitizer: &SanitizerContext,
+    parent_bg: CssColor,
+) -> CoreResult<Vec<(D::NodeId, usize, CssColor)>> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(D::NodeId, usize, CssColor)> = Vec::new();
+    for &n in start_nodes.iter().rev() {
+        if dom.kind(n) == DomNodeKind::Element {
+            stack.push((n, 0, parent_bg));
+        }
+    }
+
+    while let Some((mut node, depth, mut cur_bg)) = stack.pop() {
+        if depth > remaining_depth {
+            continue;
+        }
+        *visited_nodes += 1;
+        if *visited_nodes > max_nodes {
+            return Err(CoreError::BudgetExceeded {
+                resource: "dom_nodes",
+                limit: max_nodes,
+                observed: *visited_nodes,
+            });
+        }
+
+        let mut collapse_steps = 0usize;
+        let mut blocked = false;
+        loop {
+            if is_visual_math_duplicate(dom, node) || is_canonical_mathml_a11y_wrapper(dom, node) {
+                blocked = true;
+                break;
+            }
+            let name = dom.element_name(node).unwrap_or("");
+            if name == "script" || name == "math" || is_skipped_subtree_tag(name) {
+                blocked = true;
+                break;
+            }
+            if is_block_tag(name) {
+                found.push((node, depth, cur_bg));
+                blocked = true;
+                break;
+            }
+            let next_bg = if strip_ipi {
+                let san = sanitizer.inspect_element(dom, node, cur_bg);
+                if san.hidden {
+                    blocked = true;
+                    break;
+                }
+                san.child_bg
+            } else {
+                cur_bg
+            };
+            if name == "span"
+                && collapse_steps < MAX_TRIVIAL_WRAPPER_COLLAPSE_PER_STEP
+                && !is_security_or_semantic_wrapper_attr(dom, node)
+                && next_bg == cur_bg
+                && let Some(only_child) = single_element_child_if_passthrough(dom, node)
+            {
+                node = only_child;
+                collapse_steps += 1;
+                *visited_nodes += 1;
+                if *visited_nodes > max_nodes {
+                    return Err(CoreError::BudgetExceeded {
+                        resource: "dom_nodes",
+                        limit: max_nodes,
+                        observed: *visited_nodes,
+                    });
+                }
+                continue;
+            }
+            cur_bg = next_bg;
+            break;
+        }
+        if blocked {
+            continue;
+        }
+
+        let mut ch = dom.last_child(node);
+        while let Some(child) = ch {
+            if dom.kind(child) == DomNodeKind::Element {
+                stack.push((child, depth + 1, cur_bg));
+            }
+            ch = dom.prev_sibling(child);
+        }
+    }
+
+    Ok(found)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sanitize_spa_metadata_value(
+    raw: &str,
+    base_url: &Url,
+    options: &ProjectionOptions,
+    sanitizer: &SanitizerContext,
+    strip_ipi: bool,
+    norm_mode: NormalizeMode,
+    ipi_elements_blocked: &mut usize,
+) -> Option<String> {
+    let capped = truncate_utf8_bytes(raw.trim(), MAX_SPA_FRAGMENT_BYTES);
+    if capped.is_empty() {
+        return None;
+    }
+    let extracted = if capped.contains('<') && capped.contains('>') {
+        let mut frag_opts = options.clone();
+        frag_opts.boilerplate = BoilerplatePolicy::FullDom;
+        frag_opts.budget.max_parser_nodes = frag_opts.budget.max_parser_nodes.min(4_096);
+        frag_opts.budget.max_nodes = frag_opts.budget.max_nodes.min(4_096);
+        let wrapped = format!("<body><div>{capped}</div></body>");
+        if let Ok((frag_dom, _)) =
+            parse_flat_dom_html5ever_scripting_disabled(&wrapped, frag_opts.budget.max_parser_nodes)
+            && let Ok(frag_doc) = project_dom_inner(
+                &frag_dom,
+                base_url,
+                &frag_opts,
+                0,
+                false,
+                Some(sanitizer),
+                CssColor::WHITE,
+            )
+        {
+            *ipi_elements_blocked += frag_doc.ipi_elements_blocked;
+            let joined: Vec<&str> = frag_doc
+                .chunks
+                .iter()
+                .map(|c| c.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect();
+            joined.join(" ")
+        } else {
+            return None;
+        }
+    } else {
+        capped.to_owned()
+    };
+
+    let cleaned = if strip_ipi {
+        strip_invisible_unicode_ipi(&extracted)
+    } else {
+        extracted
+    };
+    let normalized = norm_mode.apply(&cleaned);
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if strip_ipi && contains_metadata_ipi_pattern(trimmed) {
+        *ipi_elements_blocked += 1;
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Projects any [`DomAdapter`] tree in a single iterative pass (`SRC-PROJ-001`, `D3`, `D5`, `D11`,
 /// `D12`, `SRC-IPI-001`, `REG-D2-MATHML`) with zero recursion.
 pub fn project_dom<D: DomAdapter>(
     dom: &D,
     base_url: &Url,
     options: &ProjectionOptions,
+    parse_warnings: usize,
+) -> CoreResult<ProjectedDocument> {
+    project_dom_inner(
+        dom,
+        base_url,
+        options,
+        parse_warnings,
+        true,
+        None,
+        CssColor::WHITE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_dom_inner<D: DomAdapter>(
+    dom: &D,
+    base_url: &Url,
+    options: &ProjectionOptions,
     mut parse_warnings: usize,
+    allow_spa_recovery: bool,
+    inherited_sanitizer: Option<&SanitizerContext>,
+    initial_bg: CssColor,
 ) -> CoreResult<ProjectedDocument> {
     let budget = &options.budget;
     if budget.max_nodes == 0 || budget.max_parser_nodes == 0 || budget.max_words_per_chunk == 0 {
@@ -501,14 +759,20 @@ pub fn project_dom<D: DomAdapter>(
     let pre = precompute_doc_context(
         dom,
         max_depth,
+        budget.max_nodes,
         options.boilerplate != BoilerplatePolicy::FullDom,
         strip_ipi,
         norm_mode,
         options.allow_scroll_reveal,
+        allow_spa_recovery,
+        inherited_sanitizer,
     );
     let title = pre.title;
     let nav_tables = pre.nav_tables;
     let sanitizer = pre.sanitizer;
+    let noscript_nodes = pre.noscript_nodes;
+    let jsonld_nodes = pre.jsonld_nodes;
+    let meta_description = pre.meta_description;
 
     let mut link_reg = LinkRegistry::new(
         base_url,
@@ -624,7 +888,7 @@ pub fn project_dom<D: DomAdapter>(
 
     enum WalkOp<N> {
         VisitNode(N, u32, bool, bool, usize, CssColor),
-        EmitOrphanInline(Vec<N>, u32, String, bool, CssColor),
+        EmitOrphanInline(Vec<N>, u32, String, bool, bool, usize, CssColor),
         ResetHeadingStack,
     }
 
@@ -634,412 +898,46 @@ pub fn project_dom<D: DomAdapter>(
         false,
         false,
         0,
-        CssColor::WHITE,
+        initial_bg,
     )];
+    let mut spa_recovery_attempted = !allow_spa_recovery;
+    let mut spa_recovery_triggered = false;
 
-    while let Some(op) = stack.pop() {
-        match op {
-            WalkOp::ResetHeadingStack => {
-                heading_stack = [None, None, None, None, None, None];
-                active_lead_in = None;
-            }
-            WalkOp::EmitOrphanInline(inline_nodes, dom_id, slug, now_in_main, cur_bg) => {
-                let mut orphan_links = Vec::new();
-                let res = extract_rich_inline_from_nodes_with_sanitizer(
-                    dom,
-                    &inline_nodes,
-                    false,
-                    inline_opts,
-                    dom_id,
-                    Some((&mut link_reg, &mut orphan_links)),
-                    &sanitizer,
-                    cur_bg,
-                )?;
-                ipi_elements_blocked += res.ipi_blocked;
-                let keep = if options.boilerplate.uses_cetd() {
-                    !is_cetd_boilerplate(&res.text, res.link_chars, now_in_main, cjk_bp)
-                } else {
-                    !res.text.trim().is_empty()
-                };
-                if keep {
-                    push_projected_chunk(
-                        &mut chunks,
-                        &mut total_text_bytes,
-                        effective_text_cap,
-                        &mut heading_stack,
-                        &mut active_lead_in,
-                        dom_id,
-                        ChunkRole::Paragraph,
-                        res.text,
-                        orphan_links,
-                        None,
-                        None,
-                        None,
-                        slug,
-                        strip_ipi,
-                        norm_mode,
-                    )?;
-                }
-            }
-            WalkOp::VisitNode(node_id, parent_slot_id, in_main, in_bp, depth, parent_bg) => {
-                if depth > max_depth {
-                    depth_clipped_nodes += 1;
-                    continue;
-                }
-                visited_nodes += 1;
-                if visited_nodes > budget.max_nodes {
-                    return Err(CoreError::BudgetExceeded {
-                        resource: "dom_nodes",
-                        limit: budget.max_nodes,
-                        observed: visited_nodes,
-                    });
-                }
-
-                if dom.kind(node_id) != DomNodeKind::Element {
-                    let mut ch = dom.last_child(node_id);
-                    while let Some(child) = ch {
-                        if dom.kind(child) == DomNodeKind::Element {
-                            stack.push(WalkOp::VisitNode(
-                                child,
-                                parent_slot_id,
-                                in_main,
-                                in_bp,
-                                depth + 1,
-                                parent_bg,
-                            ));
-                        }
-                        ch = dom.prev_sibling(child);
-                    }
-                    continue;
-                }
-
-                let name = dom.element_name(node_id).unwrap_or("");
-                if is_visual_math_duplicate(dom, node_id) {
-                    continue;
-                }
-
-                let cur_dom_id = next_dom_id;
-                next_dom_id = next_dom_id.saturating_add(1);
-
-                if is_canonical_mathml_a11y_wrapper(dom, node_id) {
-                    let math_txt = extract_math_from_a11y_wrapper_with_sanitizer(
-                        dom,
-                        node_id,
-                        max_depth.saturating_sub(depth),
-                        budget.preserve_mathml_annotations,
-                        strip_ipi,
-                        &sanitizer,
-                        parent_bg,
-                    );
-                    if !math_txt.is_empty() {
-                        push_projected_chunk(
-                            &mut chunks,
-                            &mut total_text_bytes,
-                            effective_text_cap,
-                            &mut heading_stack,
-                            &mut active_lead_in,
-                            cur_dom_id,
-                            ChunkRole::MathAnnotation,
-                            math_txt,
-                            Vec::new(),
-                            None,
-                            None,
-                            None,
-                            format!("{name}[{cur_dom_id}]"),
-                            strip_ipi,
-                            norm_mode,
-                        )?;
-                    }
-                    continue;
-                }
-
-                let cur_bg = if strip_ipi {
-                    let san = sanitizer.inspect_element(dom, node_id, parent_bg);
-                    if san.hidden {
-                        ipi_elements_blocked += 1;
-                        continue;
-                    }
-                    san.child_bg
-                } else {
-                    parent_bg
-                };
-
-                if name == "script" {
-                    if let Some(tex) = extract_math_script_payload(dom, node_id, strip_ipi) {
-                        push_projected_chunk(
-                            &mut chunks,
-                            &mut total_text_bytes,
-                            effective_text_cap,
-                            &mut heading_stack,
-                            &mut active_lead_in,
-                            cur_dom_id,
-                            ChunkRole::MathAnnotation,
-                            tex,
-                            Vec::new(),
-                            None,
-                            None,
-                            None,
-                            format!("{name}[{cur_dom_id}]"),
-                            strip_ipi,
-                            norm_mode,
-                        )?;
-                    }
-                    continue;
-                }
-
-                if is_skipped_subtree_tag(name) {
-                    if name == "textarea" {
-                        ipi_elements_blocked += 1;
-                    }
-                    continue;
-                }
-
-                let now_in_main = in_main || matches!(name, "main" | "article");
-                let is_nav_like = matches!(name, "nav" | "footer" | "aside" | "form")
-                    || (name == "header" && !now_in_main);
-                let now_in_bp = in_bp || is_nav_like;
-
-                if options.boilerplate != BoilerplatePolicy::FullDom && now_in_bp {
+    'walk_outer: loop {
+        while let Some(op) = stack.pop() {
+            match op {
+                WalkOp::ResetHeadingStack => {
                     heading_stack = [None, None, None, None, None, None];
                     active_lead_in = None;
-                    continue;
                 }
-                if is_nav_like {
-                    stack.push(WalkOp::ResetHeadingStack);
-                }
-
-                if name == "math" {
-                    let math_txt = convert_mathml_iterative_with_sanitizer(
+                WalkOp::EmitOrphanInline(
+                    inline_nodes,
+                    dom_id,
+                    slug,
+                    now_in_main,
+                    now_in_bp,
+                    depth,
+                    cur_bg,
+                ) => {
+                    let mut orphan_links = Vec::new();
+                    let res = extract_rich_inline_from_nodes_with_sanitizer(
                         dom,
-                        node_id,
-                        max_depth.saturating_sub(depth),
-                        budget.preserve_mathml_annotations,
-                        strip_ipi,
-                        &sanitizer,
-                        cur_bg,
-                    );
-                    if !math_txt.is_empty() {
-                        push_projected_chunk(
-                            &mut chunks,
-                            &mut total_text_bytes,
-                            effective_text_cap,
-                            &mut heading_stack,
-                            &mut active_lead_in,
-                            cur_dom_id,
-                            ChunkRole::MathAnnotation,
-                            math_txt,
-                            Vec::new(),
-                            None,
-                            None,
-                            None,
-                            format!("{name}[{cur_dom_id}]"),
-                            strip_ipi,
-                            norm_mode,
-                        )?;
-                    }
-                    continue;
-                }
-
-                if name == "table" {
-                    if let Some(ref memo) = nav_tables
-                        && memo.contains(&node_id)
-                    {
-                        continue;
-                    }
-                    let tbl_id = u32::try_from(tables.len()).unwrap_or(u32::MAX);
-                    match extract_table_or_degrade_with_sanitizer(
-                        dom,
-                        tbl_id,
-                        node_id,
-                        budget.max_table_rows,
-                        budget.max_table_cols,
-                        budget.max_table_slots,
-                        options.max_grounded_table_bytes,
-                        options.max_headers_per_axis,
+                        &inline_nodes,
+                        false,
                         InlineExtractOptions {
                             max_depth: max_depth.saturating_sub(depth),
                             ..inline_opts
                         },
-                        Some(&mut link_reg),
-                        cur_dom_id,
-                        &sanitizer,
-                        cur_bg,
-                    )? {
-                        TableExtractionOutcome::Empty => {}
-                        TableExtractionOutcome::Grounded(extracted_tbl) => {
-                            let compact = extracted_tbl.table;
-                            let tbl_links = extracted_tbl.links;
-                            ipi_elements_blocked += extracted_tbl.ipi_blocked;
-                            for (c_idx, cell) in compact.cells.iter().enumerate() {
-                                let role = if cell.is_header {
-                                    ChunkRole::TableHeader
-                                } else {
-                                    ChunkRole::TableCell
-                                };
-                                let cell_dom_id = next_dom_id;
-                                next_dom_id = next_dom_id.saturating_add(1);
-                                let cell_text = compact.format_grounded_cell(cell);
-                                let links_for_cell = if c_idx == 0 {
-                                    tbl_links.clone()
-                                } else {
-                                    Vec::new()
-                                };
-                                push_projected_chunk(
-                                    &mut chunks,
-                                    &mut total_text_bytes,
-                                    effective_text_cap,
-                                    &mut heading_stack,
-                                    &mut active_lead_in,
-                                    cell_dom_id,
-                                    role,
-                                    cell_text,
-                                    links_for_cell,
-                                    None,
-                                    None,
-                                    Some(tbl_id),
-                                    format!("{name}[{cur_dom_id}]/cell[{}]", cell.cell_id),
-                                    strip_ipi,
-                                    norm_mode,
-                                )?;
-                            }
-                            tables.push(compact);
-                        }
-                        TableExtractionOutcome::DegradedPlainText {
-                            caption,
-                            rows,
-                            links: tbl_links,
-                            ipi_blocked,
-                            reason,
-                        } => {
-                            parse_warnings = parse_warnings.saturating_add(1);
-                            ipi_elements_blocked += ipi_blocked;
-                            tracing::warn!(
-                                table_id = tbl_id,
-                                rows = rows.len(),
-                                reason = ?reason,
-                                "degrading oversized spanned table to plain-text rows"
-                            );
-                            if let Some(cap) = caption {
-                                let cap_dom_id = next_dom_id;
-                                next_dom_id = next_dom_id.saturating_add(1);
-                                push_projected_chunk(
-                                    &mut chunks,
-                                    &mut total_text_bytes,
-                                    effective_text_cap,
-                                    &mut heading_stack,
-                                    &mut active_lead_in,
-                                    cap_dom_id,
-                                    ChunkRole::Caption,
-                                    cap,
-                                    Vec::new(),
-                                    None,
-                                    None,
-                                    None,
-                                    format!("{name}[{cur_dom_id}]/degraded_caption"),
-                                    strip_ipi,
-                                    norm_mode,
-                                )?;
-                            }
-                            for (r_idx, row_cells) in rows.into_iter().enumerate() {
-                                let row_text = row_cells.join(" | ");
-                                if row_text.trim().is_empty() {
-                                    continue;
-                                }
-                                let row_dom_id = next_dom_id;
-                                next_dom_id = next_dom_id.saturating_add(1);
-                                let links_for_row = if r_idx == 0 {
-                                    tbl_links.clone()
-                                } else {
-                                    Vec::new()
-                                };
-                                push_projected_chunk(
-                                    &mut chunks,
-                                    &mut total_text_bytes,
-                                    effective_text_cap,
-                                    &mut heading_stack,
-                                    &mut active_lead_in,
-                                    row_dom_id,
-                                    ChunkRole::Paragraph,
-                                    row_text,
-                                    links_for_row,
-                                    None,
-                                    None,
-                                    None,
-                                    format!("{name}[{cur_dom_id}]/degraded_row[{r_idx}]"),
-                                    strip_ipi,
-                                    norm_mode,
-                                )?;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if name == "pre" {
-                    let (code_lang, code_text, blocked) =
-                        extract_code_block_with_prose_guard_with_sanitizer(
-                            dom,
-                            node_id,
-                            options.enable_code_gutter_guard,
-                            max_depth.saturating_sub(depth),
-                            strip_ipi,
-                            &sanitizer,
-                            cur_bg,
-                        );
-                    ipi_elements_blocked += blocked;
-                    if !code_text.is_empty() {
-                        push_projected_chunk(
-                            &mut chunks,
-                            &mut total_text_bytes,
-                            effective_text_cap,
-                            &mut heading_stack,
-                            &mut active_lead_in,
-                            cur_dom_id,
-                            ChunkRole::Preformatted,
-                            code_text,
-                            Vec::new(),
-                            None,
-                            code_lang,
-                            None,
-                            format!("{name}[{cur_dom_id}]"),
-                            strip_ipi,
-                            norm_mode,
-                        )?;
-                    }
-                    continue;
-                }
-
-                if let Some((block_role, h_level)) = match name {
-                    "h1" => Some((ChunkRole::Heading, Some(1u8))),
-                    "h2" => Some((ChunkRole::Heading, Some(2u8))),
-                    "h3" => Some((ChunkRole::Heading, Some(3u8))),
-                    "h4" => Some((ChunkRole::Heading, Some(4u8))),
-                    "h5" => Some((ChunkRole::Heading, Some(5u8))),
-                    "h6" => Some((ChunkRole::Heading, Some(6u8))),
-                    "p" => Some((ChunkRole::Paragraph, None)),
-                    "blockquote" => Some((ChunkRole::Quote, None)),
-                    "figcaption" => Some((ChunkRole::Caption, None)),
-                    "li" | "dt" | "dd" => Some((ChunkRole::ListItem, None)),
-                    _ => None,
-                } {
-                    let mut block_links = Vec::new();
-                    let res = extract_rich_inline_children_with_sanitizer(
-                        dom,
-                        node_id,
-                        InlineExtractOptions {
-                            max_depth: max_depth.saturating_sub(depth),
-                            ..inline_opts
-                        },
-                        cur_dom_id,
-                        Some((&mut link_reg, &mut block_links)),
+                        dom_id,
+                        Some((&mut link_reg, &mut orphan_links)),
                         &sanitizer,
                         cur_bg,
                     )?;
                     ipi_elements_blocked += res.ipi_blocked;
-                    let keep = if h_level.is_some() || !options.boilerplate.uses_cetd() {
-                        !res.text.trim().is_empty()
-                    } else {
+                    let keep = if options.boilerplate.uses_cetd() {
                         !is_cetd_boilerplate(&res.text, res.link_chars, now_in_main, cjk_bp)
+                    } else {
+                        !res.text.trim().is_empty()
                     };
                     if keep {
                         push_projected_chunk(
@@ -1048,106 +946,920 @@ pub fn project_dom<D: DomAdapter>(
                             effective_text_cap,
                             &mut heading_stack,
                             &mut active_lead_in,
-                            cur_dom_id,
-                            block_role,
+                            dom_id,
+                            ChunkRole::Paragraph,
                             res.text,
-                            block_links,
-                            h_level,
+                            orphan_links,
                             None,
                             None,
-                            format!("{name}[{cur_dom_id}]"),
+                            None,
+                            slug,
                             strip_ipi,
                             norm_mode,
                         )?;
                     }
+                    let nested_blocks = collect_nested_blocks_in_inlines(
+                        dom,
+                        &inline_nodes,
+                        max_depth.saturating_sub(depth),
+                        budget.max_nodes,
+                        &mut visited_nodes,
+                        strip_ipi,
+                        &sanitizer,
+                        cur_bg,
+                    )?;
+                    for (blk, rel_depth, blk_bg) in nested_blocks.into_iter().rev() {
+                        stack.push(WalkOp::VisitNode(
+                            blk,
+                            dom_id,
+                            now_in_main,
+                            now_in_bp,
+                            depth.saturating_add(rel_depth).saturating_add(1),
+                            blk_bg,
+                        ));
+                    }
+                }
+                WalkOp::VisitNode(
+                    mut node_id,
+                    parent_slot_id,
+                    in_main,
+                    in_bp,
+                    depth,
+                    parent_bg,
+                ) => {
+                    if depth > max_depth {
+                        depth_clipped_nodes += 1;
+                        continue;
+                    }
+                    visited_nodes += 1;
+                    if visited_nodes > budget.max_nodes {
+                        return Err(CoreError::BudgetExceeded {
+                            resource: "dom_nodes",
+                            limit: budget.max_nodes,
+                            observed: visited_nodes,
+                        });
+                    }
 
-                    let mut nested_blocks = Vec::new();
+                    if dom.kind(node_id) != DomNodeKind::Element {
+                        let mut ch = dom.last_child(node_id);
+                        while let Some(child) = ch {
+                            if dom.kind(child) == DomNodeKind::Element {
+                                stack.push(WalkOp::VisitNode(
+                                    child,
+                                    parent_slot_id,
+                                    in_main,
+                                    in_bp,
+                                    depth + 1,
+                                    parent_bg,
+                                ));
+                            }
+                            ch = dom.prev_sibling(child);
+                        }
+                        continue;
+                    }
+
+                    let mut cur_bg = parent_bg;
+                    let mut collapse_steps = 0usize;
+                    let mut skipped_in_collapse = false;
+                    let mut is_a11y_math = false;
+                    loop {
+                        if is_visual_math_duplicate(dom, node_id) {
+                            skipped_in_collapse = true;
+                            break;
+                        }
+                        if is_canonical_mathml_a11y_wrapper(dom, node_id) {
+                            is_a11y_math = true;
+                            break;
+                        }
+                        let next_bg = if strip_ipi {
+                            let san = sanitizer.inspect_element(dom, node_id, cur_bg);
+                            if san.hidden {
+                                ipi_elements_blocked += 1;
+                                skipped_in_collapse = true;
+                                break;
+                            }
+                            san.child_bg
+                        } else {
+                            cur_bg
+                        };
+                        let wname = dom.element_name(node_id).unwrap_or("");
+                        if matches!(wname, "div" | "span")
+                            && collapse_steps < MAX_TRIVIAL_WRAPPER_COLLAPSE_PER_STEP
+                            && !is_security_or_semantic_wrapper_attr(dom, node_id)
+                            && next_bg == cur_bg
+                            && let Some(only_child) =
+                                single_element_child_if_passthrough(dom, node_id)
+                        {
+                            node_id = only_child;
+                            collapse_steps += 1;
+                            visited_nodes += 1;
+                            if visited_nodes > budget.max_nodes {
+                                return Err(CoreError::BudgetExceeded {
+                                    resource: "dom_nodes",
+                                    limit: budget.max_nodes,
+                                    observed: visited_nodes,
+                                });
+                            }
+                            continue;
+                        }
+                        cur_bg = next_bg;
+                        break;
+                    }
+                    if skipped_in_collapse {
+                        continue;
+                    }
+
+                    let name = dom.element_name(node_id).unwrap_or("");
+                    let cur_dom_id = next_dom_id;
+                    next_dom_id = next_dom_id.saturating_add(1);
+
+                    if is_a11y_math {
+                        let math_txt = extract_math_from_a11y_wrapper_with_sanitizer(
+                            dom,
+                            node_id,
+                            max_depth.saturating_sub(depth),
+                            budget.preserve_mathml_annotations,
+                            strip_ipi,
+                            &sanitizer,
+                            cur_bg,
+                        );
+                        if !math_txt.is_empty() {
+                            push_projected_chunk(
+                                &mut chunks,
+                                &mut total_text_bytes,
+                                effective_text_cap,
+                                &mut heading_stack,
+                                &mut active_lead_in,
+                                cur_dom_id,
+                                ChunkRole::MathAnnotation,
+                                math_txt,
+                                Vec::new(),
+                                None,
+                                None,
+                                None,
+                                format!("{name}[{cur_dom_id}]"),
+                                strip_ipi,
+                                norm_mode,
+                            )?;
+                        }
+                        continue;
+                    }
+
+                    if name == "script" {
+                        if let Some(tex) = extract_math_script_payload(dom, node_id, strip_ipi) {
+                            push_projected_chunk(
+                                &mut chunks,
+                                &mut total_text_bytes,
+                                effective_text_cap,
+                                &mut heading_stack,
+                                &mut active_lead_in,
+                                cur_dom_id,
+                                ChunkRole::MathAnnotation,
+                                tex,
+                                Vec::new(),
+                                None,
+                                None,
+                                None,
+                                format!("{name}[{cur_dom_id}]"),
+                                strip_ipi,
+                                norm_mode,
+                            )?;
+                        }
+                        continue;
+                    }
+
+                    if is_skipped_subtree_tag(name) {
+                        if name == "textarea" {
+                            ipi_elements_blocked += 1;
+                        }
+                        continue;
+                    }
+
+                    let now_in_main = in_main || matches!(name, "main" | "article");
+                    let is_nav_like = matches!(name, "nav" | "footer" | "aside" | "form")
+                        || (name == "header" && !now_in_main);
+                    let now_in_bp = in_bp || is_nav_like;
+
+                    if options.boilerplate != BoilerplatePolicy::FullDom && now_in_bp {
+                        heading_stack = [None, None, None, None, None, None];
+                        active_lead_in = None;
+                        continue;
+                    }
+                    if is_nav_like {
+                        stack.push(WalkOp::ResetHeadingStack);
+                    }
+
+                    if name == "math" {
+                        let math_txt = convert_mathml_iterative_with_sanitizer(
+                            dom,
+                            node_id,
+                            max_depth.saturating_sub(depth),
+                            budget.preserve_mathml_annotations,
+                            strip_ipi,
+                            &sanitizer,
+                            cur_bg,
+                        );
+                        if !math_txt.is_empty() {
+                            push_projected_chunk(
+                                &mut chunks,
+                                &mut total_text_bytes,
+                                effective_text_cap,
+                                &mut heading_stack,
+                                &mut active_lead_in,
+                                cur_dom_id,
+                                ChunkRole::MathAnnotation,
+                                math_txt,
+                                Vec::new(),
+                                None,
+                                None,
+                                None,
+                                format!("{name}[{cur_dom_id}]"),
+                                strip_ipi,
+                                norm_mode,
+                            )?;
+                        }
+                        continue;
+                    }
+
+                    if name == "table" {
+                        if let Some(ref memo) = nav_tables
+                            && memo.contains(&node_id)
+                        {
+                            continue;
+                        }
+                        let tbl_id = u32::try_from(tables.len()).unwrap_or(u32::MAX);
+                        match extract_table_or_degrade_with_sanitizer(
+                            dom,
+                            tbl_id,
+                            node_id,
+                            budget.max_table_rows,
+                            budget.max_table_cols,
+                            budget.max_table_slots,
+                            options.max_grounded_table_bytes,
+                            options.max_headers_per_axis,
+                            InlineExtractOptions {
+                                max_depth: max_depth.saturating_sub(depth),
+                                ..inline_opts
+                            },
+                            Some(&mut link_reg),
+                            cur_dom_id,
+                            &sanitizer,
+                            cur_bg,
+                        )? {
+                            TableExtractionOutcome::Empty => {}
+                            TableExtractionOutcome::Grounded(extracted_tbl) => {
+                                let compact = extracted_tbl.table;
+                                let tbl_links = extracted_tbl.links;
+                                ipi_elements_blocked += extracted_tbl.ipi_blocked;
+                                for (c_idx, cell) in compact.cells.iter().enumerate() {
+                                    let role = if cell.is_header {
+                                        ChunkRole::TableHeader
+                                    } else {
+                                        ChunkRole::TableCell
+                                    };
+                                    let cell_dom_id = next_dom_id;
+                                    next_dom_id = next_dom_id.saturating_add(1);
+                                    let cell_text = compact.format_grounded_cell(cell);
+                                    let links_for_cell = if c_idx == 0 {
+                                        tbl_links.clone()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    push_projected_chunk(
+                                        &mut chunks,
+                                        &mut total_text_bytes,
+                                        effective_text_cap,
+                                        &mut heading_stack,
+                                        &mut active_lead_in,
+                                        cell_dom_id,
+                                        role,
+                                        cell_text,
+                                        links_for_cell,
+                                        None,
+                                        None,
+                                        Some(tbl_id),
+                                        format!("{name}[{cur_dom_id}]/cell[{}]", cell.cell_id),
+                                        strip_ipi,
+                                        norm_mode,
+                                    )?;
+                                }
+                                tables.push(compact);
+                            }
+                            TableExtractionOutcome::DegradedPlainText {
+                                caption,
+                                rows,
+                                links: tbl_links,
+                                ipi_blocked,
+                                reason,
+                            } => {
+                                parse_warnings = parse_warnings.saturating_add(1);
+                                ipi_elements_blocked += ipi_blocked;
+                                tracing::warn!(
+                                    table_id = tbl_id,
+                                    rows = rows.len(),
+                                    reason = ?reason,
+                                    "degrading oversized spanned table to plain-text rows"
+                                );
+                                if let Some(cap) = caption {
+                                    let cap_dom_id = next_dom_id;
+                                    next_dom_id = next_dom_id.saturating_add(1);
+                                    push_projected_chunk(
+                                        &mut chunks,
+                                        &mut total_text_bytes,
+                                        effective_text_cap,
+                                        &mut heading_stack,
+                                        &mut active_lead_in,
+                                        cap_dom_id,
+                                        ChunkRole::Caption,
+                                        cap,
+                                        Vec::new(),
+                                        None,
+                                        None,
+                                        None,
+                                        format!("{name}[{cur_dom_id}]/degraded_caption"),
+                                        strip_ipi,
+                                        norm_mode,
+                                    )?;
+                                }
+                                for (r_idx, row_cells) in rows.into_iter().enumerate() {
+                                    let row_text = row_cells.join(" | ");
+                                    if row_text.trim().is_empty() {
+                                        continue;
+                                    }
+                                    let row_dom_id = next_dom_id;
+                                    next_dom_id = next_dom_id.saturating_add(1);
+                                    let links_for_row = if r_idx == 0 {
+                                        tbl_links.clone()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    push_projected_chunk(
+                                        &mut chunks,
+                                        &mut total_text_bytes,
+                                        effective_text_cap,
+                                        &mut heading_stack,
+                                        &mut active_lead_in,
+                                        row_dom_id,
+                                        ChunkRole::Paragraph,
+                                        row_text,
+                                        links_for_row,
+                                        None,
+                                        None,
+                                        None,
+                                        format!("{name}[{cur_dom_id}]/degraded_row[{r_idx}]"),
+                                        strip_ipi,
+                                        norm_mode,
+                                    )?;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if name == "pre" {
+                        let (code_lang, code_text, blocked) =
+                            extract_code_block_with_prose_guard_with_sanitizer(
+                                dom,
+                                node_id,
+                                options.enable_code_gutter_guard,
+                                max_depth.saturating_sub(depth),
+                                strip_ipi,
+                                &sanitizer,
+                                cur_bg,
+                            );
+                        ipi_elements_blocked += blocked;
+                        if !code_text.is_empty() {
+                            push_projected_chunk(
+                                &mut chunks,
+                                &mut total_text_bytes,
+                                effective_text_cap,
+                                &mut heading_stack,
+                                &mut active_lead_in,
+                                cur_dom_id,
+                                ChunkRole::Preformatted,
+                                code_text,
+                                Vec::new(),
+                                None,
+                                code_lang,
+                                None,
+                                format!("{name}[{cur_dom_id}]"),
+                                strip_ipi,
+                                norm_mode,
+                            )?;
+                        }
+                        continue;
+                    }
+
+                    if let Some((block_role, h_level)) = match name {
+                        "h1" => Some((ChunkRole::Heading, Some(1u8))),
+                        "h2" => Some((ChunkRole::Heading, Some(2u8))),
+                        "h3" => Some((ChunkRole::Heading, Some(3u8))),
+                        "h4" => Some((ChunkRole::Heading, Some(4u8))),
+                        "h5" => Some((ChunkRole::Heading, Some(5u8))),
+                        "h6" => Some((ChunkRole::Heading, Some(6u8))),
+                        "p" => Some((ChunkRole::Paragraph, None)),
+                        "blockquote" => Some((ChunkRole::Quote, None)),
+                        "figcaption" => Some((ChunkRole::Caption, None)),
+                        "li" | "dt" | "dd" => Some((ChunkRole::ListItem, None)),
+                        _ => None,
+                    } {
+                        let mut block_links = Vec::new();
+                        let res = extract_rich_inline_children_with_sanitizer(
+                            dom,
+                            node_id,
+                            InlineExtractOptions {
+                                max_depth: max_depth.saturating_sub(depth),
+                                ..inline_opts
+                            },
+                            cur_dom_id,
+                            Some((&mut link_reg, &mut block_links)),
+                            &sanitizer,
+                            cur_bg,
+                        )?;
+                        ipi_elements_blocked += res.ipi_blocked;
+                        let keep = if h_level.is_some() || !options.boilerplate.uses_cetd() {
+                            !res.text.trim().is_empty()
+                        } else {
+                            !is_cetd_boilerplate(&res.text, res.link_chars, now_in_main, cjk_bp)
+                        };
+                        if keep {
+                            push_projected_chunk(
+                                &mut chunks,
+                                &mut total_text_bytes,
+                                effective_text_cap,
+                                &mut heading_stack,
+                                &mut active_lead_in,
+                                cur_dom_id,
+                                block_role,
+                                res.text,
+                                block_links,
+                                h_level,
+                                None,
+                                None,
+                                format!("{name}[{cur_dom_id}]"),
+                                strip_ipi,
+                                norm_mode,
+                            )?;
+                        }
+
+                        let mut direct_elem_children = Vec::new();
+                        let mut ch = dom.first_child(node_id);
+                        while let Some(child) = ch {
+                            if dom.kind(child) == DomNodeKind::Element {
+                                direct_elem_children.push(child);
+                            }
+                            ch = dom.next_sibling(child);
+                        }
+                        let nested_blocks = collect_nested_blocks_in_inlines(
+                            dom,
+                            &direct_elem_children,
+                            max_depth.saturating_sub(depth),
+                            budget.max_nodes,
+                            &mut visited_nodes,
+                            strip_ipi,
+                            &sanitizer,
+                            cur_bg,
+                        )?;
+                        for (child, rel_depth, blk_bg) in nested_blocks.into_iter().rev() {
+                            stack.push(WalkOp::VisitNode(
+                                child,
+                                cur_dom_id,
+                                now_in_main,
+                                now_in_bp,
+                                depth.saturating_add(rel_depth).saturating_add(1),
+                                blk_bg,
+                            ));
+                        }
+                        continue;
+                    }
+
+                    // Container element: preserve exact preorder `EmitOrphanInline` runs interleaved
+                    // with block children so direct text/inline siblings are never dropped.
+                    let emit_orphans = is_orphan_inline_container(name);
+                    let mut ops_in_order: Vec<WalkOp<D::NodeId>> = Vec::new();
+                    let mut inline_run: Vec<D::NodeId> = Vec::new();
+
                     let mut ch = dom.first_child(node_id);
                     while let Some(child) = ch {
-                        if dom.kind(child) == DomNodeKind::Element
-                            && is_block_tag(dom.element_name(child).unwrap_or(""))
-                        {
-                            nested_blocks.push(child);
+                        let is_blk = dom.kind(child) == DomNodeKind::Element && {
+                            let cname = dom.element_name(child).unwrap_or("");
+                            is_block_tag(cname) || cname == "math"
+                        };
+                        if is_blk {
+                            if emit_orphans && !inline_run.is_empty() {
+                                let orphan_id = next_dom_id;
+                                next_dom_id = next_dom_id.saturating_add(1);
+                                ops_in_order.push(WalkOp::EmitOrphanInline(
+                                    std::mem::take(&mut inline_run),
+                                    orphan_id,
+                                    format!("{name}[{cur_dom_id}]/orphan[{orphan_id}]"),
+                                    now_in_main,
+                                    now_in_bp,
+                                    depth,
+                                    cur_bg,
+                                ));
+                            } else {
+                                inline_run.clear();
+                            }
+                            ops_in_order.push(WalkOp::VisitNode(
+                                child,
+                                cur_dom_id,
+                                now_in_main,
+                                now_in_bp,
+                                depth + 1,
+                                cur_bg,
+                            ));
+                        } else if emit_orphans {
+                            inline_run.push(child);
+                        } else if dom.kind(child) == DomNodeKind::Element {
+                            ops_in_order.push(WalkOp::VisitNode(
+                                child,
+                                cur_dom_id,
+                                now_in_main,
+                                now_in_bp,
+                                depth + 1,
+                                cur_bg,
+                            ));
                         }
                         ch = dom.next_sibling(child);
                     }
-                    for child in nested_blocks.into_iter().rev() {
-                        stack.push(WalkOp::VisitNode(
-                            child,
-                            cur_dom_id,
+
+                    if emit_orphans && !inline_run.is_empty() {
+                        let orphan_id = next_dom_id;
+                        next_dom_id = next_dom_id.saturating_add(1);
+                        ops_in_order.push(WalkOp::EmitOrphanInline(
+                            inline_run,
+                            orphan_id,
+                            format!("{name}[{cur_dom_id}]/orphan[{orphan_id}]"),
                             now_in_main,
                             now_in_bp,
-                            depth + 1,
+                            depth,
                             cur_bg,
                         ));
                     }
-                    continue;
+
+                    for child_op in ops_in_order.into_iter().rev() {
+                        stack.push(child_op);
+                    }
                 }
+            }
+        }
 
-                // Container element: preserve exact preorder `EmitOrphanInline` runs interleaved
-                // with block children so direct text/inline siblings are never dropped.
-                let emit_orphans = is_orphan_inline_container(name);
-                let mut ops_in_order: Vec<WalkOp<D::NodeId>> = Vec::new();
-                let mut inline_run: Vec<D::NodeId> = Vec::new();
+        if !spa_recovery_attempted {
+            spa_recovery_attempted = true;
+            if needs_spa_recovery(&chunks, &tables) {
+                spa_recovery_triggered = true;
+                let prune_bp = options.boilerplate != BoilerplatePolicy::FullDom;
+                let mut queued_noscript_ops: Vec<WalkOp<D::NodeId>> = Vec::new();
+                let mut raw_noscript_fragments: Vec<(String, CssColor)> = Vec::new();
 
-                let mut ch = dom.first_child(node_id);
-                while let Some(child) = ch {
-                    let is_blk = dom.kind(child) == DomNodeKind::Element && {
-                        let cname = dom.element_name(child).unwrap_or("");
-                        is_block_tag(cname) || cname == "math"
+                for &ns_id in &noscript_nodes {
+                    let Some((ns_bg, hidden)) = ancestor_visibility_for_spa_node(
+                        dom,
+                        ns_id,
+                        max_depth.saturating_add(1024),
+                        strip_ipi,
+                        prune_bp,
+                        &sanitizer,
+                        initial_bg,
+                        false,
+                    ) else {
+                        continue;
                     };
-                    if is_blk {
-                        if emit_orphans && !inline_run.is_empty() {
+                    if hidden {
+                        ipi_elements_blocked += 1;
+                        continue;
+                    }
+
+                    let mut has_elem_child = false;
+                    let mut ch = dom.first_child(ns_id);
+                    while let Some(child) = ch {
+                        if dom.kind(child) == DomNodeKind::Element {
+                            has_elem_child = true;
+                            break;
+                        }
+                        ch = dom.next_sibling(child);
+                    }
+
+                    if has_elem_child {
+                        let ns_dom_id = next_dom_id;
+                        next_dom_id = next_dom_id.saturating_add(1);
+                        let mut inline_run = Vec::new();
+                        let mut c = dom.first_child(ns_id);
+                        while let Some(child) = c {
+                            let is_blk = dom.kind(child) == DomNodeKind::Element && {
+                                let cname = dom.element_name(child).unwrap_or("");
+                                is_block_tag(cname) || cname == "math"
+                            };
+                            if is_blk {
+                                if !inline_run.is_empty() {
+                                    let orphan_id = next_dom_id;
+                                    next_dom_id = next_dom_id.saturating_add(1);
+                                    queued_noscript_ops.push(WalkOp::EmitOrphanInline(
+                                        std::mem::take(&mut inline_run),
+                                        orphan_id,
+                                        format!("noscript[{ns_dom_id}]/orphan[{orphan_id}]"),
+                                        true,
+                                        false,
+                                        1,
+                                        ns_bg,
+                                    ));
+                                }
+                                queued_noscript_ops.push(WalkOp::VisitNode(
+                                    child, ns_dom_id, true, false, 1, ns_bg,
+                                ));
+                            } else {
+                                inline_run.push(child);
+                            }
+                            c = dom.next_sibling(child);
+                        }
+                        if !inline_run.is_empty() {
                             let orphan_id = next_dom_id;
                             next_dom_id = next_dom_id.saturating_add(1);
-                            ops_in_order.push(WalkOp::EmitOrphanInline(
-                                std::mem::take(&mut inline_run),
+                            queued_noscript_ops.push(WalkOp::EmitOrphanInline(
+                                inline_run,
                                 orphan_id,
-                                format!("{name}[{cur_dom_id}]/orphan[{orphan_id}]"),
-                                now_in_main,
-                                cur_bg,
+                                format!("noscript[{ns_dom_id}]/orphan[{orphan_id}]"),
+                                true,
+                                false,
+                                1,
+                                ns_bg,
                             ));
-                        } else {
-                            inline_run.clear();
                         }
-                        ops_in_order.push(WalkOp::VisitNode(
-                            child,
-                            cur_dom_id,
-                            now_in_main,
-                            now_in_bp,
-                            depth + 1,
-                            cur_bg,
-                        ));
-                    } else if emit_orphans {
-                        inline_run.push(child);
-                    } else if dom.kind(child) == DomNodeKind::Element {
-                        ops_in_order.push(WalkOp::VisitNode(
-                            child,
-                            cur_dom_id,
-                            now_in_main,
-                            now_in_bp,
-                            depth + 1,
-                            cur_bg,
-                        ));
+                    } else {
+                        let raw_inner = collect_raw_text_bounded(
+                            dom,
+                            ns_id,
+                            budget.max_html_bytes.min(MAX_SPA_FRAGMENT_BYTES),
+                        );
+                        if !raw_inner.trim().is_empty() {
+                            raw_noscript_fragments.push((raw_inner, ns_bg));
+                        }
                     }
-                    ch = dom.next_sibling(child);
                 }
 
-                if emit_orphans && !inline_run.is_empty() {
-                    let orphan_id = next_dom_id;
+                for (raw_inner, ns_bg) in raw_noscript_fragments {
+                    if raw_inner.contains('<') && raw_inner.contains('>') {
+                        let rem_nodes =
+                            budget.max_parser_nodes.saturating_sub(visited_nodes).max(1);
+                        let wrapped = format!("<body><div>{raw_inner}</div></body>");
+                        let mut frag_opts = options.clone();
+                        frag_opts.budget.max_parser_nodes = rem_nodes;
+                        frag_opts.budget.max_nodes = rem_nodes;
+                        if let Ok((frag_dom, frag_w)) =
+                            parse_flat_dom_html5ever_scripting_disabled(&wrapped, rem_nodes)
+                            && let Ok(frag_doc) = project_dom_inner(
+                                &frag_dom,
+                                base_url,
+                                &frag_opts,
+                                frag_w,
+                                false,
+                                Some(&sanitizer),
+                                ns_bg,
+                            )
+                        {
+                            parse_warnings = parse_warnings.saturating_add(frag_doc.parse_warnings);
+                            ipi_elements_blocked += frag_doc.ipi_elements_blocked;
+                            let table_offset = u32::try_from(tables.len()).unwrap_or(u32::MAX);
+                            for mut tbl in frag_doc.tables {
+                                tbl.table_id = table_offset.saturating_add(tbl.table_id);
+                                tables.push(tbl);
+                            }
+                            for fc in frag_doc.chunks {
+                                let cid = next_dom_id;
+                                next_dom_id = next_dom_id.saturating_add(1);
+                                let mut remapped_links = Vec::new();
+                                for lid in fc.links {
+                                    if let Some(href) = frag_doc.links.get(lid as usize) {
+                                        link_reg.register_href(href, cid, &mut remapped_links)?;
+                                    }
+                                }
+                                let remapped_tbl =
+                                    fc.table_index.map(|tid| table_offset.saturating_add(tid));
+                                push_projected_chunk(
+                                    &mut chunks,
+                                    &mut total_text_bytes,
+                                    effective_text_cap,
+                                    &mut heading_stack,
+                                    &mut active_lead_in,
+                                    cid,
+                                    fc.role,
+                                    fc.text,
+                                    remapped_links,
+                                    fc.heading_level,
+                                    fc.code_language,
+                                    remapped_tbl,
+                                    format!("noscript/{}", fc.dom_path_slug),
+                                    strip_ipi,
+                                    norm_mode,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let cid = next_dom_id;
+                        next_dom_id = next_dom_id.saturating_add(1);
+                        push_projected_chunk(
+                            &mut chunks,
+                            &mut total_text_bytes,
+                            effective_text_cap,
+                            &mut heading_stack,
+                            &mut active_lead_in,
+                            cid,
+                            ChunkRole::Paragraph,
+                            raw_inner,
+                            Vec::new(),
+                            None,
+                            None,
+                            None,
+                            format!("noscript[{cid}]"),
+                            strip_ipi,
+                            norm_mode,
+                        )?;
+                    }
+                }
+
+                if !queued_noscript_ops.is_empty() {
+                    for op in queued_noscript_ops.into_iter().rev() {
+                        stack.push(op);
+                    }
+                    continue 'walk_outer;
+                }
+            }
+        }
+        break 'walk_outer;
+    }
+
+    if spa_recovery_triggered {
+        if let Some(raw_desc) = meta_description
+            && let Some(clean_desc) = sanitize_spa_metadata_value(
+                &raw_desc,
+                base_url,
+                options,
+                &sanitizer,
+                strip_ipi,
+                norm_mode,
+                &mut ipi_elements_blocked,
+            )
+            && !is_already_covered_in_chunks(&clean_desc, &chunks)
+        {
+            let cid = next_dom_id;
+            next_dom_id = next_dom_id.saturating_add(1);
+            push_projected_chunk(
+                &mut chunks,
+                &mut total_text_bytes,
+                effective_text_cap,
+                &mut heading_stack,
+                &mut active_lead_in,
+                cid,
+                ChunkRole::Paragraph,
+                clean_desc,
+                Vec::new(),
+                None,
+                None,
+                None,
+                "meta[description]".to_owned(),
+                strip_ipi,
+                norm_mode,
+            )?;
+        }
+
+        let mut has_heading = chunks.iter().any(|c| c.role == ChunkRole::Heading);
+        for &jl_id in &jsonld_nodes {
+            let Some((_, hidden)) = ancestor_visibility_for_spa_node(
+                dom,
+                jl_id,
+                max_depth.saturating_add(1024),
+                strip_ipi,
+                false,
+                &sanitizer,
+                initial_bg,
+                true,
+            ) else {
+                continue;
+            };
+            if hidden {
+                ipi_elements_blocked += 1;
+                continue;
+            }
+            let raw_json = collect_raw_text_bounded(
+                dom,
+                jl_id,
+                budget.max_html_bytes.min(MAX_SPA_FRAGMENT_BYTES),
+            );
+            let Ok(parsed_json) = serde_json::from_str::<serde_json::Value>(raw_json.trim()) else {
+                continue;
+            };
+            let fields = extract_whitelisted_jsonld_fields(&parsed_json);
+            let mut summary_parts: Vec<String> = Vec::new();
+            let mut pending_price: Option<String> = None;
+            let mut pending_currency: Option<String> = None;
+
+            for (label, raw_val) in fields {
+                let Some(clean_val) = sanitize_spa_metadata_value(
+                    &raw_val,
+                    base_url,
+                    options,
+                    &sanitizer,
+                    strip_ipi,
+                    norm_mode,
+                    &mut ipi_elements_blocked,
+                ) else {
+                    continue;
+                };
+                if label == "Price" {
+                    pending_price = Some(clean_val);
+                    continue;
+                }
+                if label == "Currency" {
+                    pending_currency = Some(clean_val);
+                    continue;
+                }
+                if is_already_covered_in_chunks(&clean_val, &chunks) {
+                    continue;
+                }
+                if matches!(label, "name" | "headline") && !has_heading {
+                    has_heading = true;
+                    let cid = next_dom_id;
                     next_dom_id = next_dom_id.saturating_add(1);
-                    ops_in_order.push(WalkOp::EmitOrphanInline(
-                        inline_run,
-                        orphan_id,
-                        format!("{name}[{cur_dom_id}]/orphan[{orphan_id}]"),
-                        now_in_main,
-                        cur_bg,
-                    ));
+                    push_projected_chunk(
+                        &mut chunks,
+                        &mut total_text_bytes,
+                        effective_text_cap,
+                        &mut heading_stack,
+                        &mut active_lead_in,
+                        cid,
+                        ChunkRole::Heading,
+                        clean_val,
+                        Vec::new(),
+                        Some(1),
+                        None,
+                        None,
+                        format!("jsonld[{cid}]/title"),
+                        strip_ipi,
+                        norm_mode,
+                    )?;
+                } else if matches!(label, "description" | "articleBody" | "text") {
+                    let cid = next_dom_id;
+                    next_dom_id = next_dom_id.saturating_add(1);
+                    push_projected_chunk(
+                        &mut chunks,
+                        &mut total_text_bytes,
+                        effective_text_cap,
+                        &mut heading_stack,
+                        &mut active_lead_in,
+                        cid,
+                        ChunkRole::Paragraph,
+                        clean_val,
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        format!("jsonld[{cid}]/{label}"),
+                        strip_ipi,
+                        norm_mode,
+                    )?;
+                } else {
+                    let entry = if matches!(label, "name" | "headline") {
+                        clean_val
+                    } else {
+                        format!("{label}: {clean_val}")
+                    };
+                    if !summary_parts.iter().any(|p| p == &entry) {
+                        summary_parts.push(entry);
+                    }
                 }
+            }
 
-                for child_op in ops_in_order.into_iter().rev() {
-                    stack.push(child_op);
-                }
+            if let Some(price) = pending_price
+                && !is_already_covered_in_chunks(&price, &chunks)
+            {
+                let entry = match pending_currency {
+                    Some(curr) => format!("Price: {price} {curr}"),
+                    None => format!("Price: {price}"),
+                };
+                summary_parts.push(entry);
+            }
+
+            if !summary_parts.is_empty() {
+                let cid = next_dom_id;
+                next_dom_id = next_dom_id.saturating_add(1);
+                push_projected_chunk(
+                    &mut chunks,
+                    &mut total_text_bytes,
+                    effective_text_cap,
+                    &mut heading_stack,
+                    &mut active_lead_in,
+                    cid,
+                    ChunkRole::Paragraph,
+                    summary_parts.join(". "),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    format!("jsonld[{cid}]/fields"),
+                    strip_ipi,
+                    norm_mode,
+                )?;
             }
         }
     }

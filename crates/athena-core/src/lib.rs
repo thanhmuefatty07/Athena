@@ -12,6 +12,7 @@ pub mod markdown;
 pub mod parser;
 pub mod projection;
 pub mod sanitizer;
+pub(crate) mod spa;
 pub mod structured;
 pub mod table;
 pub mod toon;

@@ -141,10 +141,21 @@ impl McpToolExecutor for GatewayMcpToolExecutor {
                         .get("format")
                         .and_then(Value::as_str)
                         .unwrap_or("markdown");
+                    let bypass_cache = arguments
+                        .get("bypass_cache")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let formats = vec![fmt_str.to_owned()];
                     match self
                         .engine
-                        .extract_html(html, &base_url, &formats, query, true)
+                        .extract_html_with_cache_control(
+                            html,
+                            &base_url,
+                            &formats,
+                            query,
+                            true,
+                            bypass_cache,
+                        )
                         .await
                     {
                         Ok(payload) => {
@@ -155,11 +166,15 @@ impl McpToolExecutor for GatewayMcpToolExecutor {
                                 .or(payload.aae_jsonl.as_ref())
                                 .cloned()
                                 .unwrap_or_default();
-                            let cache_key = format!(
-                                "extract:{base_url}:{}:{fmt_str}:{}",
-                                payload.content_blake3,
-                                query.unwrap_or("")
-                            );
+                            let cache_key = if bypass_cache {
+                                None
+                            } else {
+                                Some(format!(
+                                    "extract:{base_url}:{}:{fmt_str}:{}",
+                                    payload.content_blake3,
+                                    query.unwrap_or("")
+                                ))
+                            };
                             Ok(ToolExecutionOutput {
                                 status_code: 200,
                                 payload: json!({
@@ -174,7 +189,7 @@ impl McpToolExecutor for GatewayMcpToolExecutor {
                                         "parser_backend": payload.parser_backend
                                     }
                                 }),
-                                cache_key: Some(cache_key),
+                                cache_key,
                             })
                         }
                         Err(err) => Ok(ToolExecutionOutput {

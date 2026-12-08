@@ -25,6 +25,8 @@ enum Frame<'a> {
     Meta {
         version: &'static str,
         source_url: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
         fetched_at_unix_ms: u64,
         content_hash: String,
         total_blocks: usize,
@@ -182,6 +184,11 @@ fn export_jsonl_to_writer_with_budget_hint<W: Write>(
         &Frame::Meta {
             version: "aae/1",
             source_url: url.as_str(),
+            title: doc
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty()),
             fetched_at_unix_ms: observed_at_ms,
             content_hash,
             total_blocks: doc.chunks.len(),

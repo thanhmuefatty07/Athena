@@ -15,7 +15,7 @@ use html5ever::{
     driver::{self, ParseOpts},
     local_name, ns,
     tendril::{StrTendril, stream::TendrilSink},
-    tree_builder::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink},
+    tree_builder::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeBuilderOpts, TreeSink},
 };
 use memchr::{memchr, memchr2};
 use std::cell::{Cell, Ref, RefCell};
@@ -2510,6 +2510,28 @@ pub fn parse_flat_dom(html: &str, max_nodes: usize) -> CoreResult<(SlabDom, usiz
 
 /// Parses HTML directly through `html5ever::tree_builder::TreeSink` into a packed [`SlabDom`].
 pub fn parse_flat_dom_html5ever(html: &str, max_nodes: usize) -> CoreResult<(SlabDom, usize)> {
+    parse_flat_dom_html5ever_with_opts(html, max_nodes, ParseOpts::default())
+}
+
+pub(crate) fn parse_flat_dom_html5ever_scripting_disabled(
+    html: &str,
+    max_nodes: usize,
+) -> CoreResult<(SlabDom, usize)> {
+    let opts = ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: false,
+            ..TreeBuilderOpts::default()
+        },
+        ..ParseOpts::default()
+    };
+    parse_flat_dom_html5ever_with_opts(html, max_nodes, opts)
+}
+
+fn parse_flat_dom_html5ever_with_opts(
+    html: &str,
+    max_nodes: usize,
+    parse_opts: ParseOpts,
+) -> CoreResult<(SlabDom, usize)> {
     if max_nodes == 0 {
         return Err(CoreError::BudgetExceeded {
             resource: "parser_nodes",
@@ -2517,10 +2539,7 @@ pub fn parse_flat_dom_html5ever(html: &str, max_nodes: usize) -> CoreResult<(Sla
             observed: 1,
         });
     }
-    let mut parser = driver::parse_document(
-        SlabTreeSink::new(html.len(), max_nodes),
-        ParseOpts::default(),
-    );
+    let mut parser = driver::parse_document(SlabTreeSink::new(html.len(), max_nodes), parse_opts);
     let mut start = 0usize;
     while start < html.len() {
         let mut end = start
