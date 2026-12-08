@@ -1,5 +1,39 @@
 @import "tailwindcss";
 
+/* Self-hosted SIL OFL 1.1 Latin WOFF2 fonts — zero external requests, zero CLS */
+@font-face {
+  font-family: "Instrument Serif";
+  font-style: normal;
+  font-weight: 400;
+  font-display: optional;
+  src: url("/fonts/instrument-serif-latin-normal-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Instrument Serif";
+  font-style: italic;
+  font-weight: 400;
+  font-display: optional;
+  src: url("/fonts/instrument-serif-latin-italic-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: optional;
+  src: url("/fonts/ibm-plex-sans-latin-normal-400-700.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: optional;
+  src: url("/fonts/jetbrains-mono-latin-normal-400-600.woff2") format("woff2");
+}
+
+/* Metric-tuned local fallbacks for instant zero-CLS paint */
 @font-face {
   font-family: "Instrument Serif Fallback";
   src: local("New York"), local("Iowan Old Style"), local("Baskerville"), local("Georgia");
@@ -18,6 +52,15 @@
   line-gap-override: 0%;
 }
 
+@font-face {
+  font-family: "JetBrains Mono Fallback";
+  src: local("SFMono-Regular"), local("Menlo"), local("Consolas"), local("Monaco");
+  size-adjust: 98%;
+  ascent-override: 102%;
+  descent-override: 26%;
+  line-gap-override: 0%;
+}
+
 @theme {
   --color-canvas: #F8F8F7;
   --color-elevated: #FFFFFF;
@@ -29,7 +72,7 @@
   --color-accent-ember: #C2410C;
   --font-editorial: "Instrument Serif", "Instrument Serif Fallback", "New York", "Iowan Old Style", Georgia, serif;
   --font-sans: "IBM Plex Sans", "IBM Plex Sans Fallback", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  --font-mono: "JetBrains Mono", "JetBrains Mono Fallback", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
 }
 
 /* ============================================================================
@@ -53,6 +96,9 @@
 
   --stage-bg: #F8F8F7;
   --stage-surface: #FFFFFF;
+  --stage-pill-bar-bg: rgba(255, 255, 255, 0.96);
+  --stage-pill-bar-border: #C9C9C4;
+  --stage-tag-bg: rgba(248, 248, 247, 0.92);
   --stage-ink: #141417;
   --stage-ink-muted: #4A4A52;
   --stage-mono: #575761;
@@ -69,7 +115,7 @@
   --accent-text: #1D4ED8;
   --accent-ember: #C2410C;
   --accent-ember-ink: #FFFFFF;
-  --accent-ember-text: #B83B0A;
+  --accent-ember-text: #C2410C;
   --focus-ring: #1D4ED8;
 
   --status-pass-bg: #DCFCE7;
@@ -79,14 +125,14 @@
   --status-err-bg: #FEE2E2;
   --status-err-ink: #7F1D1D;
 
-  --grid-line: rgba(20, 20, 23, 0.065);
-  --grid-dot: rgba(20, 20, 23, 0.17);
+  --grid-line: rgba(20, 20, 23, 0.062);
+  --grid-dot: rgba(20, 20, 23, 0.14);
   --panel-shadow: 0 1px 2px rgba(20, 20, 23, 0.04), 0 14px 32px -18px rgba(20, 20, 23, 0.14);
   --card-shadow: 0 1px 2px rgba(20, 20, 23, 0.035);
 }
 
 /* ============================================================================
- * Theme 2: Telemetry Obsidian Dark — WCAG 2.2 AA+ Verified (Never pure #000)
+ * Theme 2: Telemetry Obsidian Dark — WCAG 2.2 AA+ Verified
  * #F3F5F8 on #0B0D12 = 17.75:1 | #A4AEBE on #0B0D12 = 8.68:1
  * #0B0D12 on #60A5FA = 7.64:1  | #0B0D12 on #FB923C = 8.72:1
  * ========================================================================== */
@@ -96,19 +142,22 @@
     --bg-canvas: #0B0D12;
     --bg-chrome: rgba(11, 13, 18, 0.92);
     --bg-elevated: #12161F;
-    --bg-subtle: #19202D;
-    --bg-input: #0F131C;
+    --bg-subtle: #181E2B;
+    --bg-input: #0E121A;
     --text-primary: #F3F5F8;
     --text-secondary: #A4AEBE;
-    --text-muted-mono: #919DB1;
+    --text-muted-mono: #9AA6B8;
     --border-hairline: #232B3A;
     --border-strong: #354156;
 
     --stage-bg: #0B0D12;
     --stage-surface: #12161F;
+    --stage-pill-bar-bg: rgba(18, 22, 31, 0.94);
+    --stage-pill-bar-border: #354156;
+    --stage-tag-bg: rgba(11, 13, 18, 0.92);
     --stage-ink: #F3F5F8;
     --stage-ink-muted: #A4AEBE;
-    --stage-mono: #919DB1;
+    --stage-mono: #9AA6B8;
     --stage-border: #232B3A;
     --stage-accent: #FB923C;
     --stage-cobalt: #60A5FA;
@@ -119,98 +168,103 @@
     --accent-primary: #60A5FA;
     --accent-primary-hover: #93C5FD;
     --accent-ink: #0B0D12;
-    --accent-text: #7BB7FC;
+    --accent-text: #7DB8FF;
     --accent-ember: #FB923C;
     --accent-ember-ink: #0B0D12;
     --accent-ember-text: #FDBA74;
     --focus-ring: #60A5FA;
 
-    --status-pass-bg: #072B1A;
-    --status-pass-ink: #4ADE80;
-    --status-warn-bg: #341C05;
-    --status-warn-ink: #FCD34D;
-    --status-err-bg: #3A0D12;
+    --status-pass-bg: #0E2B1E;
+    --status-pass-ink: #86EFAC;
+    --status-warn-bg: #2E2209;
+    --status-warn-ink: #FDE68A;
+    --status-err-bg: #361215;
     --status-err-ink: #FCA5A5;
 
-    --grid-line: rgba(148, 179, 224, 0.085);
-    --grid-dot: rgba(148, 179, 224, 0.22);
-    --panel-shadow: 0 1px 0 rgba(255, 255, 255, 0.03), 0 18px 40px -20px rgba(0, 0, 0, 0.65);
-    --card-shadow: 0 1px 0 rgba(255, 255, 255, 0.03);
+    --grid-line: rgba(148, 163, 184, 0.09);
+    --grid-dot: rgba(148, 163, 184, 0.22);
+    --panel-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 20px 44px -18px rgba(0, 0, 0, 0.72);
+    --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
   }
 }
 
-:root[data-theme="dark"],
-.dark {
+:root[data-theme="dark"] {
   color-scheme: dark;
   --bg-canvas: #0B0D12;
   --bg-chrome: rgba(11, 13, 18, 0.92);
   --bg-elevated: #12161F;
-  --bg-subtle: #19202D;
-  --bg-input: #0F131C;
+  --bg-subtle: #181E2B;
+  --bg-input: #0E121A;
   --text-primary: #F3F5F8;
   --text-secondary: #A4AEBE;
-  --text-muted-mono: #919DB1;
+  --text-muted-mono: #9AA6B8;
   --border-hairline: #232B3A;
   --border-strong: #354156;
 
   --stage-bg: #0B0D12;
   --stage-surface: #12161F;
+  --stage-pill-bar-bg: rgba(18, 22, 31, 0.94);
+  --stage-pill-bar-border: #354156;
+  --stage-tag-bg: rgba(11, 13, 18, 0.92);
   --stage-ink: #F3F5F8;
   --stage-ink-muted: #A4AEBE;
-  --stage-mono: #919DB1;
+  --stage-mono: #9AA6B8;
   --stage-border: #232B3A;
   --stage-accent: #FB923C;
   --stage-cobalt: #60A5FA;
   --stage-focus-ring: #60A5FA;
-    --stage-pill-active-bg: #60A5FA;
-    --stage-pill-active-ink: #0B0D12;
+  --stage-pill-active-bg: #60A5FA;
+  --stage-pill-active-ink: #0B0D12;
 
   --accent-primary: #60A5FA;
   --accent-primary-hover: #93C5FD;
   --accent-ink: #0B0D12;
-  --accent-text: #7BB7FC;
+  --accent-text: #7DB8FF;
   --accent-ember: #FB923C;
   --accent-ember-ink: #0B0D12;
   --accent-ember-text: #FDBA74;
   --focus-ring: #60A5FA;
 
-  --status-pass-bg: #072B1A;
-  --status-pass-ink: #4ADE80;
-  --status-warn-bg: #341C05;
-  --status-warn-ink: #FCD34D;
-  --status-err-bg: #3A0D12;
+  --status-pass-bg: #0E2B1E;
+  --status-pass-ink: #86EFAC;
+  --status-warn-bg: #2E2209;
+  --status-warn-ink: #FDE68A;
+  --status-err-bg: #361215;
   --status-err-ink: #FCA5A5;
 
-  --grid-line: rgba(148, 179, 224, 0.085);
-  --grid-dot: rgba(148, 179, 224, 0.22);
-  --panel-shadow: 0 1px 0 rgba(255, 255, 255, 0.03), 0 18px 40px -20px rgba(0, 0, 0, 0.65);
-  --card-shadow: 0 1px 0 rgba(255, 255, 255, 0.03);
+  --grid-line: rgba(148, 163, 184, 0.09);
+  --grid-dot: rgba(148, 163, 184, 0.22);
+  --panel-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 20px 44px -18px rgba(0, 0, 0, 0.72);
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
 /* ============================================================================
- * Theme 3: Cobalt Studio — Exa-Inspired Architectural Royal Cobalt
- * Pure cobalt (#1235B8, zero purple) stage with white ink (10.6:1) +
- * immaculate #FFFFFF elevated workbench sheets with #10162F ink (17.9:1).
+ * Theme 3: Cobalt Studio (Architectural Perspective Chamber) — WCAG 2.2 AA+
+ * #FFFFFF on #1235B8 = 10.60:1 | #E2EAFF on #1235B8 = 8.92:1
+ * Elevated sheets remain pure #FFFFFF with #10162F ink (17.90:1)
  * ========================================================================== */
 :root[data-theme="cobalt"] {
   color-scheme: light;
   --bg-canvas: #1235B8;
-  --bg-chrome: rgba(13, 40, 146, 0.96);
+  --bg-chrome: rgba(14, 41, 148, 0.94);
   --bg-elevated: #FFFFFF;
-  --bg-subtle: #EDF2FF;
-  --bg-input: #F7F9FF;
+  --bg-subtle: #EEF2FF;
+  --bg-input: #F6F8FF;
   --text-primary: #10162F;
-  --text-secondary: #3B4664;
-  --text-muted-mono: #465273;
+  --text-secondary: #3B4668;
+  --text-muted-mono: #4A5578;
   --border-hairline: #D5E0FA;
-  --border-strong: #A6BCEF;
+  --border-strong: #9FB5F0;
 
   --stage-bg: #1235B8;
-  --stage-surface: #0D2892;
+  --stage-surface: rgba(10, 31, 118, 0.86);
+  --stage-pill-bar-bg: rgba(9, 27, 104, 0.92);
+  --stage-pill-bar-border: rgba(255, 255, 255, 0.38);
+  --stage-tag-bg: rgba(14, 41, 148, 0.92);
   --stage-ink: #FFFFFF;
-  --stage-ink-muted: #DCE7FF;
-  --stage-mono: #DCE7FF;
-  --stage-border: rgba(255, 255, 255, 0.24);
+  --stage-ink-muted: #E4ECFF;
+  --stage-mono: #DCE6FF;
+  --stage-border: rgba(255, 255, 255, 0.26);
   --stage-accent: #FFFFFF;
   --stage-cobalt: #FFFFFF;
   --stage-focus-ring: #FFFFFF;
@@ -234,7 +288,7 @@
   --status-err-ink: #7F1D1D;
 
   --grid-line: rgba(255, 255, 255, 0.14);
-  --grid-dot: rgba(255, 255, 255, 0.34);
+  --grid-dot: rgba(255, 255, 255, 0.32);
   --panel-shadow: 0 2px 6px rgba(9, 20, 74, 0.18), 0 22px 48px -18px rgba(7, 17, 64, 0.45);
   --card-shadow: 0 1px 3px rgba(9, 20, 74, 0.16);
 }
@@ -245,7 +299,15 @@
   box-sizing: border-box;
 }
 
-html,
+/* Keep root html at 16px so 1rem === 16px and min-h-11 / min-w-11 === exact 44px */
+html {
+  margin: 0;
+  padding: 0;
+  font-size: 16px;
+  background-color: var(--bg-canvas);
+  overflow-x: hidden;
+}
+
 body {
   margin: 0;
   padding: 0;
@@ -289,13 +351,13 @@ kbd {
     linear-gradient(
       118deg,
       transparent 16%,
-      rgba(96, 165, 250, 0.09) 34%,
-      rgba(96, 165, 250, 0.03) 48%,
+      rgba(96, 165, 250, 0.1) 34%,
+      rgba(96, 165, 250, 0.035) 48%,
       transparent 62%
     ),
     radial-gradient(
       ellipse 72% 58% at 50% -10%,
-      rgba(59, 130, 246, 0.14) 0%,
+      rgba(59, 130, 246, 0.15) 0%,
       transparent 72%
     );
 }
@@ -322,6 +384,39 @@ kbd {
 .elevated-sheet :focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+/* Clean full-row keyboard focus ring for BeamCommandInput inside floating command sheet */
+.command-input-ring:has(:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.command-input-ring .beam-input-native:focus-visible {
+  outline: none;
+}
+
+/* Theme-aligned @xyflow/react Controls */
+.react-flow__controls {
+  border: 1px solid var(--border-hairline);
+  border-radius: 4px;
+  overflow: hidden;
+  box-shadow: var(--card-shadow);
+}
+
+.react-flow__controls-button {
+  background-color: var(--bg-elevated) !important;
+  color: var(--text-primary) !important;
+  border-bottom: 1px solid var(--border-hairline) !important;
+  fill: currentColor !important;
+}
+
+.react-flow__controls-button:hover {
+  background-color: var(--bg-subtle) !important;
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor !important;
 }
 
 /* Custom editorial blinking beam caret */
@@ -355,11 +450,11 @@ kbd {
   animation: placeholder-sheen 2400ms ease-in-out infinite;
 }
 
-/* GPU-composited split-line kinetic reveal (always starts readable on fallback) */
+/* GPU-composited split-line kinetic reveal */
 @keyframes kinetic-line-rise {
   0% {
     opacity: 0.01;
-    transform: translate3d(0, 12px, 0);
+    transform: translate3d(0, 10px, 0);
   }
   100% {
     opacity: 1;
@@ -370,6 +465,22 @@ kbd {
 .kinetic-line {
   animation: kinetic-line-rise 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
   animation-delay: calc(var(--line-idx, 0) * 75ms);
+}
+
+/* Lightweight GPU-composited tab panel enter (replaces eager motion/react on critical path) */
+@keyframes tab-panel-fade {
+  0% {
+    opacity: 0.01;
+    transform: translate3d(0, 4px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.tab-panel-enter {
+  animation: tab-panel-fade 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 /* CSS-variable staggered pipeline waterfall choreography */
@@ -398,6 +509,17 @@ kbd {
 /* Subtle tactile press feedback */
 .tactile-press:active:not(:disabled) {
   transform: translate3d(0, 1px, 0);
+}
+
+/* Windows High Contrast / Forced Colors safety — always expose native system caret */
+@media (forced-colors: active) {
+  .beam-input-native {
+    caret-color: auto !important;
+  }
+
+  .beam-caret {
+    display: none !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

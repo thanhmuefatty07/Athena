@@ -302,7 +302,16 @@ export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: Vis
                   <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
                   <XAxis dataKey="category" stroke={axisColor} fontSize={11} />
                   <YAxis domain={[0, 100]} stroke={axisColor} fontSize={11} />
-                  <Tooltip />
+                  <Tooltip
+                      contentStyle={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        border: '1px solid var(--border-hairline)',
+                        borderRadius: '4px',
+                        color: 'var(--text-primary)',
+                        fontSize: '12px',
+                        fontFamily: 'var(--font-mono)',
+                      }}
+                    />
                   <Bar dataKey="score" fill={chartAccent} radius={[2, 2, 0, 0]} />
                 </BarChart>
               ) : (
@@ -311,7 +320,16 @@ export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: Vis
                     <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
                     <XAxis dataKey="category" stroke={axisColor} fontSize={11} />
                     <YAxis domain={[0, 100]} stroke={axisColor} fontSize={11} />
-                    <Tooltip />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        border: '1px solid var(--border-hairline)',
+                        borderRadius: '4px',
+                        color: 'var(--text-primary)',
+                        fontSize: '12px',
+                        fontFamily: 'var(--font-mono)',
+                      }}
+                    />
                     <Bar dataKey="score" fill={chartAccent} radius={[2, 2, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
@@ -347,28 +365,48 @@ export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: Vis
               <line x1="0" y1="196" x2="420" y2="196" stroke={gridStroke} strokeWidth="1" />
               <line x1="140" y1="0" x2="140" y2="262" stroke={gridStroke} strokeWidth="1" />
               <line x1="280" y1="0" x2="280" y2="262" stroke={gridStroke} strokeWidth="1" />
-              {d3Boxes.map((b) => (
-                <g key={b.idx}>
-                  <rect
-                    x={b.x}
-                    y={b.y}
-                    width={b.w}
-                    height={b.h}
-                    fill={theme === 'dark' ? 'rgba(251, 146, 60, 0.22)' : 'rgba(194, 65, 12, 0.18)'}
-                    stroke={chartEmber}
-                    strokeWidth="1.5"
-                  />
-                  <text
-                    x={b.x}
-                    y={Math.max(12, b.y - 3)}
-                    fill={axisColor}
-                    fontSize="9"
-                    fontFamily="monospace"
-                  >
-                    {`#${b.idx + 1} (${b.raw.width}x${b.raw.height})`}
-                  </text>
-                </g>
-              ))}
+              {d3Boxes.map((b) => {
+                const label = `#${b.idx + 1} (${b.raw.width}x${b.raw.height})`;
+                const placeBelow = b.y < 18;
+                const labelY = placeBelow ? Math.min(254, b.y + b.h + 13) : b.y - 5;
+                const alignRight = b.x + 86 > 416;
+                const labelX = alignRight ? Math.min(414, b.x + b.w) : Math.max(6, b.x);
+                const pillW = Math.max(68, label.length * 5.6 + 8);
+                const pillX = alignRight ? labelX - pillW : labelX - 3;
+                return (
+                  <g key={b.idx}>
+                    <rect
+                      x={b.x}
+                      y={b.y}
+                      width={b.w}
+                      height={b.h}
+                      fill={theme === 'dark' ? 'rgba(251, 146, 60, 0.22)' : 'rgba(194, 65, 12, 0.18)'}
+                      stroke={chartEmber}
+                      strokeWidth="1.5"
+                    />
+                    <rect
+                      x={pillX}
+                      y={labelY - 9}
+                      width={pillW}
+                      height={12}
+                      rx="2"
+                      fill={theme === 'dark' ? '#12161F' : '#FFFFFF'}
+                      stroke={gridStroke}
+                      strokeWidth="0.75"
+                    />
+                    <text
+                      x={alignRight ? labelX - 4 : labelX + 1}
+                      y={labelY}
+                      textAnchor={alignRight ? 'end' : 'start'}
+                      fill={theme === 'dark' ? '#F3F5F8' : '#141417'}
+                      fontSize="9"
+                      fontFamily="monospace"
+                    >
+                      {label}
+                    </text>
+                  </g>
+                );
+              })}
             </svg>
           </BlueprintPanel>
         </div>

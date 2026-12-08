@@ -48,8 +48,9 @@ export const DEMO_DTCG_TOKENS = {
   $schema: 'https://tr.designtools.org/format/2025.10/schema.json',
   color: {
     brand: {
-      primary: { $value: '#FA5D19', $type: 'color', $description: 'Precision orange accent' },
-      'on-primary': { $value: '#0A0A0A', $type: 'color', $description: 'High-contrast ink on orange (6.27:1)' },
+      primary: { $value: '#1D4ED8', $type: 'color', $description: 'WCAG AA+ cobalt blueprint accent (6.70:1 on white)' },
+      'on-primary': { $value: '#FFFFFF', $type: 'color', $description: 'High-contrast white ink on cobalt (6.70:1)' },
+      ember: { $value: '#C2410C', $type: 'color', $description: 'WCAG AA+ burnt-ember signal accent (5.18:1 with white)' },
     },
     light: {
       surface: { $value: '#F9F9F9', $type: 'color', $description: 'Architectural light blueprint canvas' },
@@ -86,7 +87,7 @@ export const DEMO_TAILWIND_CSS = `@import "tailwindcss";
   --color-elevated: #FFFFFF;
   --color-ink: #0A0A0A;
   --color-hairline: #E5E5E5;
-  --color-accent: #FA5D19;
+  --color-accent: #C2410C;
   --color-dark-canvas: #0A0A0A;
   --color-dark-elevated: #141414;
   --color-dark-ink: #F9F9F9;
@@ -98,7 +99,7 @@ export const DEMO_DESIGN_MD = `# Athena Blueprint Studio — DESIGN.md
 ## Architectural Direction
 - **Grid Discipline**: 1px hairlines (#E5E5E5 light / #262626 dark), 4px/8px modular spacing.
 - **Surface Polarity**: #F9F9F9 / #FFFFFF light canvas with #0A0A0A ink; #0A0A0A / #141414 dark canvas with #F9F9F9 ink.
-- **Primary Accent**: #FA5D19 precision orange paired with #0A0A0A ink for WCAG AA+ contrast.
+- **Primary Accent**: #C2410C precision orange paired with #0A0A0A ink for WCAG AA+ contrast.
 - **Anti-Slop Policy**: Zero purple/cyan gradients, zero neon glows, zero transition: all, zero bounce easing.`;
 
 export const DEMO_DESIGN_KB: DesignKbResponse = {
@@ -120,7 +121,7 @@ export const DEMO_DESIGN_KB: DesignKbResponse = {
       id: 'precision-orange-161',
       title: 'Infrastructure Telemetry Orange',
       score: 8.87,
-      summary: 'High-contrast neutral canvas paired with #FA5D19 precision orange interactive markers.',
+      summary: 'High-contrast neutral canvas paired with #C2410C precision orange interactive markers.',
     },
     {
       category: 'typography',
@@ -150,10 +151,10 @@ export const DEMO_SCRAPE: ScrapeResponse = {
     markdown: '# Athena Clean-Room Extraction\n\nDeterministic HTML -> SlabDom -> Markdown/TOON pipeline verified.\n\n- Zero browser bloat for static HTML\n- SSRF & robots.txt checked before fetch\n- BLAKE3 content provenance attached',
     toon: 'title: Athena Clean-Room Extraction\nchunks[2]{id,tokens}:\n  c1,24\n  c2,19',
     aaeJsonl: '{"kind":"heading","level":1,"text":"Athena Clean-Room Extraction"}\n{"kind":"paragraph","text":"Deterministic HTML -> SlabDom -> Markdown/TOON pipeline verified."}',
-    links: ['https://example.org/docs/architecture', 'https://example.org/docs/security'],
+    links: ['https://example.org/', 'https://example.org/docs/security'],
     metadata: {
       title: 'Athena Clean-Room Extraction',
-      sourceURL: 'https://example.org/docs/architecture',
+      sourceURL: 'https://example.org/',
       statusCode: 200,
       contentType: 'text/html; charset=utf-8',
       rightsState: 'ALLOWED',
@@ -169,7 +170,7 @@ export const DEMO_EXTRACT: ExtractResponse = {
   success: true,
   gatewayOffline: true,
   data: {
-    url: 'https://example.org/docs/architecture',
+    url: 'https://example.org/',
     title: 'Athena Clean-Room Extraction',
     markdown: DEMO_SCRAPE.data?.markdown,
     toon: DEMO_SCRAPE.data?.toon,

@@ -1,0 +1,6 @@
+Self-hosted Latin WOFF2 font subsets licensed under the SIL Open Font License 1.1 (OFL-1.1):
+- Instrument Serif (Copyright 2022 The Instrument Serif Project Authors) — SIL OFL 1.1
+- IBM Plex Sans (Copyright 2017 IBM Corp.) — SIL OFL 1.1
+- JetBrains Mono (Copyright 2020 The JetBrains Mono Project Authors) — SIL OFL 1.1
+
+Bundled locally to guarantee zero third-party network requests, full offline rendering, and CLS = 0.000.

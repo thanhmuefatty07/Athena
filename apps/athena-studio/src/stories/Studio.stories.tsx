@@ -57,7 +57,7 @@ export const SkillsSecurityLedger = () => (
 );
 
 export const ArchitecturalHeroStageBlueprint = () => {
-  const [url, setUrl] = useState('https://example.org/docs/architecture');
+  const [url, setUrl] = useState('https://example.org/');
   return (
     <div className="p-4 bg-[var(--bg-canvas)]">
       <ArchitecturalGridStage theme="light" gatewayMode="live" parserBackend="lexbor-simd">

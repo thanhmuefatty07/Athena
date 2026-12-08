@@ -286,7 +286,7 @@ export function SkillsGateView({
                           <button
                             type="button"
                             onClick={header.column.getToggleSortingHandler()}
-                            className="inline-flex items-center gap-1 min-h-8 font-mono text-xs font-semibold text-[var(--text-primary)] bg-transparent border-0 p-0 cursor-pointer"
+                            className="inline-flex items-center gap-1 min-h-11 sm:min-h-8 font-mono text-xs font-semibold text-[var(--text-primary)] bg-transparent border-0 p-0 cursor-pointer"
                           >
                             <table.FlexRender header={header} />
                             {sorted === 'asc' ? (

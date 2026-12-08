@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { A2UI_PRESET_VALID, A2UI_PRESET_XSS_ATTACK } from '../lib/demo-data';
 import { validateA2uiSurfaceMessages } from '../lib/a2ui';
 import { A2uiRenderer } from '../components/A2uiRenderer';
@@ -316,5 +316,105 @@ describe('Athena Blueprint Studio', () => {
     for (const svg of svgs) {
       expect(svg).toHaveAttribute('aria-hidden', 'true');
     }
+  });
+
+  it('blocks unsafe Image URLs resolved via dataModelUpdate appearing after surfaceUpdate in A2UI', () => {
+    const payload = [
+      { beginRendering: { surfaceId: 'late-dm', root: 'img1' } },
+      {
+        surfaceUpdate: {
+          surfaceId: 'late-dm',
+          components: [{ id: 'img1', component: { Image: { url: { path: '/avatar' } } } }],
+        },
+      },
+      {
+        dataModelUpdate: {
+          surfaceId: 'late-dm',
+          contents: [{ key: 'avatar', valueString: 'file:///etc/passwd' }],
+        },
+      },
+    ];
+    const res = validateA2uiSurfaceMessages(payload);
+    expect(res.valid).toBe(false);
+    expect(res.rejections.some((r) => r.code === 'A2UI_UNSAFE_IMAGE_URL')).toBe(true);
+  });
+
+  it('restores native caret during IME composition and text selection in BeamCommandInput', () => {
+    const onChange = vi.fn();
+    render(
+      <BeamCommandInput
+        id="ime-probe"
+        label="IME target URL"
+        value="https://example.org/"
+        onChange={onChange}
+        placeholder="https://example.org/"
+      />,
+    );
+    const input = screen.getByLabelText('IME target URL') as HTMLInputElement;
+    fireEvent.focus(input);
+    expect(screen.getByTestId('beam-caret-indicator')).toBeInTheDocument();
+    expect(input.className).toContain('caret-transparent');
+
+    fireEvent.compositionStart(input);
+    expect(screen.queryByTestId('beam-caret-indicator')).not.toBeInTheDocument();
+    expect(input.className).not.toContain('caret-transparent');
+
+    fireEvent.compositionEnd(input);
+    expect(screen.getByTestId('beam-caret-indicator')).toBeInTheDocument();
+
+    act(() => {
+      input.setSelectionRange(0, 5);
+      fireEvent.select(input);
+    });
+    expect(screen.queryByTestId('beam-caret-indicator')).not.toBeInTheDocument();
+  });
+
+  it('renders aaeJsonl (not markdown) when Extract HTML is executed in AAE/1 format', async () => {
+    const mockAae = '{"type":"meta","version":"aae/1","source_url":"https://example.org/"}';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/v2/extract')) {
+          return {
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+              success: true,
+              data: {
+                markdown: '# Should Not Show Markdown',
+                aaeJsonl: mockAae,
+                metadata: { parserBackend: 'html5ever', statusCode: 200 },
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ success: false, gatewayOffline: true }),
+        };
+      }),
+    );
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Extract HTML/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'AAE/1' }));
+    fireEvent.click(screen.getByRole('button', { name: /Run Extraction/i }));
+
+    await waitFor(() => {
+      const pre = screen.getByLabelText('Projected extraction output');
+      expect(pre.textContent).toContain('"version":"aae/1"');
+      expect(pre.textContent).not.toContain('Should Not Show Markdown');
+    });
+  });
+
+  it('displays honest offline telemetry (— (offline)) without fabricated hashes when gateway is offline', async () => {
+    render(<App />);
+    await waitFor(() => {
+      const offlineMarkers = screen.getAllByText('— (offline)');
+      expect(offlineMarkers.length).toBeGreaterThanOrEqual(3);
+    });
+    expect(screen.queryByText(/8f4c19a2d3e07b61/i)).not.toBeInTheDocument();
   });
 });

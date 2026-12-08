@@ -92,10 +92,52 @@ export function AgentFlowView({ theme }: AgentFlowViewProps) {
       };
     }
 
+    const isDark = theme === 'dark';
     mermaid.initialize({
       startOnLoad: false,
       securityLevel: 'strict',
-      theme: theme === 'dark' ? 'dark' : 'neutral',
+      theme: 'base',
+      themeVariables: isDark
+        ? {
+            background: '#0E121A',
+            primaryColor: '#182030',
+            primaryTextColor: '#F3F5F8',
+            primaryBorderColor: '#60A5FA',
+            secondaryColor: '#12161F',
+            secondaryTextColor: '#F3F5F8',
+            secondaryBorderColor: '#354156',
+            tertiaryColor: '#181E2B',
+            tertiaryTextColor: '#F3F5F8',
+            lineColor: '#94A3B8',
+            textColor: '#F3F5F8',
+            edgeLabelBackground: '#12161F',
+            actorBkg: '#182030',
+            actorBorder: '#60A5FA',
+            actorTextColor: '#F3F5F8',
+            signalColor: '#94A3B8',
+            signalTextColor: '#F3F5F8',
+            fontFamily: 'IBM Plex Sans, ui-sans-serif, sans-serif',
+          }
+        : {
+            background: '#FAFAFA',
+            primaryColor: '#FFFFFF',
+            primaryTextColor: '#141417',
+            primaryBorderColor: '#1D4ED8',
+            secondaryColor: '#F0F0EE',
+            secondaryTextColor: '#141417',
+            secondaryBorderColor: '#C9C9C4',
+            tertiaryColor: '#FFFFFF',
+            tertiaryTextColor: '#141417',
+            lineColor: '#4A4A52',
+            textColor: '#141417',
+            edgeLabelBackground: '#FFFFFF',
+            actorBkg: '#FFFFFF',
+            actorBorder: '#1D4ED8',
+            actorTextColor: '#141417',
+            signalColor: '#4A4A52',
+            signalTextColor: '#141417',
+            fontFamily: 'IBM Plex Sans, ui-sans-serif, sans-serif',
+          },
     });
 
     void mermaid

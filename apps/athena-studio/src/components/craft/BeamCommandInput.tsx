@@ -1,4 +1,4 @@
-import React, { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { cn } from '../ui/primitives';
 import { usePrefersReducedMotion } from './usePrefersReducedMotion';
 
@@ -30,11 +30,35 @@ export function BeamCommandInput({
   const reducedMotion = usePrefersReducedMotion();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const mirrorRef = useRef<HTMLSpanElement | null>(null);
+  const rafRef = useRef<number>(0);
 
   const [focused, setFocused] = useState(false);
+  const [isComposing, setIsComposing] = useState(false);
+  const [isRtl, setIsRtl] = useState(false);
   const [caretIndex, setCaretIndex] = useState(value.length);
   const [hasSelectionRange, setHasSelectionRange] = useState(false);
-  const [caretOffsetPx, setCaretOffsetPx] = useState(0);
+  const [caretOffsetPx, setCaretOffsetPx] = useState<number | null>(0);
+  const [measureTick, setMeasureTick] = useState(0);
+
+  const measureCaret = useCallback(() => {
+    const mirror = mirrorRef.current;
+    const input = inputRef.current;
+    if (!mirror || !input) return;
+    const rawWidth = mirror.getBoundingClientRect().width;
+    const scrollLeft = input.scrollLeft || 0;
+    const relX = rawWidth - scrollLeft;
+    const clientW = input.clientWidth || 0;
+    if (clientW === 0) {
+      setCaretOffsetPx(Math.max(0, relX));
+      return;
+    }
+    const maxX = Math.max(0, clientW - 2);
+    if (relX < -6 || relX > clientW + 18) {
+      setCaretOffsetPx(null);
+    } else {
+      setCaretOffsetPx(Math.max(0, Math.min(relX, maxX)));
+    }
+  }, []);
 
   const syncCaretFromInput = useCallback(() => {
     const el = inputRef.current;
@@ -43,19 +67,63 @@ export function BeamCommandInput({
     const end = el.selectionEnd ?? start;
     setCaretIndex(start);
     setHasSelectionRange(start !== end);
-  }, []);
+    setMeasureTick((n) => n + 1);
+    const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
+    if (!isJsdom && typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = window.requestAnimationFrame(() => {
+        measureCaret();
+      });
+    }
+  }, [measureCaret]);
 
   useLayoutEffect(() => {
-    const mirror = mirrorRef.current;
-    const input = inputRef.current;
-    if (!mirror || !input) return;
-    const rawWidth = mirror.getBoundingClientRect().width;
-    const scrollLeft = input.scrollLeft || 0;
-    const clamped = Math.max(0, Math.min(rawWidth - scrollLeft, Math.max(0, input.clientWidth - 4)));
-    setCaretOffsetPx(clamped);
-  }, [value, caretIndex, focused]);
+    measureCaret();
+  }, [value, caretIndex, focused, measureTick, measureCaret]);
 
-  const useCustomBeam = focused && !hasSelectionRange && !reducedMotion && !disabled;
+  useEffect(() => {
+    if (!focused || typeof document === 'undefined') return;
+    const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
+    if (isJsdom) return;
+    const onSelectionChange = () => {
+      if (document.activeElement === inputRef.current) {
+        syncCaretFromInput();
+      }
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => document.removeEventListener('selectionchange', onSelectionChange);
+  }, [focused, syncCaretFromInput]);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      setIsRtl(window.getComputedStyle(el).direction === 'rtl');
+    }
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            measureCaret();
+          })
+        : null;
+    ro?.observe(el);
+
+    let active = true;
+    const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
+    const fontSet = !isJsdom && typeof document !== 'undefined' ? document.fonts : undefined;
+    void fontSet?.ready?.then(() => {
+      if (active) measureCaret();
+    });
+
+    return () => {
+      active = false;
+      ro?.disconnect();
+      window.cancelAnimationFrame(rafRef.current);
+    };
+  }, [measureCaret]);
+
+  const useCustomBeam =
+    focused && !hasSelectionRange && !isComposing && !isRtl && !reducedMotion && !disabled;
   const textBeforeCaret = value.slice(0, caretIndex);
 
   return (
@@ -97,29 +165,38 @@ export function BeamCommandInput({
             value={value}
             required={required}
             disabled={disabled}
-            aria-label={label}
             onChange={(e) => {
               onChange(e.target.value);
               const pos = e.target.selectionStart ?? e.target.value.length;
               setCaretIndex(pos);
               setHasSelectionRange(false);
+              setMeasureTick((n) => n + 1);
+            }}
+            onCompositionStart={() => setIsComposing(true)}
+            onCompositionEnd={() => {
+              setIsComposing(false);
+              syncCaretFromInput();
             }}
             onFocus={() => {
               setFocused(true);
               syncCaretFromInput();
             }}
-            onBlur={() => setFocused(false)}
+            onBlur={() => {
+              setFocused(false);
+              setIsComposing(false);
+            }}
             onClick={syncCaretFromInput}
+            onKeyDown={syncCaretFromInput}
             onKeyUp={syncCaretFromInput}
             onSelect={syncCaretFromInput}
             onScroll={syncCaretFromInput}
             className={cn(
-              'w-full min-h-11 bg-transparent border-0 p-0 text-[15px] font-sans tracking-[-0.01em] text-[var(--text-primary)] focus:outline-none',
+              'beam-input-native w-full min-h-11 bg-transparent border-0 p-0 text-[15px] font-sans tracking-[-0.01em] text-[var(--text-primary)]',
               useCustomBeam ? 'caret-transparent' : 'caret-[var(--accent-primary)]',
             )}
           />
 
-          {useCustomBeam && (
+          {useCustomBeam && caretOffsetPx !== null && (
             <span
               aria-hidden="true"
               data-testid="beam-caret-indicator"

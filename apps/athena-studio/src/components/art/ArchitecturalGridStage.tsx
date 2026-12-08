@@ -18,12 +18,15 @@ export interface ArchitecturalGridStageProps {
 export function ArchitecturalGridStage({
   theme,
   gatewayMode,
-  parserBackend = 'LEXBOR-SIMD',
+  parserBackend,
   children,
   className,
 }: ArchitecturalGridStageProps) {
   const statusTag = gatewayMode === 'live' ? '200 OK' : 'DEMO MODE';
-  const parserTag = parserBackend.toUpperCase().slice(0, 14);
+  const parserTag =
+    gatewayMode === 'live' && parserBackend
+      ? parserBackend.toUpperCase().slice(0, 14)
+      : 'ZERO-UNSAFE';
 
   return (
     <section
@@ -33,7 +36,6 @@ export function ArchitecturalGridStage({
         className,
       )}
     >
-      {/* Volumetric directional beam in Obsidian Dark */}
       {theme === 'dark' && (
         <div
           aria-hidden="true"
@@ -41,7 +43,6 @@ export function ArchitecturalGridStage({
         />
       )}
 
-      {/* Zero-CLS theme-specific procedural code-art canvas */}
       {theme === 'cobalt' ? (
         <PerspectiveWireframeCanvas className="pointer-events-none absolute inset-0 h-full w-full" />
       ) : (
@@ -51,37 +52,38 @@ export function ArchitecturalGridStage({
         />
       )}
 
-      {/* Corner architectural monospace telemetry brackets (hidden on narrow viewports to avoid collision) */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute top-3.5 left-4 hidden lg:flex items-center"
+        className="pointer-events-none absolute top-3.5 left-4 hidden lg:flex items-center gap-2"
       >
         <ScrambleTelemetryTag
           label={statusTag}
           delayMs={40}
+          backed
+          className="w-[14ch]"
           data-testid="corner-telemetry-status"
         />
+        <ScrambleTelemetryTag label="BLAKE3" delayMs={80} backed />
       </div>
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute top-3.5 right-4 hidden lg:flex items-center"
+        className="pointer-events-none absolute top-3.5 right-4 hidden lg:flex items-center gap-2"
       >
-        <ScrambleTelemetryTag label="AAE/1 JSONL" delayMs={110} />
+        <ScrambleTelemetryTag label="AAE/1 JSONL" delayMs={110} backed />
       </div>
       <div
         aria-hidden="true"
         className="pointer-events-none absolute bottom-3.5 left-4 hidden lg:flex items-center"
       >
-        <ScrambleTelemetryTag label="32B ARENA" delayMs={180} />
+        <ScrambleTelemetryTag label="32B ARENA" delayMs={180} backed />
       </div>
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute bottom-3.5 right-4 hidden lg:flex items-center"
+        className="pointer-events-none absolute bottom-3.5 right-4 hidden lg:flex items-center gap-2"
       >
-        <ScrambleTelemetryTag label={parserTag || 'BLAKE3'} delayMs={250} />
+        <ScrambleTelemetryTag label={parserTag} delayMs={250} backed className="w-[16ch]" />
       </div>
 
-      {/* Twin 4-point star intersection crosshairs mounted on crisp circular grid nodes */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute top-20 left-[15%] hidden xl:flex h-8 w-8 items-center justify-center rounded-full border border-[var(--stage-border)] bg-[var(--stage-surface)] text-[var(--stage-accent)]"
@@ -95,7 +97,6 @@ export function ArchitecturalGridStage({
         <StarCrosshairSvg className="w-3.5 h-3.5" />
       </div>
 
-      {/* Foreground interactive content slot */}
       <div className="relative z-10 px-4 pt-8 pb-10 sm:px-8 sm:pt-10 lg:pb-12">{children}</div>
     </section>
   );

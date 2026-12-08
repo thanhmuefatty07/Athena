@@ -283,6 +283,21 @@ export function validateA2uiSurfaceMessages(messages: unknown): A2uiValidationRe
     }
   }
 
+  // Post-pass: re-validate every Image component once all dataModelUpdate messages are applied
+  for (const [id, comp] of Array.from(components.entries())) {
+    if (comp.type !== 'Image') continue;
+    const rawUrl = resolveA2uiBinding(comp.props.url ?? comp.props.src, dataModel);
+    if (rawUrl && !sanitizeImageSrc(rawUrl)) {
+      components.delete(id);
+      rejections.push({
+        code: 'A2UI_UNSAFE_IMAGE_URL',
+        message: `Blocked unsafe resolved Image URL on "${id}".`,
+        componentId: id,
+        componentType: 'Image',
+      });
+    }
+  }
+
   return {
     valid: rejections.length === 0 && components.size > 0,
     surfaceId,

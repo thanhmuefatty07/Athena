@@ -134,6 +134,22 @@ function drawPerspectiveChamber(
     ctx.restore();
   }
 
+  if (typeof ctx.createRadialGradient === 'function') {
+    const grad = ctx.createRadialGradient(
+      cx,
+      height * 0.42,
+      Math.min(width, height) * 0.1,
+      cx,
+      height * 0.45,
+      Math.max(width, height) * 0.56,
+    );
+    grad.addColorStop(0, 'rgba(18, 53, 184, 0.52)');
+    grad.addColorStop(0.55, 'rgba(18, 53, 184, 0.18)');
+    grad.addColorStop(1, 'rgba(18, 53, 184, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+  }
+
   ctx.restore();
 }
 

@@ -28,29 +28,34 @@ function drawAsciiField(
   ctx.textBaseline = 'top';
 
   const isDark = theme === 'dark';
-  const baseInk = isDark ? [148, 174, 214] : [38, 38, 46];
+  const isNarrow = width < 640;
+  const baseInk = isDark ? [148, 174, 214] : [48, 48, 56];
   const emberInk = isDark ? [251, 146, 60] : [194, 65, 12];
   const cobaltInk = isDark ? [96, 165, 250] : [29, 78, 216];
 
   for (let r = 0; r < rows; r += 1) {
     const ny = r / Math.max(1, rows - 1);
+
+    if (ny < 0.14 || ny > 0.74) continue;
+    const topFade = Math.min(1, (ny - 0.14) / 0.14);
+    const bottomFade = Math.min(1, (0.74 - ny) / 0.12);
+    const verticalEnvelope = topFade * bottomFade;
+
     for (let c = 0; c < cols; c += 1) {
       const nx = c / Math.max(1, cols - 1);
       const distFromEdge = Math.min(nx, 1 - nx);
 
-      // Keep crisp clear central stage for typography & command card
       const centerClear = Math.abs(nx - 0.5);
-      const flankMask = Math.max(0, Math.min(1, (centerClear - 0.24) / 0.2));
+      const clearThreshold = isNarrow ? 0.38 : 0.25;
+      const flankMask = Math.max(0, Math.min(1, (centerClear - clearThreshold) / 0.18));
       if (flankMask <= 0.01) continue;
 
-      // Subtle classical architectural fluted column waves on far outer bays
       const fluteWave =
-        distFromEdge < 0.14
-          ? (0.5 + 0.5 * Math.sin(c * 1.15)) * (1 - distFromEdge / 0.14) * 0.58
+        distFromEdge < 0.13
+          ? (0.5 + 0.5 * Math.sin(c * 1.15)) * (1 - distFromEdge / 0.13) * 0.52
           : 0;
 
-      // Rising procedural byte-stream / DomArena wave field framing lower workbench flanks
-      const riseFactor = Math.max(0, (ny - 0.22) / 0.78);
+      const riseFactor = Math.max(0, (ny - 0.16) / 0.58);
       const waveA = Math.sin(nx * 14.0 + ny * 6.5 - t * 1.35);
       const waveB = Math.cos(nx * 23.0 - ny * 9.0 + t * 0.9);
       const waveC = Math.sin((nx + ny) * 18.0 - t * 0.7);
@@ -58,9 +63,9 @@ function drawAsciiField(
 
       const density = Math.min(
         1,
-        flankMask * (riseFactor * field * 0.85 + fluteWave * 0.7),
+        verticalEnvelope * flankMask * (riseFactor * field * 0.88 + fluteWave * 0.65),
       );
-      if (density < 0.16) continue;
+      if (density < 0.15) continue;
 
       const glyphIdx = Math.min(
         RAMP.length - 1,
@@ -68,14 +73,13 @@ function drawAsciiField(
       );
       const ch = RAMP[glyphIdx];
 
-      // Lower horizon shifts smoothly into burnt-ember / cobalt accent glyphs
-      const emberZone = ny > 0.68 && centerClear < 0.41;
-      const cobaltZone = ny > 0.54 && ny <= 0.68 && distFromEdge < 0.14;
+      const emberZone = ny > 0.48 && centerClear < 0.4;
+      const cobaltZone = ny > 0.34 && ny <= 0.54 && distFromEdge < 0.13;
 
       const rgb = emberZone ? emberInk : cobaltZone ? cobaltInk : baseInk;
       const alpha = emberZone
-        ? Math.min(isDark ? 0.58 : 0.48, density * 0.65)
-        : Math.min(isDark ? 0.28 : 0.2, density * 0.34);
+        ? Math.min(isDark ? 0.56 : 0.46, density * 0.62)
+        : Math.min(isDark ? 0.24 : 0.17, density * 0.29);
 
       ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha.toFixed(3)})`;
       ctx.fillText(ch, c * cellW, r * cellH);
@@ -113,7 +117,6 @@ export function AsciiByteStreamCanvas({ theme, className }: AsciiByteStreamCanva
       drawAsciiField(ctx, cssW, cssH, timeSec, theme);
     };
 
-    // Always draw crisp initial architectural frame immediately (zero blank flash)
     renderFrame(0.65);
 
     if (reducedMotion || isJsdom) {

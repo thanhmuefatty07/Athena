@@ -1,4 +1,3 @@
-import { runHttpRequest, transformHttpEventStream } from '@ag-ui/client';
 import {
   DEMO_AG_UI_EVENTS,
   DEMO_AUDIT,
@@ -111,10 +110,33 @@ export async function runAgUiStream(
       });
       const contentType = probe.headers.get('content-type') || '';
       if (!probe.ok || contentType.includes('application/json')) {
-        // Offline proxy returns JSON { gatewayOffline: true } or gateway returned 404
+        if (contentType.includes('application/json')) {
+          try {
+            const errJson = (await probe.clone().json()) as {
+              gatewayOffline?: boolean;
+              error?: { code?: string; message?: string };
+            };
+            if (!errJson?.gatewayOffline && probe.status !== 404 && probe.status !== 405) {
+              onEvent({
+                id: 'agui-err-1',
+                type: 'RUN_ERROR',
+                timestamp: new Date().toISOString().slice(11, 23),
+                payload: {
+                  status: probe.status,
+                  code: errJson?.error?.code || 'GATEWAY_ERROR',
+                  message: errJson?.error?.message || `Gateway returned HTTP ${probe.status}`,
+                },
+              });
+              return 'live';
+            }
+          } catch {
+            // fall through
+          }
+        }
         continue;
       }
 
+      const { runHttpRequest, transformHttpEventStream } = await import('@ag-ui/client');
       let seq = 0;
       await new Promise<void>((resolve) => {
         const stream$ = transformHttpEventStream(runHttpRequest(() => Promise.resolve(probe)));

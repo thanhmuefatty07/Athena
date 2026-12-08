@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, RefreshCw, Search } from 'lucide-react';
 import { DEMO_DESIGN_KB } from '../../lib/demo-data';
 import { fetchDesignKb, fetchDesignTokens } from '../../lib/gateway';
@@ -72,6 +72,15 @@ export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
   const [artifactTab, setArtifactTab] = useState<'dtcg' | 'tailwind' | 'design-md'>('dtcg');
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -117,7 +126,13 @@ export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
       // ignore clipboard errors
     }
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1600);
   }
 
   return (
