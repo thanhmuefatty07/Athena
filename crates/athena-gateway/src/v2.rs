@@ -22,6 +22,7 @@ pub const MAX_MAP_LINKS: usize = 500;
 pub const MAX_SITEMAP_XML_BYTES: usize = 512 * 1024;
 pub const MAX_SITEMAP_HOPS: usize = 2;
 pub const MAX_SITEMAP_FETCHES: usize = 8;
+const MAX_SITEMAP_PARSED_URLS: usize = 2_048;
 const MAX_ROBOTS_SITEMAP_DIRECTIVES: usize = 16;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -458,6 +459,103 @@ fn canonical_host_lc(url: &Url) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_same_host_safe_port(candidate: &Url, root: &Url, root_host: &str) -> bool {
+    if !matches!(candidate.scheme(), "http" | "https")
+        || !candidate.username().is_empty()
+        || candidate.password().is_some()
+        || canonical_host_lc(candidate) != root_host
+    {
+        return false;
+    }
+    candidate.port_or_known_default() == root.port_or_known_default()
+        || (candidate.port().is_none() && root.port().is_none())
+}
+
+fn skip_xml_decl_or_doctype(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if bytes[start..].starts_with(b"<?") {
+        let mut j = start + 2;
+        while j + 1 < len {
+            if bytes[j] == b'?' && bytes[j + 1] == b'>' {
+                return Some(j + 2);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let mut j = start + 2;
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while j < len {
+        let b = bytes[j];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            j += 1;
+            continue;
+        }
+        if bytes[j..].starts_with(b"<!--") {
+            let mut k = j + 4;
+            while k + 2 < len {
+                if bytes[k] == b'-' && bytes[k + 1] == b'-' && bytes[k + 2] == b'>' {
+                    j = k + 3;
+                    break;
+                }
+                k += 1;
+            }
+            if k + 2 >= len {
+                return None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if bracket_depth == 0 => return Some(j + 1),
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn extract_loc_text(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < len {
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            out.push_str(&decode_xml_entities_basic(&raw[i..]));
+            break;
+        };
+        if rel_lt > 0 {
+            out.push_str(&decode_xml_entities_basic(&raw[i..i + rel_lt]));
+        }
+        let pos = i + rel_lt;
+        if bytes[pos..].starts_with(b"<![CDATA[") {
+            if let Some(end_rel) = raw[pos + 9..].find("]]>") {
+                out.push_str(&raw[pos + 9..pos + 9 + end_rel]);
+                i = pos + 9 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        if bytes[pos..].starts_with(b"<!--") {
+            if let Some(end_rel) = raw[pos + 4..].find("-->") {
+                i = pos + 4 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        out.push('<');
+        i = pos + 1;
+    }
+    out.trim().to_owned()
+}
+
 fn origin_base_url(url: &Url) -> String {
     let scheme = url.scheme().to_ascii_lowercase();
     let host = url.host_str().unwrap_or_default();
@@ -595,10 +693,10 @@ pub fn parse_sitemap_xml_bounded(raw: &[u8], max_urls: usize) -> Option<ParsedSi
             break;
         }
         if bytes[i..].starts_with(b"<?") || bytes[i..].starts_with(b"<!") {
-            let Some(gt_rel) = bytes[i..].iter().position(|&b| b == b'>') else {
+            let Some(next_i) = skip_xml_decl_or_doctype(bytes, i) else {
                 break;
             };
-            i += gt_rel + 1;
+            i = next_i;
             continue;
         }
 
@@ -668,14 +766,7 @@ pub fn parse_sitemap_xml_bounded(raw: &[u8], max_urls: usize) -> Option<ParsedSi
             };
             i = after_close;
             let raw_loc = text[content_start..end_pos].trim();
-            let unwrapped = if let Some(inner) = raw_loc
-                .strip_prefix("<![CDATA[")
-                .and_then(|s| s.strip_suffix("]]>"))
-            {
-                inner.trim().to_owned()
-            } else {
-                decode_xml_entities_basic(raw_loc).trim().to_owned()
-            };
+            let unwrapped = extract_loc_text(raw_loc);
             if unwrapped.is_empty() {
                 continue;
             }
@@ -739,9 +830,12 @@ pub async fn handle_v2_map(
     let search_lc = req.search.as_deref().map(str::to_ascii_lowercase);
     let mut links: Vec<String> = Vec::new();
     let mut seen_links: HashSet<String> = HashSet::new();
+    let mut validated_endpoints: HashSet<(String, Option<u16>)> = HashSet::new();
+    validated_endpoints.insert((root_host.clone(), root_url.port_or_known_default()));
     let mut page_links_added = 0usize;
     let mut sitemap_links_added = 0usize;
     let mut sitemaps_fetched = 0usize;
+    let mut sitemaps_attempted = 0usize;
 
     for link in payload.links {
         if links.len() >= limit {
@@ -750,11 +844,7 @@ pub async fn handle_v2_map(
         let Ok(parsed) = Url::parse(&link) else {
             continue;
         };
-        if !matches!(parsed.scheme(), "http" | "https")
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || canonical_host_lc(&parsed) != root_host
-        {
+        if !is_same_host_safe_port(&parsed, &root_url, &root_host) {
             continue;
         }
         if !robots_policy.is_allowed(&url_path_and_query(&parsed)) {
@@ -766,13 +856,19 @@ pub async fn handle_v2_map(
         {
             continue;
         }
-        if !seen_links.contains(&canonical)
-            && state.engine.validate_url_ssrf(&canonical).await.is_ok()
-        {
-            seen_links.insert(canonical.clone());
-            links.push(canonical);
-            page_links_added += 1;
+        if seen_links.contains(&canonical) {
+            continue;
         }
+        let ep_key = (canonical_host_lc(&parsed), parsed.port_or_known_default());
+        if !validated_endpoints.contains(&ep_key) {
+            if state.engine.validate_url_ssrf(&canonical).await.is_err() {
+                continue;
+            }
+            validated_endpoints.insert(ep_key);
+        }
+        seen_links.insert(canonical.clone());
+        links.push(canonical);
+        page_links_added += 1;
     }
 
     if include_sitemap && !robots_policy.disallow_all && links.len() < limit {
@@ -781,10 +877,7 @@ pub async fn handle_v2_map(
 
         for sm in robots_sitemaps {
             if let Ok(parsed) = Url::parse(&sm)
-                && matches!(parsed.scheme(), "http" | "https")
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-                && canonical_host_lc(&parsed) == root_host
+                && is_same_host_safe_port(&parsed, &root_url, &root_host)
             {
                 let canon = parsed.as_str().to_owned();
                 if visited_sitemaps.insert(canon.clone()) {
@@ -800,7 +893,7 @@ pub async fn handle_v2_map(
             sm_queue.push_back((default_sitemap.clone(), 0));
         }
 
-        while sitemaps_fetched < MAX_SITEMAP_FETCHES && links.len() < limit {
+        while sitemaps_attempted < MAX_SITEMAP_FETCHES && links.len() < limit {
             let Some((sm_url, hop)) = sm_queue.pop_front().or_else(|| {
                 if fallback_sitemap_pending {
                     fallback_sitemap_pending = false;
@@ -812,17 +905,18 @@ pub async fn handle_v2_map(
             }) else {
                 break;
             };
-            if sitemaps_fetched >= MAX_SITEMAP_FETCHES || links.len() >= limit {
+            if sitemaps_attempted >= MAX_SITEMAP_FETCHES || links.len() >= limit {
                 break;
             }
             let Ok(parsed_sm) = Url::parse(&sm_url) else {
                 continue;
             };
-            if canonical_host_lc(&parsed_sm) != root_host
+            if !is_same_host_safe_port(&parsed_sm, &root_url, &root_host)
                 || !robots_policy.is_allowed(&url_path_and_query(&parsed_sm))
             {
                 continue;
             }
+            sitemaps_attempted += 1;
             let Ok(page) = state
                 .engine
                 .fetch_page_raw(parsed_sm.as_str(), tenant.as_str(), false)
@@ -833,9 +927,18 @@ pub async fn handle_v2_map(
             if !(200..300).contains(&page.status_code) || page.body.len() > MAX_SITEMAP_XML_BYTES {
                 continue;
             }
+            let Ok(final_sm_url) = Url::parse(&page.final_url) else {
+                continue;
+            };
+            if !is_same_host_safe_port(&final_sm_url, &root_url, &root_host)
+                || !robots_policy.is_allowed(&url_path_and_query(&final_sm_url))
+            {
+                continue;
+            }
             sitemaps_fetched += 1;
 
-            let Some(parsed_xml) = parse_sitemap_xml_bounded(&page.body, MAX_MAP_LINKS) else {
+            let Some(parsed_xml) = parse_sitemap_xml_bounded(&page.body, MAX_SITEMAP_PARSED_URLS)
+            else {
                 continue;
             };
 
@@ -844,10 +947,7 @@ pub async fn handle_v2_map(
                     let Ok(parsed_child) = Url::parse(&child_sm) else {
                         continue;
                     };
-                    if !matches!(parsed_child.scheme(), "http" | "https")
-                        || !parsed_child.username().is_empty()
-                        || parsed_child.password().is_some()
-                        || canonical_host_lc(&parsed_child) != root_host
+                    if !is_same_host_safe_port(&parsed_child, &root_url, &root_host)
                         || !robots_policy.is_allowed(&url_path_and_query(&parsed_child))
                     {
                         continue;
@@ -866,10 +966,7 @@ pub async fn handle_v2_map(
                 let Ok(parsed_loc) = Url::parse(&raw_loc) else {
                     continue;
                 };
-                if !matches!(parsed_loc.scheme(), "http" | "https")
-                    || !parsed_loc.username().is_empty()
-                    || parsed_loc.password().is_some()
-                    || canonical_host_lc(&parsed_loc) != root_host
+                if !is_same_host_safe_port(&parsed_loc, &root_url, &root_host)
                     || !robots_policy.is_allowed(&url_path_and_query(&parsed_loc))
                 {
                     continue;
@@ -880,13 +977,22 @@ pub async fn handle_v2_map(
                 {
                     continue;
                 }
-                if !seen_links.contains(&canonical)
-                    && state.engine.validate_url_ssrf(&canonical).await.is_ok()
-                {
-                    seen_links.insert(canonical.clone());
-                    links.push(canonical);
-                    sitemap_links_added += 1;
+                if seen_links.contains(&canonical) {
+                    continue;
                 }
+                let ep_key = (
+                    canonical_host_lc(&parsed_loc),
+                    parsed_loc.port_or_known_default(),
+                );
+                if !validated_endpoints.contains(&ep_key) {
+                    if state.engine.validate_url_ssrf(&canonical).await.is_err() {
+                        continue;
+                    }
+                    validated_endpoints.insert(ep_key);
+                }
+                seen_links.insert(canonical.clone());
+                links.push(canonical);
+                sitemap_links_added += 1;
             }
         }
     }

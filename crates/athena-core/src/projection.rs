@@ -11,9 +11,10 @@ use crate::sanitizer::{
 };
 use crate::spa::{
     MAX_SPA_FRAGMENT_BYTES, MAX_SPA_JSONLD_NODES, MAX_SPA_META_DESCRIPTION_BYTES,
-    MAX_SPA_NOSCRIPT_NODES, ancestor_visibility_for_spa_node, collect_raw_text_bounded,
-    contains_metadata_ipi_pattern, extract_whitelisted_jsonld_fields, is_already_covered_in_chunks,
-    is_jsonld_script_element, needs_spa_recovery, truncate_utf8_bytes,
+    MAX_SPA_META_NODES, MAX_SPA_NOSCRIPT_NODES, ancestor_visibility_for_spa_node,
+    collect_raw_text_bounded, contains_metadata_ipi_pattern, extract_whitelisted_jsonld_fields,
+    is_already_covered_in_chunks, is_jsonld_script_element, needs_spa_recovery,
+    truncate_utf8_bytes,
 };
 use crate::structured::{
     InlineExtractOptions, LinkRegistry, MAX_TRIVIAL_WRAPPER_COLLAPSE_PER_STEP,
@@ -228,7 +229,7 @@ struct PrecomputedDocContext<N: Eq + std::hash::Hash> {
     sanitizer: SanitizerContext,
     noscript_nodes: Vec<N>,
     jsonld_nodes: Vec<N>,
-    meta_description: Option<String>,
+    meta_description_nodes: Vec<(N, bool)>,
 }
 
 fn is_unconditional_screen_media(media_attr: Option<&str>) -> bool {
@@ -268,8 +269,7 @@ fn precompute_doc_context<D: DomAdapter>(
     let mut title: Option<String> = None;
     let mut noscript_nodes: Vec<D::NodeId> = Vec::new();
     let mut jsonld_nodes: Vec<D::NodeId> = Vec::new();
-    let mut meta_description: Option<String> = None;
-    let mut meta_og_description: Option<String> = None;
+    let mut meta_description_nodes: Vec<(D::NodeId, bool)> = Vec::new();
     let mut saw_outside_table = false;
     let mut visited = 0usize;
     let mut stack = vec![(dom.root(), false, false, 0usize)];
@@ -326,11 +326,13 @@ fn precompute_doc_context<D: DomAdapter>(
             if !css.is_empty() {
                 sanitizer.ingest_stylesheet(&css);
             }
-        } else if strip_ipi
-            && name == "template"
-            && let Some(id_attr) = dom.attr(node, "id")
-        {
-            sanitizer.register_flight_template_id(id_attr);
+        } else if name == "template" {
+            if strip_ipi && let Some(id_attr) = dom.attr(node, "id") {
+                sanitizer.register_flight_template_id(id_attr);
+            }
+            continue;
+        } else if name == "svg" {
+            continue;
         } else if collect_spa_candidates && name == "noscript" {
             if noscript_nodes.len() < MAX_SPA_NOSCRIPT_NODES {
                 noscript_nodes.push(node);
@@ -344,24 +346,21 @@ fn precompute_doc_context<D: DomAdapter>(
             continue;
         } else if collect_spa_candidates
             && name == "meta"
-            && let Some(content_raw) = dom.attr(node, "content")
+            && meta_description_nodes.len() < MAX_SPA_META_NODES
+            && dom
+                .attr(node, "content")
+                .is_some_and(|c| !c.trim().is_empty())
         {
-            let trimmed = content_raw.trim();
-            if !trimmed.is_empty() {
-                let capped = truncate_utf8_bytes(trimmed, MAX_SPA_META_DESCRIPTION_BYTES);
-                if meta_description.is_none()
-                    && dom
-                        .attr(node, "name")
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("description"))
-                {
-                    meta_description = Some(capped.to_owned());
-                } else if meta_og_description.is_none()
-                    && dom
-                        .attr(node, "property")
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("og:description"))
-                {
-                    meta_og_description = Some(capped.to_owned());
-                }
+            if dom
+                .attr(node, "name")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("description"))
+            {
+                meta_description_nodes.push((node, false));
+            } else if dom
+                .attr(node, "property")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("og:description"))
+            {
+                meta_description_nodes.push((node, true));
             }
         }
 
@@ -473,7 +472,7 @@ fn precompute_doc_context<D: DomAdapter>(
         sanitizer,
         noscript_nodes,
         jsonld_nodes,
-        meta_description: meta_description.or(meta_og_description),
+        meta_description_nodes,
     }
 }
 
@@ -648,6 +647,48 @@ fn collect_nested_blocks_in_inlines<D: DomAdapter>(
     Ok(found)
 }
 
+fn ingest_noscript_stylesheets<D: DomAdapter>(
+    dom: &D,
+    noscript_root: D::NodeId,
+    max_depth: usize,
+    max_nodes: usize,
+    visited_nodes: &mut usize,
+    sanitizer: &mut SanitizerContext,
+) {
+    let mut stack: Vec<(D::NodeId, usize)> = Vec::new();
+    let mut ch = dom.last_child(noscript_root);
+    while let Some(child) = ch {
+        if dom.kind(child) == DomNodeKind::Element {
+            stack.push((child, 1));
+        }
+        ch = dom.prev_sibling(child);
+    }
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth || *visited_nodes >= max_nodes {
+            continue;
+        }
+        *visited_nodes += 1;
+        let name = dom.element_name(node).unwrap_or("");
+        if matches!(name, "template" | "script" | "svg" | "iframe" | "textarea") {
+            continue;
+        }
+        if name == "style" && is_unconditional_screen_media(dom.attr(node, "media")) {
+            let css = collect_plain_text_iterative(dom, node, 8);
+            if !css.is_empty() {
+                sanitizer.ingest_stylesheet(&css);
+            }
+            continue;
+        }
+        let mut c = dom.last_child(node);
+        while let Some(child) = c {
+            if dom.kind(child) == DomNodeKind::Element {
+                stack.push((child, depth + 1));
+            }
+            c = dom.prev_sibling(child);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sanitize_spa_metadata_value(
     raw: &str,
@@ -662,7 +703,7 @@ fn sanitize_spa_metadata_value(
     if capped.is_empty() {
         return None;
     }
-    let extracted = if capped.contains('<') && capped.contains('>') {
+    let extracted = if capped.contains('<') {
         let mut frag_opts = options.clone();
         frag_opts.boilerplate = BoilerplatePolicy::FullDom;
         frag_opts.budget.max_parser_nodes = frag_opts.budget.max_parser_nodes.min(4_096);
@@ -670,7 +711,7 @@ fn sanitize_spa_metadata_value(
         let wrapped = format!("<body><div>{capped}</div></body>");
         if let Ok((frag_dom, _)) =
             parse_flat_dom_html5ever_scripting_disabled(&wrapped, frag_opts.budget.max_parser_nodes)
-            && let Ok(frag_doc) = project_dom_inner(
+            && let Ok((frag_doc, _)) = project_dom_inner(
                 &frag_dom,
                 base_url,
                 &frag_opts,
@@ -729,6 +770,7 @@ pub fn project_dom<D: DomAdapter>(
         None,
         CssColor::WHITE,
     )
+    .map(|(doc, _)| doc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -740,7 +782,7 @@ fn project_dom_inner<D: DomAdapter>(
     allow_spa_recovery: bool,
     inherited_sanitizer: Option<&SanitizerContext>,
     initial_bg: CssColor,
-) -> CoreResult<ProjectedDocument> {
+) -> CoreResult<(ProjectedDocument, usize)> {
     let budget = &options.budget;
     if budget.max_nodes == 0 || budget.max_parser_nodes == 0 || budget.max_words_per_chunk == 0 {
         return Err(CoreError::BudgetExceeded {
@@ -769,10 +811,10 @@ fn project_dom_inner<D: DomAdapter>(
     );
     let title = pre.title;
     let nav_tables = pre.nav_tables;
-    let sanitizer = pre.sanitizer;
+    let mut sanitizer = pre.sanitizer;
     let noscript_nodes = pre.noscript_nodes;
     let jsonld_nodes = pre.jsonld_nodes;
-    let meta_description = pre.meta_description;
+    let meta_description_nodes = pre.meta_description_nodes;
 
     let mut link_reg = LinkRegistry::new(
         base_url,
@@ -1511,10 +1553,10 @@ fn project_dom_inner<D: DomAdapter>(
                 spa_recovery_triggered = true;
                 let prune_bp = options.boilerplate != BoilerplatePolicy::FullDom;
                 let mut queued_noscript_ops: Vec<WalkOp<D::NodeId>> = Vec::new();
-                let mut raw_noscript_fragments: Vec<(String, CssColor)> = Vec::new();
+                let mut raw_noscript_fragments: Vec<(String, CssColor, bool)> = Vec::new();
 
                 for &ns_id in &noscript_nodes {
-                    let Some((ns_bg, hidden)) = ancestor_visibility_for_spa_node(
+                    let Some(anc) = ancestor_visibility_for_spa_node(
                         dom,
                         ns_id,
                         max_depth.saturating_add(1024),
@@ -1526,10 +1568,12 @@ fn project_dom_inner<D: DomAdapter>(
                     ) else {
                         continue;
                     };
-                    if hidden {
+                    if anc.hidden {
                         ipi_elements_blocked += 1;
                         continue;
                     }
+                    let ns_bg = anc.bg;
+                    let ns_in_main = anc.in_main;
 
                     let mut has_elem_child = false;
                     let mut ch = dom.first_child(ns_id);
@@ -1542,6 +1586,16 @@ fn project_dom_inner<D: DomAdapter>(
                     }
 
                     if has_elem_child {
+                        if strip_ipi {
+                            ingest_noscript_stylesheets(
+                                dom,
+                                ns_id,
+                                max_depth,
+                                budget.max_nodes,
+                                &mut visited_nodes,
+                                &mut sanitizer,
+                            );
+                        }
                         let ns_dom_id = next_dom_id;
                         next_dom_id = next_dom_id.saturating_add(1);
                         let mut inline_run = Vec::new();
@@ -1559,14 +1613,14 @@ fn project_dom_inner<D: DomAdapter>(
                                         std::mem::take(&mut inline_run),
                                         orphan_id,
                                         format!("noscript[{ns_dom_id}]/orphan[{orphan_id}]"),
-                                        true,
+                                        ns_in_main,
                                         false,
                                         1,
                                         ns_bg,
                                     ));
                                 }
                                 queued_noscript_ops.push(WalkOp::VisitNode(
-                                    child, ns_dom_id, true, false, 1, ns_bg,
+                                    child, ns_dom_id, ns_in_main, false, 1, ns_bg,
                                 ));
                             } else {
                                 inline_run.push(child);
@@ -1580,7 +1634,7 @@ fn project_dom_inner<D: DomAdapter>(
                                 inline_run,
                                 orphan_id,
                                 format!("noscript[{ns_dom_id}]/orphan[{orphan_id}]"),
-                                true,
+                                ns_in_main,
                                 false,
                                 1,
                                 ns_bg,
@@ -1593,22 +1647,38 @@ fn project_dom_inner<D: DomAdapter>(
                             budget.max_html_bytes.min(MAX_SPA_FRAGMENT_BYTES),
                         );
                         if !raw_inner.trim().is_empty() {
-                            raw_noscript_fragments.push((raw_inner, ns_bg));
+                            raw_noscript_fragments.push((raw_inner, ns_bg, ns_in_main));
                         }
                     }
                 }
 
-                for (raw_inner, ns_bg) in raw_noscript_fragments {
-                    if raw_inner.contains('<') && raw_inner.contains('>') {
-                        let rem_nodes =
-                            budget.max_parser_nodes.saturating_sub(visited_nodes).max(1);
-                        let wrapped = format!("<body><div>{raw_inner}</div></body>");
+                for (raw_inner, ns_bg, ns_in_main) in raw_noscript_fragments {
+                    let Some(rem_nodes) = budget
+                        .max_nodes
+                        .checked_sub(visited_nodes)
+                        .filter(|&r| r > 0)
+                    else {
+                        break;
+                    };
+                    let Some(rem_parser) = budget
+                        .max_parser_nodes
+                        .checked_sub(visited_nodes)
+                        .filter(|&r| r > 0)
+                    else {
+                        break;
+                    };
+                    if raw_inner.contains('<') || raw_inner.contains('&') {
+                        let wrapped = if ns_in_main {
+                            format!("<body><main>{raw_inner}</main></body>")
+                        } else {
+                            format!("<body><div>{raw_inner}</div></body>")
+                        };
                         let mut frag_opts = options.clone();
-                        frag_opts.budget.max_parser_nodes = rem_nodes;
+                        frag_opts.budget.max_parser_nodes = rem_parser;
                         frag_opts.budget.max_nodes = rem_nodes;
                         if let Ok((frag_dom, frag_w)) =
-                            parse_flat_dom_html5ever_scripting_disabled(&wrapped, rem_nodes)
-                            && let Ok(frag_doc) = project_dom_inner(
+                            parse_flat_dom_html5ever_scripting_disabled(&wrapped, rem_parser)
+                            && let Ok((frag_doc, frag_visited)) = project_dom_inner(
                                 &frag_dom,
                                 base_url,
                                 &frag_opts,
@@ -1618,6 +1688,7 @@ fn project_dom_inner<D: DomAdapter>(
                                 ns_bg,
                             )
                         {
+                            visited_nodes = visited_nodes.saturating_add(frag_visited);
                             parse_warnings = parse_warnings.saturating_add(frag_doc.parse_warnings);
                             ipi_elements_blocked += frag_doc.ipi_elements_blocked;
                             let table_offset = u32::try_from(tables.len()).unwrap_or(u32::MAX);
@@ -1656,6 +1727,7 @@ fn project_dom_inner<D: DomAdapter>(
                             }
                         }
                     } else {
+                        visited_nodes = visited_nodes.saturating_add(1);
                         let cid = next_dom_id;
                         next_dom_id = next_dom_id.saturating_add(1);
                         push_projected_chunk(
@@ -1690,16 +1762,53 @@ fn project_dom_inner<D: DomAdapter>(
     }
 
     if spa_recovery_triggered {
-        if let Some(raw_desc) = meta_description
-            && let Some(clean_desc) = sanitize_spa_metadata_value(
-                &raw_desc,
-                base_url,
-                options,
-                &sanitizer,
-                strip_ipi,
-                norm_mode,
-                &mut ipi_elements_blocked,
-            )
+        let mut selected_meta_desc: Option<String> = None;
+        for prefer_og in [false, true] {
+            if selected_meta_desc.is_some() {
+                break;
+            }
+            for &(meta_id, is_og) in &meta_description_nodes {
+                if is_og != prefer_og {
+                    continue;
+                }
+                let Some(anc) = ancestor_visibility_for_spa_node(
+                    dom,
+                    meta_id,
+                    max_depth.saturating_add(1024),
+                    strip_ipi,
+                    false,
+                    &sanitizer,
+                    initial_bg,
+                    true,
+                ) else {
+                    continue;
+                };
+                if anc.hidden {
+                    ipi_elements_blocked += 1;
+                    continue;
+                }
+                if let Some(content_raw) = dom.attr(meta_id, "content") {
+                    let trimmed = content_raw.trim();
+                    if !trimmed.is_empty() {
+                        let capped = truncate_utf8_bytes(trimmed, MAX_SPA_META_DESCRIPTION_BYTES);
+                        if let Some(clean_desc) = sanitize_spa_metadata_value(
+                            capped,
+                            base_url,
+                            options,
+                            &sanitizer,
+                            strip_ipi,
+                            norm_mode,
+                            &mut ipi_elements_blocked,
+                        ) {
+                            selected_meta_desc = Some(clean_desc);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(clean_desc) = selected_meta_desc
             && !is_already_covered_in_chunks(&clean_desc, &chunks)
         {
             let cid = next_dom_id;
@@ -1725,7 +1834,7 @@ fn project_dom_inner<D: DomAdapter>(
 
         let mut has_heading = chunks.iter().any(|c| c.role == ChunkRole::Heading);
         for &jl_id in &jsonld_nodes {
-            let Some((_, hidden)) = ancestor_visibility_for_spa_node(
+            let Some(anc) = ancestor_visibility_for_spa_node(
                 dom,
                 jl_id,
                 max_depth.saturating_add(1024),
@@ -1737,7 +1846,7 @@ fn project_dom_inner<D: DomAdapter>(
             ) else {
                 continue;
             };
-            if hidden {
+            if anc.hidden {
                 ipi_elements_blocked += 1;
                 continue;
             }
@@ -1753,6 +1862,25 @@ fn project_dom_inner<D: DomAdapter>(
             let mut summary_parts: Vec<String> = Vec::new();
             let mut pending_price: Option<String> = None;
             let mut pending_currency: Option<String> = None;
+            let flush_price = |pending_price: &mut Option<String>,
+                               pending_currency: &mut Option<String>,
+                               chunks: &[ProjectedChunk],
+                               summary_parts: &mut Vec<String>| {
+                if let Some(price) = pending_price.take() {
+                    let curr = pending_currency.take();
+                    if !is_already_covered_in_chunks(&price, chunks) {
+                        let entry = match curr {
+                            Some(c) => format!("Price: {price} {c}"),
+                            None => format!("Price: {price}"),
+                        };
+                        if !summary_parts.iter().any(|p| p == &entry) {
+                            summary_parts.push(entry);
+                        }
+                    }
+                } else {
+                    *pending_currency = None;
+                }
+            };
 
             for (label, raw_val) in fields {
                 let Some(clean_val) = sanitize_spa_metadata_value(
@@ -1767,12 +1895,36 @@ fn project_dom_inner<D: DomAdapter>(
                     continue;
                 };
                 if label == "Price" {
+                    if pending_price.is_some() {
+                        flush_price(
+                            &mut pending_price,
+                            &mut pending_currency,
+                            &chunks,
+                            &mut summary_parts,
+                        );
+                    }
                     pending_price = Some(clean_val);
                     continue;
                 }
                 if label == "Currency" {
+                    if pending_price.is_some() && pending_currency.is_some() {
+                        flush_price(
+                            &mut pending_price,
+                            &mut pending_currency,
+                            &chunks,
+                            &mut summary_parts,
+                        );
+                    }
                     pending_currency = Some(clean_val);
                     continue;
+                }
+                if matches!(label, "name" | "headline") && pending_price.is_some() {
+                    flush_price(
+                        &mut pending_price,
+                        &mut pending_currency,
+                        &chunks,
+                        &mut summary_parts,
+                    );
                 }
                 if is_already_covered_in_chunks(&clean_val, &chunks) {
                     continue;
@@ -1830,15 +1982,12 @@ fn project_dom_inner<D: DomAdapter>(
                 }
             }
 
-            if let Some(price) = pending_price
-                && !is_already_covered_in_chunks(&price, &chunks)
-            {
-                let entry = match pending_currency {
-                    Some(curr) => format!("Price: {price} {curr}"),
-                    None => format!("Price: {price}"),
-                };
-                summary_parts.push(entry);
-            }
+            flush_price(
+                &mut pending_price,
+                &mut pending_currency,
+                &chunks,
+                &mut summary_parts,
+            );
 
             if !summary_parts.is_empty() {
                 let cid = next_dom_id;
@@ -1872,17 +2021,20 @@ fn project_dom_inner<D: DomAdapter>(
         "projected DOM document"
     );
 
-    Ok(ProjectedDocument {
-        title,
-        chunks,
-        links: link_reg.links,
-        tables,
-        parse_warnings,
-        detected_charset: None,
-        ipi_elements_blocked,
-        depth_clipped_nodes,
-        unindexed_bib_hrefs: link_reg.bib_hrefs,
-    })
+    Ok((
+        ProjectedDocument {
+            title,
+            chunks,
+            links: link_reg.links,
+            tables,
+            parse_warnings,
+            detected_charset: None,
+            ipi_elements_blocked,
+            depth_clipped_nodes,
+            unindexed_bib_hrefs: link_reg.bib_hrefs,
+        },
+        visited_nodes,
+    ))
 }
 
 /// Single-pass HTML5 parse (`html5ever` -> packed-slab `SlabDom`) + projection with

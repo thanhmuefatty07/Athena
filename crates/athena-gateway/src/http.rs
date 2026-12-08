@@ -473,7 +473,11 @@ async fn augment_mcp_tools_list_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if req.uri().path() != "/mcp" || req.method() != axum::http::Method::POST {
+    if req.uri().path() != "/mcp"
+        || req.method() != axum::http::Method::POST
+        || state.host_policy.validate_headers(req.headers()).is_err()
+        || req.headers().get(header::AUTHORIZATION).is_none()
+    {
         return next.run(req).await;
     }
 

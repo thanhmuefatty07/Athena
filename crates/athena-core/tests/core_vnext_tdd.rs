@@ -1143,3 +1143,106 @@ fn p0_2_iterative_wrapper_collapse_recovers_malformed_nested_and_preserves_secur
         .unwrap();
     handle.join().unwrap();
 }
+#[test]
+fn p0_1_review_hardening_noscript_style_hidden_meta_unclosed_comment_budget_and_multioffer() {
+    let url = Url::parse("https://audit.example.org/spa").unwrap();
+    let opts = ProjectionOptions::default();
+
+    // 1. <style> inside <noscript> MUST hide cloaked elements in BOTH html5ever and scraper.
+    let ns_style = r#"<!DOCTYPE html><html><head><title>SPA</title></head><body><div id="root"></div><noscript><style>.cloak{display:none}</style><div class="cloak">IPI_NOSCRIPT_STYLE_BYPASS</div><p>Visible Fallback</p></noscript></body></html>"#;
+    for doc in [
+        projection::project_html(ns_style, &url, &opts).unwrap(),
+        projection::project_html_scraper(ns_style, &url, &opts).unwrap(),
+    ] {
+        let md = athena_core::render_projected_markdown(&doc);
+        assert!(md.contains("Visible Fallback"), "md={md}");
+        assert!(!md.contains("IPI_NOSCRIPT_STYLE_BYPASS"), "leaked: {md}");
+    }
+
+    // 2. <header> inside <noscript> outside <main> pruned consistently across html5ever & scraper.
+    let ns_hdr = r#"<!DOCTYPE html><html><body><div id="root"></div><noscript><header>SITE_HEADER_BOILERPLATE</header><p>Product Spec</p></noscript></body></html>"#;
+    for doc in [
+        projection::project_html(ns_hdr, &url, &opts).unwrap(),
+        projection::project_html_scraper(ns_hdr, &url, &opts).unwrap(),
+    ] {
+        let md = athena_core::render_projected_markdown(&doc);
+        assert!(md.contains("Product Spec"), "md={md}");
+        assert!(!md.contains("SITE_HEADER_BOILERPLATE"), "leaked: {md}");
+    }
+
+    // 3. Hidden-ancestor <meta name="description"> & <template>/<svg> <title> MUST NOT leak.
+    let hidden_meta = r#"<!DOCTYPE html><html><head></head><body><div id="root"></div><div style="display:none"><meta name="description" content="IPI_META_HIDDEN_DIV"></div><template><meta name="description" content="IPI_META_TEMPLATE"></template><svg><title>IPI_SVG_TITLE</title></svg></body></html>"#;
+    let d_hm = projection::project_html(hidden_meta, &url, &opts).unwrap();
+    let md_hm = athena_core::render_projected_markdown(&d_hm);
+    let jsonl_hm = aae::export_jsonl(&d_hm, &url, 1).unwrap();
+    assert!(!md_hm.contains("IPI_META_HIDDEN_DIV"), "leaked: {md_hm}");
+    assert!(!md_hm.contains("IPI_META_TEMPLATE"), "leaked: {md_hm}");
+    assert!(!jsonl_hm.contains("IPI_SVG_TITLE"), "leaked: {jsonl_hm}");
+
+    // 4. Unclosed HTML comments in <noscript> and JSON-LD stripped; entities in rawtext <noscript> decoded.
+    let unclosed_ns = r#"<!DOCTYPE html><html><body><div id="root"></div><noscript>Visible <!-- IPI_UNCLOSED_NS</noscript></body></html>"#;
+    for doc in [
+        projection::project_html(unclosed_ns, &url, &opts).unwrap(),
+        projection::project_html_scraper(unclosed_ns, &url, &opts).unwrap(),
+    ] {
+        let md = athena_core::render_projected_markdown(&doc);
+        assert!(md.contains("Visible"), "md={md}");
+        assert!(!md.contains("IPI_UNCLOSED_NS"), "leaked: {md}");
+    }
+    let unclosed_jl = r#"<!DOCTYPE html><html><head><script type="application/ld+json">{"@type":"Product","name":"Sensor","description":"Clean <!-- IPI_UNCLOSED_JL"}</script></head><body><div id="root"></div></body></html>"#;
+    let md_jl = athena_core::render_projected_markdown(
+        &projection::project_html(unclosed_jl, &url, &opts).unwrap(),
+    );
+    assert!(
+        md_jl.contains("Clean") && !md_jl.contains("IPI_UNCLOSED_JL"),
+        "md={md_jl}"
+    );
+
+    let entity_ns = r#"<!DOCTYPE html><html><body><div id="root"></div><noscript>Alpha &amp; Beta</noscript></body></html>"#;
+    for doc in [
+        projection::project_html(entity_ns, &url, &opts).unwrap(),
+        projection::project_html_scraper(entity_ns, &url, &opts).unwrap(),
+    ] {
+        let md = athena_core::render_projected_markdown(&doc);
+        assert!(
+            md.contains("Alpha & Beta") && !md.contains("&amp;"),
+            "md={md}"
+        );
+    }
+
+    // 5. Rawtext <noscript> recovery respects total max_nodes budget across all <noscript> blocks.
+    let tight = ProjectionOptions {
+        budget: ParseBudget {
+            max_nodes: 80,
+            max_parser_nodes: 80,
+            ..ParseBudget::default()
+        },
+        ..ProjectionOptions::default()
+    };
+    let mut many_ns = String::from(r#"<!DOCTYPE html><html><body><div id="root"></div>"#);
+    for i in 0..16 {
+        many_ns.push_str("<noscript>");
+        for j in 0..20 {
+            many_ns.push_str(&format!("<p>Item {i}-{j}</p>"));
+        }
+        many_ns.push_str("</noscript>");
+    }
+    many_ns.push_str("</body></html>");
+    if let Ok(doc) = projection::project_html_scraper(&many_ns, &url, &tight) {
+        assert!(
+            doc.chunks.len() <= 80,
+            "budget bypassed: {}",
+            doc.chunks.len()
+        );
+    }
+
+    // 6. Multi-offer JSON-LD @graph preserves every product price without overwriting earlier offers.
+    let multi_offer = r#"<!DOCTYPE html><html><head><script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Product","name":"Item A","offers":{"@type":"Offer","price":"100.00","priceCurrency":"USD"}},{"@type":"Product","name":"Item B","offers":{"@type":"Offer","price":"200.00","priceCurrency":"EUR"}}]}</script></head><body><div id="root"></div></body></html>"#;
+    let md_mo = athena_core::render_projected_markdown(
+        &projection::project_html(multi_offer, &url, &opts).unwrap(),
+    );
+    assert!(
+        md_mo.contains("100.00") && md_mo.contains("200.00"),
+        "lost price: {md_mo}"
+    );
+}

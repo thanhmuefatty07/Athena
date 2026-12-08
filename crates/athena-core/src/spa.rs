@@ -7,8 +7,10 @@ use crate::table::CompactGroundedTable;
 
 pub(crate) const MAX_SPA_NOSCRIPT_NODES: usize = 16;
 pub(crate) const MAX_SPA_JSONLD_NODES: usize = 8;
+pub(crate) const MAX_SPA_META_NODES: usize = 16;
 pub(crate) const MAX_SPA_FRAGMENT_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_SPA_META_DESCRIPTION_BYTES: usize = 2_048;
+const MAX_SPA_RAW_TEXT_NODES: usize = 4_096;
 const MAX_SPA_JSONLD_FIELDS: usize = 24;
 const MAX_SPA_JSONLD_DEPTH: usize = 8;
 
@@ -119,6 +121,13 @@ pub(crate) fn contains_metadata_ipi_pattern(text: &str) -> bool {
     PATTERNS.iter().any(|pat| norm.contains(pat))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SpaAncestorState {
+    pub bg: CssColor,
+    pub hidden: bool,
+    pub in_main: bool,
+}
+
 pub(crate) fn collect_raw_text_bounded<D: DomAdapter>(
     dom: &D,
     root: D::NodeId,
@@ -126,12 +135,17 @@ pub(crate) fn collect_raw_text_bounded<D: DomAdapter>(
 ) -> String {
     let mut out = String::new();
     let mut stack = Vec::new();
+    let mut visited = 0usize;
     let mut c = dom.last_child(root);
     while let Some(child) = c {
         stack.push(child);
         c = dom.prev_sibling(child);
     }
     while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > MAX_SPA_RAW_TEXT_NODES {
+            break;
+        }
         match dom.kind(node) {
             DomNodeKind::Text => {
                 if let Some(t) = dom.text(node) {
@@ -165,7 +179,7 @@ pub(crate) fn ancestor_visibility_for_spa_node<D: DomAdapter>(
     sanitizer: &SanitizerContext,
     initial_bg: CssColor,
     allow_head_ancestor: bool,
-) -> Option<(CssColor, bool)> {
+) -> Option<SpaAncestorState> {
     let mut chain = Vec::new();
     let mut cur = Some(target);
     let mut hops = 0usize;
@@ -210,12 +224,20 @@ pub(crate) fn ancestor_visibility_for_spa_node<D: DomAdapter>(
         if strip_ipi {
             let san = sanitizer.inspect_element(dom, id, bg);
             if san.hidden {
-                return Some((bg, true));
+                return Some(SpaAncestorState {
+                    bg,
+                    hidden: true,
+                    in_main,
+                });
             }
             bg = san.child_bg;
         }
     }
-    Some((bg, false))
+    Some(SpaAncestorState {
+        bg,
+        hidden: false,
+        in_main,
+    })
 }
 
 fn canonical_dedup_key(text: &str) -> String {

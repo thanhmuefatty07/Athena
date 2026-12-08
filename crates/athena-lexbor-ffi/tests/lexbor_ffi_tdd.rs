@@ -582,3 +582,48 @@ fn p0_1_and_p0_2_lexbor_parity_for_spa_recovery_and_malformed_nested_wrappers() 
         assert!(m_md.contains(tok), "lexbor missing `{tok}` in:\n{m_md}");
     }
 }
+#[test]
+fn p0_1_and_p0_2_lexbor_noscript_style_ipi_header_parity_and_10k_wrapper_bomb() {
+    let url = Url::parse("https://audit.example.org/spa").unwrap();
+    let opts = ProjectionOptions::default();
+    let lexbor = LexborParserBackend::new();
+
+    let html_style = r#"<!DOCTYPE html><html><head><title>SPA</title></head><body><div id="root"></div><noscript><style>.cloak{display:none}</style><div class="cloak">IPI_LXB_NS_STYLE</div><p>Visible Fallback</p></noscript></body></html>"#;
+    let md_lx = athena_core::render_projected_markdown(
+        &lexbor.parse_projected(html_style, &url, &opts).unwrap(),
+    );
+    assert!(md_lx.contains("Visible Fallback"), "md_lx={md_lx}");
+    assert!(!md_lx.contains("IPI_LXB_NS_STYLE"), "leaked: {md_lx}");
+
+    let html_hdr = r#"<!DOCTYPE html><html><body><div id="root"></div><noscript><header>HDR_BOILERPLATE</header><p>Spec</p></noscript></body></html>"#;
+    let md_h5 = athena_core::render_projected_markdown(
+        &athena_core::projection::project_html(html_hdr, &url, &opts).unwrap(),
+    );
+    let md_lh = athena_core::render_projected_markdown(
+        &lexbor.parse_projected(html_hdr, &url, &opts).unwrap(),
+    );
+    assert_eq!(
+        md_h5.contains("HDR_BOILERPLATE"),
+        md_lh.contains("HDR_BOILERPLATE")
+    );
+    assert!(!md_lh.contains("HDR_BOILERPLATE"), "md_lh={md_lh}");
+
+    let handle = std::thread::Builder::new()
+        .name("p0-2-lexbor-10k-bomb".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let lb = LexborParserBackend::new();
+            let bomb = format!(
+                "<html><body>{}<p>DeepLeaf</p>{}<p>AfterTail</p></body></html>",
+                "<div>".repeat(10_000),
+                "</div>".repeat(10_000)
+            );
+            let doc = lb.parse_projected(&bomb, &url, &opts).unwrap();
+            assert!(
+                doc.depth_clipped_nodes > 0,
+                "lexbor must clip 10k wrapper bomb"
+            );
+        })
+        .unwrap();
+    handle.join().unwrap();
+}

@@ -251,6 +251,26 @@ pub fn run_uds_daemon_server(
     max_connections: usize,
     idle_timeout_secs: u64,
 ) -> GatewayResult<()> {
+    run_uds_daemon_server_with_options(
+        socket,
+        pid_file,
+        max_connections,
+        idle_timeout_secs,
+        DEFAULT_GATEWAY_MAX_BODY_BYTES,
+        10_000,
+        false,
+    )
+}
+
+fn run_uds_daemon_server_with_options(
+    socket: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
+    max_connections: usize,
+    idle_timeout_secs: u64,
+    max_body_bytes: usize,
+    backend_timeout_ms: u64,
+    allow_raw_html: bool,
+) -> GatewayResult<()> {
     let socket_path = socket.unwrap_or_else(default_socket_path);
     let mut cfg = UdsConfig::new(socket_path);
     if let Some(pf) = pid_file {
@@ -267,9 +287,9 @@ pub fn run_uds_daemon_server(
 
     let engine = build_default_gateway_engine(
         *blake3::hash(b"athenad-local-ephemeral-seed").as_bytes(),
-        DEFAULT_GATEWAY_MAX_BODY_BYTES,
-        10_000,
-        false,
+        max_body_bytes.clamp(1024, HARD_GATEWAY_MAX_BODY_BYTES),
+        backend_timeout_ms.max(1),
+        allow_raw_html,
     );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -413,11 +433,14 @@ pub fn run_athenad_cli() -> ExitCode {
     };
 
     let res = if cli.uds_only {
-        run_uds_daemon_server(
+        run_uds_daemon_server_with_options(
             cli.socket,
             cli.pid_file,
             cli.max_concurrent,
             cli.idle_timeout_secs,
+            cli.max_body_bytes,
+            cli.backend_timeout_ms,
+            cli.allow_raw_html,
         )
     } else {
         run_gateway_server(GatewayDaemonConfig::from(cli))

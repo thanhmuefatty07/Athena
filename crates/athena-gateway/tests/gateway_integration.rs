@@ -1171,8 +1171,12 @@ async fn all_23_live_http_routes_enforce_fail_closed_host_origin_and_auth() {
         ("POST", "/v2/qa/run"),
         ("GET", "/v2/qa/ledger"),
         ("POST", "/mcp"),
+        ("GET", "/mcp/diagnostics"),
+        ("GET", "/healthz"),
     ];
-    assert_eq!(routes.len(), 23);
+    let unique_paths: std::collections::HashSet<&str> = routes.iter().map(|(_, p)| *p).collect();
+    assert_eq!(unique_paths.len(), 23);
+    assert_eq!(routes.len(), 25);
 
     for &(method, path) in routes {
         let body = if method == "POST" {
@@ -1201,6 +1205,34 @@ async fn all_23_live_http_routes_enforce_fail_closed_host_origin_and_auth() {
         assert_eq!(
             st_origin, 403,
             "{method} {path} must reject disallowed Origin with 403"
+        );
+
+        // Evil Host header => 403 Forbidden
+        let raw_bad_host = if method == "POST" {
+            format!(
+                "POST {path} HTTP/1.1
+Host: evil.attacker.invalid
+Authorization: Bearer {hmac_tok}
+Content-Type: application/json
+Content-Length: 2
+Connection: close
+
+{{}}"
+            )
+        } else {
+            format!(
+                "GET {path} HTTP/1.1
+Host: evil.attacker.invalid
+Authorization: Bearer {hmac_tok}
+Connection: close
+
+"
+            )
+        };
+        let (st_host, _, _) = send_raw_http(addr, &raw_bad_host).await;
+        assert_eq!(
+            st_host, 403,
+            "{method} {path} must reject disallowed Host with 403"
         );
     }
 
@@ -1377,5 +1409,176 @@ async fn athenad_standalone_binary_http_auth_mcp_4tools_and_clean_sigterm_shutdo
     assert!(
         exit_status.success(),
         "athenad must exit cleanly on SIGTERM: {exit_status}"
+    );
+}
+#[tokio::test]
+async fn v2_map_rejects_cross_host_sitemap_redirect_port_pivot_404_fetch_amplification_and_dtd_injection()
+ {
+    use athena_core::BoxFuture;
+    use athena_gateway::{
+        FetchedPage, GatewayError, GatewayResult, PageFetcher, parse_sitemap_xml_bounded,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AdversarialMapFetcher {
+        pages: std::sync::Mutex<HashMap<String, FetchedPage>>,
+        sitemap_fetches: AtomicUsize,
+    }
+    impl PageFetcher for AdversarialMapFetcher {
+        fn resolve_dns<'a>(
+            &'a self,
+            _host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, GatewayResult<Vec<SocketAddr>>> {
+            Box::pin(async move {
+                Ok(vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                    port,
+                )])
+            })
+        }
+        fn fetch_page<'a>(
+            &'a self,
+            url: &'a str,
+            _tenant: &'a str,
+            _bypass_cache: bool,
+        ) -> BoxFuture<'a, GatewayResult<FetchedPage>> {
+            if url.contains("sm-") || url.contains("sitemap") {
+                self.sitemap_fetches.fetch_add(1, Ordering::AcqRel);
+            }
+            let entry = self.pages.lock().unwrap().get(url).cloned();
+            Box::pin(
+                async move { entry.ok_or_else(|| GatewayError::NotFound(format!("404 {url}"))) },
+            )
+        }
+    }
+
+    // 1. XML DTD entity injection must never leak URLs, and XML comments inside <loc> are stripped cleanly.
+    let dtd_xml = br#"<!DOCTYPE urlset [ <!ENTITY x "<url><loc>https://docs.example.org/dtd-injected</loc></url>"> ]><urlset><url><loc><!-- note -->https://docs.example.org/real</loc></url><url><loc><![CDATA[https://docs.example.org/cdata]]></loc></url></urlset>"#;
+    let parsed = parse_sitemap_xml_bounded(dtd_xml, 100).expect("valid xml");
+    assert!(!parsed.page_urls.iter().any(|u| u.contains("dtd-injected")));
+    assert!(
+        parsed
+            .page_urls
+            .iter()
+            .any(|u| u == "https://docs.example.org/real")
+    );
+    assert!(
+        parsed
+            .page_urls
+            .iter()
+            .any(|u| u == "https://docs.example.org/cdata")
+    );
+
+    // 2. Cross-host redirected sitemap & cross-port pivot URL rejected fail-closed.
+    let mut pages = HashMap::new();
+    pages.insert(
+        "https://docs.example.org/guide".to_owned(),
+        FetchedPage {
+            final_url: "https://docs.example.org/guide".to_owned(),
+            status_code: 200,
+            content_type: "text/html".to_owned(),
+            body: b"<html><body><main><p>Guide</p></main></body></html>".to_vec(),
+            headers: HashMap::new(),
+            rights_state: "R2AiInputRagOnly".to_owned(),
+            from_cache: false,
+            cost_micro_usd: 0,
+            receipt_signed: false,
+        },
+    );
+    pages.insert(
+        "https://docs.example.org/sitemap.xml".to_owned(),
+        FetchedPage {
+            final_url: "https://evil.example.net/hijacked.xml".to_owned(),
+            status_code: 200,
+            content_type: "application/xml".to_owned(),
+            body: b"<urlset><url><loc>https://docs.example.org/redirect-injected</loc></url><url><loc>http://docs.example.org:8080/internal-port</loc></url></urlset>".to_vec(),
+            headers: HashMap::new(),
+            rights_state: "R2AiInputRagOnly".to_owned(),
+            from_cache: false,
+            cost_micro_usd: 0,
+            receipt_signed: false,
+        },
+    );
+    let f1 = Arc::new(AdversarialMapFetcher {
+        pages: std::sync::Mutex::new(pages),
+        sitemap_fetches: AtomicUsize::new(0),
+    });
+    let gw1 = start_test_http_gateway(Arc::new(GatewayEngine::new(f1))).await;
+    let tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-adv", current_unix_secs());
+    let (st1, _, b1) = http_json(
+        gw1.addr,
+        "POST",
+        "/v2/map",
+        &tok,
+        &[],
+        Some(&json!({ "url": "https://docs.example.org/guide" })),
+    )
+    .await;
+    assert_eq!(st1, 200);
+    let links1: Vec<&str> = b1["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!links1.iter().any(|u| u.contains("redirect-injected")));
+    assert!(!links1.iter().any(|u| u.contains(":8080")));
+    gw1.shutdown().await;
+
+    // 3. 16 failing/404 Sitemap: entries in robots.txt still cap total fetches at MAX_SITEMAP_FETCHES.
+    let mut pages2 = HashMap::new();
+    pages2.insert(
+        "https://docs.example.org/guide".to_owned(),
+        FetchedPage {
+            final_url: "https://docs.example.org/guide".to_owned(),
+            status_code: 200,
+            content_type: "text/html".to_owned(),
+            body: b"<html><body><main><p>Guide</p></main></body></html>".to_vec(),
+            headers: HashMap::new(),
+            rights_state: "R2AiInputRagOnly".to_owned(),
+            from_cache: false,
+            cost_micro_usd: 0,
+            receipt_signed: false,
+        },
+    );
+    let mut robots = String::from("User-agent: *\nAllow: /\n");
+    for i in 0..16 {
+        robots.push_str(&format!("Sitemap: https://docs.example.org/sm-{i}.xml\n"));
+    }
+    pages2.insert(
+        "https://docs.example.org/robots.txt".to_owned(),
+        FetchedPage {
+            final_url: "https://docs.example.org/robots.txt".to_owned(),
+            status_code: 200,
+            content_type: "text/plain".to_owned(),
+            body: robots.into_bytes(),
+            headers: HashMap::new(),
+            rights_state: "R2AiInputRagOnly".to_owned(),
+            from_cache: false,
+            cost_micro_usd: 0,
+            receipt_signed: false,
+        },
+    );
+    let f2 = Arc::new(AdversarialMapFetcher {
+        pages: std::sync::Mutex::new(pages2),
+        sitemap_fetches: AtomicUsize::new(0),
+    });
+    let gw2 = start_test_http_gateway(Arc::new(GatewayEngine::new(Arc::clone(&f2) as _))).await;
+    let (st2, _, _) = http_json(
+        gw2.addr,
+        "POST",
+        "/v2/map",
+        &tok,
+        &[],
+        Some(&json!({ "url": "https://docs.example.org/guide" })),
+    )
+    .await;
+    assert_eq!(st2, 200);
+    gw2.shutdown().await;
+    assert!(
+        f2.sitemap_fetches.load(Ordering::Acquire) <= athena_gateway::MAX_SITEMAP_FETCHES,
+        "404 sitemaps bypassed MAX_SITEMAP_FETCHES"
     );
 }

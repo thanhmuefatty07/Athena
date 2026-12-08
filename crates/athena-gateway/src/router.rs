@@ -16,7 +16,7 @@ use athena_core::{
 };
 use athena_legal::{
     AcquisitionResult, AcquisitionStatus, FetchOptions, PreferenceSignals, Purpose, RightsState,
-    ZeroBypassAcquirer, classify_rights_state, evaluate_ai_preferences, merge_html_meta_signals,
+    ZeroBypassAcquirer, classify_rights_state, evaluate_ai_preferences,
 };
 use athena_net::bandit::{CusumDriftDetector, Exp3Fixed, FetchOutcomeKind, SoftBlockDetector};
 use athena_net::cache::{
@@ -37,6 +37,8 @@ use url::Url;
 const MAX_DOMAIN_BANDIT_ENTRIES: usize = 1_024;
 const DEFAULT_BANDIT_GAMMA: f64 = 0.10;
 const DEFAULT_BANDIT_ALPHA_MIX: f64 = 0.02;
+const INTERNAL_FINAL_URL_HEADER: &str = "x-athena-internal-final-url";
+const INTERNAL_RECEIPT_SIGNED_HEADER: &str = "x-athena-internal-receipt-signed";
 
 /// Acquisition tier selected by [`TieredAcquisitionRouter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -299,6 +301,7 @@ pub struct RouterCostSnapshot {
 #[derive(Debug, Default)]
 struct AtomicCostCounters {
     total_cost_usd_micro: AtomicU64,
+    session_budget_allocated_usd_micro: AtomicU64,
     tier0_hits: AtomicU64,
     tier0_cost_usd_micro: AtomicU64,
     tier1_attempts: AtomicU64,
@@ -425,6 +428,100 @@ impl BoundedDomainBandits {
             .unwrap_or_else(|| unreachable!("inserted above"))
     }
 }
+/// RAII reservation guard preventing concurrent TOCTOU session budget overruns across `.await`.
+struct SessionBudgetGuard<'a> {
+    allocated: &'a AtomicU64,
+    reserved: u64,
+    active: bool,
+}
+
+impl SessionBudgetGuard<'_> {
+    fn settle(mut self, actual_cost: u64) {
+        if self.active {
+            if actual_cost >= self.reserved {
+                let extra = actual_cost - self.reserved;
+                if extra > 0 {
+                    self.allocated.fetch_add(extra, Ordering::AcqRel);
+                }
+            } else {
+                atomic_saturating_sub(self.allocated, self.reserved - actual_cost);
+            }
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for SessionBudgetGuard<'_> {
+    fn drop(&mut self) {
+        if self.active && self.reserved > 0 {
+            atomic_saturating_sub(self.allocated, self.reserved);
+            self.active = false;
+        }
+    }
+}
+
+fn atomic_saturating_sub(target: &AtomicU64, delta: u64) {
+    let mut cur = target.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match target.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn is_cacheable_headers(headers: &HashMap<String, String>) -> bool {
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("cache-control")
+            && v.split(',')
+                .map(str::trim)
+                .any(|d| d.eq_ignore_ascii_case("no-store"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_cached_headers(
+    headers: &HashMap<String, String>,
+    final_url: &str,
+    receipt_signed: bool,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case(INTERNAL_FINAL_URL_HEADER)
+                && !k.eq_ignore_ascii_case(INTERNAL_RECEIPT_SIGNED_HEADER)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    out.push((INTERNAL_FINAL_URL_HEADER.to_owned(), final_url.to_owned()));
+    out.push((
+        INTERNAL_RECEIPT_SIGNED_HEADER.to_owned(),
+        if receipt_signed { "1" } else { "0" }.to_owned(),
+    ));
+    out
+}
+
+fn rights_rank(r: RightsState) -> u8 {
+    match r {
+        RightsState::R0DeniedOrProhibited => 0,
+        RightsState::R1SearchLinkOnly => 1,
+        RightsState::R2AiInputRagOnly => 2,
+        RightsState::R3AiTrainAndRagPermitted => 3,
+    }
+}
+
+fn combine_rights_restrictive(a: RightsState, b: RightsState) -> RightsState {
+    if rights_rank(a) <= rights_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
 /// Cost-aware multi-tier acquisition router over `TrackedSourceCache`, `ZeroBypassAcquirer`,
 /// `Exp3Fixed` + `CusumDriftDetector` + `SoftBlockDetector`, and pluggable Tier-2/Tier-3 traits.
 pub struct TieredAcquisitionRouter {
@@ -509,17 +606,46 @@ impl TieredAcquisitionRouter {
         }
     }
 
-    fn can_spend(&self, request_spent: u64, request_cap: u64, additional: u64) -> bool {
-        if request_spent.saturating_add(additional) > request_cap {
-            return false;
+    fn try_reserve_spend<'a>(
+        &'a self,
+        request_spent: u64,
+        request_cap: u64,
+        estimated: u64,
+    ) -> Option<SessionBudgetGuard<'a>> {
+        if request_spent.saturating_add(estimated) > request_cap {
+            return None;
         }
         if let Some(session_cap) = self.cost_policy.max_session_budget_usd_micro {
-            let current_session = self.counters.total_cost_usd_micro.load(Ordering::Acquire);
-            if current_session.saturating_add(additional) > session_cap {
-                return false;
+            let mut cur = self
+                .counters
+                .session_budget_allocated_usd_micro
+                .load(Ordering::Acquire);
+            loop {
+                let next = cur.checked_add(estimated)?;
+                if next > session_cap {
+                    return None;
+                }
+                match self
+                    .counters
+                    .session_budget_allocated_usd_micro
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
             }
+            Some(SessionBudgetGuard {
+                allocated: &self.counters.session_budget_allocated_usd_micro,
+                reserved: estimated,
+                active: true,
+            })
+        } else {
+            Some(SessionBudgetGuard {
+                allocated: &self.counters.session_budget_allocated_usd_micro,
+                reserved: 0,
+                active: false,
+            })
         }
-        true
     }
 
     fn observe_bandit(&self, domain: &str, tier: AcquisitionTier, success: bool, cost: u64) {
@@ -625,13 +751,18 @@ impl TieredAcquisitionRouter {
         }
     }
 
-    fn check_rendered_rights(&self, body: &[u8], purpose: Purpose) -> GatewayResult<RightsState> {
+    fn check_rendered_rights(
+        &self,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+        purpose: Purpose,
+    ) -> GatewayResult<RightsState> {
+        let mut lc_headers: HashMap<String, String> = HashMap::with_capacity(headers.len());
+        for (k, v) in headers {
+            lc_headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
         let html = String::from_utf8_lossy(body);
-        let mut sigs = PreferenceSignals {
-            robots_allowed: true,
-            ..PreferenceSignals::default()
-        };
-        merge_html_meta_signals(&mut sigs, &html);
+        let sigs = PreferenceSignals::from_headers_and_html(true, &lc_headers, Some(&html));
         let (allowed, denials) = evaluate_ai_preferences(&sigs, purpose);
         let rights = classify_rights_state(&sigs);
         if !allowed || rights == RightsState::R0DeniedOrProhibited {
@@ -675,13 +806,22 @@ impl TieredAcquisitionRouter {
             self.counters
                 .record_tier_spend(AcquisitionTier::Tier0Cache, cost);
             let mut headers = HashMap::with_capacity(cached.response_headers.len());
+            let mut cached_final_url: Option<String> = None;
+            let mut cached_receipt_signed: Option<bool> = None;
             for (k, v) in cached.response_headers {
-                headers.insert(k, v);
+                if k.eq_ignore_ascii_case(INTERNAL_FINAL_URL_HEADER) {
+                    cached_final_url = Some(v);
+                } else if k.eq_ignore_ascii_case(INTERNAL_RECEIPT_SIGNED_HEADER) {
+                    cached_receipt_signed = Some(v == "1");
+                } else {
+                    headers.insert(k, v);
+                }
             }
             let (probs, alarms) = self.domain_bandit_snapshot(&domain);
             return Ok(RoutedAcquisitionResult {
                 page: FetchedPage {
-                    final_url: canonical.url.as_str().to_owned(),
+                    final_url: cached_final_url
+                        .unwrap_or_else(|| canonical.url.as_str().to_owned()),
                     status_code: cached.status,
                     content_type: cached
                         .content_type
@@ -693,7 +833,7 @@ impl TieredAcquisitionRouter {
                         .unwrap_or_else(|| "R2AiInputRagOnly".to_owned()),
                     from_cache: true,
                     cost_micro_usd: cost,
-                    receipt_signed: true,
+                    receipt_signed: cached_receipt_signed.unwrap_or(false),
                 },
                 selected_tier: AcquisitionTier::Tier0Cache,
                 cost_usd_micro: cost,
@@ -716,14 +856,14 @@ impl TieredAcquisitionRouter {
         // 2. Tier-1 Legal HTTP (`ZeroBypassAcquirer`): ALWAYS runs first as the mandatory
         //    SSRF + RFC-9309 robots + Rights/RSL zero-bypass compliance gate.
         let est_t1 = self.cost_policy.tier1_http_base_cost_usd_micro;
-        if !self.can_spend(request_spent, request_cap, est_t1) {
+        let Some(t1_guard) = self.try_reserve_spend(request_spent, request_cap, est_t1) else {
             self.counters
                 .budget_rejections
                 .fetch_add(1, Ordering::AcqRel);
             return Err(GatewayError::Forbidden(format!(
                 "ACQUISITION_COST_BUDGET_EXCEEDED: tier1 requires {est_t1} micro-USD (cap={request_cap})"
             )));
-        }
+        };
 
         let t1_start = Instant::now();
         let mut fetch_opts = FetchOptions::new(req.purpose, req.task_id.clone());
@@ -741,6 +881,7 @@ impl TieredAcquisitionRouter {
             .cost_policy
             .tier1_http_base_cost_usd_micro
             .saturating_add(acq.cost_micro_usd);
+        t1_guard.settle(t1_cost);
         request_spent = request_spent.saturating_add(t1_cost);
         self.counters
             .record_tier_spend(AcquisitionTier::Tier1Http, t1_cost);
@@ -800,12 +941,12 @@ impl TieredAcquisitionRouter {
 
         if t1_outcome == FetchOutcomeKind::Success {
             self.observe_bandit(&domain, AcquisitionTier::Tier1Http, true, t1_cost);
-            if !req.bypass_cache {
-                let resp_headers: Vec<(String, String)> = acq
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
+            if !req.bypass_cache && is_cacheable_headers(&acq.headers) {
+                let resp_headers = build_cached_headers(
+                    &acq.headers,
+                    canonical.url.as_str(),
+                    acq.receipt.is_some(),
+                );
                 let etag = acq
                     .headers
                     .iter()
@@ -864,10 +1005,15 @@ impl TieredAcquisitionRouter {
                     let Some(ref provider) = self.tier2 else {
                         continue;
                     };
-                    let est_cost = provider
-                        .estimated_cost_usd_micro()
-                        .max(self.cost_policy.tier2_browser_default_cost_usd_micro);
-                    if !self.can_spend(request_spent, request_cap, est_cost) {
+                    let provider_est = provider.estimated_cost_usd_micro();
+                    let est_cost = if provider_est > 0 {
+                        provider_est
+                    } else {
+                        self.cost_policy.tier2_browser_default_cost_usd_micro
+                    };
+                    let Some(t2_guard) =
+                        self.try_reserve_spend(request_spent, request_cap, est_cost)
+                    else {
                         self.counters
                             .budget_rejections
                             .fetch_add(1, Ordering::AcqRel);
@@ -875,7 +1021,7 @@ impl TieredAcquisitionRouter {
                             "ACQUISITION_COST_BUDGET_EXCEEDED: tier2 requires {est_cost} micro-USD (spent={request_spent}, cap={request_cap})"
                         );
                         continue;
-                    }
+                    };
                     let trigger = if acq.status == AcquisitionStatus::Ok {
                         BrowserRenderTrigger::EmptyJsShell
                     } else {
@@ -894,12 +1040,32 @@ impl TieredAcquisitionRouter {
                     let elapsed = t_start.elapsed().as_millis() as u64;
                     match t2_res {
                         Ok(resp) => {
-                            let actual_cost = resp
-                                .cost_usd_micro
-                                .unwrap_or(self.cost_policy.tier2_browser_default_cost_usd_micro);
+                            let actual_cost = resp.cost_usd_micro.unwrap_or(est_cost);
+                            t2_guard.settle(actual_cost);
                             request_spent = request_spent.saturating_add(actual_cost);
                             self.counters
                                 .record_tier_spend(AcquisitionTier::Tier2Browser, actual_cost);
+                            if validate_and_canonicalize_url(
+                                resp.final_url.as_str(),
+                                &self.ssrf_policy,
+                            )
+                            .is_err()
+                            {
+                                self.counters
+                                    .legal_denials_no_escalation
+                                    .fetch_add(1, Ordering::AcqRel);
+                                return Err(GatewayError::Forbidden(format!(
+                                    "ZERO_BYPASS_RENDERED_SSRF_BLOCKED: final_url={}",
+                                    resp.final_url
+                                )));
+                            }
+                            if resp.body.len() > req.max_body_bytes {
+                                return Err(GatewayError::PayloadTooLarge(format!(
+                                    "tier2 body {} bytes exceeds {} byte budget",
+                                    resp.body.len(),
+                                    req.max_body_bytes
+                                )));
+                            }
                             let outcome = self.classify_body_outcome(
                                 &resp.final_url,
                                 resp.status_code,
@@ -916,21 +1082,35 @@ impl TieredAcquisitionRouter {
                                 elapsed_ms: elapsed,
                             });
                             if outcome == FetchOutcomeKind::Success {
-                                let rendered_rights =
-                                    self.check_rendered_rights(&resp.body, req.purpose)?;
-                                let _ = rendered_rights;
+                                let rendered_rights = self.check_rendered_rights(
+                                    &resp.headers,
+                                    &resp.body,
+                                    req.purpose,
+                                )?;
+                                let effective_rights = if matches!(
+                                    acq.status,
+                                    AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
+                                ) && acq.rights_state
+                                    != RightsState::R0DeniedOrProhibited
+                                {
+                                    combine_rights_restrictive(acq.rights_state, rendered_rights)
+                                } else {
+                                    rendered_rights
+                                };
+                                let rights_label = format!("{effective_rights:?}");
                                 self.observe_bandit(
                                     &domain,
                                     AcquisitionTier::Tier2Browser,
                                     true,
                                     actual_cost,
                                 );
-                                if !req.bypass_cache {
-                                    let resp_headers: Vec<(String, String)> = resp
-                                        .headers
-                                        .iter()
-                                        .map(|(k, v)| (k.clone(), v.clone()))
-                                        .collect();
+                                let final_url_str = resp.final_url.as_str().to_owned();
+                                if !req.bypass_cache && is_cacheable_headers(&resp.headers) {
+                                    let resp_headers = build_cached_headers(
+                                        &resp.headers,
+                                        &final_url_str,
+                                        acq.receipt.is_some(),
+                                    );
                                     let cached = CachedSource::from_http_response(
                                         resp.status_code,
                                         Some(resp.content_type.clone()),
@@ -939,32 +1119,19 @@ impl TieredAcquisitionRouter {
                                         &[],
                                         Bytes::from(resp.body.clone()),
                                         now_unix_ms(),
-                                        Some(
-                                            if acq.rights_state == RightsState::R0DeniedOrProhibited
-                                            {
-                                                "R2AiInputRagOnly".to_owned()
-                                            } else {
-                                                format!("{:?}", acq.rights_state)
-                                            },
-                                        ),
+                                        Some(rights_label.clone()),
                                     );
                                     let _ = self.cache.insert(source_key, cached, now_unix_ms());
                                 }
                                 let (probs, alarms) = self.domain_bandit_snapshot(&domain);
                                 return Ok(RoutedAcquisitionResult {
                                     page: FetchedPage {
-                                        final_url: resp.final_url.as_str().to_owned(),
+                                        final_url: final_url_str,
                                         status_code: resp.status_code,
                                         content_type: resp.content_type,
                                         body: resp.body,
                                         headers: resp.headers,
-                                        rights_state: if acq.rights_state
-                                            == RightsState::R0DeniedOrProhibited
-                                        {
-                                            "R2AiInputRagOnly".to_owned()
-                                        } else {
-                                            format!("{:?}", acq.rights_state)
-                                        },
+                                        rights_state: rights_label,
                                         from_cache: false,
                                         cost_micro_usd: request_spent,
                                         receipt_signed: acq.receipt.is_some(),
@@ -985,7 +1152,8 @@ impl TieredAcquisitionRouter {
                             last_error_reason = format!("tier2 soft-blocked ({outcome:?})");
                         }
                         Err(err) => {
-                            let fail_cost = self.cost_policy.tier2_browser_default_cost_usd_micro;
+                            let fail_cost = est_cost;
+                            t2_guard.settle(fail_cost);
                             request_spent = request_spent.saturating_add(fail_cost);
                             self.counters
                                 .record_tier_spend(AcquisitionTier::Tier2Browser, fail_cost);
@@ -1011,10 +1179,15 @@ impl TieredAcquisitionRouter {
                     let Some(ref provider) = self.tier3 else {
                         continue;
                     };
-                    let est_cost = provider
-                        .estimated_cost_usd_micro()
-                        .max(self.cost_policy.tier3_external_default_cost_usd_micro);
-                    if !self.can_spend(request_spent, request_cap, est_cost) {
+                    let provider_est = provider.estimated_cost_usd_micro();
+                    let est_cost = if provider_est > 0 {
+                        provider_est
+                    } else {
+                        self.cost_policy.tier3_external_default_cost_usd_micro
+                    };
+                    let Some(t3_guard) =
+                        self.try_reserve_spend(request_spent, request_cap, est_cost)
+                    else {
                         self.counters
                             .budget_rejections
                             .fetch_add(1, Ordering::AcqRel);
@@ -1022,7 +1195,7 @@ impl TieredAcquisitionRouter {
                             "ACQUISITION_COST_BUDGET_EXCEEDED: tier3 requires {est_cost} micro-USD (spent={request_spent}, cap={request_cap})"
                         );
                         continue;
-                    }
+                    };
                     let t_start = Instant::now();
                     let t3_res = provider
                         .fetch_external(Tier3ExternalRequest {
@@ -1036,12 +1209,32 @@ impl TieredAcquisitionRouter {
                     let elapsed = t_start.elapsed().as_millis() as u64;
                     match t3_res {
                         Ok(resp) => {
-                            let actual_cost = resp
-                                .cost_usd_micro
-                                .unwrap_or(self.cost_policy.tier3_external_default_cost_usd_micro);
+                            let actual_cost = resp.cost_usd_micro.unwrap_or(est_cost);
+                            t3_guard.settle(actual_cost);
                             request_spent = request_spent.saturating_add(actual_cost);
                             self.counters
                                 .record_tier_spend(AcquisitionTier::Tier3External, actual_cost);
+                            if validate_and_canonicalize_url(
+                                resp.final_url.as_str(),
+                                &self.ssrf_policy,
+                            )
+                            .is_err()
+                            {
+                                self.counters
+                                    .legal_denials_no_escalation
+                                    .fetch_add(1, Ordering::AcqRel);
+                                return Err(GatewayError::Forbidden(format!(
+                                    "ZERO_BYPASS_RENDERED_SSRF_BLOCKED: final_url={}",
+                                    resp.final_url
+                                )));
+                            }
+                            if resp.body.len() > req.max_body_bytes {
+                                return Err(GatewayError::PayloadTooLarge(format!(
+                                    "tier3 body {} bytes exceeds {} byte budget",
+                                    resp.body.len(),
+                                    req.max_body_bytes
+                                )));
+                            }
                             let outcome = self.classify_body_outcome(
                                 &resp.final_url,
                                 resp.status_code,
@@ -1058,21 +1251,35 @@ impl TieredAcquisitionRouter {
                                 elapsed_ms: elapsed,
                             });
                             if outcome == FetchOutcomeKind::Success {
-                                let rendered_rights =
-                                    self.check_rendered_rights(&resp.body, req.purpose)?;
-                                let _ = rendered_rights;
+                                let rendered_rights = self.check_rendered_rights(
+                                    &resp.headers,
+                                    &resp.body,
+                                    req.purpose,
+                                )?;
+                                let effective_rights = if matches!(
+                                    acq.status,
+                                    AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
+                                ) && acq.rights_state
+                                    != RightsState::R0DeniedOrProhibited
+                                {
+                                    combine_rights_restrictive(acq.rights_state, rendered_rights)
+                                } else {
+                                    rendered_rights
+                                };
+                                let rights_label = format!("{effective_rights:?}");
                                 self.observe_bandit(
                                     &domain,
                                     AcquisitionTier::Tier3External,
                                     true,
                                     actual_cost,
                                 );
-                                if !req.bypass_cache {
-                                    let resp_headers: Vec<(String, String)> = resp
-                                        .headers
-                                        .iter()
-                                        .map(|(k, v)| (k.clone(), v.clone()))
-                                        .collect();
+                                let final_url_str = resp.final_url.as_str().to_owned();
+                                if !req.bypass_cache && is_cacheable_headers(&resp.headers) {
+                                    let resp_headers = build_cached_headers(
+                                        &resp.headers,
+                                        &final_url_str,
+                                        acq.receipt.is_some(),
+                                    );
                                     let cached = CachedSource::from_http_response(
                                         resp.status_code,
                                         Some(resp.content_type.clone()),
@@ -1081,32 +1288,19 @@ impl TieredAcquisitionRouter {
                                         &[],
                                         Bytes::from(resp.body.clone()),
                                         now_unix_ms(),
-                                        Some(
-                                            if acq.rights_state == RightsState::R0DeniedOrProhibited
-                                            {
-                                                "R2AiInputRagOnly".to_owned()
-                                            } else {
-                                                format!("{:?}", acq.rights_state)
-                                            },
-                                        ),
+                                        Some(rights_label.clone()),
                                     );
                                     let _ = self.cache.insert(source_key, cached, now_unix_ms());
                                 }
                                 let (probs, alarms) = self.domain_bandit_snapshot(&domain);
                                 return Ok(RoutedAcquisitionResult {
                                     page: FetchedPage {
-                                        final_url: resp.final_url.as_str().to_owned(),
+                                        final_url: final_url_str,
                                         status_code: resp.status_code,
                                         content_type: resp.content_type,
                                         body: resp.body,
                                         headers: resp.headers,
-                                        rights_state: if acq.rights_state
-                                            == RightsState::R0DeniedOrProhibited
-                                        {
-                                            "R2AiInputRagOnly".to_owned()
-                                        } else {
-                                            format!("{:?}", acq.rights_state)
-                                        },
+                                        rights_state: rights_label,
                                         from_cache: false,
                                         cost_micro_usd: request_spent,
                                         receipt_signed: acq.receipt.is_some(),
@@ -1127,7 +1321,8 @@ impl TieredAcquisitionRouter {
                             last_error_reason = format!("tier3 soft-blocked ({outcome:?})");
                         }
                         Err(err) => {
-                            let fail_cost = self.cost_policy.tier3_external_default_cost_usd_micro;
+                            let fail_cost = est_cost;
+                            t3_guard.settle(fail_cost);
                             request_spent = request_spent.saturating_add(fail_cost);
                             self.counters
                                 .record_tier_spend(AcquisitionTier::Tier3External, fail_cost);
@@ -1731,5 +1926,267 @@ mod tests {
             .await
             .expect_err("rendered noai must fail closed");
         assert!(err.to_string().contains("ZERO_BYPASS_RENDERED_DENIED"));
+    }
+
+    struct CustomTier2 {
+        calls: AtomicUsize,
+        final_url: Url,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+        delay_ms: u64,
+        cost: u64,
+    }
+
+    impl Tier2BrowserProvider for CustomTier2 {
+        fn name(&self) -> &'static str {
+            "custom-tier2"
+        }
+
+        fn estimated_cost_usd_micro(&self) -> u64 {
+            self.cost
+        }
+
+        fn fetch_rendered<'a>(
+            &'a self,
+            _request: Tier2BrowserRequest,
+        ) -> BoxFuture<'a, GatewayResult<Tier2BrowserResponse>> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let final_url = self.final_url.clone();
+            let headers = self.headers.clone();
+            let body = self.body.clone();
+            let delay_ms = self.delay_ms;
+            let cost = self.cost;
+            Box::pin(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                Ok(Tier2BrowserResponse {
+                    final_url,
+                    status_code: 200,
+                    content_type: "text/html; charset=utf-8".to_owned(),
+                    body,
+                    headers,
+                    cost_usd_micro: Some(cost),
+                    provider_id: "custom-tier2".to_owned(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_budget_reservation_prevents_toctou_overrun_and_enforces_rendered_ssrf_headers_and_cache()
+     {
+        let transport = Arc::new(ScriptedTransport::new());
+        transport.insert(
+            "https://hard.example.org/robots.txt",
+            200,
+            vec![("content-type", "text/plain")],
+            b"User-agent: *\nAllow: /\n",
+        );
+        transport.insert(
+            "https://hard.example.org/app",
+            200,
+            vec![("content-type", "text/html; charset=utf-8")],
+            b"<html><body><div id=\"root\"></div></body></html>",
+        );
+
+        // 1. Concurrent session budget cap (2000 micro-USD) allows at most 1 Tier-2 call (1500).
+        let t2_slow = Arc::new(CustomTier2 {
+            calls: AtomicUsize::new(0),
+            final_url: Url::parse("https://hard.example.org/app").unwrap(),
+            headers: HashMap::new(),
+            body: b"<html><body><main><h1>Hydrated</h1><p>Body.</p></main></body></html>".to_vec(),
+            delay_ms: 40,
+            cost: 1_500,
+        });
+        let router_race = Arc::new(
+            TieredAcquisitionRouter::new(
+                make_acquirer(Arc::clone(&transport)),
+                SsrfPolicy::strict(),
+                CacheConfig::disabled(),
+                RouterCostPolicy {
+                    max_session_budget_usd_micro: Some(2_000),
+                    ..RouterCostPolicy::default()
+                },
+            )
+            .with_tier2_browser(Arc::clone(&t2_slow) as _),
+        );
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let r = Arc::clone(&router_race);
+            tasks.push(tokio::spawn(async move {
+                let mut req = RoutedAcquisitionRequest::new("https://hard.example.org/app", "t1");
+                req.bypass_cache = true;
+                r.acquire(req).await
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+        assert!(
+            router_race.cost_snapshot().total_cost_usd_micro <= 2_000,
+            "session budget exceeded: {:?}",
+            router_race.cost_snapshot()
+        );
+        assert_eq!(t2_slow.calls.load(Ordering::Acquire), 1);
+
+        // 2. Rendered SSRF final_url blocked fail-closed without escalating to Tier-3.
+        let t2_ssrf = Arc::new(CustomTier2 {
+            calls: AtomicUsize::new(0),
+            final_url: Url::parse("http://169.254.169.254/latest/meta-data/").unwrap(),
+            headers: HashMap::new(),
+            body: b"<html><body><main><h1>IMDS</h1></main></body></html>".to_vec(),
+            delay_ms: 0,
+            cost: 1_500,
+        });
+        let t3_never = Arc::new(StubTier3::ok(5_000, "<html><body><p>ok</p></body></html>"));
+        let r_ssrf = TieredAcquisitionRouter::new(
+            make_acquirer(Arc::clone(&transport)),
+            SsrfPolicy::strict(),
+            CacheConfig::default(),
+            RouterCostPolicy::default(),
+        )
+        .with_tier2_browser(t2_ssrf)
+        .with_tier3_external(Arc::clone(&t3_never) as _);
+        let err_ssrf = r_ssrf
+            .acquire(RoutedAcquisitionRequest::new(
+                "https://hard.example.org/app",
+                "t1",
+            ))
+            .await
+            .expect_err("SSRF final_url must fail closed");
+        assert!(
+            err_ssrf
+                .to_string()
+                .contains("ZERO_BYPASS_RENDERED_SSRF_BLOCKED")
+        );
+        assert_eq!(t3_never.calls.load(Ordering::Acquire), 0);
+
+        // 3. Rendered X-Robots-Tag: noai HTTP header denied fail-closed without escalating to Tier-3.
+        let mut noai_hdrs = HashMap::new();
+        noai_hdrs.insert("X-Robots-Tag".to_owned(), "noai".to_owned());
+        let t2_noai = Arc::new(CustomTier2 {
+            calls: AtomicUsize::new(0),
+            final_url: Url::parse("https://hard.example.org/app").unwrap(),
+            headers: noai_hdrs,
+            body: b"<html><body><main><h1>Private</h1><p>Secret.</p></main></body></html>".to_vec(),
+            delay_ms: 0,
+            cost: 1_500,
+        });
+        let r_noai = TieredAcquisitionRouter::new(
+            make_acquirer(Arc::clone(&transport)),
+            SsrfPolicy::strict(),
+            CacheConfig::default(),
+            RouterCostPolicy::default(),
+        )
+        .with_tier2_browser(t2_noai)
+        .with_tier3_external(Arc::clone(&t3_never) as _);
+        let err_noai = r_noai
+            .acquire(RoutedAcquisitionRequest::new(
+                "https://hard.example.org/app",
+                "t1",
+            ))
+            .await
+            .expect_err("X-Robots-Tag: noai must fail closed");
+        assert!(err_noai.to_string().contains("ZERO_BYPASS_RENDERED_DENIED"));
+        assert_eq!(t3_never.calls.load(Ordering::Acquire), 0);
+
+        // 4. Oversized Tier-2 body rejected with PayloadTooLarge.
+        let t2_big = Arc::new(CustomTier2 {
+            calls: AtomicUsize::new(0),
+            final_url: Url::parse("https://hard.example.org/app").unwrap(),
+            headers: HashMap::new(),
+            body: vec![b'x'; 2_048],
+            delay_ms: 0,
+            cost: 1_500,
+        });
+        let r_big = TieredAcquisitionRouter::new(
+            make_acquirer(Arc::clone(&transport)),
+            SsrfPolicy::strict(),
+            CacheConfig::default(),
+            RouterCostPolicy::default(),
+        )
+        .with_tier2_browser(t2_big);
+        let mut req_small = RoutedAcquisitionRequest::new("https://hard.example.org/app", "t1");
+        req_small.max_body_bytes = 512;
+        assert!(matches!(
+            r_big.acquire(req_small).await,
+            Err(GatewayError::PayloadTooLarge(_))
+        ));
+
+        // 5. Tier-0 cache preserves redirected final_url AND respects Cache-Control: no-store.
+        let t2_redir = Arc::new(CustomTier2 {
+            calls: AtomicUsize::new(0),
+            final_url: Url::parse("https://hard.example.org/redirected/dest").unwrap(),
+            headers: HashMap::new(),
+            body: b"<html><body><main><h1>Moved</h1><p>Target.</p></main></body></html>".to_vec(),
+            delay_ms: 0,
+            cost: 1_500,
+        });
+        let r_cache = TieredAcquisitionRouter::new(
+            make_acquirer(Arc::clone(&transport)),
+            SsrfPolicy::strict(),
+            CacheConfig::default(),
+            RouterCostPolicy::default(),
+        )
+        .with_tier2_browser(t2_redir);
+        let first = r_cache
+            .acquire(RoutedAcquisitionRequest::new(
+                "https://hard.example.org/app",
+                "t1",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.page.final_url,
+            "https://hard.example.org/redirected/dest"
+        );
+        let second = r_cache
+            .acquire(RoutedAcquisitionRequest::new(
+                "https://hard.example.org/app",
+                "t1",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.selected_tier, AcquisitionTier::Tier0Cache);
+        assert_eq!(
+            second.page.final_url,
+            "https://hard.example.org/redirected/dest"
+        );
+        assert!(!second.page.headers.contains_key(INTERNAL_FINAL_URL_HEADER));
+
+        let mut nostore_hdrs = HashMap::new();
+        nostore_hdrs.insert("Cache-Control".to_owned(), "private, no-store".to_owned());
+        let t2_ns = Arc::new(CustomTier2 {
+            calls: AtomicUsize::new(0),
+            final_url: Url::parse("https://hard.example.org/app").unwrap(),
+            headers: nostore_hdrs,
+            body: b"<html><body><main><h1>NoStore</h1><p>Fresh.</p></main></body></html>".to_vec(),
+            delay_ms: 0,
+            cost: 1_500,
+        });
+        let r_ns = TieredAcquisitionRouter::new(
+            make_acquirer(transport),
+            SsrfPolicy::strict(),
+            CacheConfig::default(),
+            RouterCostPolicy::default(),
+        )
+        .with_tier2_browser(Arc::clone(&t2_ns) as _);
+        let _ = r_ns
+            .acquire(RoutedAcquisitionRequest::new(
+                "https://hard.example.org/app",
+                "t1",
+            ))
+            .await
+            .unwrap();
+        let _ = r_ns
+            .acquire(RoutedAcquisitionRequest::new(
+                "https://hard.example.org/app",
+                "t1",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_ns.cost_snapshot().tier0_hits, 0);
+        assert_eq!(t2_ns.calls.load(Ordering::Acquire), 2);
     }
 }
