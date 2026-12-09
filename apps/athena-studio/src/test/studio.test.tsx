@@ -523,4 +523,60 @@ describe('Athena Blueprint Studio', () => {
     expect(statusInnerAfter?.textContent).toBe('[ 200 OK ]');
     expect(statusInnerAfter?.childNodes).toHaveLength(1);
   });
+
+  it('allows technical docs prose mentioning javascript:/onerror= in dataModelUpdate while blocking prop/URL XSS', () => {
+    const validProse = validateA2uiSurfaceMessages([
+      { beginRendering: { surfaceId: 'docs-1', root: 'card-1' } },
+      {
+        surfaceUpdate: {
+          surfaceId: 'docs-1',
+          components: [
+            { id: 'card-1', component: { Card: { child: 'code-1' } } },
+            { id: 'code-1', component: { Code: { text: { path: '/doc/summary' } } } },
+          ],
+        },
+      },
+      {
+        dataModelUpdate: {
+          surfaceId: 'docs-1',
+          contents: [
+            {
+              key: 'doc',
+              valueMap: [
+                {
+                  key: 'summary',
+                  valueString: 'Avoid javascript:alert(1) URLs and onerror= handlers in templates.',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+    expect(validProse.valid).toBe(true);
+    expect(validProse.rejections).toHaveLength(0);
+
+    const blockedUrlKey = validateA2uiSurfaceMessages([
+      { beginRendering: { surfaceId: 'xss-url', root: 't1' } },
+      {
+        surfaceUpdate: {
+          surfaceId: 'xss-url',
+          components: [{ id: 't1', component: { Text: { text: { path: '/doc/sourceUrl' } } } }],
+        },
+      },
+      {
+        dataModelUpdate: {
+          surfaceId: 'xss-url',
+          contents: [
+            {
+              key: 'doc',
+              valueMap: [{ key: 'sourceUrl', valueString: 'javascript:alert(1)' }],
+            },
+          ],
+        },
+      },
+    ]);
+    expect(blockedUrlKey.valid).toBe(false);
+    expect(blockedUrlKey.rejections.some((r) => r.code === 'A2UI_XSS_PAYLOAD_REJECTED')).toBe(true);
+  });
 });

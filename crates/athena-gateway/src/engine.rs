@@ -149,7 +149,7 @@ impl PageFetcher for AcquirerPageFetcher {
                 )));
             }
             Ok(FetchedPage {
-                final_url: url.to_owned(),
+                final_url: res.final_url.as_str().to_owned(),
                 status_code: res.http_status,
                 content_type: res.content_type,
                 body: res.body,
@@ -310,80 +310,158 @@ pub struct ExtractionResultPayload {
     pub uds_result_json: Arc<str>,
 }
 
+/// Default byte budget for the in-memory extraction cache (`64 MiB`).
+pub const DEFAULT_EXTRACT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+struct CachedPayloadEntry {
+    payload: Arc<ExtractionResultPayload>,
+    approx_bytes: usize,
+}
+
 #[derive(Debug)]
 struct ExtractCacheInner {
-    map: HashMap<u64, Arc<ExtractionResultPayload>>,
-    order: VecDeque<u64>,
+    map: HashMap<[u8; 32], CachedPayloadEntry>,
+    order: VecDeque<[u8; 32]>,
+    total_bytes: usize,
 }
 
 #[derive(Debug)]
 struct BoundedExtractCache {
     max_entries: usize,
+    max_bytes: usize,
     inner: Mutex<ExtractCacheInner>,
 }
 
+fn estimate_payload_bytes(payload: &ExtractionResultPayload) -> usize {
+    let mut bytes = std::mem::size_of::<ExtractionResultPayload>()
+        + payload.url.len()
+        + payload.title.as_ref().map_or(0, String::len)
+        + payload.markdown.as_ref().map_or(0, String::len)
+        + payload.toon.as_ref().map_or(0, String::len)
+        + payload.aae_jsonl.as_ref().map_or(0, String::len)
+        + payload.raw_html.as_ref().map_or(0, String::len)
+        + payload.content_blake3.len()
+        + payload.parser_backend.len()
+        + payload.uds_result_json.len()
+        + payload.document.rendered.len();
+    for link in &payload.links {
+        bytes = bytes.saturating_add(link.len() + 24);
+    }
+    for ch in &payload.document.chunks {
+        bytes = bytes.saturating_add(ch.text.len() + 64);
+    }
+    for tbl in &payload.document.tables {
+        bytes = bytes.saturating_add(
+            tbl.caption.as_ref().map_or(0, String::len) + tbl.headers.len().saturating_mul(32) + 64,
+        );
+        for cell in &tbl.cells {
+            bytes = bytes.saturating_add(cell.text.len() + 64);
+        }
+    }
+    bytes.max(128)
+}
+
 impl BoundedExtractCache {
-    fn new(max_entries: usize) -> Self {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1024),
             inner: Mutex::new(ExtractCacheInner {
                 map: HashMap::new(),
                 order: VecDeque::new(),
+                total_bytes: 0,
             }),
         }
     }
 
-    fn get(&self, key: u64) -> Option<Arc<ExtractionResultPayload>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map
-            .get(&key)
-            .cloned()
-    }
-
-    fn insert(&self, key: u64, val: Arc<ExtractionResultPayload>) {
+    fn get(&self, key: [u8; 32]) -> Option<Arc<ExtractionResultPayload>> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = guard.map.get_mut(&key) {
-            *slot = val;
+        let hit = guard.map.get(&key).map(|e| Arc::clone(&e.payload));
+        if hit.is_some() {
+            if let Some(pos) = guard.order.iter().position(|k| *k == key) {
+                guard.order.remove(pos);
+            }
+            guard.order.push_back(key);
+        }
+        hit
+    }
+
+    fn insert(&self, key: [u8; 32], val: Arc<ExtractionResultPayload>) {
+        let approx_bytes = estimate_payload_bytes(&val);
+        if approx_bytes > self.max_bytes {
             return;
         }
-        while guard.map.len() >= self.max_entries {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev) = guard.map.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.approx_bytes);
+            if let Some(pos) = guard.order.iter().position(|k| *k == key) {
+                guard.order.remove(pos);
+            }
+        }
+        while guard.map.len() >= self.max_entries
+            || guard.total_bytes.saturating_add(approx_bytes) > self.max_bytes
+        {
             if let Some(oldest) = guard.order.pop_front() {
-                guard.map.remove(&oldest);
+                if let Some(evicted) = guard.map.remove(&oldest) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(evicted.approx_bytes);
+                }
             } else {
                 break;
             }
         }
+        guard.total_bytes = guard.total_bytes.saturating_add(approx_bytes);
         guard.order.push_back(key);
-        guard.map.insert(key, val);
+        guard.map.insert(
+            key,
+            CachedPayloadEntry {
+                payload: val,
+                approx_bytes,
+            },
+        );
     }
 }
 
 fn compute_extract_cache_key(
-    base_url: &str,
+    canonical_url: &str,
     html: &[u8],
-    formats: &[String],
+    normalized_formats: &[String],
     query: Option<&str>,
     only_main_content: bool,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    base_url.hash(&mut hasher);
-    html.hash(&mut hasher);
-    if formats.is_empty() {
-        "markdown".hash(&mut hasher);
-    } else {
-        for f in formats {
-            f.trim().hash(&mut hasher);
+    max_output_bytes: usize,
+) -> [u8; 32] {
+    let mut sorted_formats: Vec<&str> = normalized_formats.iter().map(String::as_str).collect();
+    sorted_formats.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"athena-gw-extract-cache-v2\0");
+    hasher.update(&(canonical_url.len() as u64).to_le_bytes());
+    hasher.update(canonical_url.as_bytes());
+    hasher.update(&(html.len() as u64).to_le_bytes());
+    hasher.update(html);
+    hasher.update(&(sorted_formats.len() as u64).to_le_bytes());
+    for f in sorted_formats {
+        hasher.update(&(f.len() as u64).to_le_bytes());
+        hasher.update(f.as_bytes());
+    }
+    match query.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => {
+            hasher.update(&[1u8]);
+            hasher.update(&(q.len() as u64).to_le_bytes());
+            hasher.update(q.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
         }
     }
-    query.hash(&mut hasher);
-    only_main_content.hash(&mut hasher);
-    hasher.finish()
+    hasher.update(&[u8::from(only_main_content)]);
+    hasher.update(&(max_output_bytes as u64).to_le_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 /// Core shared gateway engine powering UDS RPCs, Dual MCP, UTCP, `/v2` REST, AG-UI, and A2UI.
@@ -413,7 +491,10 @@ impl GatewayEngine {
             max_output_bytes: DEFAULT_MAX_AAE_BYTES,
             blocking_sem: Arc::new(Semaphore::new(16)),
             projection_flights: Arc::new(DetachedSingleFlight::new()),
-            extract_cache: BoundedExtractCache::new(DEFAULT_EXTRACT_CACHE_MAX),
+            extract_cache: BoundedExtractCache::new(
+                DEFAULT_EXTRACT_CACHE_MAX,
+                DEFAULT_EXTRACT_CACHE_MAX_BYTES,
+            ),
             sandbox_runtime: tokio::sync::OnceCell::new(),
             started_at_ms: now_unix_ms(),
         }
@@ -440,6 +521,18 @@ impl GatewayEngine {
     #[must_use]
     pub fn with_raw_html(mut self, allow: bool) -> Self {
         self.allow_raw_html = allow;
+        self
+    }
+
+    #[must_use]
+    pub fn with_blocking_permits(mut self, permits: usize) -> Self {
+        self.blocking_sem = Arc::new(Semaphore::new(permits.max(1)));
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes.max(128);
         self
     }
 
@@ -484,14 +577,20 @@ impl GatewayEngine {
         })
     }
 
-    /// Lazily initializes and returns the shared in-process Wasmtime WASI-P2 TOON runtime.
+    /// Lazily initializes and returns the shared in-process Wasmtime WASI-P2 TOON runtime
+    /// on a blocking thread so Cranelift compilation never stalls the Tokio reactor.
     pub async fn sandbox_runtime(&self) -> GatewayResult<&Arc<athena_sandbox::ToonFilterRuntime>> {
         self.sandbox_runtime
             .get_or_try_init(|| async {
-                let engine =
-                    athena_sandbox::SandboxEngine::new(athena_sandbox::SandboxConfig::default())?;
-                let rt = athena_sandbox::ToonFilterRuntime::new(engine)?;
-                Ok(Arc::new(rt))
+                tokio::task::spawn_blocking(|| {
+                    let engine = athena_sandbox::SandboxEngine::new(
+                        athena_sandbox::SandboxConfig::default(),
+                    )?;
+                    let rt = athena_sandbox::ToonFilterRuntime::new(engine)?;
+                    Ok::<_, GatewayError>(Arc::new(rt))
+                })
+                .await
+                .map_err(|e| GatewayError::Internal(format!("sandbox init join error: {e}")))?
             })
             .await
     }
@@ -541,7 +640,34 @@ impl GatewayEngine {
         Ok(canonical_url)
     }
 
-    /// Synchronous/inline extraction fast-path (used by UDS `extract` for low-latency RPC).
+    /// Fast-path canonical cache lookup (used by UDS `extract` to serve `< 32 KiB` cache hits inline
+    /// without spawning a blocking task).
+    #[must_use]
+    pub fn lookup_extract_cache(
+        &self,
+        html: &str,
+        base_url: &str,
+        formats: &[String],
+        query: Option<&str>,
+        only_main_content: bool,
+    ) -> Option<Arc<ExtractionResultPayload>> {
+        if html.len() > self.budget.max_html_bytes {
+            return None;
+        }
+        let parsed_url = parse_base_url(base_url).ok()?;
+        let normalized_formats = normalize_formats(formats, self.allow_raw_html).ok()?;
+        let cache_key = compute_extract_cache_key(
+            parsed_url.as_str(),
+            html.as_bytes(),
+            &normalized_formats,
+            query,
+            only_main_content,
+            self.max_output_bytes,
+        );
+        self.extract_cache.get(cache_key)
+    }
+
+    /// Synchronous/inline extraction fast-path (canonicalized cache key before lookup).
     pub fn extract_html_sync(
         &self,
         html: &str,
@@ -557,16 +683,21 @@ impl GatewayEngine {
                 self.budget.max_html_bytes
             )));
         }
-        let cache_key =
-            compute_extract_cache_key(base_url, html.as_bytes(), formats, query, only_main_content);
-        if let Some(hit) = self.extract_cache.get(cache_key) {
-            return Ok(hit);
-        }
         let parsed_url =
             parse_base_url(base_url).map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
         let normalized_formats = normalize_formats(formats, self.allow_raw_html)?;
+        let cache_key = compute_extract_cache_key(
+            parsed_url.as_str(),
+            html.as_bytes(),
+            &normalized_formats,
+            query,
+            only_main_content,
+            self.max_output_bytes,
+        );
+        if let Some(hit) = self.extract_cache.get(cache_key) {
+            return Ok(hit);
+        }
         let hash = blake3_hex(html.as_bytes());
-
         let projected = project_html_with_backend(
             html,
             &parsed_url,
@@ -585,17 +716,6 @@ impl GatewayEngine {
             self.max_output_bytes,
         )?);
         self.extract_cache.insert(cache_key, Arc::clone(&payload));
-        if parsed_url.as_str() != base_url {
-            let canonical_key = compute_extract_cache_key(
-                parsed_url.as_str(),
-                html.as_bytes(),
-                formats,
-                query,
-                only_main_content,
-            );
-            self.extract_cache
-                .insert(canonical_key, Arc::clone(&payload));
-        }
         Ok(payload)
     }
 
@@ -658,17 +778,23 @@ impl GatewayEngine {
                 self.budget.max_html_bytes
             )));
         }
-        let cache_key =
-            compute_extract_cache_key(base_url, html.as_bytes(), formats, query, only_main_content);
-        if !bypass_cache && let Some(hit) = self.extract_cache.get(cache_key) {
-            return Ok(hit);
-        }
         let parsed_url =
             parse_base_url(base_url).map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
         let normalized_formats = normalize_formats(formats, self.allow_raw_html)?;
+        let cache_key = compute_extract_cache_key(
+            parsed_url.as_str(),
+            html.as_bytes(),
+            &normalized_formats,
+            query,
+            only_main_content,
+            self.max_output_bytes,
+        );
+        if !bypass_cache && let Some(hit) = self.extract_cache.get(cache_key) {
+            return Ok(hit);
+        }
+
         let html_len = html.len();
         let hash = blake3_hex(html.as_bytes());
-
         let flight_key = format!(
             "extract:{}:{}:{only_main_content}",
             parsed_url.as_str(),
@@ -682,16 +808,19 @@ impl GatewayEngine {
         } else {
             None
         };
-        let permit = Arc::clone(&self.blocking_sem)
-            .acquire_owned()
-            .await
-            .map_err(|_| GatewayError::Internal("blocking semaphore closed".to_owned()))?;
+        let sem_for_flight = Arc::clone(&self.blocking_sem);
 
+        // Acquire blocking permit INSIDE DetachedSingleFlight so coalesced followers do NOT
+        // consume permits or starve unrelated extractions.
         let projected = self
             .projection_flights
             .call(flight_key, move || async move {
-                let _permit = permit;
+                let permit = sem_for_flight
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| CoreError::Internal("blocking semaphore closed".to_owned()))?;
                 tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     project_html_with_backend(
                         &html,
                         &url_for_flight,
@@ -706,23 +835,39 @@ impl GatewayEngine {
             .await
             .map_err(|e| GatewayError::Internal(e.to_string()))?;
 
-        let payload = Arc::new(render_formats_payload(
-            projected,
-            html_bytes_for_raw.as_deref().map_or(&[][..], str::as_bytes),
-            hash,
-            &parsed_url,
-            &normalized_formats,
-            query,
-            Some(html_len),
-            self.max_output_bytes,
-        )?);
+        // Offload L05 BM25F/SimHash reranking + format rendering onto blocking pool.
+        let render_permit = Arc::clone(&self.blocking_sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| GatewayError::Internal("blocking semaphore closed".to_owned()))?;
+        let query_owned = query.map(str::to_owned);
+        let render_url = parsed_url.clone();
+        let render_formats = normalized_formats.clone();
+        let payload = tokio::task::spawn_blocking(move || {
+            let _permit = render_permit;
+            render_formats_payload(
+                projected,
+                html_bytes_for_raw.as_deref().map_or(&[][..], str::as_bytes),
+                hash,
+                &render_url,
+                &render_formats,
+                query_owned.as_deref(),
+                Some(html_len),
+                max_out,
+            )
+        })
+        .await
+        .map_err(|e| GatewayError::Internal(format!("render join error: {e}")))??;
+
+        let payload = Arc::new(payload);
         if !bypass_cache {
             self.extract_cache.insert(cache_key, Arc::clone(&payload));
         }
         Ok(payload)
     }
 
-    /// Validates URL via `validate_target_with_dns`, fetches via `PageFetcher`, and extracts formats.
+    /// Validates URL via `validate_target_with_dns`, fetches via `PageFetcher`, and extracts formats
+    /// using `page.final_url` as the DOM base URL for relative link resolution.
     pub async fn scrape_url(
         &self,
         raw_url: &str,
@@ -747,49 +892,57 @@ impl GatewayEngine {
             )));
         }
 
+        let final_url = url::Url::parse(&page.final_url).unwrap_or_else(|_| canonical_url.clone());
         let raw_len = page.body.len();
         let hash = blake3_hex(&page.body);
         let ct = page.content_type.clone();
         let raw_body = page.body.clone();
         let budget = self.budget;
         let max_out = self.max_output_bytes;
-        let url_clone = canonical_url.clone();
+        let final_url_clone = final_url.clone();
+        let canonical_url_str = canonical_url.as_str().to_owned();
+        let status_code = page.status_code;
+        let page_ct = page.content_type.clone();
+        let query_owned = query.map(str::to_owned);
+        let formats_owned = normalized_formats;
 
         let permit = Arc::clone(&self.blocking_sem)
             .acquire_owned()
             .await
             .map_err(|_| GatewayError::Internal("blocking semaphore closed".to_owned()))?;
-        let (projected, decoded_text) = tokio::task::spawn_blocking(move || -> CoreResult<_> {
-            let _permit = permit;
-            let decoded = decode_html_whatwg(&raw_body, Some(ct.as_str()), None);
-            let mut eff_budget = budget;
-            eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(decoded.text.len());
-            let mut doc = project_html_with_backend(
-                &decoded.text,
-                &url_clone,
-                &eff_budget,
-                only_main_content,
-                max_out,
-            )?;
-            doc.detected_charset = Some(decoded.resolved_charset);
-            let raw_opt = decoded.text;
-            Ok((doc, raw_opt))
-        })
-        .await
-        .map_err(|e| GatewayError::Internal(format!("scrape join error: {e}")))??;
+        let payload =
+            tokio::task::spawn_blocking(move || -> GatewayResult<ExtractionResultPayload> {
+                let _permit = permit;
+                let decoded = decode_html_whatwg(&raw_body, Some(ct.as_str()), None);
+                let mut eff_budget = budget;
+                eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(decoded.text.len());
+                let mut doc = project_html_with_backend(
+                    &decoded.text,
+                    &final_url_clone,
+                    &eff_budget,
+                    only_main_content,
+                    max_out,
+                )?;
+                doc.detected_charset = Some(decoded.resolved_charset);
+                let mut payload = render_formats_payload(
+                    doc,
+                    decoded.text.as_bytes(),
+                    hash,
+                    &final_url_clone,
+                    &formats_owned,
+                    query_owned.as_deref(),
+                    Some(raw_len),
+                    max_out,
+                )?;
+                payload.document.provenance.source_url = canonical_url_str;
+                payload.document.provenance.final_url = Some(final_url_clone.as_str().to_owned());
+                payload.document.provenance.http_status = Some(status_code);
+                payload.document.provenance.content_type = Some(page_ct);
+                Ok(payload)
+            })
+            .await
+            .map_err(|e| GatewayError::Internal(format!("scrape join error: {e}")))??;
 
-        let mut payload = render_formats_payload(
-            projected,
-            decoded_text.as_bytes(),
-            hash,
-            &canonical_url,
-            &normalized_formats,
-            query,
-            Some(raw_len),
-            self.max_output_bytes,
-        )?;
-        payload.document.provenance.http_status = Some(page.status_code);
-        payload.document.provenance.content_type = Some(page.content_type.clone());
         Ok((page, payload))
     }
 }
@@ -944,6 +1097,15 @@ fn render_formats_payload(
                     } else {
                         doc_md
                     }
+                };
+                let body_md = if body_md.len() > max_output_bytes {
+                    let mut cut = max_output_bytes;
+                    while cut > 0 && !body_md.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    body_md[..cut].to_owned()
+                } else {
+                    body_md
                 };
                 markdown = Some(body_md);
             }

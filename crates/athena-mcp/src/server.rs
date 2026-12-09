@@ -920,6 +920,14 @@ pub struct McpRuntimeState {
 impl McpRuntimeState {
     pub fn from_config(cfg: HardenedMcpConfig) -> McpResult<Arc<Self>> {
         cfg.timeouts.validate()?;
+        if let Some(tok) = cfg.auth.static_bearer_token()
+            && tok.len() < crate::auth::MIN_AUTH_SECRET_BYTES
+        {
+            return Err(McpError::InvalidConfig(format!(
+                "static bearer token must be at least {} bytes",
+                crate::auth::MIN_AUTH_SECRET_BYTES
+            )));
+        }
         let executor = cfg.executor.unwrap_or_else(|| {
             Arc::new(
                 DefaultMcpToolExecutor::new(None, ParseBudget::default(), cfg.allow_test_fixtures)
@@ -1194,7 +1202,10 @@ async fn enforce_host_allowlist_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Err(reason) = state.host_policy.validate_headers(req.headers()) {
+    if let Err(reason) = state
+        .host_policy
+        .validate_request_host_origin(req.headers(), req.uri().authority().map(|a| a.as_str()))
+    {
         state.host_rejections.fetch_add(1, Ordering::AcqRel);
         return (
             StatusCode::FORBIDDEN,
@@ -1530,8 +1541,17 @@ async fn handle_mcp_rpc(
 
     if protocol_version == ProtocolVersion::V2025_11_25
         && !matches!(method, "initialize" | "server/discover")
-        && let Some(ref sid) = incoming_session_id
     {
+        let Some(ref sid) = incoming_session_id else {
+            return rpc_error(
+                StatusCode::BAD_REQUEST,
+                resp_headers,
+                req_id,
+                -32600,
+                "MISSING_SESSION_ID",
+                None,
+            );
+        };
         if state
             .sessions
             .validate_and_touch(

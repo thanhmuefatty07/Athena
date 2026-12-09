@@ -57,25 +57,126 @@ function resolveDiskLicense(pkgPath) {
   return '';
 }
 
-function isPermissive(expr) {
-  if (!expr) return false;
+function tokenizeSpdx(expr) {
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      tokens.push(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === '/') {
+      tokens.push('OR');
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < expr.length && !/[\s()/]/.test(expr[j])) {
+      j += 1;
+    }
+    const word = expr.slice(i, j);
+    const upper = word.toUpperCase();
+    if (upper === 'AND' || upper === 'OR') {
+      tokens.push(upper);
+    } else if (upper === 'WITH') {
+      // Skip SPDX exception identifier following WITH (evaluate base license strictly)
+      tokens.push('WITH');
+    } else {
+      tokens.push(word);
+    }
+    i = j;
+  }
+  return tokens;
+}
+
+function isAllowedLeafLicense(id) {
+  if (!id) return false;
   for (const pat of HARD_FORBIDDEN) {
-    if (pat.test(expr)) return false;
+    if (pat.test(id)) return false;
   }
-  const hasOr = /\s+OR\s+|\s*\/\s*/i.test(expr);
-  const tokens = expr
-    .replace(/[()]/g, ' ')
-    .split(/\s+(?:OR|AND)\s+|\s*\/\s*/i)
-    .map((t) => t.trim())
-    .filter(Boolean);
+  if (/\b(?:GPL|LGPL)\b/i.test(id)) return false;
+  return ALLOWED_TOKENS.has(id);
+}
+
+// Strict recursive-descent SPDX evaluator with standard precedence: () > AND > OR.
+// Example: "(MIT AND GPL-3.0) OR GPL-2.0" => (true && false) || false => false (REJECTED).
+// Example: "(MIT AND Apache-2.0) OR GPL-3.0" => (true && true) || false => true (ALLOWED).
+export function isPermissive(expr) {
+  if (!expr || typeof expr !== 'string') return false;
+  const trimmed = expr.trim();
+  if (!trimmed) return false;
+  const tokens = tokenizeSpdx(trimmed);
   if (tokens.length === 0) return false;
-  if (hasOr) {
-    // Dual-licensed: must have at least one explicitly allowed permissive/EPL/MPL branch (e.g. EPL-2.0 in EPL-2.0 OR GPL-3.0-or-later)
-    return tokens.some((t) => ALLOWED_TOKENS.has(t));
+
+  let pos = 0;
+  let syntaxError = false;
+
+  function parseOr() {
+    let left = parseAnd();
+    while (pos < tokens.length && tokens[pos] === 'OR') {
+      pos += 1;
+      const right = parseAnd();
+      left = left || right;
+    }
+    return left;
   }
-  // Single or AND-combined: forbid any GPL/LGPL and require every token in ALLOWED_TOKENS
-  if (/\b(?:GPL|LGPL)\b/i.test(expr)) return false;
-  return tokens.every((t) => ALLOWED_TOKENS.has(t));
+
+  function parseAnd() {
+    let left = parseAtom();
+    while (pos < tokens.length && tokens[pos] === 'AND') {
+      pos += 1;
+      const right = parseAtom();
+      left = left && right;
+    }
+    return left;
+  }
+
+  function parseAtom() {
+    if (pos >= tokens.length) {
+      syntaxError = true;
+      return false;
+    }
+    const tok = tokens[pos];
+    if (tok === '(') {
+      pos += 1;
+      const inner = parseOr();
+      if (pos >= tokens.length || tokens[pos] !== ')') {
+        syntaxError = true;
+        return false;
+      }
+      pos += 1;
+      return inner;
+    }
+    if (tok === ')' || tok === 'AND' || tok === 'OR' || tok === 'WITH') {
+      syntaxError = true;
+      return false;
+    }
+    pos += 1;
+    let allowed = isAllowedLeafLicense(tok);
+    if (pos < tokens.length && tokens[pos] === 'WITH') {
+      pos += 1;
+      if (pos >= tokens.length || ['(', ')', 'AND', 'OR', 'WITH'].includes(tokens[pos])) {
+        syntaxError = true;
+        return false;
+      }
+      const exc = tokens[pos];
+      pos += 1;
+      for (const pat of HARD_FORBIDDEN) {
+        if (pat.test(exc)) allowed = false;
+      }
+    }
+    return allowed;
+  }
+
+  const result = parseOr();
+  if (syntaxError || pos !== tokens.length) return false;
+  return result;
 }
 
 const violations = [];

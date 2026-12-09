@@ -2,6 +2,7 @@
 
 use crate::engine::{GatewayEngine, now_unix_ms};
 use crate::error::{GatewayError, GatewayResult};
+use athena_mcp::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
@@ -18,6 +19,14 @@ use tokio::sync::{Notify, Semaphore, watch};
 pub const MAX_UDS_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Default max concurrent `AF_UNIX` UDS client connections.
 pub const DEFAULT_UDS_MAX_CONNECTIONS: usize = 128;
+/// Default per-connection idle read timeout over `AF_UNIX` UDS (`30 s`).
+pub const DEFAULT_UDS_CONN_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Inline cache-hit threshold for UDS `extract` (`32 KiB`); larger inputs or misses offload.
+const UDS_INLINE_CACHE_HIT_MAX_BYTES: usize = 32 * 1024;
+
+const fn default_uds_conn_read_timeout() -> Duration {
+    DEFAULT_UDS_CONN_READ_TIMEOUT
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UdsConfig {
@@ -26,6 +35,8 @@ pub struct UdsConfig {
     pub max_connections: usize,
     pub idle_timeout: Option<Duration>,
     pub max_frame_bytes: usize,
+    #[serde(default = "default_uds_conn_read_timeout")]
+    pub conn_read_timeout: Duration,
 }
 
 impl UdsConfig {
@@ -37,6 +48,7 @@ impl UdsConfig {
             max_connections: DEFAULT_UDS_MAX_CONNECTIONS,
             idle_timeout: None,
             max_frame_bytes: MAX_UDS_FRAME_BYTES,
+            conn_read_timeout: DEFAULT_UDS_CONN_READ_TIMEOUT,
         }
     }
 }
@@ -246,6 +258,15 @@ fn bind_atomic_0600_unix_listener(
         )));
     }
 
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && (meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != expected_uid)
+    {
+        return Err(GatewayError::Forbidden(format!(
+            "refusing unsafe lockfile `{}` (symlink, non-file, or foreign owner)",
+            lock_path.display()
+        )));
+    }
+
     let lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -253,6 +274,13 @@ fn bind_atomic_0600_unix_listener(
         .write(true)
         .mode(0o600)
         .open(lock_path)?;
+    let opened_meta = lock_file.metadata()?;
+    if !opened_meta.is_file() || opened_meta.uid() != expected_uid {
+        return Err(GatewayError::Forbidden(format!(
+            "refusing lockfile `{}` with unexpected file type or owner",
+            lock_path.display()
+        )));
+    }
     match lock_file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -298,19 +326,37 @@ fn bind_atomic_0600_unix_listener(
 #[cfg(unix)]
 fn write_pid_file_atomic(pid_path: &Path, pid: u32) -> GatewayResult<()> {
     use std::os::unix::fs::OpenOptionsExt;
+    static PID_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = pid_path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".athenad.{pid}.pid.tmp"));
+    ensure_secure_runtime_dir(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(pid_path)
+        && meta.file_type().is_symlink()
     {
+        return Err(GatewayError::Forbidden(format!(
+            "refusing to overwrite symlink PID file `{}`",
+            pid_path.display()
+        )));
+    }
+    let seq = PID_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".athenad.{pid}.{seq}.pid.tmp"));
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
         writeln!(f, "{pid}")?;
         f.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(GatewayError::Io(err));
     }
-    fs::rename(&tmp, pid_path)?;
+    if let Err(err) = fs::rename(&tmp, pid_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(GatewayError::Io(err));
+    }
     Ok(())
 }
 
@@ -321,6 +367,7 @@ pub struct UdsServerHandle {
     pub socket_mode: u32,
     state: Arc<UdsRuntimeState>,
     shutdown_tx: watch::Sender<bool>,
+    shutdown_token: CancellationToken,
     join_handle: Option<tokio::task::JoinHandle<()>>,
     idle_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -331,11 +378,14 @@ struct UdsRuntimeState {
     conn_sem: Arc<Semaphore>,
     max_connections: usize,
     max_frame_bytes: usize,
+    conn_read_timeout: Duration,
+    active_connections: AtomicUsize,
     active_requests: AtomicUsize,
     total_requests: AtomicU64,
     last_activity_ms: AtomicU64,
     draining: AtomicBool,
     shutdown_notify: Notify,
+    shutdown_token: CancellationToken,
 }
 
 impl UdsRuntimeState {
@@ -345,17 +395,25 @@ impl UdsRuntimeState {
     }
 
     fn active_connections(&self) -> usize {
-        self.max_connections
-            .saturating_sub(self.conn_sem.available_permits())
+        self.active_connections.load(Ordering::Acquire)
     }
 }
 
 impl UdsServerHandle {
     /// Starts the `athenad` `AF_UNIX` UDS daemon on `cfg.socket_path` (strict `0600`).
     pub async fn start(cfg: UdsConfig, engine: Arc<GatewayEngine>) -> GatewayResult<Self> {
+        Self::start_with_shutdown(cfg, engine, CancellationToken::new()).await
+    }
+
+    /// Starts the `athenad` `AF_UNIX` UDS daemon coordinated with a shared [`CancellationToken`].
+    pub async fn start_with_shutdown(
+        cfg: UdsConfig,
+        engine: Arc<GatewayEngine>,
+        shutdown_token: CancellationToken,
+    ) -> GatewayResult<Self> {
         #[cfg(not(unix))]
         {
-            let _ = (cfg, engine);
+            let _ = (cfg, engine, shutdown_token);
             return Err(GatewayError::NotImplemented(
                 "AF_UNIX UDS daemon requires Unix".to_owned(),
             ));
@@ -372,22 +430,31 @@ impl UdsServerHandle {
             }
 
             let max_conns = cfg.max_connections.max(1);
+            let conn_read_timeout = if cfg.conn_read_timeout.is_zero() {
+                DEFAULT_UDS_CONN_READ_TIMEOUT
+            } else {
+                cfg.conn_read_timeout
+            };
             let state = Arc::new(UdsRuntimeState {
                 engine,
                 socket_path: cfg.socket_path.clone(),
                 conn_sem: Arc::new(Semaphore::new(max_conns)),
                 max_connections: max_conns,
                 max_frame_bytes: cfg.max_frame_bytes.max(1024),
+                conn_read_timeout,
+                active_connections: AtomicUsize::new(0),
                 active_requests: AtomicUsize::new(0),
                 total_requests: AtomicU64::new(0),
                 last_activity_ms: AtomicU64::new(now_unix_ms()),
                 draining: AtomicBool::new(false),
                 shutdown_notify: Notify::new(),
+                shutdown_token: shutdown_token.clone(),
             });
 
             let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
             let state_idle = Arc::clone(&state);
             let shutdown_tx_idle = shutdown_tx.clone();
+            let idle_token = shutdown_token.clone();
             let idle_handle = cfg.idle_timeout.map(|idle| {
                 tokio::spawn(async move {
                     let poll_every = idle
@@ -395,7 +462,10 @@ impl UdsServerHandle {
                         .max(Duration::from_millis(20));
                     let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
                     loop {
-                        tokio::time::sleep(poll_every).await;
+                        tokio::select! {
+                            _ = idle_token.cancelled() => break,
+                            _ = tokio::time::sleep(poll_every) => {}
+                        }
                         if state_idle.draining.load(Ordering::Acquire) {
                             break;
                         }
@@ -405,6 +475,7 @@ impl UdsServerHandle {
                             );
                             if elapsed >= idle_ms {
                                 state_idle.draining.store(true, Ordering::Release);
+                                idle_token.cancel();
                                 let _ = shutdown_tx_idle.send(true);
                                 break;
                             }
@@ -417,6 +488,7 @@ impl UdsServerHandle {
             let socket_cleanup = cfg.socket_path.clone();
             let pid_cleanup = cfg.pid_file.clone();
             let shutdown_tx_rpc = shutdown_tx.clone();
+            let srv_token = shutdown_token.clone();
 
             let join_handle = tokio::spawn(async move {
                 let _lock_guard = lock_file;
@@ -424,10 +496,16 @@ impl UdsServerHandle {
                 loop {
                     let permit = tokio::select! {
                         biased;
+                        _ = srv_token.cancelled() => {
+                            let _ = shutdown_tx_rpc.send(true);
+                            break;
+                        }
                         _ = shutdown_rx.changed() => {
+                            srv_token.cancel();
                             break;
                         }
                         _ = state_srv.shutdown_notify.notified() => {
+                            srv_token.cancel();
                             let _ = shutdown_tx_rpc.send(true);
                             break;
                         }
@@ -441,12 +519,19 @@ impl UdsServerHandle {
 
                     tokio::select! {
                         biased;
+                        _ = srv_token.cancelled() => {
+                            drop(permit);
+                            let _ = shutdown_tx_rpc.send(true);
+                            break;
+                        }
                         _ = shutdown_rx.changed() => {
                             drop(permit);
+                            srv_token.cancel();
                             break;
                         }
                         _ = state_srv.shutdown_notify.notified() => {
                             drop(permit);
+                            srv_token.cancel();
                             let _ = shutdown_tx_rpc.send(true);
                             break;
                         }
@@ -455,8 +540,16 @@ impl UdsServerHandle {
                                 Ok((stream, _)) => {
                                     let st = Arc::clone(&state_srv);
                                     let mut rx = shutdown_rx.clone();
+                                    st.active_connections.fetch_add(1, Ordering::AcqRel);
                                     let h = tokio::spawn(async move {
+                                        struct ConnCountGuard(Arc<UdsRuntimeState>);
+                                        impl Drop for ConnCountGuard {
+                                            fn drop(&mut self) {
+                                                self.0.active_connections.fetch_sub(1, Ordering::AcqRel);
+                                            }
+                                        }
                                         let _permit = permit;
+                                        let _conn_guard = ConnCountGuard(Arc::clone(&st));
                                         handle_uds_connection(stream, st, &mut rx).await;
                                     });
                                     conn_handles.retain(|ch| !ch.is_finished());
@@ -473,6 +566,7 @@ impl UdsServerHandle {
                 }
 
                 state_srv.draining.store(true, Ordering::Release);
+                srv_token.cancel();
                 drop(listener);
                 for h in conn_handles {
                     let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
@@ -481,8 +575,8 @@ impl UdsServerHandle {
                 if let Some(ref pid_p) = pid_cleanup {
                     let _ = fs::remove_file(pid_p);
                 }
-                let _ = _lock_guard.unlock();
-                let _ = fs::remove_file(&lock_path);
+                // Release flock only on drop WITHOUT unlinking lock_path to prevent flock/unlink races.
+                drop(_lock_guard);
             });
 
             Ok(Self {
@@ -491,6 +585,7 @@ impl UdsServerHandle {
                 socket_mode,
                 state,
                 shutdown_tx,
+                shutdown_token,
                 join_handle: Some(join_handle),
                 idle_handle,
             })
@@ -520,6 +615,7 @@ impl UdsServerHandle {
     /// Triggers graceful shutdown and cleans up socket + PID files.
     pub async fn shutdown(mut self) {
         self.state.draining.store(true, Ordering::Release);
+        self.shutdown_token.cancel();
         let _ = self.shutdown_tx.send(true);
         self.state.shutdown_notify.notify_waiters();
         if let Some(ih) = self.idle_handle.take() {
@@ -534,6 +630,7 @@ impl UdsServerHandle {
 impl Drop for UdsServerHandle {
     fn drop(&mut self) {
         self.state.draining.store(true, Ordering::Release);
+        self.shutdown_token.cancel();
         let _ = self.shutdown_tx.send(true);
         self.state.shutdown_notify.notify_waiters();
         if let Some(ih) = self.idle_handle.take() {
@@ -559,8 +656,15 @@ async fn handle_uds_connection(
 
         let read_res = tokio::select! {
             biased;
+            _ = state.shutdown_token.cancelled() => break,
             _ = shutdown_rx.changed() => break,
-            r = reader.read_until(b'\n', &mut line_buf) => r,
+            timed = tokio::time::timeout(
+                state.conn_read_timeout,
+                reader.read_until(b'\n', &mut line_buf),
+            ) => match timed {
+                Ok(r) => r,
+                Err(_) => break,
+            },
         };
 
         let n = match read_res {
@@ -618,7 +722,10 @@ async fn handle_uds_connection(
                 );
                 true
             }
-            "extract" => write_uds_extract_raw(&state.engine, &req_id, &req.params, &mut write_buf),
+            "extract" => {
+                write_uds_extract_raw_async(&state.engine, &req_id, &req.params, &mut write_buf)
+                    .await
+            }
             _ => false,
         };
 
@@ -700,6 +807,7 @@ async fn handle_uds_connection(
         }
 
         if is_shutdown {
+            state.shutdown_token.cancel();
             state.shutdown_notify.notify_waiters();
             break;
         }
@@ -714,7 +822,7 @@ fn write_raw_ok_start(write_buf: &mut Vec<u8>, req_id: &Value) -> std::io::Resul
     Ok(())
 }
 
-fn write_uds_extract_raw(
+async fn write_uds_extract_raw_async(
     engine: &GatewayEngine,
     req_id: &Value,
     params: &Value,
@@ -754,7 +862,17 @@ fn write_uds_extract_raw(
         &[]
     };
 
-    match engine.extract_html_sync(html, base_url, fmt_slice, query, only_main) {
+    // Keep sub-32 KiB cache hits inline; offload cache misses and larger documents via spawn_blocking + blocking_sem.
+    let res = if html.len() < UDS_INLINE_CACHE_HIT_MAX_BYTES
+        && let Some(hit) = engine.lookup_extract_cache(html, base_url, fmt_slice, query, only_main)
+    {
+        Ok(hit)
+    } else {
+        engine
+            .extract_html(html.to_owned(), base_url, fmt_slice, query, only_main)
+            .await
+    };
+    match res {
         Ok(payload) => {
             if write_raw_ok_start(write_buf, req_id).is_err() {
                 return false;

@@ -806,7 +806,7 @@ impl TieredAcquisitionRouter {
             self.counters
                 .record_tier_spend(AcquisitionTier::Tier0Cache, cost);
             let mut headers = HashMap::with_capacity(cached.response_headers.len());
-            let mut cached_final_url: Option<String> = None;
+            let mut cached_final_url: Option<String> = cached.final_url.clone();
             let mut cached_receipt_signed: Option<bool> = None;
             for (k, v) in cached.response_headers {
                 if k.eq_ignore_ascii_case(INTERNAL_FINAL_URL_HEADER) {
@@ -918,7 +918,7 @@ impl TieredAcquisitionRouter {
             AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
         ) {
             self.classify_body_outcome(
-                &canonical.url,
+                &acq.final_url,
                 acq.http_status,
                 &acq.content_type,
                 &acq.headers,
@@ -940,13 +940,17 @@ impl TieredAcquisitionRouter {
         });
 
         if t1_outcome == FetchOutcomeKind::Success {
+            if acq.rights_state == RightsState::R0DeniedOrProhibited {
+                return Err(GatewayError::Forbidden(
+                    "ZERO_BYPASS_DENIED: R0 rights state cannot be returned or cached".to_owned(),
+                ));
+            }
+            let final_url_str = acq.final_url.as_str().to_owned();
+            let rights_tag = format!("{:?}", acq.rights_state);
             self.observe_bandit(&domain, AcquisitionTier::Tier1Http, true, t1_cost);
             if !req.bypass_cache && is_cacheable_headers(&acq.headers) {
-                let resp_headers = build_cached_headers(
-                    &acq.headers,
-                    canonical.url.as_str(),
-                    acq.receipt.is_some(),
-                );
+                let resp_headers =
+                    build_cached_headers(&acq.headers, &final_url_str, acq.receipt.is_some());
                 let etag = acq
                     .headers
                     .iter()
@@ -960,27 +964,20 @@ impl TieredAcquisitionRouter {
                     &[],
                     Bytes::from(acq.body.clone()),
                     now_unix_ms(),
-                    Some(if acq.rights_state == RightsState::R0DeniedOrProhibited {
-                        "R2AiInputRagOnly".to_owned()
-                    } else {
-                        format!("{:?}", acq.rights_state)
-                    }),
-                );
+                    Some(rights_tag.clone()),
+                )
+                .with_final_url(final_url_str.clone());
                 let _ = self.cache.insert(source_key, cached, now_unix_ms());
             }
             let (probs, alarms) = self.domain_bandit_snapshot(&domain);
             return Ok(RoutedAcquisitionResult {
                 page: FetchedPage {
-                    final_url: canonical.url.as_str().to_owned(),
+                    final_url: final_url_str,
                     status_code: acq.http_status,
                     content_type: acq.content_type,
                     body: acq.body,
                     headers: acq.headers,
-                    rights_state: if acq.rights_state == RightsState::R0DeniedOrProhibited {
-                        "R2AiInputRagOnly".to_owned()
-                    } else {
-                        format!("{:?}", acq.rights_state)
-                    },
+                    rights_state: rights_tag,
                     from_cache: acq.from_cache,
                     cost_micro_usd: request_spent,
                     receipt_signed: acq.receipt.is_some(),
@@ -1120,7 +1117,8 @@ impl TieredAcquisitionRouter {
                                         Bytes::from(resp.body.clone()),
                                         now_unix_ms(),
                                         Some(rights_label.clone()),
-                                    );
+                                    )
+                                    .with_final_url(final_url_str.clone());
                                     let _ = self.cache.insert(source_key, cached, now_unix_ms());
                                 }
                                 let (probs, alarms) = self.domain_bandit_snapshot(&domain);
@@ -1289,7 +1287,8 @@ impl TieredAcquisitionRouter {
                                         Bytes::from(resp.body.clone()),
                                         now_unix_ms(),
                                         Some(rights_label.clone()),
-                                    );
+                                    )
+                                    .with_final_url(final_url_str.clone());
                                     let _ = self.cache.insert(source_key, cached, now_unix_ms());
                                 }
                                 let (probs, alarms) = self.domain_bandit_snapshot(&domain);

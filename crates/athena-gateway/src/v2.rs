@@ -364,8 +364,9 @@ pub async fn handle_v2_crawl(
     let max_depth = req.max_depth.unwrap_or(2).min(MAX_CRAWL_DEPTH);
     let only_main = req.only_main_content.unwrap_or(true);
 
-    let root_url = state.engine.validate_url_ssrf(&req.url).await?;
-    let root_host = root_url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let mut root_url = state.engine.validate_url_ssrf(&req.url).await?;
+    root_url.set_fragment(None);
+    let root_host = canonical_host_lc(&root_url);
 
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
@@ -377,7 +378,7 @@ pub async fn handle_v2_crawl(
         if docs.len() >= limit {
             break;
         }
-        let Ok((page, payload)) = state
+        let (page, payload) = match state
             .engine
             .scrape_url(
                 &next_url,
@@ -388,24 +389,14 @@ pub async fn handle_v2_crawl(
                 false,
             )
             .await
-        else {
-            if docs.is_empty() && depth == 0 {
-                return state
-                    .engine
-                    .scrape_url(
-                        &next_url,
-                        tenant.as_str(),
-                        &req.formats,
-                        None,
-                        only_main,
-                        false,
-                    )
-                    .await
-                    .map(|(p, pay)| {
-                        Json(json!({ "success": true, "data": [to_scrape_data(&p, &pay)] }))
-                    });
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if docs.is_empty() && depth == 0 {
+                    return Err(err);
+                }
+                continue;
             }
-            continue;
         };
 
         if depth < max_depth {
@@ -413,15 +404,11 @@ pub async fn handle_v2_crawl(
                 if visited.len() >= limit.saturating_mul(2) {
                     break;
                 }
-                let Ok(parsed_link) = Url::parse(link) else {
+                let Ok(mut parsed_link) = Url::parse(link) else {
                     continue;
                 };
-                if parsed_link
-                    .host_str()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    != root_host
-                {
+                parsed_link.set_fragment(None);
+                if !is_same_host_safe_port(&parsed_link, &root_url, &root_host) {
                     continue;
                 }
                 let path = parsed_link.path();
@@ -668,6 +655,7 @@ pub fn parse_sitemap_xml_bounded(raw: &[u8], max_urls: usize) -> Option<ParsedSi
     let mut out = ParsedSitemapXml::default();
     let mut in_sitemap_entry = false;
     let mut in_url_entry = false;
+    let mut saw_sitemap_root = false;
     let mut in_sitemapindex = false;
     let mut i = 0usize;
 
@@ -716,7 +704,12 @@ pub fn parse_sitemap_xml_bounded(raw: &[u8], max_urls: usize) -> Option<ParsedSi
         i = tag_end + 1;
 
         if local.eq_ignore_ascii_case("sitemapindex") {
+            if !is_close {
+                saw_sitemap_root = true;
+            }
             in_sitemapindex = !is_close;
+        } else if local.eq_ignore_ascii_case("urlset") && !is_close {
+            saw_sitemap_root = true;
         } else if local.eq_ignore_ascii_case("sitemap") && !is_self_close {
             in_sitemap_entry = !is_close;
         } else if local.eq_ignore_ascii_case("url") && !is_self_close {
@@ -780,7 +773,7 @@ pub fn parse_sitemap_xml_bounded(raw: &[u8], max_urls: usize) -> Option<ParsedSi
         }
     }
 
-    Some(out)
+    if saw_sitemap_root { Some(out) } else { None }
 }
 
 pub async fn handle_v2_map(
@@ -841,9 +834,10 @@ pub async fn handle_v2_map(
         if links.len() >= limit {
             break;
         }
-        let Ok(parsed) = Url::parse(&link) else {
+        let Ok(mut parsed) = Url::parse(&link) else {
             continue;
         };
+        parsed.set_fragment(None);
         if !is_same_host_safe_port(&parsed, &root_url, &root_host) {
             continue;
         }
@@ -935,12 +929,11 @@ pub async fn handle_v2_map(
             {
                 continue;
             }
-            sitemaps_fetched += 1;
-
             let Some(parsed_xml) = parse_sitemap_xml_bounded(&page.body, MAX_SITEMAP_PARSED_URLS)
             else {
                 continue;
             };
+            sitemaps_fetched += 1;
 
             if hop < MAX_SITEMAP_HOPS {
                 for child_sm in parsed_xml.child_sitemaps {
@@ -963,9 +956,10 @@ pub async fn handle_v2_map(
                 if links.len() >= limit {
                     break;
                 }
-                let Ok(parsed_loc) = Url::parse(&raw_loc) else {
+                let Ok(mut parsed_loc) = Url::parse(&raw_loc) else {
                     continue;
                 };
+                parsed_loc.set_fragment(None);
                 if !is_same_host_safe_port(&parsed_loc, &root_url, &root_host)
                     || !robots_policy.is_allowed(&url_path_and_query(&parsed_loc))
                 {

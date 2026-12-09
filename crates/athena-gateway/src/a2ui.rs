@@ -17,9 +17,11 @@ pub const MAX_A2UI_COMPONENTS: usize = 512;
 /// Strict standard A2UI v0.8+ component allowlist (arbitrary HTML/script/iframe components are forbidden).
 pub const ALLOWED_A2UI_COMPONENTS: &[&str] = &[
     "AudioPlayer",
+    "Badge",
     "Button",
     "Card",
     "CheckBox",
+    "Code",
     "Column",
     "DateTimeInput",
     "Divider",
@@ -47,12 +49,19 @@ const FORBIDDEN_KEYS: &[&str] = &[
     "rawhtml",
 ];
 
-const INJECTION_PATTERNS: &[&str] = &[
+/// Raw active-HTML tags forbidden everywhere (including dataModelUpdate prose).
+const RAW_HTML_PATTERNS: &[&str] = &[
+    "<script", "</script", "<iframe", "<object", "<embed", "<svg",
+];
+
+/// Strict injection patterns forbidden in component props, URLs, actions, and non-prose fields.
+const STRICT_PROP_PATTERNS: &[&str] = &[
     "<script",
     "</script",
     "javascript:",
     "vbscript:",
     "data:text/html",
+    "data:image/svg+xml",
     "onerror=",
     "onload=",
     "onclick=",
@@ -65,6 +74,19 @@ const INJECTION_PATTERNS: &[&str] = &[
     "<img",
     "<div",
     "<style",
+];
+
+const URL_OR_ACTION_KEYS: &[&str] = &[
+    "url",
+    "src",
+    "href",
+    "link",
+    "action",
+    "uri",
+    "endpoint",
+    "sourceurl",
+    "imageurl",
+    "target",
 ];
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -123,7 +145,7 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
             )));
         }
 
-        validate_value_safety(msg)?;
+        validate_value_safety(msg, false, false)?;
 
         for (key, val) in obj {
             match key.as_str() {
@@ -285,26 +307,78 @@ fn validate_identifier(id: &str, field: &str) -> GatewayResult<()> {
     Ok(())
 }
 
-fn validate_value_safety(value: &Value) -> GatewayResult<()> {
+fn is_url_or_action_key(low_key: &str) -> bool {
+    URL_OR_ACTION_KEYS.contains(&low_key)
+        || low_key.ends_with("url")
+        || low_key.ends_with("href")
+        || low_key.ends_with("src")
+        || low_key.ends_with("action")
+}
+
+fn has_inline_event_handler_attr(low: &str) -> bool {
+    let bytes = low.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'o' && bytes[i + 1] == b'n' && bytes[i + 2].is_ascii_alphabetic() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'=' && j - i >= 4 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn validate_value_safety(
+    value: &Value,
+    in_data_model: bool,
+    strict_field: bool,
+) -> GatewayResult<()> {
     match value {
         Value::String(s) => {
             let low = s.to_ascii_lowercase();
-            for pat in INJECTION_PATTERNS {
+            let patterns = if in_data_model && !strict_field {
+                RAW_HTML_PATTERNS
+            } else {
+                STRICT_PROP_PATTERNS
+            };
+            for pat in patterns {
                 if low.contains(pat) {
                     return Err(GatewayError::Forbidden(format!(
                         "A2UI payload rejected due to forbidden HTML/script pattern `{pat}`"
                     )));
                 }
             }
+            if (!in_data_model || strict_field) && has_inline_event_handler_attr(&low) {
+                return Err(GatewayError::Forbidden(
+                    "A2UI payload rejected due to inline event handler pattern".to_owned(),
+                ));
+            }
             Ok(())
         }
         Value::Array(arr) => {
             for item in arr {
-                validate_value_safety(item)?;
+                validate_value_safety(item, in_data_model, strict_field)?;
             }
             Ok(())
         }
         Value::Object(map) => {
+            let entry_key_is_url = in_data_model
+                && map
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ek| is_url_or_action_key(&ek.to_ascii_lowercase()));
             for (k, v) in map {
                 let low = k.to_ascii_lowercase();
                 if FORBIDDEN_KEYS.contains(&low.as_str())
@@ -316,7 +390,15 @@ fn validate_value_safety(value: &Value) -> GatewayResult<()> {
                         "A2UI payload rejected due to forbidden key `{k}`"
                     )));
                 }
-                validate_value_safety(v)?;
+                let child_in_dm = in_data_model || low == "datamodelupdate";
+                let child_strict = if low == "surfaceupdate" {
+                    true
+                } else if in_data_model && low == "valuestring" {
+                    entry_key_is_url || strict_field
+                } else {
+                    strict_field || is_url_or_action_key(&low)
+                };
+                validate_value_safety(v, child_in_dm, child_strict)?;
             }
             Ok(())
         }

@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(not(loom))]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 #[cfg(not(loom))]
 use std::time::{Duration, Instant};
 use url::{Host, Url};
@@ -508,7 +508,7 @@ pub fn validate_and_canonicalize_url(
         let matches_suffix = policy
             .allowed_host_suffixes
             .iter()
-            .any(|s| canonical_host.ends_with(&s.to_ascii_lowercase()));
+            .any(|s| host_matches_allowed_suffix(&canonical_host, s));
         if !matches_suffix {
             return Err(SsrfError::HostNotAllowed(canonical_host));
         }
@@ -689,17 +689,40 @@ impl BoundedDnsCache {
     }
 }
 
+fn host_matches_allowed_suffix(canonical_host: &str, raw_suffix: &str) -> bool {
+    let trimmed = raw_suffix.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "." {
+        return false;
+    }
+    if trimmed.starts_with('.') {
+        // Explicit leading dot (e.g. `.c9.test`): subdomain-only with dot boundary guaranteed.
+        canonical_host.len() > trimmed.len() && canonical_host.ends_with(&trimmed)
+    } else {
+        // Bare domain suffix (e.g. `example.com`): exact match or dot-separated subdomain ONLY.
+        canonical_host == trimmed
+            || (canonical_host.len() > trimmed.len()
+                && canonical_host.ends_with(&trimmed)
+                && canonical_host.as_bytes()[canonical_host.len() - trimmed.len() - 1] == b'.')
+    }
+}
+
 #[cfg(not(loom))]
-fn build_async_hickory_resolver(host: &str) -> Result<hickory_resolver::TokioResolver, SsrfError> {
-    let builder = hickory_resolver::TokioResolver::builder_tokio().unwrap_or_else(|_| {
-        hickory_resolver::TokioResolver::builder_with_config(
-            hickory_resolver::config::ResolverConfig::default(),
-            hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
-        )
-    });
-    builder
-        .build()
-        .map_err(|_| SsrfError::DnsResolveFailed(host.to_owned()))
+fn shared_async_hickory_resolver(
+    host: &str,
+) -> Result<&'static hickory_resolver::TokioResolver, SsrfError> {
+    static SHARED_RESOLVER: OnceLock<Result<hickory_resolver::TokioResolver, ()>> = OnceLock::new();
+    SHARED_RESOLVER
+        .get_or_init(|| {
+            let builder = hickory_resolver::TokioResolver::builder_tokio().unwrap_or_else(|_| {
+                hickory_resolver::TokioResolver::builder_with_config(
+                    hickory_resolver::config::ResolverConfig::default(),
+                    hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+                )
+            });
+            builder.build().map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|()| SsrfError::DnsResolveFailed(host.to_owned()))
 }
 
 /// Performs true non-blocking async DNS resolution using an explicit `hickory_resolver::config::ResolverConfig`
@@ -726,14 +749,20 @@ pub async fn resolve_and_pin_target_with_config_and_deadline(
         return Err(SsrfError::DnsTimeout(target.host.clone()));
     }
 
-    let resolver = match resolver_config {
-        Some(cfg) => hickory_resolver::TokioResolver::builder_with_config(
-            cfg,
-            hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
-        )
-        .build()
-        .map_err(|_| SsrfError::DnsResolveFailed(target.host.clone()))?,
-        None => build_async_hickory_resolver(&target.host)?,
+    let custom_resolver = match resolver_config {
+        Some(cfg) => Some(
+            hickory_resolver::TokioResolver::builder_with_config(
+                cfg,
+                hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+            )
+            .build()
+            .map_err(|_| SsrfError::DnsResolveFailed(target.host.clone()))?,
+        ),
+        None => None,
+    };
+    let resolver: &hickory_resolver::TokioResolver = match custom_resolver.as_ref() {
+        Some(r) => r,
+        None => shared_async_hickory_resolver(&target.host)?,
     };
 
     let lookup_ip = tokio::time::timeout_at(deadline, resolver.lookup_ip(target.host.as_str()))

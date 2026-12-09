@@ -70,7 +70,7 @@ impl UrlValidationPolicy {
             https_only: self.require_https,
             allow_loopback_only: self.allow_loopback_ips,
             allow_private_ips: false,
-            allow_ip_literals: self.allowed_test_suffixes.is_empty(),
+            allow_ip_literals: self.allow_loopback_ips && self.allowed_test_suffixes.is_empty(),
             allowed_hosts: None,
             allowed_host_suffixes: self.allowed_test_suffixes.clone(),
             max_dns_answers: 16,

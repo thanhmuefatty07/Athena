@@ -30,6 +30,7 @@ serde_json = { workspace = true }
 url = { workspace = true }
 subtle = { workspace = true }
 blake3 = { workspace = true }
+rand = { workspace = true }
 clap = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

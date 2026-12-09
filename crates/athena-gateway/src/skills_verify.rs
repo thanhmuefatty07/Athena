@@ -281,12 +281,20 @@ pub fn verify_skills_tree(repo_root: &Path) -> GatewayResult<SkillVerificationRe
     })
 }
 
+fn resolve_server_skills_root(state: &GatewayHttpState) -> GatewayResult<PathBuf> {
+    state
+        .skills_root
+        .clone()
+        .or_else(discover_skills_root)
+        .ok_or_else(|| {
+            GatewayError::NotFound("skills/digests.sha256 not found from workspace root".to_owned())
+        })
+}
+
 pub async fn handle_skills_list(
-    State(_state): State<Arc<GatewayHttpState>>,
+    State(state): State<Arc<GatewayHttpState>>,
 ) -> GatewayResult<Json<SkillVerificationReport>> {
-    let root = discover_skills_root().ok_or_else(|| {
-        GatewayError::NotFound("skills/digests.sha256 not found from workspace root".to_owned())
-    })?;
+    let root = resolve_server_skills_root(&state)?;
     let report = tokio::task::spawn_blocking(move || verify_skills_tree(&root))
         .await
         .map_err(|e| GatewayError::Internal(format!("skills join error: {e}")))??;
@@ -294,15 +302,16 @@ pub async fn handle_skills_list(
 }
 
 pub async fn handle_skills_verify(
-    State(_state): State<Arc<GatewayHttpState>>,
+    State(state): State<Arc<GatewayHttpState>>,
     Json(req): Json<SkillsVerifyRequest>,
 ) -> GatewayResult<Json<SkillVerificationReport>> {
-    let root = match req.root {
-        Some(path) => PathBuf::from(path),
-        None => discover_skills_root().ok_or_else(|| {
-            GatewayError::NotFound("skills/digests.sha256 not found from workspace root".to_owned())
-        })?,
-    };
+    if req.root.is_some() {
+        return Err(GatewayError::Forbidden(
+            "SKILLS_ROOT_OVERRIDE_FORBIDDEN: HTTP clients cannot override server skills_root"
+                .to_owned(),
+        ));
+    }
+    let root = resolve_server_skills_root(&state)?;
     let report = tokio::task::spawn_blocking(move || verify_skills_tree(&root))
         .await
         .map_err(|e| GatewayError::Internal(format!("skills join error: {e}")))??;

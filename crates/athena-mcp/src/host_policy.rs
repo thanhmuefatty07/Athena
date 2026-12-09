@@ -48,20 +48,42 @@ impl HostAllowlistPolicy {
     /// Validates HTTP `Host` (and optional `Origin`) headers strictly against this exact
     /// `host:port` allowlist (`F-MCP-01`).
     pub fn validate_headers(&self, headers: &HeaderMap) -> Result<(), &'static str> {
+        self.validate_request_host_origin(headers, None)
+    }
+
+    /// Validates HTTP/1.1 `Host` and/or HTTP/2 `:authority` (via `uri.authority()`) plus optional
+    /// `Origin` against this exact `host:port` allowlist (`F-MCP-01` + RFC 9113 §8.3.1).
+    /// Rejects conflicting `Host` and `:authority` values fail-closed to prevent H2 request smuggling.
+    pub fn validate_request_host_origin(
+        &self,
+        headers: &HeaderMap,
+        uri_authority: Option<&str>,
+    ) -> Result<(), &'static str> {
         let host_vals: Vec<&str> = headers
             .get_all("host")
             .iter()
             .map(|v| v.to_str().map_err(|_| "INVALID_HOST_HEADER"))
             .collect::<Result<Vec<_>, _>>()?;
 
-        if host_vals.is_empty() {
-            return Err("MISSING_HOST_HEADER");
-        }
         if host_vals.len() > 1 {
             return Err("DUPLICATE_HOST_HEADER");
         }
 
-        let canon_host = canonicalize_host_port(host_vals[0])?;
+        let raw_authority = match (host_vals.first().copied(), uri_authority) {
+            (Some(host_hdr), Some(auth)) => {
+                let c_host = canonicalize_host_port(host_hdr)?;
+                let c_auth = canonicalize_host_port(auth)?;
+                if c_host != c_auth {
+                    return Err("CONFLICTING_HOST_AND_AUTHORITY");
+                }
+                host_hdr
+            }
+            (Some(host_hdr), None) => host_hdr,
+            (None, Some(auth)) => auth,
+            (None, None) => return Err("MISSING_HOST_HEADER"),
+        };
+
+        let canon_host = canonicalize_host_port(raw_authority)?;
         if !self.allowed_hosts.contains(&canon_host) {
             // Distinguish port mismatch on an allowed hostname from completely disallowed host.
             let incoming_name = split_host_only(&canon_host);

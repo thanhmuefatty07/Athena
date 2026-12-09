@@ -385,3 +385,89 @@ pub fn classify_rights_state(signals: &PreferenceSignals) -> RightsState {
         RightsState::R0DeniedOrProhibited
     }
 }
+
+/// Returns `true` iff `content_type` and raw payload magic bytes indicate an HTML/XHTML document
+/// whose DOM should be scanned for `<meta>` AI-preference directives.
+///
+/// Immediately returns `false` for known binary magic signatures (PDF, ZIP/OOXML, PNG, JPEG, GIF,
+/// WebP, GZIP, or NUL-containing binary payloads) and explicit non-HTML MIME types.
+#[must_use]
+pub fn is_likely_html_content(content_type: Option<&str>, body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    if body.starts_with(b"%PDF-")
+        || body.starts_with(b"PK\x03\x04")
+        || body.starts_with(b"\x89PNG\r\n\x1a\n")
+        || body.starts_with(b"\xFF\xD8\xFF")
+        || body.starts_with(b"GIF87a")
+        || body.starts_with(b"GIF89a")
+        || body.starts_with(b"RIFF")
+        || body.starts_with(b"\x1F\x8B")
+    {
+        return false;
+    }
+    let has_utf16_bom = body.starts_with(b"\xFF\xFE") || body.starts_with(b"\xFE\xFF");
+    let sniff_len = body.len().min(256);
+    if !has_utf16_bom && body[..sniff_len].contains(&0u8) {
+        return false;
+    }
+    if let Some(ct_raw) = content_type {
+        let mime = ct_raw
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !mime.is_empty() {
+            return mime == "text/html" || mime == "application/xhtml+xml" || mime.contains("html");
+        }
+    }
+    // Empty Content-Type fallback: sniff trimmed leading markup without parsing arbitrary binaries.
+    let trimmed = body
+        .iter()
+        .skip_while(|&&b| b.is_ascii_whitespace())
+        .copied()
+        .take(32)
+        .collect::<Vec<u8>>();
+    if trimmed.is_empty() || trimmed[0] != b'<' {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&trimmed).to_ascii_lowercase();
+    !head.starts_with("<?xml")
+}
+
+/// Offloads HTML `<meta>` DOM preference scanning onto Tokio's blocking thread pool when `html`
+/// is present so `html5ever` never stalls the async reactor.
+pub async fn extract_preference_signals_async(
+    robots_allowed: bool,
+    headers: HashMap<String, String>,
+    html: Option<String>,
+    bot_tokens: Vec<String>,
+) -> PreferenceSignals {
+    let mut sigs =
+        PreferenceSignals::from_headers_and_html_for_tokens(robots_allowed, &headers, None, &[]);
+    if let Some(html_doc) = html {
+        let merged = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = bot_tokens.iter().map(String::as_str).collect();
+            merge_html_meta_signals_for_tokens(&mut sigs, &html_doc, &refs);
+            sigs
+        })
+        .await;
+        match merged {
+            Ok(updated) => return updated,
+            Err(_) => {
+                // Fail closed if blocking task panicked or was cancelled.
+                let mut fail_closed = PreferenceSignals::from_headers_and_html_for_tokens(
+                    robots_allowed,
+                    &headers,
+                    None,
+                    &[],
+                );
+                append_csv(&mut fail_closed.meta_robots, "noindex, noai");
+                return fail_closed;
+            }
+        }
+    }
+    sigs
+}

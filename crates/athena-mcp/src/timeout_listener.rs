@@ -75,25 +75,69 @@ impl TimeoutPolicy {
     }
 }
 
+/// HTTP/2 cleartext (h2c prior-knowledge) 24-byte client connection preface (RFC 9113 §3.4).
+pub const H2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamReadPhase {
-    /// Reading HTTP request headers until `\r\n\r\n` under `header_read_timeout`.
+    /// Reading HTTP/1.1 request headers until `\r\n\r\n` under `header_read_timeout`,
+    /// or sniffing the initial 24-byte HTTP/2 connection preface.
     ReadingHeaders,
-    /// Headers complete; reading body / waiting for handler response.
+    /// HTTP/1.1 request headers complete; reading body / writing response.
     HeadersComplete,
-    /// Response written; waiting for the first byte of the next keep-alive request under `keep_alive_timeout`.
+    /// HTTP/1.1 response finished; waiting for the first byte of the next keep-alive request
+    /// under `keep_alive_timeout`.
     KeepAliveIdle,
+    /// HTTP/2 connection established via valid 24-byte preface; bypass HTTP/1.1 `\r\n\r\n` scanning.
+    Http2Active,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkScanState {
+    SizeLine {
+        seen_cr: bool,
+        in_ext: bool,
+        size: usize,
+        has_digit: bool,
+    },
+    Data {
+        remaining: usize,
+    },
+    DataCr,
+    DataLf,
+    TrailerLine {
+        seen_cr: bool,
+        line_len: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseWriteState {
+    Idle,
+    ReadingHeaders,
+    FixedBody(u64),
+    Chunked(ChunkScanState),
+    UntilClose,
+    Complete,
 }
 
 /// TCP stream wrapper enforcing wire-level Slowloris `header_read_timeout`, `keep_alive_timeout`,
-/// header size cap, and holding the global connection semaphore permit until dropped (`F-MCP-03` / `ATH-06`).
+/// header size cap, HTTP/2 preface bypass, and holding the global connection semaphore permit
+/// until dropped (`F-MCP-03` / `ATH-06`).
 pub struct BoundedTimeoutStream {
     inner: TcpStream,
     header_timeout: Duration,
     keep_alive_timeout: Duration,
     phase: StreamReadPhase,
+    h2_possible: bool,
+    h2_match_len: usize,
     crlf_state: u8,
     header_bytes_read: usize,
+    req_method_buf: [u8; 5],
+    req_method_len: usize,
+    is_head_request: bool,
+    resp_write_state: ResponseWriteState,
+    resp_hdr_buf: Vec<u8>,
     deadline: Option<Pin<Box<Sleep>>>,
     _conn_permit: Option<OwnedSemaphorePermit>,
 }
@@ -117,8 +161,15 @@ impl BoundedTimeoutStream {
             header_timeout,
             keep_alive_timeout,
             phase: StreamReadPhase::ReadingHeaders,
+            h2_possible: true,
+            h2_match_len: 0,
             crlf_state: 0,
             header_bytes_read: 0,
+            req_method_buf: [0u8; 5],
+            req_method_len: 0,
+            is_head_request: false,
+            resp_write_state: ResponseWriteState::Idle,
+            resp_hdr_buf: Vec::new(),
             deadline: Some(Box::pin(tokio::time::sleep_until(
                 Instant::now() + header_timeout,
             ))),
@@ -126,9 +177,16 @@ impl BoundedTimeoutStream {
         }
     }
 
-    fn advance_header_terminator(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn scan_h1_header_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut st = self.crlf_state;
         for &b in bytes {
+            if self.req_method_len < self.req_method_buf.len() {
+                self.req_method_buf[self.req_method_len] = b;
+                self.req_method_len += 1;
+                if self.req_method_len == 5 {
+                    self.is_head_request = &self.req_method_buf == b"HEAD ";
+                }
+            }
             self.header_bytes_read = self.header_bytes_read.saturating_add(1);
             if self.header_bytes_read > MAX_HEADER_BYTES {
                 return Err(io::Error::new(
@@ -154,27 +212,299 @@ impl BoundedTimeoutStream {
         if st == 4 {
             self.phase = StreamReadPhase::HeadersComplete;
             self.deadline = None;
+            self.resp_write_state = ResponseWriteState::Idle;
+            self.resp_hdr_buf.clear();
         }
         Ok(())
+    }
+
+    fn advance_header_terminator(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.h2_possible {
+            let mut idx = 0usize;
+            while idx < bytes.len() && self.h2_match_len < H2_CLIENT_PREFACE.len() {
+                if bytes[idx] == H2_CLIENT_PREFACE[self.h2_match_len] {
+                    self.h2_match_len += 1;
+                    idx += 1;
+                    if self.h2_match_len == H2_CLIENT_PREFACE.len() {
+                        self.phase = StreamReadPhase::Http2Active;
+                        self.h2_possible = false;
+                        self.deadline = None;
+                        self.resp_hdr_buf.clear();
+                        return Ok(());
+                    }
+                } else {
+                    let matched = self.h2_match_len;
+                    self.h2_possible = false;
+                    self.h2_match_len = 0;
+                    if matched > 0 {
+                        let prefix = &H2_CLIENT_PREFACE[..matched];
+                        self.scan_h1_header_bytes(prefix)?;
+                    }
+                    if self.phase == StreamReadPhase::ReadingHeaders && idx < bytes.len() {
+                        self.scan_h1_header_bytes(&bytes[idx..])?;
+                    }
+                    return Ok(());
+                }
+            }
+            return Ok(());
+        }
+        self.scan_h1_header_bytes(bytes)
+    }
+
+    fn observe_response_bytes(&mut self, mut bytes: &[u8]) {
+        if self.phase != StreamReadPhase::HeadersComplete {
+            return;
+        }
+        while !bytes.is_empty() {
+            match self.resp_write_state {
+                ResponseWriteState::Idle => {
+                    self.resp_hdr_buf.clear();
+                    self.resp_write_state = ResponseWriteState::ReadingHeaders;
+                }
+                ResponseWriteState::ReadingHeaders => {
+                    let prev_len = self.resp_hdr_buf.len();
+                    let remaining_cap = MAX_HEADER_BYTES.saturating_sub(prev_len);
+                    if remaining_cap == 0 {
+                        self.resp_hdr_buf.clear();
+                        self.resp_write_state = ResponseWriteState::UntilClose;
+                        return;
+                    }
+                    let take = bytes.len().min(remaining_cap);
+                    self.resp_hdr_buf.extend_from_slice(&bytes[..take]);
+                    let scan_start = prev_len.saturating_sub(3);
+                    if let Some(rel) = self.resp_hdr_buf[scan_start..]
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr_end = scan_start + rel + 4;
+                        let consumed_from_bytes = hdr_end.saturating_sub(prev_len);
+                        let next_state = classify_h1_response_headers(
+                            &self.resp_hdr_buf[..hdr_end],
+                            self.is_head_request,
+                        );
+                        self.resp_hdr_buf.clear();
+                        self.resp_write_state = next_state;
+                        bytes = &bytes[consumed_from_bytes.min(bytes.len())..];
+                    } else {
+                        bytes = &bytes[take..];
+                    }
+                }
+                ResponseWriteState::FixedBody(rem) => {
+                    let avail = bytes.len() as u64;
+                    if avail >= rem {
+                        let used = rem as usize;
+                        self.resp_write_state = ResponseWriteState::Complete;
+                        bytes = &bytes[used..];
+                    } else {
+                        self.resp_write_state = ResponseWriteState::FixedBody(rem - avail);
+                        return;
+                    }
+                }
+                ResponseWriteState::Chunked(mut st) => {
+                    let mut consumed = 0usize;
+                    let mut finished = false;
+                    while consumed < bytes.len() {
+                        let b = bytes[consumed];
+                        match st {
+                            ChunkScanState::SizeLine {
+                                seen_cr,
+                                in_ext,
+                                size,
+                                has_digit,
+                            } => {
+                                consumed += 1;
+                                if b == b'\n' && seen_cr {
+                                    if !has_digit {
+                                        self.resp_write_state = ResponseWriteState::UntilClose;
+                                        return;
+                                    }
+                                    if size == 0 {
+                                        st = ChunkScanState::TrailerLine {
+                                            seen_cr: false,
+                                            line_len: 0,
+                                        };
+                                    } else {
+                                        st = ChunkScanState::Data { remaining: size };
+                                    }
+                                } else if b == b'\r' {
+                                    st = ChunkScanState::SizeLine {
+                                        seen_cr: true,
+                                        in_ext,
+                                        size,
+                                        has_digit,
+                                    };
+                                } else if !seen_cr && !in_ext && b.is_ascii_hexdigit() {
+                                    let d = (b as char).to_digit(16).unwrap_or(0) as usize;
+                                    st = ChunkScanState::SizeLine {
+                                        seen_cr: false,
+                                        in_ext: false,
+                                        size: size.saturating_mul(16).saturating_add(d),
+                                        has_digit: true,
+                                    };
+                                } else if b == b';' {
+                                    st = ChunkScanState::SizeLine {
+                                        seen_cr: false,
+                                        in_ext: true,
+                                        size,
+                                        has_digit,
+                                    };
+                                } else {
+                                    st = ChunkScanState::SizeLine {
+                                        seen_cr: false,
+                                        in_ext,
+                                        size,
+                                        has_digit,
+                                    };
+                                }
+                            }
+                            ChunkScanState::Data { remaining } => {
+                                let step = remaining.min(bytes.len() - consumed);
+                                consumed += step;
+                                let left = remaining - step;
+                                if left == 0 {
+                                    st = ChunkScanState::DataCr;
+                                } else {
+                                    st = ChunkScanState::Data { remaining: left };
+                                }
+                            }
+                            ChunkScanState::DataCr => {
+                                consumed += 1;
+                                st = if b == b'\r' {
+                                    ChunkScanState::DataLf
+                                } else {
+                                    ChunkScanState::SizeLine {
+                                        seen_cr: false,
+                                        in_ext: false,
+                                        size: 0,
+                                        has_digit: false,
+                                    }
+                                };
+                            }
+                            ChunkScanState::DataLf => {
+                                consumed += 1;
+                                st = ChunkScanState::SizeLine {
+                                    seen_cr: false,
+                                    in_ext: false,
+                                    size: 0,
+                                    has_digit: false,
+                                };
+                            }
+                            ChunkScanState::TrailerLine { seen_cr, line_len } => {
+                                consumed += 1;
+                                if b == b'\n' && seen_cr {
+                                    if line_len == 0 {
+                                        finished = true;
+                                        break;
+                                    }
+                                    st = ChunkScanState::TrailerLine {
+                                        seen_cr: false,
+                                        line_len: 0,
+                                    };
+                                } else if b == b'\r' {
+                                    st = ChunkScanState::TrailerLine {
+                                        seen_cr: true,
+                                        line_len,
+                                    };
+                                } else {
+                                    st = ChunkScanState::TrailerLine {
+                                        seen_cr: false,
+                                        line_len: line_len.saturating_add(1),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    if finished {
+                        self.resp_write_state = ResponseWriteState::Complete;
+                        bytes = &bytes[consumed..];
+                    } else {
+                        self.resp_write_state = ResponseWriteState::Chunked(st);
+                        return;
+                    }
+                }
+                ResponseWriteState::UntilClose | ResponseWriteState::Complete => return,
+            }
+        }
     }
 
     const fn timeout_message(&self) -> &'static str {
         match self.phase {
             StreamReadPhase::ReadingHeaders => "http header read timeout (F-MCP-03)",
             StreamReadPhase::KeepAliveIdle => "http keep-alive idle timeout (F-MCP-03)",
-            StreamReadPhase::HeadersComplete => "http stream timeout (F-MCP-03)",
+            StreamReadPhase::HeadersComplete | StreamReadPhase::Http2Active => {
+                "http stream timeout (F-MCP-03)"
+            }
         }
     }
 
     fn arm_keep_alive_deadline(&mut self, cx: &mut Context<'_>) {
         self.phase = StreamReadPhase::KeepAliveIdle;
+        self.h2_possible = false;
+        self.h2_match_len = 0;
         self.crlf_state = 0;
         self.header_bytes_read = 0;
+        self.req_method_len = 0;
+        self.is_head_request = false;
+        self.resp_write_state = ResponseWriteState::Idle;
+        self.resp_hdr_buf.clear();
         let mut sleep = Box::pin(tokio::time::sleep_until(
             Instant::now() + self.keep_alive_timeout,
         ));
         let _ = sleep.as_mut().poll(cx);
         self.deadline = Some(sleep);
+    }
+}
+
+fn classify_h1_response_headers(hdr_bytes: &[u8], is_head_request: bool) -> ResponseWriteState {
+    let text = String::from_utf8_lossy(hdr_bytes);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line
+        .split_ascii_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(200);
+    if (100..200).contains(&status_code) {
+        return ResponseWriteState::Idle;
+    }
+    if is_head_request || status_code == 204 || status_code == 304 {
+        return ResponseWriteState::Complete;
+    }
+    let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length")
+                && let Ok(n) = val.parse::<u64>()
+            {
+                content_length = Some(n);
+            }
+        }
+    }
+    if is_chunked {
+        ResponseWriteState::Chunked(ChunkScanState::SizeLine {
+            seen_cr: false,
+            in_ext: false,
+            size: 0,
+            has_digit: false,
+        })
+    } else if let Some(n) = content_length {
+        if n == 0 {
+            ResponseWriteState::Complete
+        } else {
+            ResponseWriteState::FixedBody(n)
+        }
+    } else {
+        ResponseWriteState::UntilClose
     }
 }
 
@@ -184,6 +514,16 @@ impl AsyncRead for BoundedTimeoutStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.phase == StreamReadPhase::Http2Active {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+
+        if self.phase == StreamReadPhase::HeadersComplete
+            && self.resp_write_state == ResponseWriteState::Complete
+        {
+            self.arm_keep_alive_deadline(cx);
+        }
+
         if let Some(deadline) = self.deadline.as_mut()
             && deadline.as_mut().poll(cx).is_ready()
         {
@@ -202,8 +542,11 @@ impl AsyncRead for BoundedTimeoutStream {
                     match self.phase {
                         StreamReadPhase::KeepAliveIdle => {
                             self.phase = StreamReadPhase::ReadingHeaders;
+                            self.h2_possible = false;
                             self.crlf_state = 0;
                             self.header_bytes_read = 0;
+                            self.req_method_len = 0;
+                            self.is_head_request = false;
                             let mut sleep = Box::pin(tokio::time::sleep_until(
                                 Instant::now() + self.header_timeout,
                             ));
@@ -218,7 +561,7 @@ impl AsyncRead for BoundedTimeoutStream {
                                 return Poll::Ready(Err(err));
                             }
                         }
-                        StreamReadPhase::HeadersComplete => {}
+                        StreamReadPhase::HeadersComplete | StreamReadPhase::Http2Active => {}
                     }
                 }
                 Poll::Ready(Ok(()))
@@ -246,8 +589,14 @@ impl AsyncWrite for BoundedTimeoutStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
-            self.arm_keep_alive_deadline(cx);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+            && self.phase == StreamReadPhase::HeadersComplete
+        {
+            self.observe_response_bytes(&buf[..n]);
+            if self.resp_write_state == ResponseWriteState::Complete {
+                self.arm_keep_alive_deadline(cx);
+            }
         }
         res
     }
@@ -270,8 +619,24 @@ impl AsyncWrite for BoundedTimeoutStream {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
-            self.arm_keep_alive_deadline(cx);
+        if let Poll::Ready(Ok(mut remaining)) = res
+            && remaining > 0
+            && self.phase == StreamReadPhase::HeadersComplete
+        {
+            for slice in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                let data: &[u8] = slice;
+                let take = remaining.min(data.len());
+                if take > 0 {
+                    self.observe_response_bytes(&data[..take]);
+                    remaining -= take;
+                }
+            }
+            if self.resp_write_state == ResponseWriteState::Complete {
+                self.arm_keep_alive_deadline(cx);
+            }
         }
         res
     }

@@ -19,11 +19,11 @@ use athena_core::{BoxFuture, CoreError, CoreResult};
 use athena_mcp::{
     AuthConfig, AuthenticatedTenant, BoundedTimeoutListener, CancellationToken, HardenedMcpConfig,
     HostAllowlistPolicy, MCP_PROTOCOL_VERSION, McpRuntimeState, McpServerConfig, McpToolDescriptor,
-    McpToolExecutor, TimeoutPolicy, ToolExecutionOutput, constant_time_eq_sha256,
-    current_unix_secs, default_tool_descriptors, verify_transport_credentials,
+    McpToolExecutor, TimeoutPolicy, ToolExecutionOutput, current_unix_secs,
+    default_tool_descriptors, verify_transport_credentials,
 };
 use axum::body::{Body, to_bytes};
-use axum::extract::Request;
+use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -34,9 +34,7 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use subtle::{Choice, ConstantTimeEq};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 
 /// Full list of MCP tool descriptors exposed through Dual MCP (`athena-mcp` + gateway tools).
 #[must_use]
@@ -329,6 +327,7 @@ pub struct GatewayHttpConfig {
     pub allow_test_fixtures: bool,
     pub qa_ledger_path: Option<PathBuf>,
     pub qa_driver_script: Option<PathBuf>,
+    pub skills_root: Option<PathBuf>,
 }
 
 impl GatewayHttpConfig {
@@ -350,6 +349,7 @@ impl GatewayHttpConfig {
             allow_test_fixtures: false,
             qa_ledger_path: None,
             qa_driver_script: None,
+            skills_root: None,
         })
     }
 }
@@ -361,10 +361,12 @@ pub struct GatewayHttpState {
     pub host_policy: HostAllowlistPolicy,
     pub auth: AuthConfig,
     pub static_bearer_token: Option<String>,
+    pub timeouts: TimeoutPolicy,
     pub max_body_bytes: usize,
     pub uds_socket_path: Option<PathBuf>,
     pub qa_ledger: Arc<std::sync::RwLock<QaCoverageLedger>>,
     pub qa_driver_script: Option<PathBuf>,
+    pub skills_root: Option<PathBuf>,
 }
 
 /// Builds the full multi-protocol `axum::Router` mounting `athena-mcp` + UTCP + `/v2` + AG-UI + A2UI.
@@ -377,6 +379,7 @@ pub fn build_gateway_router(state: Arc<GatewayHttpState>) -> Router {
 
     let host_state = Arc::clone(&state);
     let auth_state = Arc::clone(&state);
+    let limit_state = Arc::clone(&state);
 
     let gateway_routes = Router::new()
         .route("/.well-known/utcp.json", get(handle_utcp_manual))
@@ -406,6 +409,11 @@ pub fn build_gateway_router(state: Arc<GatewayHttpState>) -> Router {
         .route("/v2/qa/run", post(handle_qa_run))
         .route("/v2/qa/ledger", get(handle_qa_ledger))
         .with_state(Arc::clone(&state))
+        .layer(DefaultBodyLimit::max(state.max_body_bytes))
+        .layer(middleware::from_fn(move |req, next| {
+            let st = Arc::clone(&limit_state);
+            gateway_limits_and_timeout_middleware(st, req, next)
+        }))
         .layer(middleware::from_fn(move |req, next| {
             let st = Arc::clone(&auth_state);
             gateway_auth_middleware(st, req, next)
@@ -423,21 +431,13 @@ async fn gateway_host_origin_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Err(reason) = state.host_policy.validate_headers(req.headers()) {
+    if let Err(reason) = state
+        .host_policy
+        .validate_request_host_origin(req.headers(), req.uri().authority().map(|a| a.as_str()))
+    {
         return GatewayError::Forbidden(reason.to_owned()).into_response();
     }
     next.run(req).await
-}
-
-fn constant_time_bearer_eq(provided: &[u8], expected: &[u8]) -> bool {
-    let sha_match = constant_time_eq_sha256(provided, expected);
-    let len_eq = Choice::from(u8::from(provided.len() == expected.len()));
-    let direct_match = if provided.len() == expected.len() {
-        provided.ct_eq(expected)
-    } else {
-        Choice::from(0u8)
-    };
-    sha_match && bool::from(len_eq & direct_match)
 }
 
 async fn gateway_auth_middleware(
@@ -446,24 +446,70 @@ async fn gateway_auth_middleware(
     next: Next,
 ) -> Response {
     let now_s = current_unix_secs();
-    if let Ok(tenant) = verify_transport_credentials(req.headers(), &state.auth, now_s) {
-        req.extensions_mut().insert(tenant);
-        return next.run(req).await;
+    match verify_transport_credentials(req.headers(), &state.auth, now_s) {
+        Ok(tenant) => {
+            req.extensions_mut().insert(tenant);
+            next.run(req).await
+        }
+        Err(_) => {
+            GatewayError::Unauthorized("missing or invalid bearer/HMAC credentials".to_owned())
+                .into_response()
+        }
     }
+}
 
-    if let Some(ref static_tok) = state.static_bearer_token
-        && let Some(auth_hdr) = req.headers().get(header::AUTHORIZATION)
-        && let Ok(auth_str) = auth_hdr.to_str()
-        && let Some(bearer) = auth_str.strip_prefix("Bearer ")
-        && constant_time_bearer_eq(bearer.trim().as_bytes(), static_tok.as_bytes())
+async fn gateway_limits_and_timeout_middleware(
+    state: Arc<GatewayHttpState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(cl_hdr) = req.headers().get(header::CONTENT_LENGTH)
+        && let Ok(cl_str) = cl_hdr.to_str()
+        && let Ok(cl) = cl_str.trim().parse::<usize>()
+        && cl > state.max_body_bytes
     {
-        req.extensions_mut()
-            .insert(AuthenticatedTenant("default".to_owned()));
-        return next.run(req).await;
+        return GatewayError::PayloadTooLarge(format!(
+            "request body {cl} bytes exceeds {} byte limit",
+            state.max_body_bytes
+        ))
+        .into_response();
     }
 
-    GatewayError::Unauthorized("missing or invalid bearer/HMAC credentials".to_owned())
-        .into_response()
+    let (parts, body) = req.into_parts();
+    let raw_bytes = match tokio::time::timeout(
+        state.timeouts.body_read_timeout,
+        to_bytes(body, state.max_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return GatewayError::PayloadTooLarge(format!(
+                "request body exceeded {} byte limit",
+                state.max_body_bytes
+            ))
+            .into_response();
+        }
+        Err(_) => {
+            return GatewayError::Timeout("request body read timeout".to_owned()).into_response();
+        }
+    };
+
+    let rebuilt = Request::from_parts(parts, Body::from(raw_bytes));
+    match tokio::time::timeout(state.timeouts.backend_execution_timeout, next.run(rebuilt)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({
+                "success": false,
+                "error": {
+                    "code": "GATEWAY_TIMEOUT",
+                    "message": "gateway execution timeout"
+                }
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// Delegates `POST /mcp` directly through `athena-mcp` while appending gateway MCP tools
@@ -475,15 +521,21 @@ async fn augment_mcp_tools_list_middleware(
 ) -> Response {
     if req.uri().path() != "/mcp"
         || req.method() != axum::http::Method::POST
-        || state.host_policy.validate_headers(req.headers()).is_err()
-        || req.headers().get(header::AUTHORIZATION).is_none()
+        || state
+            .host_policy
+            .validate_request_host_origin(req.headers(), req.uri().authority().map(|a| a.as_str()))
+            .is_err()
+        || verify_transport_credentials(req.headers(), &state.auth, current_unix_secs()).is_err()
     {
         return next.run(req).await;
     }
 
-    let (mut parts, body) = req.into_parts();
-    let max_body = state.max_body_bytes.max(1024);
-    let Ok(raw_bytes) = to_bytes(body, max_body).await else {
+    let max_body = state.max_body_bytes;
+    if let Some(cl_hdr) = req.headers().get(header::CONTENT_LENGTH)
+        && let Ok(cl_str) = cl_hdr.to_str()
+        && let Ok(cl) = cl_str.trim().parse::<usize>()
+        && cl > max_body
+    {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(json!({
@@ -493,6 +545,38 @@ async fn augment_mcp_tools_list_middleware(
             })),
         )
             .into_response();
+    }
+
+    let (mut parts, body) = req.into_parts();
+    let raw_bytes = match tokio::time::timeout(
+        state.timeouts.body_read_timeout,
+        to_bytes(body, max_body),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32013, "message": "PAYLOAD_TOO_LARGE" }
+                })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32008, "message": "BODY_READ_TIMEOUT" }
+                })),
+            )
+                .into_response();
+        }
     };
 
     let parsed: Option<Value> = serde_json::from_slice(&raw_bytes).ok();
@@ -540,7 +624,7 @@ async fn augment_mcp_tools_list_middleware(
     }
 
     let (resp_parts, resp_body) = resp.into_parts();
-    let Ok(resp_bytes) = to_bytes(resp_body, max_body).await else {
+    let Ok(resp_bytes) = to_bytes(resp_body, max_body.max(64 * 1024)).await else {
         return Response::from_parts(resp_parts, Body::empty());
     };
     let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_bytes) else {
@@ -576,7 +660,7 @@ async fn augment_mcp_tools_list_middleware(
 pub struct GatewayHttpHandle {
     pub addr: SocketAddr,
     pub state: Arc<GatewayHttpState>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_token: CancellationToken,
     join_handle: Option<tokio::task::JoinHandle<()>>,
     heartbeat_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -593,11 +677,30 @@ impl GatewayHttpHandle {
         cfg: GatewayHttpConfig,
         engine: Arc<GatewayEngine>,
     ) -> GatewayResult<Self> {
+        Self::start_with_listener_and_shutdown(listener, cfg, engine, CancellationToken::new())
+    }
+
+    pub fn start_with_listener_and_shutdown(
+        listener: TcpListener,
+        cfg: GatewayHttpConfig,
+        engine: Arc<GatewayEngine>,
+        shutdown_token: CancellationToken,
+    ) -> GatewayResult<Self> {
         let addr = listener.local_addr()?;
+        cfg.timeouts
+            .validate()
+            .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
         let header_timeout = cfg.timeouts.header_read_timeout;
         let keep_alive_timeout = cfg.timeouts.keep_alive_timeout;
         let max_connections = cfg.max_connections.max(1);
         let max_body_bytes = cfg.timeouts.max_request_body_bytes;
+
+        let mut effective_auth = cfg.auth.clone();
+        if let Some(ref static_tok) = cfg.static_bearer_token {
+            effective_auth = effective_auth
+                .with_static_bearer_token(static_tok.clone())
+                .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
+        }
 
         let mut mcp_cfg = HardenedMcpConfig::new(
             McpServerConfig {
@@ -605,8 +708,8 @@ impl GatewayHttpHandle {
                 max_concurrent_requests: max_connections,
             },
             cfg.host_policy.clone(),
-            cfg.auth.clone(),
-            cfg.timeouts,
+            effective_auth.clone(),
+            cfg.timeouts.clone(),
         )?;
         mcp_cfg.max_connections = Some(max_connections);
         mcp_cfg.allow_test_fixtures = cfg.allow_test_fixtures;
@@ -620,14 +723,16 @@ impl GatewayHttpHandle {
             engine,
             mcp_state: Arc::clone(&mcp_state),
             host_policy: cfg.host_policy,
-            auth: cfg.auth,
+            auth: effective_auth,
             static_bearer_token: cfg.static_bearer_token,
+            timeouts: cfg.timeouts,
             max_body_bytes,
             uds_socket_path: cfg.uds_socket_path,
             qa_ledger: Arc::new(std::sync::RwLock::new(QaCoverageLedger::new(
                 cfg.qa_ledger_path,
             ))),
             qa_driver_script: cfg.qa_driver_script,
+            skills_root: cfg.skills_root,
         });
 
         let app = build_gateway_router(Arc::clone(&state));
@@ -639,23 +744,28 @@ impl GatewayHttpHandle {
         );
 
         let mcp_hb = Arc::clone(&mcp_state);
+        let hb_cancel = shutdown_token.clone();
         let heartbeat_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
             loop {
-                interval.tick().await;
-                if mcp_hb.is_draining() {
-                    break;
+                tokio::select! {
+                    _ = hb_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        if mcp_hb.is_draining() {
+                            break;
+                        }
+                        mcp_hb.watchdog.record_heartbeat();
+                    }
                 }
-                mcp_hb.watchdog.record_heartbeat();
             }
         });
 
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let srv_cancel = shutdown_token.clone();
         let mcp_srv = Arc::clone(&mcp_state);
         let join_handle = tokio::spawn(async move {
             let _ = axum::serve(bounded_listener, app)
                 .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
+                    srv_cancel.cancelled().await;
                     mcp_srv.begin_drain();
                 })
                 .await;
@@ -664,7 +774,7 @@ impl GatewayHttpHandle {
         Ok(Self {
             addr,
             state,
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_token,
             join_handle: Some(join_handle),
             heartbeat_handle: Some(heartbeat_handle),
         })
@@ -677,11 +787,9 @@ impl GatewayHttpHandle {
 
     pub async fn shutdown(mut self) {
         self.state.mcp_state.begin_drain();
+        self.shutdown_token.cancel();
         if let Some(hb) = self.heartbeat_handle.take() {
             hb.abort();
-        }
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
         }
         if let Some(h) = self.join_handle.take() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h).await;
@@ -692,11 +800,9 @@ impl GatewayHttpHandle {
 impl Drop for GatewayHttpHandle {
     fn drop(&mut self) {
         self.state.mcp_state.begin_drain();
+        self.shutdown_token.cancel();
         if let Some(hb) = self.heartbeat_handle.take() {
             hb.abort();
-        }
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
         }
     }
 }

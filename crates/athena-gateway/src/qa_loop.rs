@@ -10,22 +10,27 @@ use athena_design_audit::{
     evaluate_critic_with_thresholds,
 };
 use athena_legal::crypto::base64_encode_std;
+use athena_mcp::AuthenticatedTenant;
 use athena_visual_diff::DiffBoundingBox;
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncReadExt;
 
 pub const MAX_QA_ITERATIONS: u8 = 3;
 pub const DEFAULT_QA_CLS_TARGET: f64 = 0.05;
 pub const MIN_UID_REDUCTION_PCT: f64 = 18.0;
 pub const MAX_LEDGER_ENTRIES: usize = 1000;
 const BROWSER_DRIVER_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_DRIVER_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+static QA_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -158,6 +163,8 @@ pub struct QaIterationReport {
 #[serde(rename_all = "camelCase")]
 pub struct QaLedgerEntry {
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
     pub timestamp_unix_s: u64,
     pub archetype_id: String,
     pub artifact_uri: String,
@@ -300,6 +307,48 @@ impl QaCoverageLedger {
             entries: self.entries.clone(),
         }
     }
+
+    #[must_use]
+    pub fn summary_for_tenant(&self, tenant: &str) -> QaLedgerSummary {
+        let mut total_entries = 0usize;
+        let mut passed_count = 0usize;
+        for entry in &self.entries {
+            if entry.tenant_id.as_deref() == Some(tenant) {
+                total_entries += 1;
+                if entry.passed {
+                    passed_count += 1;
+                }
+            }
+        }
+        QaLedgerSummary {
+            total_entries,
+            passed_count,
+            failed_count: total_entries.saturating_sub(passed_count),
+            max_iterations_bound: MAX_QA_ITERATIONS,
+        }
+    }
+
+    #[must_use]
+    pub fn to_response_for_tenant(&self, tenant: &str) -> QaLedgerResponse {
+        let entries: Vec<QaLedgerEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.tenant_id.as_deref() == Some(tenant))
+            .cloned()
+            .collect();
+        let passed_count = entries.iter().filter(|e| e.passed).count();
+        let total_entries = entries.len();
+        QaLedgerResponse {
+            success: true,
+            phase: "phase3".to_owned(),
+            total_entries,
+            passed_count,
+            failed_count: total_entries.saturating_sub(passed_count),
+            max_iterations_bound: MAX_QA_ITERATIONS,
+            ledger_path: None,
+            entries,
+        }
+    }
 }
 
 fn current_unix_secs() -> u64 {
@@ -357,36 +406,120 @@ fn resolve_driver_script(override_path: Option<&str>) -> GatewayResult<PathBuf> 
     ))
 }
 
-fn run_browser_driver_blocking(
+async fn terminate_process_group_and_child(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let pgid = format!("-{pid}");
+        let _ = tokio::process::Command::new("kill")
+            .args(["-TERM", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tokio::process::Command::new("kill")
+            .args(["-KILL", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+async fn run_browser_driver_async(
     driver_script: &Path,
     url: &str,
     out_dir: &Path,
     milestone_lighthouse: bool,
+    timeout: Duration,
 ) -> GatewayResult<Value> {
-    fs::create_dir_all(out_dir)?;
-    let mut cmd = Command::new("node");
+    let out_owned = out_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || fs::create_dir_all(&out_owned))
+        .await
+        .map_err(|e| GatewayError::Internal(format!("qa out_dir join error: {e}")))??;
+
+    let mut cmd = tokio::process::Command::new("node");
     cmd.arg(driver_script)
         .arg("--url")
         .arg(url)
         .arg("--out")
-        .arg(out_dir);
+        .arg(out_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if milestone_lighthouse {
         cmd.arg("--milestone-lighthouse");
     }
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
 
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| GatewayError::QaDriver(format!("failed launching node qa-driver: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| GatewayError::QaDriver("qa-driver stdout pipe unavailable".to_owned()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| GatewayError::QaDriver("qa-driver stderr pipe unavailable".to_owned()))?;
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = (&mut stdout_pipe)
+            .take(MAX_DRIVER_OUTPUT_BYTES)
+            .read_to_end(&mut buf)
+            .await;
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = (&mut stderr_pipe)
+            .take(MAX_DRIVER_OUTPUT_BYTES)
+            .read_to_end(&mut buf)
+            .await;
+        buf
+    });
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => {
+            terminate_process_group_and_child(&mut child).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(GatewayError::QaDriver(format!(
+                "failed waiting on qa-driver: {e}"
+            )));
+        }
+        Err(_) => {
+            terminate_process_group_and_child(&mut child).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(GatewayError::Timeout("qa-driver timed out".to_owned()));
+        }
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(GatewayError::QaDriver(format!(
-            "qa-driver exited with status {}: {}",
-            output.status,
+            "qa-driver exited with status {status}: {}",
             stderr.trim()
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     serde_json::from_str::<Value>(stdout.trim())
         .map_err(|e| GatewayError::QaDriver(format!("qa-driver emitted invalid JSON: {e}")))
 }
@@ -640,7 +773,10 @@ fn validate_qa_request(req: &QaRunRequest) -> GatewayResult<()> {
     Ok(())
 }
 
-fn select_browser_screenshot_base64(capture_val: &Value) -> Option<String> {
+fn select_browser_screenshot_base64(
+    capture_val: &Value,
+    allowed_dir: Option<&Path>,
+) -> Option<String> {
     let shots = capture_val.get("screenshots")?.as_array()?;
     let target = shots
         .iter()
@@ -650,7 +786,14 @@ fn select_browser_screenshot_base64(capture_val: &Value) -> Option<String> {
         })
         .or_else(|| shots.first())?;
     let path_str = target.get("path")?.as_str()?;
-    let bytes = fs::read(path_str).ok()?;
+    let candidate = fs::canonicalize(path_str).ok()?;
+    if let Some(base) = allowed_dir {
+        let canonical_base = fs::canonicalize(base).ok()?;
+        if !candidate.starts_with(&canonical_base) {
+            return None;
+        }
+    }
+    let bytes = fs::read(&candidate).ok()?;
     Some(base64_encode_std(&bytes))
 }
 
@@ -658,8 +801,34 @@ pub async fn execute_qa_run_with_ledger(
     state: Option<&GatewayHttpState>,
     req: QaRunRequest,
 ) -> GatewayResult<QaRunResponse> {
+    execute_qa_run_for_tenant(state, None, req).await
+}
+
+async fn execute_qa_run_for_tenant(
+    state: Option<&GatewayHttpState>,
+    authenticated_tenant: Option<&str>,
+    req: QaRunRequest,
+) -> GatewayResult<QaRunResponse> {
     validate_qa_request(&req)?;
 
+    if let Some(gw_state) = state {
+        let max_html_bytes = gw_state.engine.budget().max_html_bytes;
+        if let Some(ref html) = req.html
+            && html.len() > max_html_bytes
+        {
+            return Err(GatewayError::PayloadTooLarge(format!(
+                "HTML input {} bytes exceeds {} byte budget",
+                html.len(),
+                max_html_bytes
+            )));
+        }
+        if req.mode == QaRunMode::Browser {
+            let raw_url = req.url.as_deref().unwrap_or("").trim();
+            gw_state.engine.validate_url_ssrf(raw_url).await?;
+        }
+    }
+
+    let effective_tenant = authenticated_tenant.unwrap_or("qa-loop");
     let max_iterations = req
         .max_iterations
         .unwrap_or(MAX_QA_ITERATIONS)
@@ -683,7 +852,14 @@ pub async fn execute_qa_run_with_ledger(
     {
         let (page, _) = gw_state
             .engine
-            .scrape_url(u, "qa-loop", &["markdown".to_owned()], None, false, false)
+            .scrape_url(
+                u,
+                effective_tenant,
+                &["markdown".to_owned()],
+                None,
+                false,
+                false,
+            )
             .await?;
         (
             Some(String::from_utf8_lossy(&page.body).into_owned()),
@@ -758,24 +934,41 @@ pub async fn execute_qa_run_with_ledger(
             iter_sarif = audit.sarif;
         }
 
+        let mut iter_browser_out_dir: Option<PathBuf> = None;
+        let mut iter_temp_dir_to_cleanup: Option<PathBuf> = None;
         if req.mode == QaRunMode::Browser
             && let Some(ref driver_path) = resolved_driver
         {
             let target_url = req.url.clone().unwrap_or_default();
-            let base_out = req.out_dir.as_ref().map(PathBuf::from).unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("athena-qa-run-{}", current_unix_secs()))
-            });
+            let (base_out, is_ephemeral) = match req.out_dir.as_ref() {
+                Some(dir) => (PathBuf::from(dir), false),
+                None => {
+                    let seq = QA_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                    (
+                        std::env::temp_dir().join(format!(
+                            "athena-qa-run-{}-{}-{seq}",
+                            std::process::id(),
+                            current_unix_secs()
+                        )),
+                        true,
+                    )
+                }
+            };
             let iter_out = base_out.join(format!("iter-{iter_idx}"));
-            let script = driver_path.clone();
+            iter_browser_out_dir = Some(iter_out.clone());
+            if is_ephemeral {
+                iter_temp_dir_to_cleanup = Some(base_out);
+            }
             let lighthouse = req.milestone_lighthouse && iter_idx == max_iterations;
 
-            let capture_fut = tokio::task::spawn_blocking(move || {
-                run_browser_driver_blocking(&script, &target_url, &iter_out, lighthouse)
-            });
-            let capture_val = tokio::time::timeout(BROWSER_DRIVER_TIMEOUT, capture_fut)
-                .await
-                .map_err(|_| GatewayError::Timeout("qa-driver timed out".to_owned()))?
-                .map_err(|e| GatewayError::Internal(format!("qa-driver join error: {e}")))??;
+            let capture_val = run_browser_driver_async(
+                driver_path,
+                &target_url,
+                &iter_out,
+                lighthouse,
+                BROWSER_DRIVER_TIMEOUT,
+            )
+            .await?;
 
             let axe_cs = capture_val
                 .pointer("/a11y/critical_serious_count")
@@ -854,10 +1047,13 @@ pub async fn execute_qa_run_with_ledger(
         }
 
         let resolved_actual_b64 = req.actual_png_base64.clone().or_else(|| {
-            iter_browser_capture
-                .as_ref()
-                .and_then(select_browser_screenshot_base64)
+            iter_browser_capture.as_ref().and_then(|cap| {
+                select_browser_screenshot_base64(cap, iter_browser_out_dir.as_deref())
+            })
         });
+        if let Some(cleanup_dir) = iter_temp_dir_to_cleanup {
+            let _ = fs::remove_dir_all(&cleanup_dir);
+        }
 
         if let (Some(exp), Some(act)) = (req.expected_png_base64.as_ref(), resolved_actual_b64) {
             let diff_req = DesignDiffRequest {
@@ -977,6 +1173,7 @@ pub async fn execute_qa_run_with_ledger(
         let run_id = ledger.next_run_id();
         let entry = QaLedgerEntry {
             run_id,
+            tenant_id: authenticated_tenant.map(str::to_owned),
             timestamp_unix_s: ts,
             archetype_id: archetype_id.clone(),
             artifact_uri: artifact_uri.clone(),
@@ -996,12 +1193,18 @@ pub async fn execute_qa_run_with_ledger(
             blocking_reasons: final_reasons.clone(),
         };
         ledger.record(entry.clone());
-        let summary = ledger.summary();
-        let target_path = req
-            .ledger_path
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| ledger.file_path.clone());
+        let summary = match authenticated_tenant {
+            Some(t) => ledger.summary_for_tenant(t),
+            None => ledger.summary(),
+        };
+        let target_path = if authenticated_tenant.is_some() {
+            ledger.file_path.clone()
+        } else {
+            req.ledger_path
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| ledger.file_path.clone())
+        };
         let snapshot_resp = target_path
             .as_ref()
             .map(|p| (p.clone(), ledger.to_response()));
@@ -1011,6 +1214,7 @@ pub async fn execute_qa_run_with_ledger(
         let run_id = ledger.next_run_id();
         let entry = QaLedgerEntry {
             run_id,
+            tenant_id: authenticated_tenant.map(str::to_owned),
             timestamp_unix_s: ts,
             archetype_id: archetype_id.clone(),
             artifact_uri: artifact_uri.clone(),
@@ -1062,20 +1266,28 @@ pub async fn execute_qa_run_with_ledger(
 
 pub async fn handle_qa_run(
     State(state): State<Arc<GatewayHttpState>>,
+    Extension(tenant): Extension<AuthenticatedTenant>,
     Json(req): Json<QaRunRequest>,
 ) -> GatewayResult<Json<QaRunResponse>> {
-    let resp = execute_qa_run_with_ledger(Some(&state), req).await?;
+    if req.driver_script.is_some() || req.out_dir.is_some() || req.ledger_path.is_some() {
+        return Err(GatewayError::Forbidden(
+            "QA_HTTP_PATH_OVERRIDE_FORBIDDEN: HTTP clients may not specify driverScript, outDir, or ledgerPath"
+                .to_owned(),
+        ));
+    }
+    let resp = execute_qa_run_for_tenant(Some(&state), Some(tenant.as_str()), req).await?;
     Ok(Json(resp))
 }
 
 pub async fn handle_qa_ledger(
     State(state): State<Arc<GatewayHttpState>>,
+    Extension(tenant): Extension<AuthenticatedTenant>,
 ) -> GatewayResult<Json<QaLedgerResponse>> {
     let ledger = state
         .qa_ledger
         .read()
         .map_err(|_| GatewayError::Internal("qa ledger lock poisoned".to_owned()))?;
-    Ok(Json(ledger.to_response()))
+    Ok(Json(ledger.to_response_for_tenant(tenant.as_str())))
 }
 
 /// Reads a persisted `coverage-ledger.json` file or returns an empty ledger summary.

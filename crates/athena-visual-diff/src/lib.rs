@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 pub use bbox::DiffBoundingBox;
 pub use error::VisualDiffError;
 pub use oklab::{oklab_hyab_distance, srgb_to_oklab};
-pub use png_io::{RgbaImage, decode_png_to_rgba, encode_rgba_to_png};
+pub use png_io::{
+    MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_PNG_DECODE_BYTES, RgbaImage, decode_png_to_rgba,
+    encode_rgba_to_png, validate_image_dimensions,
+};
 
 use aa::is_antialiased;
 use bbox::runs_to_bboxes;
@@ -276,9 +279,7 @@ fn validate_buffers(
     width: u32,
     height: u32,
 ) -> Result<(usize, usize, usize), VisualDiffError> {
-    if width == 0 || height == 0 {
-        return Err(VisualDiffError::InvalidDimensions { width, height });
-    }
+    validate_image_dimensions(width, height)?;
     let w = width as usize;
     let h = height as usize;
     let byte_len = w

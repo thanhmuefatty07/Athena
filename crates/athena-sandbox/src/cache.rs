@@ -7,7 +7,7 @@ use wasmtime::Engine;
 use wasmtime::component::{Component, InstancePre, Linker};
 
 /// Wasmtime crate version string used to namespace AOT cache keys.
-pub const WASMTIME_VERSION: &str = "51.0.1";
+pub const WASMTIME_VERSION: &str = env!("ATHENA_WASMTIME_VERSION");
 
 /// Host target triple identifier used to namespace AOT cache keys.
 pub fn host_target_triple() -> String {

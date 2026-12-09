@@ -2,6 +2,27 @@ use std::io::Cursor;
 
 use crate::error::VisualDiffError;
 
+/// Maximum permitted image width or height in pixels (`8192`).
+pub const MAX_IMAGE_DIM: u32 = 8192;
+/// Maximum permitted total pixels (`16_777_216` = 4096x4096).
+pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+/// Maximum permitted PNG decoder working memory (`64 MiB`).
+pub const MAX_PNG_DECODE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Enforces hard dimension and pixel-count caps prior to buffer allocation.
+pub fn validate_image_dimensions(width: u32, height: u32) -> Result<u64, VisualDiffError> {
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return Err(VisualDiffError::InvalidDimensions { width, height });
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or(VisualDiffError::InvalidDimensions { width, height })?;
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(VisualDiffError::InvalidDimensions { width, height });
+    }
+    Ok(pixels)
+}
+
 /// Decoded RGBA8 image buffer (`4 * width * height` bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaImage {
@@ -12,16 +33,26 @@ pub struct RgbaImage {
 
 /// Decodes PNG bytes into a packed 8-bit RGBA image (`[R, G, B, A, ...]`).
 pub fn decode_png_to_rgba(bytes: &[u8]) -> Result<RgbaImage, VisualDiffError> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let limits = png::Limits {
+        bytes: MAX_PNG_DECODE_BYTES,
+    };
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
     decoder.set_transformations(
         png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
     );
     let mut reader = decoder
         .read_info()
         .map_err(|e| VisualDiffError::PngDecode(e.to_string()))?;
+    let hdr = reader.info();
+    validate_image_dimensions(hdr.width, hdr.height)?;
     let buf_size = reader
         .output_buffer_size()
         .ok_or_else(|| VisualDiffError::PngDecode("output buffer size overflow".to_string()))?;
+    if buf_size > MAX_PNG_DECODE_BYTES {
+        return Err(VisualDiffError::PngDecode(format!(
+            "PNG decoded frame size {buf_size} exceeds {MAX_PNG_DECODE_BYTES} byte limit"
+        )));
+    }
     let mut raw = vec![0u8; buf_size];
     let info = reader
         .next_frame(&mut raw)
@@ -78,9 +109,7 @@ pub fn encode_rgba_to_png(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, VisualDiffError> {
-    if width == 0 || height == 0 {
-        return Err(VisualDiffError::InvalidDimensions { width, height });
-    }
+    validate_image_dimensions(width, height)?;
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|p| p.checked_mul(4))

@@ -9,8 +9,11 @@ use crate::error::{GatewayError, GatewayResult};
 use crate::http::{GatewayHttpConfig, GatewayHttpHandle};
 use crate::uds::{UdsConfig, UdsServerHandle, default_socket_path};
 use athena_core::ParseBudget;
-use athena_mcp::{AuthConfig, HostAllowlistPolicy, TimeoutPolicy};
+use athena_mcp::{
+    AuthConfig, CancellationToken, HostAllowlistPolicy, MIN_AUTH_SECRET_BYTES, TimeoutPolicy,
+};
 use clap::Parser;
+use rand::RngCore;
 use serde_json::json;
 use std::env;
 use std::fs;
@@ -65,6 +68,10 @@ pub struct AthenadCli {
     #[arg(long = "pid-file")]
     pub pid_file: Option<PathBuf>,
 
+    /// Server-configured root directory for `/v2/skills` and `/v2/skills/verify`.
+    #[arg(long = "skills-root")]
+    pub skills_root: Option<PathBuf>,
+
     /// Serve ONLY the `AF_UNIX` UDS NDJSON RPC daemon without binding an HTTP listener.
     #[arg(long = "uds-only", default_value_t = false)]
     pub uds_only: bool,
@@ -113,6 +120,7 @@ pub struct GatewayDaemonConfig {
     pub bearer_token_env: Option<String>,
     pub socket: Option<PathBuf>,
     pub pid_file: Option<PathBuf>,
+    pub skills_root: Option<PathBuf>,
     pub allow_raw_html: bool,
     pub max_concurrent: usize,
     pub header_timeout_ms: u64,
@@ -134,6 +142,7 @@ impl From<AthenadCli> for GatewayDaemonConfig {
             bearer_token_env: cli.bearer_token_env,
             socket: cli.socket,
             pid_file: cli.pid_file,
+            skills_root: cli.skills_root,
             allow_raw_html: cli.allow_raw_html,
             max_concurrent: cli.max_concurrent,
             header_timeout_ms: cli.header_timeout_ms,
@@ -285,8 +294,10 @@ fn run_uds_daemon_server_with_options(
 
     init_stderr_tracing();
 
+    let mut ephemeral_seed = [0u8; 32];
+    rand::rng().fill_bytes(&mut ephemeral_seed);
     let engine = build_default_gateway_engine(
-        *blake3::hash(b"athenad-local-ephemeral-seed").as_bytes(),
+        ephemeral_seed,
         max_body_bytes.clamp(1024, HARD_GATEWAY_MAX_BODY_BYTES),
         backend_timeout_ms.max(1),
         allow_raw_html,
@@ -330,9 +341,19 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
     let auth = AuthConfig::new(secret.into_bytes(), 300)
         .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
     let static_bearer_token = match cfg.bearer_token_env {
-        Some(var) => Some(env::var(&var).map_err(|_| {
-            GatewayError::InvalidRequest(format!("required bearer token env `{var}` is not set"))
-        })?),
+        Some(var) => {
+            let tok = env::var(&var).map_err(|_| {
+                GatewayError::InvalidRequest(format!(
+                    "required bearer token env `{var}` is not set"
+                ))
+            })?;
+            if tok.len() < MIN_AUTH_SECRET_BYTES {
+                return Err(GatewayError::InvalidRequest(format!(
+                    "bearer token env `{var}` must be at least {MIN_AUTH_SECRET_BYTES} bytes"
+                )));
+            }
+            Some(tok)
+        }
         None => None,
     };
 
@@ -373,13 +394,21 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
         let host_policy = HostAllowlistPolicy::new(host_entries)
             .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
 
+        let shutdown_token = CancellationToken::new();
         let mut uds_handle = if let Some(ref sock_path) = cfg.socket {
             let mut uds_cfg = UdsConfig::new(sock_path.clone());
             if let Some(ref pf) = cfg.pid_file {
                 uds_cfg.pid_file = Some(pf.clone());
             }
             uds_cfg.max_connections = cfg.max_concurrent.max(1);
-            Some(UdsServerHandle::start(uds_cfg, Arc::clone(&engine)).await?)
+            Some(
+                UdsServerHandle::start_with_shutdown(
+                    uds_cfg,
+                    Arc::clone(&engine),
+                    shutdown_token.clone(),
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -388,8 +417,14 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
         gw_cfg.static_bearer_token = static_bearer_token;
         gw_cfg.max_connections = cfg.max_concurrent.max(1);
         gw_cfg.uds_socket_path = cfg.socket.clone();
+        gw_cfg.skills_root = cfg.skills_root;
 
-        let http_handle = GatewayHttpHandle::start_with_listener(listener, gw_cfg, engine)?;
+        let http_handle = GatewayHttpHandle::start_with_listener_and_shutdown(
+            listener,
+            gw_cfg,
+            engine,
+            shutdown_token.clone(),
+        )?;
 
         let ready = json!({
             "level": "info",
@@ -404,7 +439,12 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
         });
         let _ = writeln!(io::stderr(), "{ready}");
 
-        wait_for_shutdown_signal().await;
+        tokio::select! {
+            _ = wait_for_shutdown_signal() => {
+                shutdown_token.cancel();
+            }
+            _ = shutdown_token.cancelled() => {}
+        }
         http_handle.shutdown().await;
         if let Some(uds) = uds_handle.take() {
             uds.shutdown().await;

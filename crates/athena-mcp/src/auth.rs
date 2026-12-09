@@ -30,6 +30,8 @@ pub struct AuthConfig {
     secret: Vec<u8>,
     /// Maximum age of an HMAC bearer token in seconds (`0` disables expiry check).
     pub max_token_age_secs: u64,
+    /// Optional validated static bearer token (`>= MIN_AUTH_SECRET_BYTES`), constant-time verified.
+    static_bearer_token: Option<String>,
 }
 
 impl AuthConfig {
@@ -44,12 +46,31 @@ impl AuthConfig {
         Ok(Self {
             secret,
             max_token_age_secs,
+            static_bearer_token: None,
         })
+    }
+
+    /// Attaches a validated static bearer token (`>= MIN_AUTH_SECRET_BYTES`) accepted across
+    /// both `/mcp` and `/v2/*` with duplicate-header and conflicting-tenant checks.
+    pub fn with_static_bearer_token(mut self, token: impl Into<String>) -> McpResult<Self> {
+        let token = token.into();
+        if token.len() < MIN_AUTH_SECRET_BYTES {
+            return Err(McpError::InvalidConfig(format!(
+                "static bearer token must be at least {MIN_AUTH_SECRET_BYTES} bytes"
+            )));
+        }
+        self.static_bearer_token = Some(token);
+        Ok(self)
     }
 
     #[must_use]
     pub fn secret(&self) -> &[u8] {
         &self.secret
+    }
+
+    #[must_use]
+    pub fn static_bearer_token(&self) -> Option<&str> {
+        self.static_bearer_token.as_deref()
     }
 }
 
@@ -156,13 +177,27 @@ pub fn verify_transport_credentials(
 
     let mut verified_bearer: Option<String> = None;
     if let Some(&raw_auth) = auth_values.first() {
-        let token = raw_auth
-            .strip_prefix("Bearer ")
-            .or_else(|| raw_auth.strip_prefix("bearer "))
-            .ok_or_else(|| McpError::Unauthorized("expected Bearer token scheme".to_owned()))?
-            .trim();
-        let tenant = verify_bearer_token(token, auth, now_unix_s)?;
-        verified_bearer = Some(tenant);
+        if raw_auth.len() < 7 || !raw_auth[..7].eq_ignore_ascii_case("bearer ") {
+            return Err(McpError::Unauthorized(
+                "expected Bearer token scheme".to_owned(),
+            ));
+        }
+        let token = raw_auth[7..].trim();
+        match verify_bearer_token(token, auth, now_unix_s) {
+            Ok(tenant) => {
+                verified_bearer = Some(tenant);
+            }
+            Err(hmac_err) => {
+                if let Some(expected_static) = auth.static_bearer_token()
+                    && expected_static.len() >= MIN_AUTH_SECRET_BYTES
+                    && constant_time_eq_sha256(token.as_bytes(), expected_static.as_bytes())
+                {
+                    verified_bearer = Some("default".to_owned());
+                } else {
+                    return Err(hmac_err);
+                }
+            }
+        }
     }
 
     let mut verified_hdr: Option<String> = None;

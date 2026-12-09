@@ -31,7 +31,8 @@ pub use ledger::{
 };
 pub use preferences::{
     PreferenceSignals, Purpose, RightsState, SignalChannel, classify_rights_state,
-    evaluate_ai_preferences, merge_html_meta_signals, merge_html_meta_signals_for_tokens,
+    evaluate_ai_preferences, extract_preference_signals_async, is_likely_html_content,
+    merge_html_meta_signals, merge_html_meta_signals_for_tokens,
 };
 pub use rate::{
     LONG_RETRY_AFTER_THRESHOLD_S, MAX_ORIGIN_LRU_ENTRIES, OriginRateController, OriginRateState,

@@ -720,6 +720,15 @@ fn render_projected_output(
                     doc_md
                 }
             };
+            let body_md = if body_md.len() > DEFAULT_MAX_AAE_BYTES {
+                let mut cut = DEFAULT_MAX_AAE_BYTES;
+                while cut > 0 && !body_md.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                body_md[..cut].to_owned()
+            } else {
+                body_md
+            };
             (OutputFormat::Markdown, body_md)
         }
         CliOutputFormat::AaeJsonl => {
@@ -1714,6 +1723,7 @@ fn run_gateway(
         bearer_token_env,
         socket,
         pid_file: None,
+        skills_root: None,
         allow_raw_html,
         max_concurrent,
         header_timeout_ms,
@@ -2262,6 +2272,7 @@ mod tests {
             |headers: HashMap<String, String>, cost: u64, from_cache: bool| AcquisitionResult {
                 status: AcquisitionStatus::Ok,
                 http_status: 200,
+                final_url: parse_base_url("https://example.org/a").expect("valid url"),
                 rights_state: RightsState::R2AiInputRagOnly,
                 content_type: "text/html".to_owned(),
                 body: b"<html><body>ok</body></html>".to_vec(),

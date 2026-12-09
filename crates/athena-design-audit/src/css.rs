@@ -276,39 +276,70 @@ impl StyleSheet {
         }
     }
 
-    /// Resolves CSS `var(--name, fallback)` expressions against `:root` custom properties.
+    /// Resolves nested CSS `var(--name, fallback)` expressions against `:root` custom properties
+    /// with balanced-parenthesis matching, cycle/depth bounds, and an `8 KiB` output ceiling.
     pub fn resolve_var(&self, val: &str) -> String {
+        const MAX_VAR_EXPANSION_BYTES: usize = 8 * 1024;
+        const MAX_VAR_PASSES: usize = 16;
+
         let trimmed = val.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if !lower.contains("var(") {
+        if trimmed.len() > MAX_VAR_EXPANSION_BYTES {
+            return truncate_utf8(trimmed, MAX_VAR_EXPANSION_BYTES).to_owned();
+        }
+        if !contains_var_call_ascii(trimmed) {
             return trimmed.to_owned();
         }
         let mut out = trimmed.to_owned();
-        for _ in 0..3 {
-            let Some(pos) = out.to_ascii_lowercase().find("var(") else {
+        for _ in 0..MAX_VAR_PASSES {
+            let Some((start, open_paren, close_paren)) = find_first_balanced_var_call(&out) else {
                 break;
             };
-            let rest = &out[pos + 4..];
-            let Some(end_rel) = rest.find(')') else {
-                break;
-            };
-            let inner = rest[..end_rel].trim();
-            let (var_name, fallback) = if let Some((l, r)) = inner.split_once(',') {
-                (l.trim(), Some(r.trim()))
-            } else {
-                (inner, None)
-            };
+            let inner = out[open_paren + 1..close_paren].trim();
+            let (var_name, fallback) = split_top_level_comma(inner);
+            let var_name = var_name.trim();
             let replacement = self
                 .vars
                 .get(var_name)
                 .map(String::as_str)
-                .or(fallback)
+                .or(fallback.map(str::trim))
                 .unwrap_or("");
-            let mut next = String::with_capacity(out.len());
-            next.push_str(&out[..pos]);
+
+            if let Some(raw_val) = self.vars.get(var_name)
+                && raw_val.contains(var_name)
+            {
+                let safe_fb = fallback.map(str::trim).unwrap_or("");
+                let new_len = start + safe_fb.len() + (out.len() - (close_paren + 1));
+                if new_len > MAX_VAR_EXPANSION_BYTES {
+                    break;
+                }
+                let mut next = String::with_capacity(new_len);
+                next.push_str(&out[..start]);
+                next.push_str(safe_fb);
+                next.push_str(&out[close_paren + 1..]);
+                out = next;
+                continue;
+            }
+
+            let new_len = start
+                .saturating_add(replacement.len())
+                .saturating_add(out.len().saturating_sub(close_paren + 1));
+            if new_len > MAX_VAR_EXPANSION_BYTES {
+                let mut next = String::with_capacity(MAX_VAR_EXPANSION_BYTES);
+                next.push_str(&out[..start]);
+                let rem = MAX_VAR_EXPANSION_BYTES.saturating_sub(next.len());
+                next.push_str(truncate_utf8(replacement, rem));
+                out = next;
+                break;
+            }
+
+            let mut next = String::with_capacity(new_len);
+            next.push_str(&out[..start]);
             next.push_str(replacement);
-            next.push_str(&rest[end_rel + 1..]);
+            next.push_str(&out[close_paren + 1..]);
             out = next;
+        }
+        if out.len() > MAX_VAR_EXPANSION_BYTES {
+            out = truncate_utf8(&out, MAX_VAR_EXPANSION_BYTES).to_owned();
         }
         out
     }
@@ -792,6 +823,10 @@ pub fn extract_colors_from_css_expr(val: &str) -> Vec<Rgba> {
     let bytes = val.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        if !val.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'#' {
             let start = i;
             i += 1;
@@ -879,4 +914,279 @@ pub fn count_fixed_grid_columns(val: &str) -> Option<usize> {
     }
     let cols = val.split_whitespace().count();
     if cols >= 2 { Some(cols) } else { None }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn contains_var_call_ascii(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 4 && (0..=b.len() - 4).any(|i| b[i..i + 4].eq_ignore_ascii_case(b"var("))
+}
+
+fn find_first_balanced_var_call(s: &str) -> Option<(usize, usize, usize)> {
+    let b = s.as_bytes();
+    if b.len() < 5 {
+        return None;
+    }
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i + 4 <= b.len() {
+        let ch = b[i];
+        if let Some(q) = in_quote {
+            if ch == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'\'' || ch == b'"' {
+            in_quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if b[i..i + 4].eq_ignore_ascii_case(b"var(") {
+            let prev_ident =
+                i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'-' || b[i - 1] == b'_');
+            if !prev_ident {
+                let open_idx = i + 3;
+                let mut depth = 1usize;
+                let mut q_inner: Option<u8> = None;
+                let mut j = open_idx + 1;
+                while j < b.len() {
+                    let c = b[j];
+                    if let Some(q) = q_inner {
+                        if c == b'\\' && j + 1 < b.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if c == q {
+                            q_inner = None;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    match c {
+                        b'\'' | b'"' => q_inner = Some(c),
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some((i, open_idx, j));
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_comma(inner: &str) -> (&str, Option<&str>) {
+    let b = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = in_quote {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => in_quote = Some(c),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return (&inner[..i], Some(&inner[i + 1..])),
+            _ => {}
+        }
+        i += 1;
+    }
+    (inner, None)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtractedCssTokens {
+    pub colors: Vec<String>,
+    pub font_families: Vec<String>,
+    pub spacing_scale: Vec<String>,
+    pub radii: Vec<String>,
+}
+
+fn format_rgba_hex(c: Rgba) -> String {
+    if c.a >= 0.999 {
+        format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
+    } else {
+        let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        format!("#{:02X}{:02X}{:02X}{a:02X}", c.r, c.g, c.b)
+    }
+}
+
+fn push_unique_capped(vec: &mut Vec<String>, val: String, cap: usize) {
+    if vec.len() < cap && !val.is_empty() && !vec.iter().any(|existing| existing == &val) {
+        vec.push(val);
+    }
+}
+
+fn collect_tokens_from_decls(sheet: &StyleSheet, decls: &[CssDecl], out: &mut ExtractedCssTokens) {
+    const MAX_PER_CATEGORY: usize = 64;
+    for d in decls {
+        let val = sheet.resolve_var(&d.value);
+        let prop = d.prop.as_str();
+        if prop.starts_with("--") {
+            for c in extract_colors_from_css_expr(&val) {
+                push_unique_capped(&mut out.colors, format_rgba_hex(c), MAX_PER_CATEGORY);
+            }
+            continue;
+        }
+        match prop {
+            "color" | "background-color" | "border-color" | "fill" | "stroke" | "accent-color"
+            | "outline-color" => {
+                if let Some(c) = parse_css_color(&val) {
+                    push_unique_capped(&mut out.colors, format_rgba_hex(c), MAX_PER_CATEGORY);
+                } else {
+                    for c in extract_colors_from_css_expr(&val) {
+                        push_unique_capped(&mut out.colors, format_rgba_hex(c), MAX_PER_CATEGORY);
+                    }
+                }
+            }
+            "background" | "border" | "border-top" | "border-right" | "border-bottom"
+            | "border-left" | "box-shadow" => {
+                for c in extract_colors_from_css_expr(&val) {
+                    push_unique_capped(&mut out.colors, format_rgba_hex(c), MAX_PER_CATEGORY);
+                }
+            }
+            "font-family" => {
+                for part in val.split(',') {
+                    let cleaned = part.trim().trim_matches(|c| c == '\'' || c == '"').trim();
+                    if !cleaned.is_empty() {
+                        push_unique_capped(
+                            &mut out.font_families,
+                            cleaned.to_owned(),
+                            MAX_PER_CATEGORY,
+                        );
+                    }
+                }
+            }
+            "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+            | "padding-inline" | "padding-block" | "margin" | "margin-top" | "margin-right"
+            | "margin-bottom" | "margin-left" | "margin-inline" | "margin-block" | "gap"
+            | "row-gap" | "column-gap" => {
+                for tok in val.split_whitespace() {
+                    let trimmed = tok.trim();
+                    if parse_length_px(trimmed, 16.0).is_some()
+                        && trimmed != "0"
+                        && trimmed != "0px"
+                    {
+                        push_unique_capped(
+                            &mut out.spacing_scale,
+                            trimmed.to_ascii_lowercase(),
+                            MAX_PER_CATEGORY,
+                        );
+                    }
+                }
+            }
+            "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-left-radius"
+            | "border-bottom-right-radius" => {
+                for tok in val.split_whitespace() {
+                    let trimmed = tok.trim();
+                    if (parse_length_px(trimmed, 16.0).is_some() || trimmed.ends_with('%'))
+                        && trimmed != "0"
+                        && trimmed != "0px"
+                    {
+                        push_unique_capped(
+                            &mut out.radii,
+                            trimmed.to_ascii_lowercase(),
+                            MAX_PER_CATEGORY,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extracts real CSS design tokens from `<style>` blocks and inline `style="..."` declarations.
+#[must_use]
+pub fn extract_design_tokens_from_html(html: &str) -> ExtractedCssTokens {
+    let mut style_blocks: Vec<&str> = Vec::new();
+    let mut inline_styles: Vec<&str> = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("<style") {
+        let start_tag = cursor + rel;
+        let Some(open_end_rel) = html[start_tag..].find('>') else {
+            break;
+        };
+        let content_start = start_tag + open_end_rel + 1;
+        let Some(close_rel) = lower[content_start..].find("</style") else {
+            break;
+        };
+        let content_end = content_start + close_rel;
+        if html.is_char_boundary(content_start) && html.is_char_boundary(content_end) {
+            style_blocks.push(&html[content_start..content_end]);
+        }
+        cursor = content_end + "</style".len();
+    }
+    let mut s_cur = 0usize;
+    while let Some(rel) = lower[s_cur..].find("style=") {
+        let attr_pos = s_cur + rel;
+        let prev_ok = attr_pos == 0
+            || lower.as_bytes()[attr_pos - 1].is_ascii_whitespace()
+            || lower.as_bytes()[attr_pos - 1] == b'<';
+        let after_eq = attr_pos + "style=".len();
+        if prev_ok && after_eq < html.len() {
+            let quote = html.as_bytes()[after_eq];
+            if quote == b'"' || quote == b'\'' {
+                let val_start = after_eq + 1;
+                if let Some(end_rel) = html[val_start..].find(quote as char) {
+                    let val_end = val_start + end_rel;
+                    if html.is_char_boundary(val_start) && html.is_char_boundary(val_end) {
+                        inline_styles.push(&html[val_start..val_end]);
+                    }
+                    s_cur = val_end + 1;
+                    continue;
+                }
+            }
+        }
+        s_cur = after_eq;
+    }
+    let sheet = StyleSheet::parse_blocks(style_blocks);
+    let mut out = ExtractedCssTokens::default();
+    for rule in &sheet.rules {
+        collect_tokens_from_decls(&sheet, &rule.declarations, &mut out);
+    }
+    for inline in inline_styles {
+        let decls = parse_declarations(inline);
+        collect_tokens_from_decls(&sheet, &decls, &mut out);
+    }
+    out
 }

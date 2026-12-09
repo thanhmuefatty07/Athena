@@ -38,23 +38,46 @@ const FORBIDDEN_KEYS = new Set([
   'rawhtml',
 ]);
 
-const XSS_PATTERNS: RegExp[] = [
+const RAW_HTML_PATTERNS: RegExp[] = [
   /<script\b/i,
   /<\/script/i,
-  /javascript:/i,
-  /vbscript:/i,
-  /data:text\/html/i,
-  /data:image\/svg\+xml/i,
-  /\bonerror\s*=/i,
-  /\bonload\s*=/i,
-  /\bonclick\s*=/i,
-  /\bonmouseover\s*=/i,
-  /\bonfocus\s*=/i,
   /<iframe\b/i,
   /<object\b/i,
   /<embed\b/i,
   /<svg\b/i,
 ];
+
+const XSS_PATTERNS: RegExp[] = [
+  ...RAW_HTML_PATTERNS,
+  /javascript:/i,
+  /vbscript:/i,
+  /data:text\/html/i,
+  /data:image\/svg\+xml/i,
+  /\bon[a-z]{2,}\s*=/i,
+];
+
+const URL_OR_ACTION_KEYS = new Set([
+  'url',
+  'src',
+  'href',
+  'link',
+  'action',
+  'uri',
+  'endpoint',
+  'sourceurl',
+  'imageurl',
+  'target',
+]);
+
+function isUrlOrActionKey(lowKey: string): boolean {
+  return (
+    URL_OR_ACTION_KEYS.has(lowKey) ||
+    lowKey.endsWith('url') ||
+    lowKey.endsWith('href') ||
+    lowKey.endsWith('src') ||
+    lowKey.endsWith('action')
+  );
+}
 
 export interface A2uiComponentRecord {
   id: string;
@@ -82,9 +105,12 @@ function scanValueForSecurity(
   value: unknown,
   path: string,
   rejections: A2uiSecurityRejection[],
+  inDataModel = false,
+  strictField = false,
 ): void {
   if (typeof value === 'string') {
-    for (const pattern of XSS_PATTERNS) {
+    const patterns = inDataModel && !strictField ? RAW_HTML_PATTERNS : XSS_PATTERNS;
+    for (const pattern of patterns) {
       if (pattern.test(value)) {
         rejections.push({
           code: 'A2UI_XSS_PAYLOAD_REJECTED',
@@ -97,13 +123,21 @@ function scanValueForSecurity(
   }
 
   if (Array.isArray(value)) {
-    value.forEach((item, idx) => scanValueForSecurity(item, `${path}[${idx}]`, rejections));
+    value.forEach((item, idx) =>
+      scanValueForSecurity(item, `${path}[${idx}]`, rejections, inDataModel, strictField),
+    );
     return;
   }
 
   if (value && typeof value === 'object') {
-    for (const key of Object.keys(value as Record<string, unknown>)) {
-      if (FORBIDDEN_KEYS.has(key.toLowerCase())) {
+    const rec = value as Record<string, unknown>;
+    const entryKeyIsUrl =
+      inDataModel &&
+      typeof rec.key === 'string' &&
+      isUrlOrActionKey(rec.key.toLowerCase());
+    for (const key of Object.keys(rec)) {
+      const low = key.toLowerCase();
+      if (FORBIDDEN_KEYS.has(low) || /^on[a-z]+$/.test(low)) {
         rejections.push({
           code: 'A2UI_FORBIDDEN_KEY',
           message: `Blocked forbidden property key "${key}" at ${path}.`,
@@ -111,7 +145,14 @@ function scanValueForSecurity(
       }
       const desc = Object.getOwnPropertyDescriptor(value, key);
       if (desc) {
-        scanValueForSecurity(desc.value, `${path}.${key}`, rejections);
+        const childInDm = inDataModel || low === 'datamodelupdate';
+        const childStrict =
+          low === 'surfaceupdate'
+            ? true
+            : inDataModel && low === 'valuestring'
+              ? entryKeyIsUrl || strictField
+              : strictField || isUrlOrActionKey(low);
+        scanValueForSecurity(desc.value, `${path}.${key}`, rejections, childInDm, childStrict);
       }
     }
   }

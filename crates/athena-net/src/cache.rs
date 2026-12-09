@@ -343,6 +343,7 @@ pub struct CachedSource {
     pub ttl_override_ms: Option<u64>,
     pub request_vary_headers: Vec<(String, String)>,
     pub rights_tag: Option<String>,
+    pub final_url: Option<String>,
 }
 
 impl CachedSource {
@@ -373,6 +374,7 @@ impl CachedSource {
             ttl_override_ms: None,
             request_vary_headers: Vec::new(),
             rights_tag: None,
+            final_url: None,
         }
     }
 
@@ -424,6 +426,7 @@ impl CachedSource {
             ttl_override_ms: freshness.ttl_override_ms,
             request_vary_headers,
             rights_tag,
+            final_url: None,
         }
     }
 
@@ -449,7 +452,20 @@ impl CachedSource {
             ttl_override_ms: None,
             request_vary_headers: Vec::new(),
             rights_tag: None,
+            final_url: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_final_url(mut self, final_url: impl Into<String>) -> Self {
+        let url_str = final_url.into();
+        let old_len = self.final_url.as_ref().map_or(0, String::len);
+        self.base_bytes = self
+            .base_bytes
+            .saturating_sub(old_len)
+            .saturating_add(url_str.len());
+        self.final_url = Some(url_str);
+        self
     }
 
     #[must_use]

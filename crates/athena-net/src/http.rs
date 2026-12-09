@@ -747,6 +747,7 @@ impl HardenedHttpTransport {
 
     fn build_quinn_client_config(&self) -> Result<quinn::ClientConfig, TransportError> {
         let mut roots = quinn::rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for cert_der in &self.custom_root_certs_der {
             roots
                 .add(quinn::rustls::pki_types::CertificateDer::from(

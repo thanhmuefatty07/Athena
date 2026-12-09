@@ -2,14 +2,18 @@
 
 use crate::error::{GatewayError, GatewayResult};
 use crate::http::GatewayHttpState;
+use athena_design_audit::css::extract_design_tokens_from_html;
 use athena_design_audit::{
     AuditOptions, AuditSummary, DesignScorecard, Diagnostic, audit_html_with_options,
 };
 use athena_design_kb::{DatasetCounts, DesignBundle, DesignKb, SearchHit};
 use athena_legal::crypto::{base64_decode_std, base64_encode_std};
-use athena_visual_diff::{DiffBoundingBox, VisualDiff, VisualDiffConfig};
+use athena_mcp::AuthenticatedTenant;
+use athena_visual_diff::{
+    DiffBoundingBox, VisualDiff, VisualDiffConfig, validate_image_dimensions,
+};
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -272,6 +276,7 @@ pub fn run_design_diff_sync(req: &DesignDiffRequest) -> GatewayResult<DesignDiff
         req.width,
         req.height,
     ) {
+        validate_image_dimensions(w, h)?;
         let exp = base64_decode_std(exp_b64.trim()).ok_or_else(|| {
             GatewayError::InvalidRequest("invalid base64 in `expectedRgbaBase64`".to_owned())
         })?;
@@ -375,9 +380,18 @@ pub async fn handle_design_tokens_post(
 
 pub async fn handle_design_audit(
     State(state): State<Arc<GatewayHttpState>>,
+    Extension(tenant): Extension<AuthenticatedTenant>,
     Json(req): Json<DesignAuditRequest>,
 ) -> GatewayResult<Json<DesignAuditResponse>> {
+    let max_html_bytes = state.engine.budget().max_html_bytes;
     let (html, uri) = if let Some(h) = req.html {
+        if h.len() > max_html_bytes {
+            return Err(GatewayError::PayloadTooLarge(format!(
+                "HTML input {} bytes exceeds {} byte budget",
+                h.len(),
+                max_html_bytes
+            )));
+        }
         (
             h,
             req.url
@@ -388,7 +402,7 @@ pub async fn handle_design_audit(
             .engine
             .scrape_url(
                 &u,
-                "design-audit",
+                tenant.as_str(),
                 &["markdown".to_owned()],
                 None,
                 false,
@@ -423,9 +437,18 @@ pub async fn handle_design_diff(
 
 pub async fn handle_design_extract(
     State(state): State<Arc<GatewayHttpState>>,
+    Extension(tenant): Extension<AuthenticatedTenant>,
     Json(req): Json<DesignExtractRequest>,
 ) -> GatewayResult<Json<DesignExtractResponse>> {
+    let max_html_bytes = state.engine.budget().max_html_bytes;
     let (html, uri) = if let Some(h) = req.html {
+        if h.len() > max_html_bytes {
+            return Err(GatewayError::PayloadTooLarge(format!(
+                "HTML input {} bytes exceeds {} byte budget",
+                h.len(),
+                max_html_bytes
+            )));
+        }
         let target_uri = if req.url.trim().is_empty() {
             "inline://document.html".to_owned()
         } else {
@@ -437,7 +460,7 @@ pub async fn handle_design_extract(
             .engine
             .scrape_url(
                 &req.url,
-                "design-extract",
+                tenant.as_str(),
                 &["markdown".to_owned()],
                 None,
                 false,
@@ -455,14 +478,15 @@ pub async fn handle_design_extract(
     };
 
     let query = req.query.unwrap_or_else(default_tokens_query);
-    let (kb_res, audit) = tokio::task::spawn_blocking(move || -> GatewayResult<_> {
+    let (kb_res, audit, extracted) = tokio::task::spawn_blocking(move || -> GatewayResult<_> {
         let kb = run_design_kb_sync(&DesignKbRequest {
             query,
             project_name: default_project_name(),
             top_k: 3,
         })?;
+        let extracted = extract_design_tokens_from_html(&html);
         let audit = run_design_audit_sync(&html, &uri, false, default_max_depth())?;
-        Ok((kb, audit))
+        Ok((kb, audit, extracted))
     })
     .await
     .map_err(|e| GatewayError::Internal(format!("design extract join error: {e}")))??;
@@ -472,19 +496,10 @@ pub async fn handle_design_extract(
         phase: "phase2",
         status: "ok",
         tokens: DesignTokenBundle {
-            colors: vec![
-                "#F9F9F9".to_owned(),
-                "#0A0A0A".to_owned(),
-                "#FA5D19".to_owned(),
-            ],
-            font_families: vec![kb_res.bundle.font_pairing_name.clone()],
-            spacing_scale: vec![
-                "4px".to_owned(),
-                "8px".to_owned(),
-                "16px".to_owned(),
-                "24px".to_owned(),
-            ],
-            radii: vec!["6px".to_owned(), "8px".to_owned()],
+            colors: extracted.colors,
+            font_families: extracted.font_families,
+            spacing_scale: extracted.spacing_scale,
+            radii: extracted.radii,
         },
         bundle: kb_res.bundle,
         audit,
