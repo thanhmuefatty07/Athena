@@ -265,7 +265,7 @@ jobs:
           assert marker in base
           phase_a_overlay = base.replace(
               marker,
-              marker + '\n  { id = "RUSTSEC-2026-0592", reason = "frozen Phase-A root Cargo.lock url 2.5.8 (61a9cad immutable)" },\n  { id = "RUSTSEC-2026-0649", reason = "frozen Phase-A root Cargo.lock serde_json 1.0.154 (61a9cad immutable)" },\n  { id = "RUSTSEC-2026-0650", reason = "frozen Phase-A root Cargo.lock serde_json 1.0.154 (61a9cad immutable)" },',
+              marker + '\n  { id = "RUSTSEC-2026-0592", reason = "frozen Phase-A root Cargo.lock url 2.5.8 (61a9cad immutable)" },\n  { id = "RUSTSEC-2026-0649", reason = "frozen Phase-A root Cargo.lock serde_json 1.0.154 (61a9cad immutable)" },\n  { id = "RUSTSEC-2026-0650", reason = "frozen Phase-A root Cargo.lock serde_json 1.0.154 (61a9cad immutable)" },\n  { id = "RUSTSEC-2026-0659", reason = "frozen Phase-A root Cargo.lock serde_json 1.0.154 (61a9cad immutable)" },',
               1,
           )
           pathlib.Path("/tmp/athena-frozen-phase-a-deny.toml").write_text(phase_a_overlay, encoding="utf-8")
@@ -313,7 +313,8 @@ jobs:
           cargo audit --no-fetch --file Cargo.lock \
             --ignore RUSTSEC-2026-0592 \
             --ignore RUSTSEC-2026-0649 \
-            --ignore RUSTSEC-2026-0650
+            --ignore RUSTSEC-2026-0650 \
+            --ignore RUSTSEC-2026-0659
 
       - name: Verify Agent Skills RFC integrity (.well-known/agent-skills + SHA-256 + 0 hooks)
         shell: bash
