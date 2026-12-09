@@ -2,6 +2,7 @@
 
 use crate::a2ui::handle_a2ui_surface;
 use crate::ag_ui::{handle_ag_ui_stream_get, handle_ag_ui_stream_post};
+use crate::crawl_jobs::{CrawlJobManager, CrawlJobStoreConfig};
 use crate::design::{
     handle_design_audit, handle_design_compare, handle_design_diff, handle_design_extract,
     handle_design_kb, handle_design_tokens, handle_design_tokens_post,
@@ -12,8 +13,8 @@ use crate::qa_loop::{QaCoverageLedger, handle_qa_ledger, handle_qa_run};
 use crate::skills_verify::{handle_skills_list, handle_skills_verify};
 use crate::utcp::{handle_utcp_call, handle_utcp_manual};
 use crate::v2::{
-    ScrapeRequest, execute_scrape, handle_v2_crawl, handle_v2_extract, handle_v2_health,
-    handle_v2_map, handle_v2_scrape, handle_v2_search,
+    ScrapeRequest, execute_scrape, handle_v2_crawl, handle_v2_crawl_cancel, handle_v2_crawl_status,
+    handle_v2_extract, handle_v2_health, handle_v2_map, handle_v2_scrape, handle_v2_search,
 };
 use athena_core::{BoxFuture, CoreError, CoreResult};
 use athena_mcp::{
@@ -22,6 +23,7 @@ use athena_mcp::{
     McpToolExecutor, TimeoutPolicy, ToolExecutionOutput, current_unix_secs,
     default_tool_descriptors, verify_transport_credentials,
 };
+use athena_net::ip_policy::SsrfPolicy;
 use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -384,6 +386,9 @@ pub struct GatewayHttpConfig {
     pub qa_ledger_path: Option<PathBuf>,
     pub qa_driver_script: Option<PathBuf>,
     pub skills_root: Option<PathBuf>,
+    pub jobs_dir: Option<PathBuf>,
+    /// Optional webhook SSRF policy override (tests only; production defaults to `SsrfPolicy::strict()`).
+    pub webhook_ssrf_policy: Option<SsrfPolicy>,
 }
 
 impl GatewayHttpConfig {
@@ -406,6 +411,8 @@ impl GatewayHttpConfig {
             qa_ledger_path: None,
             qa_driver_script: None,
             skills_root: None,
+            jobs_dir: None,
+            webhook_ssrf_policy: None,
         })
     }
 }
@@ -423,6 +430,7 @@ pub struct GatewayHttpState {
     pub qa_ledger: Arc<std::sync::RwLock<QaCoverageLedger>>,
     pub qa_driver_script: Option<PathBuf>,
     pub skills_root: Option<PathBuf>,
+    pub crawl_jobs: Arc<CrawlJobManager>,
 }
 
 /// Builds the full multi-protocol `axum::Router` mounting `athena-mcp` + UTCP + `/v2` + AG-UI + A2UI.
@@ -443,6 +451,10 @@ pub fn build_gateway_router(state: Arc<GatewayHttpState>) -> Router {
         .route("/v2/health", get(handle_v2_health))
         .route("/v2/scrape", post(handle_v2_scrape))
         .route("/v2/crawl", post(handle_v2_crawl))
+        .route(
+            "/v2/crawl/{id}",
+            get(handle_v2_crawl_status).delete(handle_v2_crawl_cancel),
+        )
         .route("/v2/map", post(handle_v2_map))
         .route("/v2/search", post(handle_v2_search))
         .route("/v2/extract", post(handle_v2_extract))
@@ -775,6 +787,17 @@ impl GatewayHttpHandle {
         )));
 
         let mcp_state = McpRuntimeState::from_config(mcp_cfg)?;
+        let mut crawl_store_cfg = CrawlJobStoreConfig {
+            jobs_dir: cfg.jobs_dir,
+            ..CrawlJobStoreConfig::default()
+        };
+        if let Some(wh_policy) = cfg.webhook_ssrf_policy {
+            crawl_store_cfg.webhook_ssrf_policy = wh_policy;
+        }
+        let crawl_jobs = Arc::new(CrawlJobManager::new(
+            crawl_store_cfg,
+            shutdown_token.clone(),
+        )?);
         let state = Arc::new(GatewayHttpState {
             engine,
             mcp_state: Arc::clone(&mcp_state),
@@ -789,6 +812,7 @@ impl GatewayHttpHandle {
             ))),
             qa_driver_script: cfg.qa_driver_script,
             skills_root: cfg.skills_root,
+            crawl_jobs,
         });
 
         let app = build_gateway_router(Arc::clone(&state));

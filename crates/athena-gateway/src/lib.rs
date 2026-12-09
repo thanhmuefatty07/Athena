@@ -10,13 +10,16 @@
 
 pub mod a2ui;
 pub mod ag_ui;
+pub mod crawl_jobs;
 pub mod daemon;
 pub mod design;
 pub mod engine;
 pub mod error;
+pub mod extract_schema;
 pub mod http;
 pub mod qa_loop;
 pub mod router;
+pub mod search_providers;
 pub mod skills_verify;
 pub mod tier2_cdp;
 pub mod tier3_providers;
@@ -29,6 +32,15 @@ pub use a2ui::{
     generate_a2ui_surface, validate_a2ui_messages,
 };
 pub use ag_ui::{AgUiEvent, AgUiStreamRequest};
+pub use crawl_jobs::{
+    AsyncCrawlParams, CrawlJobManager, CrawlJobStatus, CrawlJobStoreConfig, CrawlWebhookRequest,
+    DEFAULT_CRAWL_CONCURRENCY, DEFAULT_CRAWL_JOB_TTL_SECS, DEFAULT_WEBHOOK_TIMEOUT_MS,
+    MAX_ASYNC_CRAWL_DEPTH, MAX_ASYNC_CRAWL_LIMIT, MAX_CRAWL_CONCURRENCY, MAX_CRAWL_JOBS,
+    MAX_CRAWL_STORE_BYTES, MAX_WEBHOOK_ATTEMPTS, PersistedCrawlJob, ValidatedWebhookTarget,
+    WEBHOOK_EVENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WebhookDeliveryStatus, ensure_secure_jobs_dir,
+    generate_job_uuid_v4, sign_webhook_payload, validate_webhook_headers, validate_webhook_target,
+    verify_webhook_signature,
+};
 pub use daemon::{
     AcquisitionRuntimeConfig, AthenadCli, DEFAULT_GATEWAY_MAX_BODY_BYTES, GatewayDaemonConfig,
     HARD_GATEWAY_MAX_BODY_BYTES, build_default_gateway_engine,
@@ -47,6 +59,12 @@ pub use engine::{
     FixturePageFetcher, GatewayEngine, PageFetcher, PreProjectedHtml, active_parser_backend,
 };
 pub use error::{GatewayError, GatewayResult};
+pub use extract_schema::{
+    CompiledSchema, HARD_LLM_INPUT_BYTES, LlmExtractorConfig, LlmStructuredExtractor,
+    MAX_LLM_INPUT_BYTES, MAX_LLM_RESPONSE_BYTES, MAX_PATTERN_CHARS, MAX_REGEX_SIZE_BYTES,
+    MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaType, SchemaValidationError, SchemaValidationReport,
+    StructuredExtractionOutcome, build_sanitized_llm_context, extract_deterministic,
+};
 pub use http::{
     GatewayHttpConfig, GatewayHttpHandle, GatewayHttpState, GatewayMcpToolExecutor,
     build_gateway_router, gateway_mcp_tool_descriptors,
@@ -62,6 +80,13 @@ pub use router::{
     RoutedAcquisitionResult, RouterCostPolicy, RouterCostSnapshot, Tier2BrowserProvider,
     Tier2BrowserRequest, Tier2BrowserResponse, Tier3ExternalProvider, Tier3ExternalRequest,
     Tier3ExternalResponse, TierAttemptRecord, TieredAcquisitionRouter,
+};
+pub use search_providers::{
+    BraveSearchConfig, BraveSearchProvider, DEFAULT_BRAVE_COST_USD_MICRO, DEFAULT_BRAVE_ENDPOINT,
+    DEFAULT_EXA_COST_USD_MICRO, DEFAULT_EXA_ENDPOINT, DEFAULT_SEARXNG_COST_USD_MICRO,
+    DEFAULT_TAVILY_COST_USD_MICRO, DEFAULT_TAVILY_ENDPOINT, ExaSearchConfig, ExaSearchProvider,
+    MAX_SEARCH_RESPONSE_BYTES, SearchProviderKind, SearxngSearchConfig, SearxngSearchProvider,
+    TavilySearchConfig, TavilySearchProvider,
 };
 pub use skills_verify::{SkillVerificationReport, discover_skills_root, verify_skills_tree};
 pub use tier2_cdp::{
@@ -83,8 +108,9 @@ pub use uds::{
 };
 pub use utcp::{UtcpCallRequest, build_utcp_manual};
 pub use v2::{
-    CrawlRequest, ExtractV2Request, MAX_MAP_LINKS, MAX_SITEMAP_FETCHES, MAX_SITEMAP_HOPS,
-    MAX_SITEMAP_XML_BYTES, MapRequest, ParsedSitemapXml, SITEMAP_MAX_EXPANSION_RATIO,
-    SITEMAP_MAX_GZIP_MEMBERS, ScrapeDocumentData, ScrapeMetadata, ScrapeRequest, SearchV2Request,
-    decode_sitemap_bytes_bounded, extract_robots_sitemaps, parse_sitemap_xml_bounded,
+    CrawlRequest, ExtractV2Request, MAX_MAP_LINKS, MAX_SEARCH_HYDRATE_TOP_K, MAX_SITEMAP_FETCHES,
+    MAX_SITEMAP_HOPS, MAX_SITEMAP_XML_BYTES, MapRequest, ParsedSitemapXml,
+    SITEMAP_MAX_EXPANSION_RATIO, SITEMAP_MAX_GZIP_MEMBERS, ScrapeDocumentData, ScrapeMetadata,
+    ScrapeRequest, SearchScrapeOptions, SearchV2Request, decode_sitemap_bytes_bounded,
+    extract_robots_sitemaps, parse_sitemap_xml_bounded,
 };

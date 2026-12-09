@@ -1,0 +1,1327 @@
+#![forbid(unsafe_code)]
+//! Pluggable [`athena_core::SearchProvider`] adapters:
+//! - [`ExaSearchProvider`] (`POST https://api.exa.ai/search`)
+//! - [`BraveSearchProvider`] (`GET https://api.search.brave.com/res/v1/web/search`)
+//! - [`SearxngSearchProvider`] (self-hosted SearXNG with explicit SSRF-allowlisted URL)
+//! - [`TavilySearchProvider`] (`POST https://api.tavily.com/search`)
+//!
+//! All providers run strictly through [`athena_net::http::HardenedHttpTransport`] with
+//! zero-redirect policy, pinned DNS/TLS, bounded response sizes, zero secret logging,
+//! label-boundary domain filtering, and deterministic integer micro-USD cost tracking.
+
+use crate::error::{GatewayError, GatewayResult};
+use crate::tier3_providers::RedactedSecret;
+use athena_core::{
+    BoxFuture, CoreError, CoreResult, EgressRequest, OuterLayerProvenance, SearchHit,
+    SearchProvider, SearchRequest, SearchResponse,
+};
+use athena_net::NetConfig;
+use athena_net::http::{HardenedHttpTransport, TransportError};
+use athena_net::ip_policy::{
+    SsrfError, SsrfPolicy, is_unconditionally_blocked_ip, validate_and_canonicalize_url,
+};
+use bytes::Bytes;
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use url::{Host, Url};
+
+pub const DEFAULT_EXA_ENDPOINT: &str = "https://api.exa.ai/search";
+pub const DEFAULT_BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+pub const DEFAULT_TAVILY_ENDPOINT: &str = "https://api.tavily.com/search";
+
+pub const DEFAULT_EXA_COST_USD_MICRO: u64 = 5_000;
+pub const DEFAULT_BRAVE_COST_USD_MICRO: u64 = 3_000;
+pub const DEFAULT_SEARXNG_COST_USD_MICRO: u64 = 0;
+pub const DEFAULT_TAVILY_COST_USD_MICRO: u64 = 8_000;
+
+pub const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SEARCH_QUERY_CHARS: usize = 2_048;
+pub const MAX_SEARCH_SNIPPET_CHARS: usize = 2_048;
+pub const MAX_SEARCH_TITLE_CHARS: usize = 512;
+pub const MAX_SEARCH_LIMIT: usize = 50;
+
+/// Supported CLI/env `--search-provider` selections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchProviderKind {
+    Exa,
+    Brave,
+    Searxng,
+    Tavily,
+}
+
+impl SearchProviderKind {
+    pub fn parse(raw: &str) -> GatewayResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "exa" => Ok(Self::Exa),
+            "brave" => Ok(Self::Brave),
+            "searxng" | "searx" => Ok(Self::Searxng),
+            "tavily" => Ok(Self::Tavily),
+            other => Err(GatewayError::InvalidRequest(format!(
+                "unsupported --search-provider `{other}`; expected one of exa, brave, searxng, tavily"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exa => "exa",
+            Self::Brave => "brave",
+            Self::Searxng => "searxng",
+            Self::Tavily => "tavily",
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn map_transport_err(provider: &str, err: TransportError) -> CoreError {
+    match err {
+        TransportError::Ssrf(e) => CoreError::PolicyDenied(format!("{provider} SSRF denied: {e}")),
+        TransportError::BodyTooLarge { limit } => CoreError::BudgetExceeded {
+            resource: "search_response_bytes",
+            limit,
+            observed: limit.saturating_add(1),
+        },
+        TransportError::Timeout(dur) => {
+            CoreError::TransportError(format!("{provider} timed out after {}ms", dur.as_millis()))
+        }
+        other => CoreError::TransportError(format!("{provider} transport error: {other}")),
+    }
+}
+
+fn validate_search_request(req: &SearchRequest) -> CoreResult<String> {
+    let trimmed = req.query.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidUrl(
+            "search query must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        return Err(CoreError::InvalidUrl(format!(
+            "search query exceeds max {MAX_SEARCH_QUERY_CHARS} characters"
+        )));
+    }
+    if trimmed.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err(CoreError::InvalidUrl(
+            "search query must not contain CR/LF/NUL control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn build_pinned_search_transport(
+    provider: &str,
+    endpoint: &Url,
+    ssrf_policy: Option<SsrfPolicy>,
+    max_response_bytes: usize,
+    timeout: Duration,
+) -> GatewayResult<Arc<HardenedHttpTransport>> {
+    let host = endpoint.host_str().ok_or_else(|| {
+        GatewayError::InvalidRequest(format!("{provider} endpoint URL missing host"))
+    })?;
+    let policy = ssrf_policy.unwrap_or_else(|| SsrfPolicy::for_host(host));
+    validate_and_canonicalize_url(endpoint.as_str(), &policy).map_err(|e| {
+        GatewayError::InvalidRequest(format!("invalid {provider} endpoint URL: {e}"))
+    })?;
+    Ok(Arc::new(HardenedHttpTransport::new(
+        NetConfig {
+            max_body_bytes: max_response_bytes.clamp(16 * 1024, MAX_SEARCH_RESPONSE_BYTES),
+            request_timeout: timeout.max(Duration::from_secs(1)),
+            accept_markdown: false,
+            ..NetConfig::default()
+        },
+        policy,
+    )))
+}
+
+fn build_searxng_ssrf_policy(endpoint: &Url) -> GatewayResult<SsrfPolicy> {
+    if !matches!(endpoint.scheme(), "http" | "https") {
+        return Err(GatewayError::InvalidRequest(format!(
+            "searxng endpoint scheme `{}` unsupported; expected http or https",
+            endpoint.scheme()
+        )));
+    }
+    if !endpoint.username().is_empty() || endpoint.password().is_some() {
+        return Err(GatewayError::InvalidRequest(
+            "searxng endpoint URL must not contain embedded credentials".to_owned(),
+        ));
+    }
+    let host = endpoint.host().ok_or_else(|| {
+        GatewayError::InvalidRequest("searxng endpoint URL missing host".to_owned())
+    })?;
+
+    let (canonical_host, allow_ip_literals, allow_loopback_only, allow_private_ips) = match host {
+        Host::Ipv4(v4) => {
+            let ip = IpAddr::V4(v4);
+            if is_unconditionally_blocked_ip(ip) {
+                return Err(GatewayError::SsrfDenied(SsrfError::DeniedIpAddress(ip)));
+            }
+            let is_lo = v4.is_loopback();
+            let is_priv =
+                v4.is_private() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64);
+            (v4.to_string(), true, is_lo, is_priv)
+        }
+        Host::Ipv6(v6) => {
+            let ip = IpAddr::V6(v6);
+            if is_unconditionally_blocked_ip(ip) {
+                return Err(GatewayError::SsrfDenied(SsrfError::DeniedIpAddress(ip)));
+            }
+            let is_lo = v6.is_loopback();
+            let is_ula = (v6.segments()[0] & 0xFE00) == 0xFC00;
+            (v6.to_string(), true, is_lo, is_ula)
+        }
+        Host::Domain(domain) => {
+            let low = domain.trim_end_matches('.').to_ascii_lowercase();
+            if low.is_empty() {
+                return Err(GatewayError::InvalidRequest(
+                    "searxng endpoint domain is empty".to_owned(),
+                ));
+            }
+            let is_lo = low == "localhost" || low.ends_with(".localhost");
+            (low, false, is_lo, !is_lo)
+        }
+    };
+
+    let policy = SsrfPolicy {
+        https_only: endpoint.scheme() == "https",
+        allow_loopback_only,
+        allow_private_ips,
+        allow_ip_literals,
+        allowed_hosts: Some(HashSet::from([canonical_host])),
+        allowed_host_suffixes: Vec::new(),
+        max_dns_answers: 16,
+    };
+
+    validate_and_canonicalize_url(endpoint.as_str(), &policy).map_err(GatewayError::SsrfDenied)?;
+
+    Ok(policy)
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
+fn normalize_domain(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_matches('.')
+        .to_ascii_lowercase();
+    if stripped.is_empty()
+        || stripped
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
+/// Label-boundary domain match: `host` equals `domain` or is a strict subdomain of `domain`.
+#[must_use]
+pub(crate) fn domain_matches_filter(host: &str, domain: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let d = domain.trim_matches('.').to_ascii_lowercase();
+    if h.is_empty() || d.is_empty() {
+        return false;
+    }
+    if h == d {
+        return true;
+    }
+    h.len() > d.len() && h.ends_with(&d) && h.as_bytes().get(h.len() - d.len() - 1) == Some(&b'.')
+}
+
+fn hit_passes_domain_filters(
+    url: &Url,
+    allowed_domains: &[String],
+    excluded_domains: &[String],
+) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !allowed_domains.is_empty()
+        && !allowed_domains
+            .iter()
+            .filter_map(|d| normalize_domain(d))
+            .any(|d| domain_matches_filter(host, &d))
+    {
+        return false;
+    }
+    if excluded_domains
+        .iter()
+        .filter_map(|d| normalize_domain(d))
+        .any(|d| domain_matches_filter(host, &d))
+    {
+        return false;
+    }
+    true
+}
+
+fn sanitize_hit_url(raw: &str) -> Option<Url> {
+    let mut parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    parsed.set_fragment(None);
+    Some(parsed)
+}
+
+/// Parses ISO-8601 `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS...` timestamps into Unix milliseconds
+/// without adding external date/time crates.
+#[must_use]
+pub(crate) fn parse_iso8601_unix_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (hour, min, sec) = if s.len() >= 19 && matches!(b[10], b'T' | b't' | b' ') {
+        if b[13] != b':' || b[16] != b':' {
+            return None;
+        }
+        let h: u32 = s[11..13].parse().ok()?;
+        let m: u32 = s[14..16].parse().ok()?;
+        let sc: u32 = s[17..19].parse().ok()?;
+        if h > 23 || m > 59 || sc > 60 {
+            return None;
+        }
+        (h as i64, m as i64, sc.min(59) as i64)
+    } else {
+        (0i64, 0i64, 0i64)
+    };
+
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?;
+    u64::try_from(total_secs).ok()?.checked_mul(1_000)
+}
+
+fn format_unix_secs_iso8601_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn extract_request_id(headers: &[(String, String)]) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| {
+            k.eq_ignore_ascii_case("x-request-id")
+                || k.eq_ignore_ascii_case("x-correlation-id")
+                || k.eq_ignore_ascii_case("cf-ray")
+        })
+        .map(|(_, v)| truncate_chars(v, 128))
+}
+
+type RawSearchItem = (String, String, Option<String>, Option<u64>, Option<f64>);
+
+fn finalize_hits(raw_items: Vec<RawSearchItem>, req: &SearchRequest) -> Vec<SearchHit> {
+    let limit = req.limit.clamp(1, MAX_SEARCH_LIMIT);
+    let mut seen = HashSet::new();
+    let mut hits = Vec::with_capacity(limit.min(raw_items.len()));
+    for (raw_url, raw_title, raw_snippet, published_at_unix_ms, score) in raw_items {
+        if hits.len() >= limit {
+            break;
+        }
+        let Some(url) = sanitize_hit_url(&raw_url) else {
+            continue;
+        };
+        if !hit_passes_domain_filters(&url, &req.allowed_domains, &req.excluded_domains) {
+            continue;
+        }
+        if !seen.insert(url.as_str().to_owned()) {
+            continue;
+        }
+        let title = {
+            let t = truncate_chars(&raw_title, MAX_SEARCH_TITLE_CHARS);
+            if t.is_empty() {
+                url.host_str().unwrap_or("Untitled").to_owned()
+            } else {
+                t
+            }
+        };
+        let snippet = raw_snippet
+            .map(|s| truncate_chars(&s, MAX_SEARCH_SNIPPET_CHARS))
+            .filter(|s| !s.is_empty());
+        let score = score.filter(|s| s.is_finite());
+        hits.push(SearchHit {
+            rank: hits.len() + 1,
+            url,
+            title,
+            snippet,
+            published_at_unix_ms,
+            score,
+        });
+    }
+    hits
+}
+// ---------------------------------------------------------------------------
+// 1. ExaSearchProvider (`POST https://api.exa.ai/search`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ExaSearchConfig {
+    pub api_key: RedactedSecret,
+    pub endpoint_url: Url,
+    pub cost_usd_micro: u64,
+    pub max_response_bytes: usize,
+    pub timeout: Duration,
+    /// Optional SSRF policy override (tests only; production defaults to host-pinned `SsrfPolicy::for_host`).
+    pub ssrf_policy: Option<SsrfPolicy>,
+}
+
+impl ExaSearchConfig {
+    pub fn from_env(api_key_env: &str) -> GatewayResult<Self> {
+        let api_key = RedactedSecret::from_env(api_key_env)?;
+        let endpoint_url = Url::parse(DEFAULT_EXA_ENDPOINT)
+            .map_err(|e| GatewayError::Internal(format!("invalid default Exa URL: {e}")))?;
+        Ok(Self {
+            api_key,
+            endpoint_url,
+            cost_usd_micro: DEFAULT_EXA_COST_USD_MICRO,
+            max_response_bytes: MAX_SEARCH_RESPONSE_BYTES,
+            timeout: Duration::from_secs(15),
+            ssrf_policy: None,
+        })
+    }
+}
+
+pub struct ExaSearchProvider {
+    config: ExaSearchConfig,
+    transport: Arc<HardenedHttpTransport>,
+    total_cost_usd_micro: AtomicU64,
+}
+
+impl std::fmt::Debug for ExaSearchProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExaSearchProvider")
+            .field("config", &self.config)
+            .field("total_cost_usd_micro", &self.total_cost_usd_micro())
+            .finish()
+    }
+}
+
+impl ExaSearchProvider {
+    pub fn new(config: ExaSearchConfig) -> GatewayResult<Self> {
+        let transport = build_pinned_search_transport(
+            "exa",
+            &config.endpoint_url,
+            config.ssrf_policy.clone(),
+            config.max_response_bytes,
+            config.timeout,
+        )?;
+        Ok(Self {
+            config,
+            transport,
+            total_cost_usd_micro: AtomicU64::new(0),
+        })
+    }
+
+    #[must_use]
+    pub fn total_cost_usd_micro(&self) -> u64 {
+        self.total_cost_usd_micro.load(Ordering::Acquire)
+    }
+}
+
+impl SearchProvider for ExaSearchProvider {
+    fn name(&self) -> &'static str {
+        "exa"
+    }
+
+    fn search<'a>(&'a self, request: SearchRequest) -> BoxFuture<'a, CoreResult<SearchResponse>> {
+        Box::pin(async move {
+            let query = validate_search_request(&request)?;
+            let limit = request.limit.clamp(1, MAX_SEARCH_LIMIT);
+            let started = Instant::now();
+
+            let mut payload = Map::new();
+            payload.insert("query".to_owned(), json!(query));
+            payload.insert("numResults".to_owned(), json!(limit));
+            payload.insert(
+                "contents".to_owned(),
+                json!({ "text": { "maxCharacters": 500 } }),
+            );
+            let allowed: Vec<String> = request
+                .allowed_domains
+                .iter()
+                .filter_map(|d| normalize_domain(d))
+                .collect();
+            if !allowed.is_empty() {
+                payload.insert("includeDomains".to_owned(), json!(allowed));
+            }
+            let excluded: Vec<String> = request
+                .excluded_domains
+                .iter()
+                .filter_map(|d| normalize_domain(d))
+                .collect();
+            if !excluded.is_empty() {
+                payload.insert("excludeDomains".to_owned(), json!(excluded));
+            }
+            if let Some(window_s) = request.freshness_window_secs
+                && window_s > 0
+            {
+                let now_s = now_unix_ms() / 1_000;
+                let start_s = now_s.saturating_sub(window_s);
+                payload.insert(
+                    "startPublishedDate".to_owned(),
+                    json!(format_unix_secs_iso8601_utc(start_s)),
+                );
+            }
+
+            let body_bytes = serde_json::to_vec(&Value::Object(payload))
+                .map_err(|e| CoreError::Internal(format!("exa request encode failed: {e}")))?;
+
+            let egress = EgressRequest {
+                url: self.config.endpoint_url.clone(),
+                method: "POST".to_owned(),
+                headers: vec![
+                    (
+                        "x-api-key".to_owned(),
+                        self.config.api_key.as_str().to_owned(),
+                    ),
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("accept".to_owned(), "application/json".to_owned()),
+                ],
+                conditional_etag: None,
+                conditional_last_modified: None,
+                accept_markdown: false,
+                timeout_ms: self.config.timeout.as_millis() as u64,
+                max_body_bytes: self.config.max_response_bytes,
+                tenant_partition: request.tenant_partition.clone(),
+            };
+
+            let resp = self
+                .transport
+                .fetch_http_with_body(egress, Some(Bytes::from(body_bytes)))
+                .await
+                .map_err(|e| map_transport_err("exa", e))?;
+
+            if !(200..300).contains(&resp.status) {
+                return Err(CoreError::TransportError(format!(
+                    "exa search failed with HTTP status {}",
+                    resp.status
+                )));
+            }
+
+            let parsed: Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| CoreError::Internal(format!("exa response JSON parse error: {e}")))?;
+
+            let cost_micro = parsed
+                .pointer("/costDollars/total")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map_or(self.config.cost_usd_micro, |usd| {
+                    (usd * 1_000_000.0).round() as u64
+                });
+            self.total_cost_usd_micro
+                .fetch_add(cost_micro, Ordering::AcqRel);
+
+            let mut raw_items = Vec::new();
+            if let Some(arr) = parsed.get("results").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(url) = item.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let snippet = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("summary").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            item.get("highlights")
+                                .and_then(Value::as_array)
+                                .map(|hs| {
+                                    hs.iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(" ... ")
+                                })
+                                .filter(|s| !s.is_empty())
+                        });
+                    let published = item
+                        .get("publishedDate")
+                        .and_then(Value::as_str)
+                        .and_then(parse_iso8601_unix_ms);
+                    let score = item.get("score").and_then(Value::as_f64);
+                    raw_items.push((url.to_owned(), title, snippet, published, score));
+                }
+            }
+
+            let total_estimated = parsed
+                .get("totalResults")
+                .and_then(Value::as_u64)
+                .or(Some(raw_items.len() as u64));
+            let hits = finalize_hits(raw_items, &request);
+
+            Ok(SearchResponse {
+                query,
+                hits,
+                total_estimated,
+                provenance: OuterLayerProvenance {
+                    provider_id: "exa".to_owned(),
+                    request_id: parsed
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .map(|s| truncate_chars(s, 128))
+                        .or_else(|| extract_request_id(&resp.headers)),
+                    observed_at_unix_ms: now_unix_ms(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    egress_region: None,
+                    cost_micro_usd: Some(cost_micro),
+                    notes: Vec::new(),
+                },
+            })
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. BraveSearchProvider (`GET https://api.search.brave.com/res/v1/web/search`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct BraveSearchConfig {
+    pub api_key: RedactedSecret,
+    pub endpoint_url: Url,
+    pub cost_usd_micro: u64,
+    pub max_response_bytes: usize,
+    pub timeout: Duration,
+    /// Optional SSRF policy override (tests only; production defaults to host-pinned `SsrfPolicy::for_host`).
+    pub ssrf_policy: Option<SsrfPolicy>,
+}
+
+impl BraveSearchConfig {
+    pub fn from_env(api_key_env: &str) -> GatewayResult<Self> {
+        let api_key = RedactedSecret::from_env(api_key_env)?;
+        let endpoint_url = Url::parse(DEFAULT_BRAVE_ENDPOINT)
+            .map_err(|e| GatewayError::Internal(format!("invalid default Brave URL: {e}")))?;
+        Ok(Self {
+            api_key,
+            endpoint_url,
+            cost_usd_micro: DEFAULT_BRAVE_COST_USD_MICRO,
+            max_response_bytes: MAX_SEARCH_RESPONSE_BYTES,
+            timeout: Duration::from_secs(15),
+            ssrf_policy: None,
+        })
+    }
+}
+
+pub struct BraveSearchProvider {
+    config: BraveSearchConfig,
+    transport: Arc<HardenedHttpTransport>,
+    total_cost_usd_micro: AtomicU64,
+}
+
+impl std::fmt::Debug for BraveSearchProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BraveSearchProvider")
+            .field("config", &self.config)
+            .field("total_cost_usd_micro", &self.total_cost_usd_micro())
+            .finish()
+    }
+}
+
+impl BraveSearchProvider {
+    pub fn new(config: BraveSearchConfig) -> GatewayResult<Self> {
+        let transport = build_pinned_search_transport(
+            "brave",
+            &config.endpoint_url,
+            config.ssrf_policy.clone(),
+            config.max_response_bytes,
+            config.timeout,
+        )?;
+        Ok(Self {
+            config,
+            transport,
+            total_cost_usd_micro: AtomicU64::new(0),
+        })
+    }
+
+    #[must_use]
+    pub fn total_cost_usd_micro(&self) -> u64 {
+        self.total_cost_usd_micro.load(Ordering::Acquire)
+    }
+}
+
+impl SearchProvider for BraveSearchProvider {
+    fn name(&self) -> &'static str {
+        "brave"
+    }
+
+    fn search<'a>(&'a self, request: SearchRequest) -> BoxFuture<'a, CoreResult<SearchResponse>> {
+        Box::pin(async move {
+            let query = validate_search_request(&request)?;
+            let count = request.limit.clamp(1, 20);
+            let started = Instant::now();
+
+            let mut url = self.config.endpoint_url.clone();
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("q", &query);
+                pairs.append_pair("count", &count.to_string());
+                if let Some(ref locale) = request.locale {
+                    let clean: String = locale
+                        .trim()
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .take(16)
+                        .collect();
+                    if let Some((lang, rest)) = clean.split_once(['-', '_']) {
+                        if !lang.is_empty() {
+                            pairs.append_pair("search_lang", &lang.to_ascii_lowercase());
+                        }
+                        if !rest.is_empty() {
+                            pairs.append_pair("country", &rest.to_ascii_uppercase());
+                        }
+                    } else if !clean.is_empty() {
+                        pairs.append_pair("search_lang", &clean.to_ascii_lowercase());
+                    }
+                }
+                if let Some(window_s) = request.freshness_window_secs
+                    && window_s > 0
+                {
+                    let freshness = if window_s <= 86_400 {
+                        "pd"
+                    } else if window_s <= 604_800 {
+                        "pw"
+                    } else if window_s <= 2_678_400 {
+                        "pm"
+                    } else {
+                        "py"
+                    };
+                    pairs.append_pair("freshness", freshness);
+                }
+            }
+
+            let egress = EgressRequest {
+                url,
+                method: "GET".to_owned(),
+                headers: vec![
+                    (
+                        "x-subscription-token".to_owned(),
+                        self.config.api_key.as_str().to_owned(),
+                    ),
+                    ("accept".to_owned(), "application/json".to_owned()),
+                ],
+                conditional_etag: None,
+                conditional_last_modified: None,
+                accept_markdown: false,
+                timeout_ms: self.config.timeout.as_millis() as u64,
+                max_body_bytes: self.config.max_response_bytes,
+                tenant_partition: request.tenant_partition.clone(),
+            };
+
+            let resp = self
+                .transport
+                .fetch_http(egress)
+                .await
+                .map_err(|e| map_transport_err("brave", e))?;
+
+            if !(200..300).contains(&resp.status) {
+                return Err(CoreError::TransportError(format!(
+                    "brave search failed with HTTP status {}",
+                    resp.status
+                )));
+            }
+
+            let parsed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+                CoreError::Internal(format!("brave response JSON parse error: {e}"))
+            })?;
+
+            let cost_micro = self.config.cost_usd_micro;
+            self.total_cost_usd_micro
+                .fetch_add(cost_micro, Ordering::AcqRel);
+
+            let mut raw_items = Vec::new();
+            if let Some(arr) = parsed.pointer("/web/results").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(url) = item.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let snippet = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            item.get("extra_snippets")
+                                .and_then(Value::as_array)
+                                .and_then(|s| s.first())
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        });
+                    let published = item
+                        .get("page_age")
+                        .and_then(Value::as_str)
+                        .and_then(parse_iso8601_unix_ms);
+                    raw_items.push((url.to_owned(), title, snippet, published, None));
+                }
+            }
+
+            let total_estimated = parsed
+                .pointer("/web/total")
+                .and_then(Value::as_u64)
+                .or(Some(raw_items.len() as u64));
+            let hits = finalize_hits(raw_items, &request);
+
+            Ok(SearchResponse {
+                query,
+                hits,
+                total_estimated,
+                provenance: OuterLayerProvenance {
+                    provider_id: "brave".to_owned(),
+                    request_id: extract_request_id(&resp.headers),
+                    observed_at_unix_ms: now_unix_ms(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    egress_region: None,
+                    cost_micro_usd: Some(cost_micro),
+                    notes: Vec::new(),
+                },
+            })
+        })
+    }
+}
+// ---------------------------------------------------------------------------
+// 3. SearxngSearchProvider (self-hosted with explicit SSRF-allowlisted URL)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct SearxngSearchConfig {
+    pub endpoint_url: Url,
+    pub api_key: Option<RedactedSecret>,
+    pub cost_usd_micro: u64,
+    pub max_response_bytes: usize,
+    pub timeout: Duration,
+}
+
+impl SearxngSearchConfig {
+    pub fn new(mut endpoint_url: Url) -> GatewayResult<Self> {
+        if endpoint_url.path().is_empty() || endpoint_url.path() == "/" {
+            endpoint_url.set_path("/search");
+        }
+        let _ = build_searxng_ssrf_policy(&endpoint_url)?;
+        Ok(Self {
+            endpoint_url,
+            api_key: None,
+            cost_usd_micro: DEFAULT_SEARXNG_COST_USD_MICRO,
+            max_response_bytes: MAX_SEARCH_RESPONSE_BYTES,
+            timeout: Duration::from_secs(15),
+        })
+    }
+
+    #[must_use]
+    pub fn with_api_key(mut self, api_key: RedactedSecret) -> Self {
+        self.api_key = Some(api_key);
+        self
+    }
+}
+
+pub struct SearxngSearchProvider {
+    config: SearxngSearchConfig,
+    transport: Arc<HardenedHttpTransport>,
+    total_cost_usd_micro: AtomicU64,
+}
+
+impl std::fmt::Debug for SearxngSearchProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearxngSearchProvider")
+            .field("config", &self.config)
+            .field("total_cost_usd_micro", &self.total_cost_usd_micro())
+            .finish()
+    }
+}
+
+impl SearxngSearchProvider {
+    pub fn new(config: SearxngSearchConfig) -> GatewayResult<Self> {
+        let policy = build_searxng_ssrf_policy(&config.endpoint_url)?;
+        let transport = Arc::new(HardenedHttpTransport::new(
+            NetConfig {
+                max_body_bytes: config
+                    .max_response_bytes
+                    .clamp(16 * 1024, MAX_SEARCH_RESPONSE_BYTES),
+                request_timeout: config.timeout.max(Duration::from_secs(1)),
+                accept_markdown: false,
+                ..NetConfig::default()
+            },
+            policy,
+        ));
+        Ok(Self {
+            config,
+            transport,
+            total_cost_usd_micro: AtomicU64::new(0),
+        })
+    }
+
+    #[must_use]
+    pub fn total_cost_usd_micro(&self) -> u64 {
+        self.total_cost_usd_micro.load(Ordering::Acquire)
+    }
+}
+
+impl SearchProvider for SearxngSearchProvider {
+    fn name(&self) -> &'static str {
+        "searxng"
+    }
+
+    fn search<'a>(&'a self, request: SearchRequest) -> BoxFuture<'a, CoreResult<SearchResponse>> {
+        Box::pin(async move {
+            let query = validate_search_request(&request)?;
+            let started = Instant::now();
+
+            let mut url = self.config.endpoint_url.clone();
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("q", &query);
+                pairs.append_pair("format", "json");
+                pairs.append_pair("pageno", "1");
+                if let Some(ref locale) = request.locale {
+                    let clean: String = locale
+                        .trim()
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .take(16)
+                        .collect();
+                    if !clean.is_empty() {
+                        pairs.append_pair("language", &clean);
+                    }
+                }
+                if let Some(window_s) = request.freshness_window_secs
+                    && window_s > 0
+                {
+                    let range = if window_s <= 86_400 {
+                        "day"
+                    } else if window_s <= 2_678_400 {
+                        "month"
+                    } else {
+                        "year"
+                    };
+                    pairs.append_pair("time_range", range);
+                }
+            }
+
+            let mut headers = vec![("accept".to_owned(), "application/json".to_owned())];
+            if let Some(ref key) = self.config.api_key {
+                headers.push(("authorization".to_owned(), key.bearer_header()));
+            }
+
+            let egress = EgressRequest {
+                url,
+                method: "GET".to_owned(),
+                headers,
+                conditional_etag: None,
+                conditional_last_modified: None,
+                accept_markdown: false,
+                timeout_ms: self.config.timeout.as_millis() as u64,
+                max_body_bytes: self.config.max_response_bytes,
+                tenant_partition: request.tenant_partition.clone(),
+            };
+
+            let resp = self
+                .transport
+                .fetch_http(egress)
+                .await
+                .map_err(|e| map_transport_err("searxng", e))?;
+
+            if !(200..300).contains(&resp.status) {
+                return Err(CoreError::TransportError(format!(
+                    "searxng search failed with HTTP status {}",
+                    resp.status
+                )));
+            }
+
+            let parsed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+                CoreError::Internal(format!("searxng response JSON parse error: {e}"))
+            })?;
+
+            let cost_micro = self.config.cost_usd_micro;
+            self.total_cost_usd_micro
+                .fetch_add(cost_micro, Ordering::AcqRel);
+
+            let mut raw_items = Vec::new();
+            if let Some(arr) = parsed.get("results").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(url) = item.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let snippet = item
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let published = item
+                        .get("publishedDate")
+                        .and_then(Value::as_str)
+                        .and_then(parse_iso8601_unix_ms);
+                    let score = item.get("score").and_then(Value::as_f64);
+                    raw_items.push((url.to_owned(), title, snippet, published, score));
+                }
+            }
+
+            let total_estimated = parsed
+                .get("number_of_results")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+                .or(Some(raw_items.len() as u64));
+            let hits = finalize_hits(raw_items, &request);
+
+            Ok(SearchResponse {
+                query,
+                hits,
+                total_estimated,
+                provenance: OuterLayerProvenance {
+                    provider_id: "searxng".to_owned(),
+                    request_id: extract_request_id(&resp.headers),
+                    observed_at_unix_ms: now_unix_ms(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    egress_region: None,
+                    cost_micro_usd: Some(cost_micro),
+                    notes: Vec::new(),
+                },
+            })
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. TavilySearchProvider (`POST https://api.tavily.com/search`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct TavilySearchConfig {
+    pub api_key: RedactedSecret,
+    pub endpoint_url: Url,
+    pub cost_usd_micro: u64,
+    pub max_response_bytes: usize,
+    pub timeout: Duration,
+    /// Optional SSRF policy override (tests only; production defaults to host-pinned `SsrfPolicy::for_host`).
+    pub ssrf_policy: Option<SsrfPolicy>,
+}
+
+impl TavilySearchConfig {
+    pub fn from_env(api_key_env: &str) -> GatewayResult<Self> {
+        let api_key = RedactedSecret::from_env(api_key_env)?;
+        let endpoint_url = Url::parse(DEFAULT_TAVILY_ENDPOINT)
+            .map_err(|e| GatewayError::Internal(format!("invalid default Tavily URL: {e}")))?;
+        Ok(Self {
+            api_key,
+            endpoint_url,
+            cost_usd_micro: DEFAULT_TAVILY_COST_USD_MICRO,
+            max_response_bytes: MAX_SEARCH_RESPONSE_BYTES,
+            timeout: Duration::from_secs(15),
+            ssrf_policy: None,
+        })
+    }
+}
+
+pub struct TavilySearchProvider {
+    config: TavilySearchConfig,
+    transport: Arc<HardenedHttpTransport>,
+    total_cost_usd_micro: AtomicU64,
+}
+
+impl std::fmt::Debug for TavilySearchProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TavilySearchProvider")
+            .field("config", &self.config)
+            .field("total_cost_usd_micro", &self.total_cost_usd_micro())
+            .finish()
+    }
+}
+
+impl TavilySearchProvider {
+    pub fn new(config: TavilySearchConfig) -> GatewayResult<Self> {
+        let transport = build_pinned_search_transport(
+            "tavily",
+            &config.endpoint_url,
+            config.ssrf_policy.clone(),
+            config.max_response_bytes,
+            config.timeout,
+        )?;
+        Ok(Self {
+            config,
+            transport,
+            total_cost_usd_micro: AtomicU64::new(0),
+        })
+    }
+
+    #[must_use]
+    pub fn total_cost_usd_micro(&self) -> u64 {
+        self.total_cost_usd_micro.load(Ordering::Acquire)
+    }
+}
+
+impl SearchProvider for TavilySearchProvider {
+    fn name(&self) -> &'static str {
+        "tavily"
+    }
+
+    fn search<'a>(&'a self, request: SearchRequest) -> BoxFuture<'a, CoreResult<SearchResponse>> {
+        Box::pin(async move {
+            let query = validate_search_request(&request)?;
+            let limit = request.limit.clamp(1, 20);
+            let started = Instant::now();
+
+            let mut payload = Map::new();
+            payload.insert("query".to_owned(), json!(query));
+            payload.insert("max_results".to_owned(), json!(limit));
+            payload.insert("search_depth".to_owned(), json!("basic"));
+            let allowed: Vec<String> = request
+                .allowed_domains
+                .iter()
+                .filter_map(|d| normalize_domain(d))
+                .collect();
+            if !allowed.is_empty() {
+                payload.insert("include_domains".to_owned(), json!(allowed));
+            }
+            let excluded: Vec<String> = request
+                .excluded_domains
+                .iter()
+                .filter_map(|d| normalize_domain(d))
+                .collect();
+            if !excluded.is_empty() {
+                payload.insert("exclude_domains".to_owned(), json!(excluded));
+            }
+            if let Some(window_s) = request.freshness_window_secs
+                && window_s > 0
+            {
+                let days = (window_s / 86_400).max(1);
+                payload.insert("days".to_owned(), json!(days));
+            }
+
+            let body_bytes = serde_json::to_vec(&Value::Object(payload))
+                .map_err(|e| CoreError::Internal(format!("tavily request encode failed: {e}")))?;
+
+            let egress = EgressRequest {
+                url: self.config.endpoint_url.clone(),
+                method: "POST".to_owned(),
+                headers: vec![
+                    (
+                        "authorization".to_owned(),
+                        self.config.api_key.bearer_header(),
+                    ),
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("accept".to_owned(), "application/json".to_owned()),
+                ],
+                conditional_etag: None,
+                conditional_last_modified: None,
+                accept_markdown: false,
+                timeout_ms: self.config.timeout.as_millis() as u64,
+                max_body_bytes: self.config.max_response_bytes,
+                tenant_partition: request.tenant_partition.clone(),
+            };
+
+            let resp = self
+                .transport
+                .fetch_http_with_body(egress, Some(Bytes::from(body_bytes)))
+                .await
+                .map_err(|e| map_transport_err("tavily", e))?;
+
+            if !(200..300).contains(&resp.status) {
+                return Err(CoreError::TransportError(format!(
+                    "tavily search failed with HTTP status {}",
+                    resp.status
+                )));
+            }
+
+            let parsed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+                CoreError::Internal(format!("tavily response JSON parse error: {e}"))
+            })?;
+
+            let cost_micro = self.config.cost_usd_micro;
+            self.total_cost_usd_micro
+                .fetch_add(cost_micro, Ordering::AcqRel);
+
+            let mut raw_items = Vec::new();
+            if let Some(arr) = parsed.get("results").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(url) = item.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let snippet = item
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let published = item
+                        .get("published_date")
+                        .and_then(Value::as_str)
+                        .and_then(parse_iso8601_unix_ms);
+                    let score = item.get("score").and_then(Value::as_f64);
+                    raw_items.push((url.to_owned(), title, snippet, published, score));
+                }
+            }
+
+            let total_estimated = Some(raw_items.len() as u64);
+            let hits = finalize_hits(raw_items, &request);
+
+            Ok(SearchResponse {
+                query,
+                hits,
+                total_estimated,
+                provenance: OuterLayerProvenance {
+                    provider_id: "tavily".to_owned(),
+                    request_id: parsed
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .map(|s| truncate_chars(s, 128))
+                        .or_else(|| extract_request_id(&resp.headers)),
+                    observed_at_unix_ms: now_unix_ms(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    egress_region: None,
+                    cost_micro_usd: Some(cost_micro),
+                    notes: Vec::new(),
+                },
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn searxng_config_blocks_imds_userinfo_and_non_http_schemes() {
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://168.63.129.16/search",
+            "http://[fd00:ec2::254]/search",
+            "http://metadata.google.internal/search",
+            "http://user:pass@127.0.0.1:8888/search",
+            "file:///etc/passwd",
+        ] {
+            let url = Url::parse(bad).expect("parse url");
+            assert!(
+                SearxngSearchConfig::new(url).is_err(),
+                "SearxngSearchConfig MUST reject {bad}"
+            );
+        }
+
+        let ok = SearxngSearchConfig::new(Url::parse("http://127.0.0.1:8888").expect("parse"))
+            .expect("explicit loopback SearXNG must be allowed");
+        assert_eq!(ok.endpoint_url.path(), "/search");
+    }
+
+    #[test]
+    fn domain_filter_enforces_label_boundary() {
+        assert!(domain_matches_filter("example.com", "example.com"));
+        assert!(domain_matches_filter("docs.example.com.", "example.com"));
+        assert!(!domain_matches_filter("evil-example.com", "example.com"));
+        assert!(!domain_matches_filter(
+            "example.com.evil.org",
+            "example.com"
+        ));
+    }
+
+    #[test]
+    fn iso8601_roundtrip_and_hit_sanitization() {
+        let ms = parse_iso8601_unix_ms("2026-01-15T12:30:45Z").expect("parse iso");
+        assert_eq!(
+            format_unix_secs_iso8601_utc(ms / 1_000),
+            "2026-01-15T12:30:45Z"
+        );
+        assert!(sanitize_hit_url("javascript:alert(1)").is_none());
+        assert!(sanitize_hit_url("https://user:secret@example.com/a").is_none());
+        assert_eq!(
+            sanitize_hit_url("https://example.com/a#frag")
+                .expect("valid")
+                .as_str(),
+            "https://example.com/a"
+        );
+    }
+
+    #[test]
+    fn provider_configs_never_leak_secret_in_debug() {
+        let secret = RedactedSecret::new("exa-super-secret-value-999".to_owned()).expect("secret");
+        let cfg = ExaSearchConfig {
+            api_key: secret,
+            endpoint_url: Url::parse(DEFAULT_EXA_ENDPOINT).expect("url"),
+            cost_usd_micro: DEFAULT_EXA_COST_USD_MICRO,
+            max_response_bytes: MAX_SEARCH_RESPONSE_BYTES,
+            timeout: Duration::from_secs(10),
+            ssrf_policy: None,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("exa-super-secret-value-999"));
+        assert!(dbg.contains("<redacted>"));
+    }
+}

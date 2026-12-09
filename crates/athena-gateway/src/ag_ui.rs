@@ -222,6 +222,7 @@ async fn start_ag_ui_stream(
                         formats,
                         only_main_content: Some(true),
                         sandbox: false,
+                        extraction_mode: None,
                     },
                 )
                 .await

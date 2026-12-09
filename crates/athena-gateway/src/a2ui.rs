@@ -714,6 +714,7 @@ pub async fn handle_a2ui_surface(
                 formats: vec!["markdown".to_owned()],
                 only_main_content: Some(true),
                 sandbox: false,
+                extraction_mode: None,
             },
         )
         .await?;

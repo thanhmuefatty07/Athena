@@ -37,6 +37,9 @@ pub enum GatewayError {
     #[error("not implemented: {0}")]
     NotImplemented(String),
 
+    #[error("schema validation failed: {0}")]
+    SchemaValidationFailed(String),
+
     #[error("core error: {0}")]
     Core(#[from] CoreError),
 
@@ -79,6 +82,7 @@ impl GatewayError {
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
+            Self::SchemaValidationFailed(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Core(CoreError::BudgetExceeded { .. }) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Core(CoreError::InvalidUrl(_)) => StatusCode::BAD_REQUEST,
             Self::Core(CoreError::PolicyDenied(_)) => StatusCode::FORBIDDEN,
@@ -111,6 +115,7 @@ impl GatewayError {
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::Timeout(_) => "TIMEOUT",
             Self::NotImplemented(_) => "NOT_IMPLEMENTED",
+            Self::SchemaValidationFailed(_) => "SCHEMA_VALIDATION_FAILED",
             Self::Core(_) => "CORE_ERROR",
             Self::Docs(
                 athena_docs::DocsError::PayloadTooLarge { .. }

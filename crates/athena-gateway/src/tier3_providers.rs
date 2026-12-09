@@ -79,7 +79,13 @@ impl RedactedSecret {
         Self::new(val)
     }
 
-    fn bearer_header(&self) -> String {
+    #[must_use]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub(crate) fn bearer_header(&self) -> String {
         format!("Bearer {}", self.0)
     }
 }

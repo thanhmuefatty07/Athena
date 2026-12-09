@@ -1879,6 +1879,7 @@ fn run_gateway(
         socket,
         pid_file: None,
         skills_root: None,
+        jobs_dir: None,
         allow_raw_html,
         max_concurrent,
         header_timeout_ms,

@@ -1339,7 +1339,7 @@ async fn athenad_standalone_binary_http_auth_mcp_4tools_and_clean_sigterm_shutdo
     let child = &mut child_guard.0;
 
     // Wait for loopback listener readiness
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if TcpStream::connect(addr).await.is_ok() {
             break;

@@ -6,9 +6,14 @@
 
 use crate::engine::{GatewayEngine, active_parser_backend};
 use crate::error::{GatewayError, GatewayResult};
+use crate::extract_schema::{LlmExtractorConfig, LlmStructuredExtractor};
 use crate::http::{GatewayHttpConfig, GatewayHttpHandle};
 use crate::router::{
     RouterCostPolicy, Tier2BrowserProvider, Tier3ExternalProvider, TieredAcquisitionRouter,
+};
+use crate::search_providers::{
+    BraveSearchConfig, BraveSearchProvider, ExaSearchConfig, ExaSearchProvider, SearchProviderKind,
+    SearxngSearchConfig, SearxngSearchProvider, TavilySearchConfig, TavilySearchProvider,
 };
 use crate::tier2_cdp::{
     DEFAULT_TIER2_MAX_BROWSERS, MAX_TIER2_BROWSERS, Tier2CdpConfig, Tier2CdpProvider,
@@ -20,7 +25,7 @@ use crate::tier3_providers::{
     RedactedSecret, Tier3ProviderKind,
 };
 use crate::uds::{UdsConfig, UdsServerHandle, default_socket_path};
-use athena_core::{EgressTransport, ParseBudget};
+use athena_core::{EgressTransport, ParseBudget, SearchProvider};
 use athena_legal::{LegalPolicyConfig, ZeroBypassAcquirer};
 use athena_mcp::{
     AuthConfig, CancellationToken, HostAllowlistPolicy, MIN_AUTH_SECRET_BYTES, TimeoutPolicy,
@@ -160,6 +165,38 @@ pub struct AthenadCli {
     /// Optional cumulative session acquisition budget cap in micro-USD.
     #[arg(long = "max-session-budget-micro-usd")]
     pub max_session_budget_micro_usd: Option<u64>,
+
+    /// Optional pluggable SearchProvider (`exa` | `brave` | `searxng` | `tavily`).
+    #[arg(long = "search-provider")]
+    pub search_provider: Option<String>,
+
+    /// Environment variable name holding the SearchProvider API key (required for exa/brave/tavily).
+    #[arg(long = "search-api-key-env")]
+    pub search_api_key_env: Option<String>,
+
+    /// Explicit SSRF-allowlisted URL for self-hosted SearXNG (required for `--search-provider searxng`).
+    #[arg(long = "searxng-url")]
+    pub searxng_url: Option<String>,
+
+    /// Optional explicit endpoint override for Exa/Brave/Tavily search providers.
+    #[arg(long = "search-endpoint")]
+    pub search_endpoint: Option<String>,
+
+    /// Optional OpenAI-compatible BYO LLM base/completions URL for schema-constrained `/v2/extract`.
+    #[arg(long = "extract-llm-url")]
+    pub extract_llm_url: Option<String>,
+
+    /// Model name for the BYO OpenAI-compatible `/v2/extract` LLM extractor.
+    #[arg(long = "extract-llm-model")]
+    pub extract_llm_model: Option<String>,
+
+    /// Optional environment variable name holding the Bearer API key for `--extract-llm-url`.
+    #[arg(long = "extract-llm-key-env")]
+    pub extract_llm_key_env: Option<String>,
+
+    /// Optional persistent atomic snapshot directory (`0700`/`0600`) for async `/v2/crawl` jobs.
+    #[arg(long = "jobs-dir")]
+    pub jobs_dir: Option<PathBuf>,
 }
 
 /// Runtime Tier-0/1/2/3 acquisition configuration wired into `athenad`'s `TieredAcquisitionRouter`.
@@ -174,6 +211,13 @@ pub struct AcquisitionRuntimeConfig {
     pub tier3_endpoint: Option<String>,
     pub max_request_cost_micro_usd: u64,
     pub max_session_budget_micro_usd: Option<u64>,
+    pub search_provider: Option<String>,
+    pub search_api_key_env: Option<String>,
+    pub searxng_url: Option<String>,
+    pub search_endpoint: Option<String>,
+    pub extract_llm_url: Option<String>,
+    pub extract_llm_model: Option<String>,
+    pub extract_llm_key_env: Option<String>,
 }
 
 impl Default for AcquisitionRuntimeConfig {
@@ -188,6 +232,13 @@ impl Default for AcquisitionRuntimeConfig {
             tier3_endpoint: None,
             max_request_cost_micro_usd: RouterCostPolicy::default().max_request_cost_usd_micro,
             max_session_budget_micro_usd: None,
+            search_provider: None,
+            search_api_key_env: None,
+            searxng_url: None,
+            search_endpoint: None,
+            extract_llm_url: None,
+            extract_llm_model: None,
+            extract_llm_key_env: None,
         }
     }
 }
@@ -250,6 +301,48 @@ impl AcquisitionRuntimeConfig {
         {
             self.max_session_budget_micro_usd = Some(parsed);
         }
+        if self.search_provider.is_none()
+            && let Ok(v) = env::var("ATHENA_SEARCH_PROVIDER")
+            && !v.trim().is_empty()
+        {
+            self.search_provider = Some(v.trim().to_owned());
+        }
+        if self.search_api_key_env.is_none()
+            && let Ok(v) = env::var("ATHENA_SEARCH_API_KEY_ENV")
+            && !v.trim().is_empty()
+        {
+            self.search_api_key_env = Some(v.trim().to_owned());
+        }
+        if self.searxng_url.is_none()
+            && let Ok(v) = env::var("ATHENA_SEARXNG_URL")
+            && !v.trim().is_empty()
+        {
+            self.searxng_url = Some(v.trim().to_owned());
+        }
+        if self.search_endpoint.is_none()
+            && let Ok(v) = env::var("ATHENA_SEARCH_ENDPOINT")
+            && !v.trim().is_empty()
+        {
+            self.search_endpoint = Some(v.trim().to_owned());
+        }
+        if self.extract_llm_url.is_none()
+            && let Ok(v) = env::var("ATHENA_EXTRACT_LLM_URL")
+            && !v.trim().is_empty()
+        {
+            self.extract_llm_url = Some(v.trim().to_owned());
+        }
+        if self.extract_llm_model.is_none()
+            && let Ok(v) = env::var("ATHENA_EXTRACT_LLM_MODEL")
+            && !v.trim().is_empty()
+        {
+            self.extract_llm_model = Some(v.trim().to_owned());
+        }
+        if self.extract_llm_key_env.is_none()
+            && let Ok(v) = env::var("ATHENA_EXTRACT_LLM_KEY_ENV")
+            && !v.trim().is_empty()
+        {
+            self.extract_llm_key_env = Some(v.trim().to_owned());
+        }
         self
     }
 }
@@ -266,6 +359,7 @@ pub struct GatewayDaemonConfig {
     pub socket: Option<PathBuf>,
     pub pid_file: Option<PathBuf>,
     pub skills_root: Option<PathBuf>,
+    pub jobs_dir: Option<PathBuf>,
     pub allow_raw_html: bool,
     pub max_concurrent: usize,
     pub header_timeout_ms: u64,
@@ -289,6 +383,7 @@ impl From<AthenadCli> for GatewayDaemonConfig {
             socket: cli.socket,
             pid_file: cli.pid_file,
             skills_root: cli.skills_root,
+            jobs_dir: cli.jobs_dir,
             allow_raw_html: cli.allow_raw_html,
             max_concurrent: cli.max_concurrent,
             header_timeout_ms: cli.header_timeout_ms,
@@ -306,6 +401,13 @@ impl From<AthenadCli> for GatewayDaemonConfig {
                 tier3_endpoint: cli.tier3_endpoint,
                 max_request_cost_micro_usd: cli.max_request_cost_micro_usd,
                 max_session_budget_micro_usd: cli.max_session_budget_micro_usd,
+                search_provider: cli.search_provider,
+                search_api_key_env: cli.search_api_key_env,
+                searxng_url: cli.searxng_url,
+                search_endpoint: cli.search_endpoint,
+                extract_llm_url: cli.extract_llm_url,
+                extract_llm_model: cli.extract_llm_model,
+                extract_llm_key_env: cli.extract_llm_key_env,
             },
             allocator_label: None,
         }
@@ -504,6 +606,102 @@ pub fn build_tiered_router_from_config(
     Ok(Arc::new(router))
 }
 
+/// Builds an optional pluggable [`SearchProvider`] from runtime CLI/env flags.
+pub fn build_search_provider_from_config(
+    acquisition: &AcquisitionRuntimeConfig,
+    timeout: Duration,
+) -> GatewayResult<Option<Arc<dyn SearchProvider>>> {
+    let eff = acquisition.clone().with_env_fallbacks();
+    let Some(ref raw_provider) = eff.search_provider else {
+        return Ok(None);
+    };
+    let kind = SearchProviderKind::parse(raw_provider)?;
+    let eff_timeout = timeout.max(Duration::from_secs(5));
+    let provider: Arc<dyn SearchProvider> = match kind {
+        SearchProviderKind::Exa => {
+            let key_env = eff.search_api_key_env.as_deref().ok_or_else(|| {
+                GatewayError::InvalidRequest(
+                    "--search-provider exa requires --search-api-key-env".to_owned(),
+                )
+            })?;
+            let mut cfg = ExaSearchConfig::from_env(key_env)?;
+            cfg.timeout = eff_timeout;
+            if let Some(ref ep) = eff.search_endpoint {
+                cfg.endpoint_url = url::Url::parse(ep).map_err(|e| {
+                    GatewayError::InvalidRequest(format!("invalid --search-endpoint: {e}"))
+                })?;
+            }
+            Arc::new(ExaSearchProvider::new(cfg)?)
+        }
+        SearchProviderKind::Brave => {
+            let key_env = eff.search_api_key_env.as_deref().ok_or_else(|| {
+                GatewayError::InvalidRequest(
+                    "--search-provider brave requires --search-api-key-env".to_owned(),
+                )
+            })?;
+            let mut cfg = BraveSearchConfig::from_env(key_env)?;
+            cfg.timeout = eff_timeout;
+            if let Some(ref ep) = eff.search_endpoint {
+                cfg.endpoint_url = url::Url::parse(ep).map_err(|e| {
+                    GatewayError::InvalidRequest(format!("invalid --search-endpoint: {e}"))
+                })?;
+            }
+            Arc::new(BraveSearchProvider::new(cfg)?)
+        }
+        SearchProviderKind::Searxng => {
+            let raw_url = eff.searxng_url.as_deref().ok_or_else(|| {
+                GatewayError::InvalidRequest(
+                    "--search-provider searxng requires --searxng-url".to_owned(),
+                )
+            })?;
+            let parsed = url::Url::parse(raw_url)
+                .map_err(|e| GatewayError::InvalidRequest(format!("invalid --searxng-url: {e}")))?;
+            let mut cfg = SearxngSearchConfig::new(parsed)?;
+            cfg.timeout = eff_timeout;
+            if let Some(ref key_env) = eff.search_api_key_env {
+                cfg = cfg.with_api_key(RedactedSecret::from_env(key_env)?);
+            }
+            Arc::new(SearxngSearchProvider::new(cfg)?)
+        }
+        SearchProviderKind::Tavily => {
+            let key_env = eff.search_api_key_env.as_deref().ok_or_else(|| {
+                GatewayError::InvalidRequest(
+                    "--search-provider tavily requires --search-api-key-env".to_owned(),
+                )
+            })?;
+            let mut cfg = TavilySearchConfig::from_env(key_env)?;
+            cfg.timeout = eff_timeout;
+            if let Some(ref ep) = eff.search_endpoint {
+                cfg.endpoint_url = url::Url::parse(ep).map_err(|e| {
+                    GatewayError::InvalidRequest(format!("invalid --search-endpoint: {e}"))
+                })?;
+            }
+            Arc::new(TavilySearchProvider::new(cfg)?)
+        }
+    };
+    Ok(Some(provider))
+}
+
+/// Builds an optional BYO OpenAI-compatible [`LlmStructuredExtractor`] from runtime CLI/env flags.
+pub fn build_llm_extractor_from_config(
+    acquisition: &AcquisitionRuntimeConfig,
+    timeout: Duration,
+) -> GatewayResult<Option<Arc<LlmStructuredExtractor>>> {
+    let eff = acquisition.clone().with_env_fallbacks();
+    let Some(ref raw_url) = eff.extract_llm_url else {
+        return Ok(None);
+    };
+    let model = eff.extract_llm_model.as_deref().ok_or_else(|| {
+        GatewayError::InvalidRequest("--extract-llm-url requires --extract-llm-model".to_owned())
+    })?;
+    let mut cfg = LlmExtractorConfig::new(raw_url, model)?;
+    cfg.timeout = timeout.max(Duration::from_secs(10));
+    if let Some(ref key_env) = eff.extract_llm_key_env {
+        cfg = cfg.with_api_key(RedactedSecret::from_env(key_env)?);
+    }
+    Ok(Some(Arc::new(LlmStructuredExtractor::new(cfg)?)))
+}
+
 /// Builds a live [`GatewayEngine`] backed by [`TieredAcquisitionRouter`] with explicit acquisition flags.
 pub fn build_gateway_engine_with_acquisition(
     seed: [u8; 32],
@@ -518,12 +716,18 @@ pub fn build_gateway_engine_with_acquisition(
         max_html_bytes: max_body_bytes.clamp(1024, HARD_GATEWAY_MAX_BODY_BYTES),
         ..ParseBudget::default()
     };
-    Ok(Arc::new(
-        GatewayEngine::new(router)
-            .with_budget(budget)
-            .with_raw_html(allow_raw_html)
-            .with_request_timeout_ms(backend_timeout_ms),
-    ))
+    let timeout = Duration::from_millis(backend_timeout_ms.max(100));
+    let mut engine = GatewayEngine::new(router)
+        .with_budget(budget)
+        .with_raw_html(allow_raw_html)
+        .with_request_timeout_ms(backend_timeout_ms);
+    if let Some(search_provider) = build_search_provider_from_config(acquisition, timeout)? {
+        engine = engine.with_search_provider(search_provider);
+    }
+    if let Some(llm_extractor) = build_llm_extractor_from_config(acquisition, timeout)? {
+        engine = engine.with_llm_extractor(llm_extractor);
+    }
+    Ok(Arc::new(engine))
 }
 
 #[must_use]
@@ -785,6 +989,13 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
         gw_cfg.max_connections = cfg.max_concurrent.max(1);
         gw_cfg.uds_socket_path = cfg.socket.clone();
         gw_cfg.skills_root = cfg.skills_root;
+        gw_cfg.jobs_dir = cfg.jobs_dir.or_else(|| {
+            env::var("ATHENA_JOBS_DIR")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
 
         let http_handle = GatewayHttpHandle::start_with_listener_and_shutdown(
             listener,
@@ -850,6 +1061,13 @@ pub fn run_athenad_cli() -> ExitCode {
             tier3_endpoint: cli.tier3_endpoint,
             max_request_cost_micro_usd: cli.max_request_cost_micro_usd,
             max_session_budget_micro_usd: cli.max_session_budget_micro_usd,
+            search_provider: cli.search_provider,
+            search_api_key_env: cli.search_api_key_env,
+            searxng_url: cli.searxng_url,
+            search_endpoint: cli.search_endpoint,
+            extract_llm_url: cli.extract_llm_url,
+            extract_llm_model: cli.extract_llm_model,
+            extract_llm_key_env: cli.extract_llm_key_env,
         };
         run_uds_daemon_server_with_options(
             cli.socket,

@@ -199,6 +199,7 @@ pub async fn handle_utcp_call(
                     formats,
                     only_main_content,
                     sandbox: false,
+                    extraction_mode: None,
                 },
             )
             .await?

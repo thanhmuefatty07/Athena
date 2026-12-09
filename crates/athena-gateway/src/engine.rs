@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::error::{GatewayError, GatewayResult};
+use crate::extract_schema::LlmStructuredExtractor;
 use athena_core::{
     BoilerplatePolicy, BoxFuture, Chunk, CoreError, CoreResult, DEFAULT_MAX_AAE_BYTES,
     DocumentOutput, DocumentProvenance, EgressTransport, LinkMode, OutputFormat, ParseBudget,
@@ -607,6 +608,7 @@ impl DocsFlightError {
 pub struct GatewayEngine {
     fetcher: Arc<dyn PageFetcher>,
     search_provider: Option<Arc<dyn SearchProvider>>,
+    llm_extractor: Option<Arc<LlmStructuredExtractor>>,
     ssrf_policy: SsrfPolicy,
     budget: ParseBudget,
     allow_raw_html: bool,
@@ -628,6 +630,7 @@ impl GatewayEngine {
         Self {
             fetcher,
             search_provider: None,
+            llm_extractor: None,
             ssrf_policy: SsrfPolicy::strict(),
             budget: ParseBudget::default(),
             allow_raw_html: false,
@@ -655,6 +658,12 @@ impl GatewayEngine {
     #[must_use]
     pub fn with_search_provider(mut self, provider: Arc<dyn SearchProvider>) -> Self {
         self.search_provider = Some(provider);
+        self
+    }
+
+    #[must_use]
+    pub fn with_llm_extractor(mut self, extractor: Arc<LlmStructuredExtractor>) -> Self {
+        self.llm_extractor = Some(extractor);
         self
     }
 
@@ -711,6 +720,11 @@ impl GatewayEngine {
     #[must_use]
     pub fn search_provider(&self) -> Option<&Arc<dyn SearchProvider>> {
         self.search_provider.as_ref()
+    }
+
+    #[must_use]
+    pub fn llm_extractor(&self) -> Option<&Arc<LlmStructuredExtractor>> {
+        self.llm_extractor.as_ref()
     }
 
     #[must_use]

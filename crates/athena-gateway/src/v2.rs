@@ -1,18 +1,25 @@
 #![forbid(unsafe_code)]
 
+use crate::crawl_jobs::{
+    AsyncCrawlParams, CrawlWebhookRequest, DEFAULT_CRAWL_CONCURRENCY, MAX_ASYNC_CRAWL_DEPTH,
+    MAX_ASYNC_CRAWL_LIMIT, MAX_CRAWL_CONCURRENCY,
+};
 use crate::engine::{
     ExtractionResultPayload, FetchedPage, GatewayEngine, active_parser_backend,
     decode_base64_bounded,
 };
 use crate::error::{GatewayError, GatewayResult};
+use crate::extract_schema::{CompiledSchema, StructuredExtractionOutcome, extract_deterministic};
 use crate::http::GatewayHttpState;
 use athena_core::SearchRequest;
 use athena_legal::{MAX_ROBOTS_BYTES, RobotsTxtPolicy};
 use athena_mcp::AuthenticatedTenant;
 use athena_net::compression::{ContentEncoding, DecompressionBudget, decompress_body};
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -22,6 +29,9 @@ use url::Url;
 const MAX_CRAWL_LIMIT: usize = 50;
 const MAX_CRAWL_DEPTH: usize = 4;
 const MAX_EXTRACT_URLS: usize = 16;
+const EXTRACT_CONCURRENCY: usize = 4;
+const SEARCH_HYDRATE_CONCURRENCY: usize = 4;
+pub const MAX_SEARCH_HYDRATE_TOP_K: usize = 10;
 pub const MAX_MAP_LINKS: usize = 500;
 pub const MAX_SITEMAP_XML_BYTES: usize = 512 * 1024;
 pub const MAX_SITEMAP_HOPS: usize = 2;
@@ -61,6 +71,20 @@ pub struct CrawlRequest {
     pub include_paths: Vec<String>,
     #[serde(default, alias = "excludePaths")]
     pub exclude_paths: Vec<String>,
+    #[serde(default, rename = "async")]
+    pub is_async: bool,
+    #[serde(default)]
+    pub concurrency: Option<usize>,
+    #[serde(default)]
+    pub webhook: Option<CrawlWebhookRequest>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CrawlStatusQuery {
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -74,6 +98,20 @@ pub struct MapRequest {
     pub include_sitemap: Option<bool>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SearchScrapeOptions {
+    #[serde(default)]
+    pub formats: Vec<String>,
+    #[serde(default, alias = "onlyMainContent")]
+    pub only_main_content: Option<bool>,
+    #[serde(default, alias = "maxResults", alias = "topK")]
+    pub max_results: Option<usize>,
+    #[serde(default, alias = "bypassCache")]
+    pub bypass_cache: bool,
+    #[serde(default)]
+    pub sandbox: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchV2Request {
     pub query: String,
@@ -85,6 +123,8 @@ pub struct SearchV2Request {
     pub allowed_domains: Vec<String>,
     #[serde(default, alias = "excludedDomains")]
     pub excluded_domains: Vec<String>,
+    #[serde(default, alias = "scrapeOptions")]
+    pub scrape_options: Option<SearchScrapeOptions>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,9 +155,11 @@ pub struct ExtractV2Request {
     pub only_main_content: Option<bool>,
     #[serde(default)]
     pub sandbox: bool,
+    #[serde(default, alias = "extractionMode")]
+    pub extraction_mode: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScrapeDocumentData {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,7 +176,7 @@ pub struct ScrapeDocumentData {
     pub metadata: ScrapeMetadata,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScrapeMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,17 +270,116 @@ pub async fn execute_scrape(
     Ok(data)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtractModePreference {
+    Auto,
+    Deterministic,
+    Llm,
+}
+
+impl ExtractModePreference {
+    fn parse(raw: Option<&str>) -> GatewayResult<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Self::Auto),
+            Some(s) if s.eq_ignore_ascii_case("auto") => Ok(Self::Auto),
+            Some(s) if s.eq_ignore_ascii_case("deterministic") => Ok(Self::Deterministic),
+            Some(s) if s.eq_ignore_ascii_case("llm") => Ok(Self::Llm),
+            Some(other) => Err(GatewayError::InvalidRequest(format!(
+                "unsupported extractionMode `{other}`; expected auto, deterministic, or llm"
+            ))),
+        }
+    }
+}
+
+struct SchemaExtractionSpec<'a> {
+    compiled: &'a CompiledSchema,
+    raw_schema: &'a Value,
+    prompt: Option<&'a str>,
+    tenant: &'a str,
+    mode_pref: ExtractModePreference,
+}
+
+async fn run_schema_extraction(
+    engine: &GatewayEngine,
+    spec: SchemaExtractionSpec<'_>,
+    payload: &ExtractionResultPayload,
+    raw_html: Option<&[u8]>,
+) -> GatewayResult<StructuredExtractionOutcome> {
+    let use_llm = match spec.mode_pref {
+        ExtractModePreference::Deterministic => false,
+        ExtractModePreference::Llm => {
+            if engine.llm_extractor().is_none() {
+                return Err(GatewayError::NotImplemented(
+                    "extractionMode=llm requested, but no --extract-llm-url extractor is configured"
+                        .to_owned(),
+                ));
+            }
+            true
+        }
+        ExtractModePreference::Auto => engine.llm_extractor().is_some(),
+    };
+
+    if use_llm && let Some(llm) = engine.llm_extractor() {
+        return llm
+            .extract_structured(
+                spec.compiled,
+                spec.raw_schema,
+                payload,
+                spec.prompt,
+                spec.tenant,
+            )
+            .await;
+    }
+
+    Ok(extract_deterministic(spec.compiled, payload, raw_html))
+}
+
+fn attach_schema_outcome(target: &mut Value, outcome: Option<StructuredExtractionOutcome>) {
+    if let (Some(obj), Some(out)) = (target.as_object_mut(), outcome) {
+        obj.insert("extracted".to_owned(), out.extracted);
+        obj.insert("schema_valid".to_owned(), json!(out.schema_valid));
+        obj.insert("validation_errors".to_owned(), json!(out.validation_errors));
+        obj.insert("extraction_mode".to_owned(), json!(out.extraction_mode));
+    }
+}
+
 pub async fn execute_extract(
     engine: &GatewayEngine,
     tenant: &str,
     req: ExtractV2Request,
 ) -> GatewayResult<Value> {
-    let query_or_prompt = req.query.as_deref().or(req.prompt.as_deref());
+    let query_or_prompt_owned = req.query.clone().or_else(|| req.prompt.clone());
+    let query_or_prompt = query_or_prompt_owned.as_deref();
     let only_main = req.only_main_content.unwrap_or(true);
-
     let use_sandbox = wants_sandbox_toon(req.sandbox, &req.formats);
+    let mode_pref = ExtractModePreference::parse(req.extraction_mode.as_deref())?;
+
+    // Compile & security-check req.schema BEFORE fetching or invoking any LLM (FLAW-B).
+    let compiled_schema = match req.schema {
+        Some(ref raw_schema) => {
+            if mode_pref == ExtractModePreference::Llm && engine.llm_extractor().is_none() {
+                return Err(GatewayError::NotImplemented(
+                    "extractionMode=llm requested, but no --extract-llm-url extractor is configured"
+                        .to_owned(),
+                ));
+            }
+            Some(Arc::new(CompiledSchema::compile(raw_schema)?))
+        }
+        None => None,
+    };
+
     if let Some(b64) = req.content_base64 {
         let decoded = decode_base64_bounded(&b64, engine.budget().max_html_bytes)?;
+        let raw_html_for_schema = if compiled_schema.is_some()
+            && athena_docs::sniff_is_html_fast(
+                &decoded,
+                req.content_type.as_deref(),
+                req.filename.as_deref(),
+            ) {
+            Some(decoded.clone())
+        } else {
+            None
+        };
         let base = req
             .base_url
             .as_deref()
@@ -260,6 +401,24 @@ pub async fn execute_extract(
         } else {
             None
         };
+        let schema_outcome = match (&compiled_schema, &req.schema) {
+            (Some(compiled), Some(raw_schema)) => Some(
+                run_schema_extraction(
+                    engine,
+                    SchemaExtractionSpec {
+                        compiled,
+                        raw_schema,
+                        prompt: req.prompt.as_deref(),
+                        tenant,
+                        mode_pref,
+                    },
+                    &payload,
+                    raw_html_for_schema.as_deref(),
+                )
+                .await?,
+            ),
+            _ => None,
+        };
         let mut meta = json!({
             "contentBlake3": payload.content_blake3,
             "parserBackend": payload.parser_backend,
@@ -276,7 +435,7 @@ pub async fn execute_extract(
                 obj.insert("pageCount".to_owned(), json!(pc));
             }
         }
-        return Ok(json!({
+        let mut out = json!({
             "url": payload.url,
             "title": payload.title,
             "markdown": payload.markdown,
@@ -294,10 +453,17 @@ pub async fn execute_extract(
             "tables": payload.document.tables,
             "schema": req.schema,
             "metadata": meta
-        }));
+        });
+        attach_schema_outcome(&mut out, schema_outcome);
+        return Ok(out);
     }
 
     if let Some(html) = req.html {
+        let raw_html_for_schema = if compiled_schema.is_some() {
+            Some(html.as_bytes().to_vec())
+        } else {
+            None
+        };
         let base = req
             .base_url
             .as_deref()
@@ -328,6 +494,24 @@ pub async fn execute_extract(
         } else {
             None
         };
+        let schema_outcome = match (&compiled_schema, &req.schema) {
+            (Some(compiled), Some(raw_schema)) => Some(
+                run_schema_extraction(
+                    engine,
+                    SchemaExtractionSpec {
+                        compiled,
+                        raw_schema,
+                        prompt: req.prompt.as_deref(),
+                        tenant,
+                        mode_pref,
+                    },
+                    &payload,
+                    raw_html_for_schema.as_deref(),
+                )
+                .await?,
+            ),
+            _ => None,
+        };
         let mut meta = json!({
             "contentBlake3": payload.content_blake3,
             "parserBackend": payload.parser_backend,
@@ -344,7 +528,7 @@ pub async fn execute_extract(
                 obj.insert("pageCount".to_owned(), json!(pc));
             }
         }
-        return Ok(json!({
+        let mut out = json!({
             "url": payload.url,
             "title": payload.title,
             "markdown": payload.markdown,
@@ -362,7 +546,9 @@ pub async fn execute_extract(
             "tables": payload.document.tables,
             "schema": req.schema,
             "metadata": meta
-        }));
+        });
+        attach_schema_outcome(&mut out, schema_outcome);
+        return Ok(out);
     }
 
     let mut targets = req.urls;
@@ -383,66 +569,146 @@ pub async fn execute_extract(
         )));
     }
 
-    let mut items = Vec::with_capacity(targets.len());
-    for raw_url in targets {
-        let (page, payload) = engine
-            .scrape_url(
-                &raw_url,
-                tenant,
-                &req.formats,
-                query_or_prompt,
-                only_main,
-                false,
-            )
-            .await?;
-        let sandbox_out = if use_sandbox {
-            Some(engine.sandbox_filter_payload(&payload).await?)
-        } else {
-            None
-        };
-        let mut item_meta = json!({
-            "statusCode": page.status_code,
-            "rightsState": page.rights_state,
-            "contentBlake3": payload.content_blake3,
-            "parserBackend": payload.parser_backend
-        });
-        if let Some(obj) = item_meta.as_object_mut() {
-            if let Some(ref df) = payload.document_format {
-                obj.insert("documentFormat".to_owned(), json!(df));
+    let is_batch = targets.len() > 1;
+    let formats = req.formats;
+    let raw_schema_opt = req.schema;
+    let prompt_opt = req.prompt;
+
+    let mut indexed_outcomes: Vec<(usize, String, GatewayResult<Value>)> =
+        stream::iter(targets.into_iter().enumerate())
+            .map(|(idx, raw_url)| {
+                let fmts = &formats;
+                let compiled_ref = compiled_schema.as_ref();
+                let raw_schema_ref = raw_schema_opt.as_ref();
+                let prompt_ref = prompt_opt.as_deref();
+                async move {
+                    let res = async {
+                        let (page, payload) = engine
+                            .scrape_url(&raw_url, tenant, fmts, query_or_prompt, only_main, false)
+                            .await?;
+                        let sandbox_out = if use_sandbox {
+                            Some(engine.sandbox_filter_payload(&payload).await?)
+                        } else {
+                            None
+                        };
+                        let schema_outcome = match (compiled_ref, raw_schema_ref) {
+                            (Some(compiled), Some(raw_schema)) => Some(
+                                run_schema_extraction(
+                                    engine,
+                                    SchemaExtractionSpec {
+                                        compiled,
+                                        raw_schema,
+                                        prompt: prompt_ref,
+                                        tenant,
+                                        mode_pref,
+                                    },
+                                    &payload,
+                                    Some(&page.body),
+                                )
+                                .await?,
+                            ),
+                            _ => None,
+                        };
+                        let mut item_meta = json!({
+                            "statusCode": page.status_code,
+                            "rightsState": page.rights_state,
+                            "contentBlake3": payload.content_blake3,
+                            "parserBackend": payload.parser_backend
+                        });
+                        if let Some(obj) = item_meta.as_object_mut() {
+                            if let Some(ref df) = payload.document_format {
+                                obj.insert("documentFormat".to_owned(), json!(df));
+                            }
+                            if let Some(ocr) = payload.needs_ocr {
+                                obj.insert("needsOcr".to_owned(), json!(ocr));
+                            }
+                            if let Some(pc) = payload.page_count {
+                                obj.insert("pageCount".to_owned(), json!(pc));
+                            }
+                        }
+                        let mut item = json!({
+                            "success": true,
+                            "url": payload.url,
+                            "title": payload.title,
+                            "markdown": payload.markdown,
+                            "toon": payload.toon,
+                            "sandboxToon": sandbox_out.as_ref().map(|o| &o.toon),
+                            "sandboxMetrics": sandbox_out.as_ref().map(|o| json!({
+                                "fuelConsumed": o.fuel_consumed,
+                                "tokenReductionPct": o.token_reduction_pct_4char,
+                                "inputTokensEst": o.estimated_raw_tokens_4char,
+                                "outputTokensEst": o.estimated_toon_tokens_4char
+                            })),
+                            "aaeJsonl": payload.aae_jsonl,
+                            "links": payload.links,
+                            "chunks": payload.document.chunks,
+                            "tables": payload.document.tables,
+                            "metadata": item_meta
+                        });
+                        attach_schema_outcome(&mut item, schema_outcome);
+                        Ok(item)
+                    }
+                    .await;
+                    (idx, raw_url, res)
+                }
+            })
+            .buffer_unordered(EXTRACT_CONCURRENCY)
+            .collect()
+            .await;
+
+    indexed_outcomes.sort_by_key(|(idx, _, _)| *idx);
+
+    if !is_batch {
+        let (_, _, single_res) = indexed_outcomes
+            .into_iter()
+            .next()
+            .ok_or_else(|| GatewayError::Internal("empty extract target".to_owned()))?;
+        let item = single_res?;
+        return Ok(json!({
+            "results": [item],
+            "schema": raw_schema_opt
+        }));
+    }
+
+    let mut items = Vec::with_capacity(indexed_outcomes.len());
+    let mut partial_errors = Vec::new();
+    let mut succeeded_count = 0usize;
+    let mut failed_count = 0usize;
+
+    for (_, raw_url, res) in indexed_outcomes {
+        match res {
+            Ok(item) => {
+                succeeded_count += 1;
+                items.push(item);
             }
-            if let Some(ocr) = payload.needs_ocr {
-                obj.insert("needsOcr".to_owned(), json!(ocr));
-            }
-            if let Some(pc) = payload.page_count {
-                obj.insert("pageCount".to_owned(), json!(pc));
+            Err(err) => {
+                failed_count += 1;
+                let err_obj = json!({
+                    "url": raw_url,
+                    "code": err.error_code(),
+                    "message": err.to_string()
+                });
+                partial_errors.push(err_obj.clone());
+                items.push(json!({
+                    "success": false,
+                    "url": raw_url,
+                    "error": {
+                        "code": err.error_code(),
+                        "message": err.to_string()
+                    }
+                }));
             }
         }
-        items.push(json!({
-            "url": payload.url,
-            "title": payload.title,
-            "markdown": payload.markdown,
-            "toon": payload.toon,
-            "sandboxToon": sandbox_out.as_ref().map(|o| &o.toon),
-            "sandboxMetrics": sandbox_out.as_ref().map(|o| json!({
-                "fuelConsumed": o.fuel_consumed,
-                "tokenReductionPct": o.token_reduction_pct_4char,
-                "inputTokensEst": o.estimated_raw_tokens_4char,
-                "outputTokensEst": o.estimated_toon_tokens_4char
-            })),
-            "aaeJsonl": payload.aae_jsonl,
-            "links": payload.links,
-            "chunks": payload.document.chunks,
-            "tables": payload.document.tables,
-            "metadata": item_meta
-        }));
     }
 
     Ok(json!({
         "results": items,
-        "schema": req.schema
+        "errors": partial_errors,
+        "succeededCount": succeeded_count,
+        "failedCount": failed_count,
+        "schema": raw_schema_opt
     }))
 }
-
 pub async fn handle_v2_health(
     State(state): State<Arc<GatewayHttpState>>,
 ) -> (StatusCode, Json<Value>) {
@@ -495,13 +761,53 @@ pub async fn handle_v2_crawl(
     State(state): State<Arc<GatewayHttpState>>,
     Extension(tenant): Extension<AuthenticatedTenant>,
     Json(req): Json<CrawlRequest>,
-) -> GatewayResult<Json<Value>> {
-    let limit = req.limit.unwrap_or(10).clamp(1, MAX_CRAWL_LIMIT);
-    let max_depth = req.max_depth.unwrap_or(2).min(MAX_CRAWL_DEPTH);
+) -> GatewayResult<Response> {
+    let requested_limit = req.limit.unwrap_or(10);
+    let use_async = req.is_async || req.webhook.is_some() || requested_limit > MAX_CRAWL_LIMIT;
     let only_main = req.only_main_content.unwrap_or(true);
 
     let mut root_url = state.engine.validate_url_ssrf(&req.url).await?;
     root_url.set_fragment(None);
+
+    if use_async {
+        let limit = requested_limit.clamp(1, MAX_ASYNC_CRAWL_LIMIT);
+        let max_depth = req.max_depth.unwrap_or(2).min(MAX_ASYNC_CRAWL_DEPTH);
+        let concurrency = req
+            .concurrency
+            .unwrap_or(DEFAULT_CRAWL_CONCURRENCY)
+            .clamp(1, MAX_CRAWL_CONCURRENCY);
+        let id = state
+            .crawl_jobs
+            .enqueue_job(
+                Arc::clone(&state.engine),
+                tenant.as_str().to_owned(),
+                AsyncCrawlParams {
+                    root_url,
+                    limit,
+                    max_depth,
+                    concurrency,
+                    formats: req.formats,
+                    only_main_content: only_main,
+                    include_paths: req.include_paths,
+                    exclude_paths: req.exclude_paths,
+                    webhook: req.webhook,
+                },
+            )
+            .await?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "success": true,
+                "id": id,
+                "status": "queued",
+                "url": format!("/v2/crawl/{id}")
+            })),
+        )
+            .into_response());
+    }
+
+    let limit = requested_limit.clamp(1, MAX_CRAWL_LIMIT);
+    let max_depth = req.max_depth.unwrap_or(2).min(MAX_CRAWL_DEPTH);
     let root_host = canonical_host_lc(&root_url);
 
     let mut visited = HashSet::new();
@@ -566,15 +872,51 @@ pub async fn handle_v2_crawl(
     }
 
     let total = docs.len();
-    Ok(Json(json!({
-        "success": true,
-        "status": "completed",
-        "total": total,
-        "completed": total,
-        "data": docs
-    })))
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "success": true,
+            "status": "completed",
+            "total": total,
+            "completed": total,
+            "data": docs
+        })),
+    )
+        .into_response())
 }
 
+pub async fn handle_v2_crawl_status(
+    State(state): State<Arc<GatewayHttpState>>,
+    Extension(tenant): Extension<AuthenticatedTenant>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<CrawlStatusQuery>,
+) -> GatewayResult<Json<Value>> {
+    let cursor = match query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => 0usize,
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            GatewayError::InvalidRequest(format!("invalid crawl pagination cursor `{raw}`"))
+        })?,
+    };
+    let page_limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let body = state
+        .crawl_jobs
+        .get_job_page(&id, tenant.as_str(), cursor, page_limit)?;
+    Ok(Json(body))
+}
+
+pub async fn handle_v2_crawl_cancel(
+    State(state): State<Arc<GatewayHttpState>>,
+    Extension(tenant): Extension<AuthenticatedTenant>,
+    AxumPath(id): AxumPath<String>,
+) -> GatewayResult<Json<Value>> {
+    let body = state.crawl_jobs.cancel_job(&id, tenant.as_str()).await?;
+    Ok(Json(body))
+}
 fn canonical_host_lc(url: &Url) -> String {
     url.host_str()
         .unwrap_or_default()
@@ -1232,6 +1574,7 @@ pub async fn handle_v2_search(
             "no SearchProvider configured on this Athena gateway instance".to_owned(),
         ));
     };
+    let query_copy = req.query.clone();
     let search_req = SearchRequest {
         query: req.query,
         limit: req.limit.unwrap_or(10).clamp(1, 50),
@@ -1242,10 +1585,117 @@ pub async fn handle_v2_search(
         tenant_partition: tenant.as_str().to_owned(),
     };
     let resp = provider.search(search_req).await?;
+    let cost_usd_micro = resp.provenance.cost_micro_usd;
+
+    let Some(scrape_opts) = req.scrape_options else {
+        return Ok(Json(json!({
+            "success": true,
+            "data": resp.hits,
+            "totalEstimated": resp.total_estimated,
+            "provider": provider.name(),
+            "costUsdMicro": cost_usd_micro
+        })));
+    };
+
+    let top_k = scrape_opts
+        .max_results
+        .unwrap_or(resp.hits.len())
+        .clamp(1, MAX_SEARCH_HYDRATE_TOP_K)
+        .min(resp.hits.len());
+    let only_main = scrape_opts.only_main_content.unwrap_or(true);
+    let use_sandbox = wants_sandbox_toon(scrape_opts.sandbox, &scrape_opts.formats);
+    let formats = scrape_opts.formats;
+    let bypass_cache = scrape_opts.bypass_cache;
+
+    let mut indexed_hydrated: Vec<(usize, Value, bool)> =
+        stream::iter(resp.hits.into_iter().enumerate())
+            .map(|(idx, hit)| {
+                let engine = Arc::clone(&state.engine);
+                let ten = tenant.as_str().to_owned();
+                let fmts = formats.clone();
+                let q = query_copy.clone();
+                async move {
+                    let mut entry = serde_json::to_value(&hit).unwrap_or_else(|_| json!({}));
+                    if idx >= top_k {
+                        return (idx, entry, false);
+                    }
+                    let scrape_res = async {
+                        let (page, payload) = engine
+                            .scrape_url(
+                                hit.url.as_str(),
+                                &ten,
+                                &fmts,
+                                Some(q.as_str()),
+                                only_main,
+                                bypass_cache,
+                            )
+                            .await?;
+                        let mut data = to_scrape_data(&page, &payload);
+                        if use_sandbox {
+                            let out = engine.sandbox_filter_payload(&payload).await?;
+                            data.sandbox_toon = Some(out.toon);
+                        }
+                        Ok::<_, GatewayError>(data)
+                    }
+                    .await;
+
+                    match scrape_res {
+                        Ok(scraped) => {
+                            if let Some(obj) = entry.as_object_mut() {
+                                if let Some(ref md) = scraped.markdown {
+                                    obj.insert("markdown".to_owned(), json!(md));
+                                }
+                                if let Some(ref toon) = scraped.toon {
+                                    obj.insert("toon".to_owned(), json!(toon));
+                                }
+                                obj.insert(
+                                    "scraped".to_owned(),
+                                    serde_json::to_value(&scraped).unwrap_or(Value::Null),
+                                );
+                            }
+                            (idx, entry, true)
+                        }
+                        Err(err) => {
+                            if let Some(obj) = entry.as_object_mut() {
+                                obj.insert(
+                                    "scrapeError".to_owned(),
+                                    json!({
+                                        "code": err.error_code(),
+                                        "message": err.to_string()
+                                    }),
+                                );
+                            }
+                            (idx, entry, false)
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(SEARCH_HYDRATE_CONCURRENCY)
+            .collect()
+            .await;
+
+    indexed_hydrated.sort_by_key(|(idx, _, _)| *idx);
+    let mut hydrated_count = 0usize;
+    let mut hydration_errors = 0usize;
+    let mut data_out = Vec::with_capacity(indexed_hydrated.len());
+    for (idx, val, ok) in indexed_hydrated {
+        if idx < top_k {
+            if ok {
+                hydrated_count += 1;
+            } else {
+                hydration_errors += 1;
+            }
+        }
+        data_out.push(val);
+    }
+
     Ok(Json(json!({
         "success": true,
-        "data": resp.hits,
+        "data": data_out,
         "totalEstimated": resp.total_estimated,
-        "provider": provider.name()
+        "provider": provider.name(),
+        "costUsdMicro": cost_usd_micro,
+        "hydratedCount": hydrated_count,
+        "hydrationErrors": hydration_errors
     })))
 }
