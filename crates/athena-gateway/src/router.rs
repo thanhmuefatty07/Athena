@@ -826,7 +826,8 @@ impl TieredAcquisitionRouter {
                 FetchOutcomeKind::Success
             }
         };
-        let final_outcome = if outcome == FetchOutcomeKind::Success
+        let final_outcome = if likely_html
+            && outcome == FetchOutcomeKind::Success
             && projected_chunks < self.cost_policy.min_projected_chunks_for_success
         {
             FetchOutcomeKind::SoftBlockChallenge
@@ -886,24 +887,26 @@ impl TieredAcquisitionRouter {
                     final_target.url
                 ))
             })?;
-
-            let robots_cs = self
-                .acquirer
-                .check_robots_and_gated(&final_target.url, purpose, tenant, timeout_ms)
-                .await
-                .map_err(|status| {
-                    self.counters
-                        .legal_denials_no_escalation
-                        .fetch_add(1, Ordering::AcqRel);
-                    GatewayError::Forbidden(format!(
-                        "ZERO_BYPASS_RENDERED_DENIED: post-redirect status={status:?} final_url={}",
-                        final_target.url
-                    ))
-                })?;
-            return Ok(robots_cs);
         }
 
-        Ok(None)
+        // Always enforce robots.txt + Content-Signal + gated_hosts on the final URL:
+        // when `final_target.url == canonical.url`, `ZeroBypassAcquirer` hits its in-memory
+        // robots cache with zero extra network I/O and preserves `Content-Signal` directives
+        // even when Tier-1 returned 403 ChallengeWall or 503.
+        let robots_cs = self
+            .acquirer
+            .check_robots_and_gated(&final_target.url, purpose, tenant, timeout_ms)
+            .await
+            .map_err(|status| {
+                self.counters
+                    .legal_denials_no_escalation
+                    .fetch_add(1, Ordering::AcqRel);
+                GatewayError::Forbidden(format!(
+                    "ZERO_BYPASS_RENDERED_DENIED: post-redirect status={status:?} final_url={}",
+                    final_target.url
+                ))
+            })?;
+        Ok(robots_cs)
     }
 
     async fn check_rendered_rights_async(
@@ -1103,6 +1106,16 @@ impl TieredAcquisitionRouter {
             return Err(GatewayError::Forbidden(format!(
                 "ZERO_BYPASS_DENIED: status={:?} http={} rights={:?} cost_usd_micro={}",
                 acq.status, acq.http_status, acq.rights_state, request_spent
+            )));
+        }
+
+        // Permanent origin 404/410 (already cleared of challenge headers by ZeroBypassAcquirer's
+        // SoftBlockDetector) MUST NOT waste paid Tier-2/3 escalation and must surface NotFound
+        // cleanly (critical for `/v2/map` robots.txt 404 and `/sitemap.xml` -> `.xml.gz` fallback).
+        if acq.status == AcquisitionStatus::HttpError && matches!(acq.http_status, 404 | 410) {
+            return Err(GatewayError::NotFound(format!(
+                "origin returned HTTP {} for {}",
+                acq.http_status, acq.final_url
             )));
         }
 
@@ -1386,6 +1399,15 @@ impl TieredAcquisitionRouter {
                                 cost_usd_micro: fail_cost,
                                 elapsed_ms: elapsed,
                             });
+                            if matches!(err, GatewayError::Forbidden(_)) {
+                                self.counters
+                                    .legal_denials_no_escalation
+                                    .fetch_add(1, Ordering::AcqRel);
+                                return Err(err);
+                            }
+                            if matches!(err, GatewayError::PayloadTooLarge(_)) {
+                                return Err(err);
+                            }
                             last_error_reason = format!("tier2 error: {err}");
                         }
                     }
@@ -1566,6 +1588,15 @@ impl TieredAcquisitionRouter {
                                 cost_usd_micro: fail_cost,
                                 elapsed_ms: elapsed,
                             });
+                            if matches!(err, GatewayError::Forbidden(_)) {
+                                self.counters
+                                    .legal_denials_no_escalation
+                                    .fetch_add(1, Ordering::AcqRel);
+                                return Err(err);
+                            }
+                            if matches!(err, GatewayError::PayloadTooLarge(_)) {
+                                return Err(err);
+                            }
                             last_error_reason = format!("tier3 error: {err}");
                         }
                     }

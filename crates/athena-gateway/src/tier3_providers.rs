@@ -9,7 +9,7 @@ use crate::router::{Tier3ExternalProvider, Tier3ExternalRequest, Tier3ExternalRe
 use athena_core::{BoxFuture, EgressRequest};
 use athena_net::NetConfig;
 use athena_net::http::{HardenedHttpTransport, TransportError};
-use athena_net::ip_policy::SsrfPolicy;
+use athena_net::ip_policy::{SsrfPolicy, validate_and_canonicalize_url};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -94,6 +94,9 @@ fn validate_identifier(label: &str, raw: &str, max_len: usize) -> GatewayResult<
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > max_len
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -181,6 +184,9 @@ fn build_pinned_transport(
         GatewayError::InvalidRequest("tier3 provider endpoint URL missing host".to_owned())
     })?;
     let policy = ssrf_policy.unwrap_or_else(|| SsrfPolicy::for_host(host));
+    validate_and_canonicalize_url(endpoint.as_str(), &policy).map_err(|e| {
+        GatewayError::InvalidRequest(format!("invalid tier3 provider endpoint URL: {e}"))
+    })?;
     Ok(Arc::new(HardenedHttpTransport::new(
         NetConfig {
             max_body_bytes: max_body_bytes.max(64 * 1024),
@@ -603,10 +609,18 @@ impl Tier3ExternalProvider for BrightDataScraperProvider {
                     status_code = code as u16;
                 }
                 if let Some(hdr_obj) = record.get("headers").and_then(Value::as_object) {
-                    for (k, v) in hdr_obj {
-                        if let Some(vs) = v.as_str() {
-                            headers.insert(k.to_ascii_lowercase(), vs.to_owned());
-                        }
+                    let rec_pairs: Vec<(String, String)> = hdr_obj
+                        .iter()
+                        .filter_map(|(k, v)| v.as_str().map(|vs| (k.clone(), vs.to_owned())))
+                        .collect();
+                    for (k, v) in extract_compliance_and_meta_headers(&rec_pairs) {
+                        headers
+                            .entry(k)
+                            .and_modify(|existing| {
+                                existing.push_str(", ");
+                                existing.push_str(&v);
+                            })
+                            .or_insert(v);
                     }
                 }
                 if let Some(html) = record
@@ -791,5 +805,61 @@ mod tests {
         assert!(validate_identifier("dataset_id", "../etc/passwd", 128).is_err());
         assert!(validate_identifier("dataset_id", "abc&evil=1", 128).is_err());
         assert!(validate_identifier("snapshot_id", "s_123/../../admin", 128).is_err());
+        assert!(validate_identifier("snapshot_id", ".", 128).is_err());
+        assert!(validate_identifier("snapshot_id", "..", 128).is_err());
+        assert!(validate_identifier("dataset_id", "foo..bar", 128).is_err());
+    }
+
+    #[test]
+    fn providers_fail_fast_on_ssrf_userinfo_and_non_https_endpoints() {
+        let key = RedactedSecret::new("test_secret_token_12345".to_owned()).unwrap();
+        for bad in [
+            "http://169.254.169.254/request",
+            "ftp://api.brightdata.com/request",
+            "https://user:pass@api.brightdata.com/request",
+        ] {
+            let url = Url::parse(bad).unwrap();
+            assert!(
+                BrightDataUnlockerProvider::new(BrightDataUnlockerConfig {
+                    api_key: key.clone(),
+                    zone: "web_unlocker1".to_owned(),
+                    endpoint_url: url.clone(),
+                    cost_usd_micro: DEFAULT_BRIGHTDATA_UNLOCKER_COST_USD_MICRO,
+                    max_body_bytes: 65_536,
+                    timeout: Duration::from_secs(5),
+                    ssrf_policy: None,
+                })
+                .is_err(),
+                "unlocker must fail fast on {bad}"
+            );
+            assert!(
+                BrightDataScraperProvider::new(BrightDataScraperConfig {
+                    api_key: key.clone(),
+                    dataset_id: "gd_12345".to_owned(),
+                    api_base_url: url.clone(),
+                    poll_interval_ms: 50,
+                    max_polls: 2,
+                    cost_usd_micro: DEFAULT_BRIGHTDATA_SCRAPER_COST_USD_MICRO,
+                    max_body_bytes: 65_536,
+                    timeout: Duration::from_secs(5),
+                    ssrf_policy: None,
+                })
+                .is_err(),
+                "scraper must fail fast on {bad}"
+            );
+            assert!(
+                HttpProxyExternalProvider::new(HttpProxyExternalConfig {
+                    endpoint_url: url,
+                    api_key: Some(key.clone()),
+                    zone: None,
+                    cost_usd_micro: DEFAULT_HTTP_PROXY_COST_USD_MICRO,
+                    max_body_bytes: 65_536,
+                    timeout: Duration::from_secs(5),
+                    ssrf_policy: None,
+                })
+                .is_err(),
+                "http-proxy must fail fast on {bad}"
+            );
+        }
     }
 }

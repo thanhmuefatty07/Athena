@@ -407,6 +407,9 @@ pub fn is_likely_html_content(content_type: Option<&str>, body: &[u8]) -> bool {
         || body.starts_with(b"\x7FELF")
         || body.starts_with(b"\xFD7zXZ\x00")
         || body.starts_with(b"BZh")
+        || body.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
+        || body.starts_with(b"\x28\xB5\x2F\xFD")
+        || body.starts_with(b"\x00asm")
     {
         return false;
     }

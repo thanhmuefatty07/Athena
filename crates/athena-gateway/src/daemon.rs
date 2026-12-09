@@ -196,6 +196,24 @@ impl AcquisitionRuntimeConfig {
     /// Applies environment variable defaults for unset CLI flags without echoing secrets.
     #[must_use]
     pub fn with_env_fallbacks(mut self) -> Self {
+        if self.tier2_chrome_bin.is_none()
+            && let Ok(v) = env::var("ATHENA_TIER2_CHROME_BIN")
+            && !v.trim().is_empty()
+        {
+            self.tier2_chrome_bin = Some(PathBuf::from(v.trim()));
+        }
+        if self.tier2_max_browsers == DEFAULT_TIER2_MAX_BROWSERS
+            && let Ok(v) = env::var("ATHENA_TIER2_MAX_BROWSERS")
+            && let Ok(parsed) = v.trim().parse::<usize>()
+        {
+            self.tier2_max_browsers = parsed.clamp(1, MAX_TIER2_BROWSERS);
+        }
+        if self.max_request_cost_micro_usd == RouterCostPolicy::default().max_request_cost_usd_micro
+            && let Ok(v) = env::var("ATHENA_MAX_REQUEST_COST_MICRO_USD")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            self.max_request_cost_micro_usd = parsed;
+        }
         if self.tier2_cdp_ws.is_none()
             && let Ok(v) = env::var("ATHENA_TIER2_CDP_WS")
             && !v.trim().is_empty()

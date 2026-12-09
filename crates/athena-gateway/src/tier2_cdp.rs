@@ -28,7 +28,7 @@ use athena_core::BoxFuture;
 use athena_legal::ZeroBypassAcquirer;
 use athena_net::http::build_rustls_client_config;
 use athena_net::ip_policy::{
-    BoundedDnsCache, SsrfPolicy, resolve_and_pin_target_with_deadline,
+    BoundedDnsCache, SsrfPolicy, ValidatedTarget, resolve_and_pin_target_with_deadline,
     validate_and_canonicalize_url,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -212,6 +212,7 @@ pub struct Tier2ProxyTelemetry {
     allowed_requests: AtomicU64,
     blocked_requests: AtomicU64,
     blocked_targets: Mutex<Vec<String>>,
+    blocked_authorities: Mutex<HashSet<(String, u16)>>,
 }
 
 impl Tier2ProxyTelemetry {
@@ -228,6 +229,47 @@ impl Tier2ProxyTelemetry {
         if guard.len() < MAX_BLOCKED_AUDIT_SAMPLES {
             guard.push(target.into());
         }
+    }
+
+    fn record_blocked_authority(&self, host: &str, port: u16) {
+        let norm = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .blocked_authorities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < MAX_BLOCKED_AUDIT_SAMPLES * 2 {
+            guard.insert((norm, port));
+        }
+    }
+
+    fn was_url_authority_blocked(&self, raw_url: &str) -> bool {
+        let Ok(parsed) = Url::parse(raw_url) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let Some(port) = parsed.port_or_known_default() else {
+            return false;
+        };
+        let norm = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        self.blocked_authorities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(norm, port))
     }
 
     #[must_use]
@@ -265,17 +307,7 @@ impl Tier2CdpProvider {
                 }
             }
             Tier2CdpTarget::RemoteWs(url) => {
-                let scheme = url.scheme().to_ascii_lowercase();
-                if scheme != "ws" && scheme != "wss" {
-                    return Err(GatewayError::InvalidRequest(format!(
-                        "tier2 remote CDP URL must use ws:// or wss:// (got `{scheme}`)"
-                    )));
-                }
-                if url.host_str().is_none() {
-                    return Err(GatewayError::InvalidRequest(
-                        "tier2 remote CDP URL missing host".to_owned(),
-                    ));
-                }
+                let _ = validate_cdp_ws_url(url, &config.remote_cdp_ssrf_policy)?;
             }
         }
         let permits = config.max_concurrent_browsers;
@@ -314,6 +346,11 @@ impl Tier2CdpProvider {
         &self.config
     }
 
+    #[must_use]
+    pub fn available_permits(&self) -> usize {
+        self.sem.available_permits()
+    }
+
     async fn execute_render(
         &self,
         request: Tier2BrowserRequest,
@@ -347,12 +384,14 @@ impl Tier2CdpProvider {
 
         match &self.config.target {
             Tier2CdpTarget::LocalBinary(bin) => {
+                let session_tel = Arc::new(Tier2ProxyTelemetry::default());
                 let proxy = EphemeralSsrfProxy::start(
                     self.config.ssrf_policy.clone(),
                     self.config.blocked_ports.clone(),
                     self.config.gated_hosts.clone(),
                     Arc::clone(&self.dns_cache),
                     Arc::clone(&self.proxy_telemetry),
+                    Arc::clone(&session_tel),
                     request.max_body_bytes.max(64 * 1024),
                     deadline,
                 )
@@ -360,11 +399,14 @@ impl Tier2CdpProvider {
 
                 let chrome = LocalChromeProcess::launch(bin, proxy.addr(), deadline).await?;
                 let ws_url = chrome.ws_url.clone();
+                let nonce = proxy.block_nonce().to_owned();
                 let res = self
                     .run_cdp_session(
                         &ws_url,
                         &request,
                         true,
+                        Some(nonce),
+                        Some(session_tel),
                         deadline,
                         &default_local_cdp_ssrf_policy(),
                     )
@@ -378,6 +420,8 @@ impl Tier2CdpProvider {
                     ws_url,
                     &request,
                     false,
+                    None,
+                    None,
                     deadline,
                     &self.config.remote_cdp_ssrf_policy,
                 )
@@ -386,11 +430,14 @@ impl Tier2CdpProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_cdp_session(
         &self,
         ws_url: &Url,
         request: &Tier2BrowserRequest,
         is_local_proxied: bool,
+        proxy_block_nonce: Option<String>,
+        session_telemetry: Option<Arc<Tier2ProxyTelemetry>>,
         deadline: tokio::time::Instant,
         cdp_ws_ssrf_policy: &SsrfPolicy,
     ) -> GatewayResult<Tier2BrowserResponse> {
@@ -419,12 +466,15 @@ impl Tier2CdpProvider {
                 .saturating_mul(4)
                 .clamp(2 * 1024 * 1024, 32 * 1024 * 1024),
             ssrf_blocked_main_nav: None,
+            oversized_main_nav: None,
             is_local_proxied,
+            proxy_block_nonce,
             ssrf_policy: self.config.ssrf_policy.clone(),
             blocked_ports: self.config.blocked_ports.clone(),
             gated_hosts: self.config.gated_hosts.clone(),
             dns_cache: Arc::clone(&self.dns_cache),
             proxy_telemetry: Some(Arc::clone(&self.proxy_telemetry)),
+            session_telemetry,
             deadline,
         };
 
@@ -566,6 +616,12 @@ impl Tier2CdpProvider {
             )
             .await?;
 
+        if let Some(cl) = state.oversized_main_nav {
+            return Err(GatewayError::PayloadTooLarge(format!(
+                "tier2 main document Content-Length {cl} bytes exceeds {} byte budget",
+                request.max_body_bytes
+            )));
+        }
         if let Some(ref blocked) = state.ssrf_blocked_main_nav {
             return Err(GatewayError::Forbidden(format!(
                 "TIER2_PROXY_SSRF_BLOCKED: blocked navigation target `{blocked}`"
@@ -574,6 +630,18 @@ impl Tier2CdpProvider {
         if let Some(err_text) = nav.get("errorText").and_then(Value::as_str)
             && !err_text.is_empty()
         {
+            let session_blocked = state
+                .session_telemetry
+                .as_ref()
+                .is_some_and(|t| t.snapshot().1 > 0);
+            if session_blocked
+                && (err_text.contains("ERR_TUNNEL_CONNECTION_FAILED")
+                    || err_text.contains("ERR_BLOCKED_BY_CLIENT"))
+            {
+                return Err(GatewayError::Forbidden(format!(
+                    "TIER2_PROXY_SSRF_BLOCKED: navigation rejected ({err_text})"
+                )));
+            }
             return Err(GatewayError::Internal(format!(
                 "tier2 navigation failed: {err_text}"
             )));
@@ -587,6 +655,12 @@ impl Tier2CdpProvider {
         let max_post_load = Duration::from_millis(self.config.max_network_idle_wait_ms);
 
         loop {
+            if let Some(cl) = state.oversized_main_nav {
+                return Err(GatewayError::PayloadTooLarge(format!(
+                    "tier2 main document Content-Length {cl} bytes exceeds {} byte budget",
+                    request.max_body_bytes
+                )));
+            }
             if let Some(ref blocked) = state.ssrf_blocked_main_nav {
                 return Err(GatewayError::Forbidden(format!(
                     "TIER2_PROXY_SSRF_BLOCKED: blocked navigation target `{blocked}`"
@@ -626,19 +700,22 @@ impl Tier2CdpProvider {
             )));
         }
 
-        // Extract final rendered DOM capped at `request.max_body_bytes`.
+        // Extract final rendered DOM capped at exact UTF-8 `request.max_body_bytes`.
         let eval_expr = format!(
             r#"(() => {{
                 const html = document.documentElement ? document.documentElement.outerHTML : "";
+                const byteLen = typeof TextEncoder !== "undefined"
+                    ? new TextEncoder().encode(html).length
+                    : html.length;
                 return {{
                     href: String(window.location.href || ""),
                     contentType: String(document.contentType || "text/html"),
-                    byteLen: html.length,
-                    truncated: html.length > {cap},
-                    html: html.length > {cap} ? "" : html
+                    byteLen,
+                    truncated: byteLen > {cap},
+                    html: byteLen > {cap} ? "" : html
                 }};
             }})()"#,
-            cap = request.max_body_bytes.saturating_add(1)
+            cap = request.max_body_bytes
         );
         let eval_res = client
             .send_cmd(
@@ -657,6 +734,17 @@ impl Tier2CdpProvider {
         if let Some(ref blocked) = state.ssrf_blocked_main_nav {
             return Err(GatewayError::Forbidden(format!(
                 "TIER2_PROXY_SSRF_BLOCKED: blocked navigation target `{blocked}`"
+            )));
+        }
+
+        if let Some(exc) = eval_res.get("exceptionDetails") {
+            let msg = exc
+                .pointer("/exception/description")
+                .or_else(|| exc.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("JS evaluation exception");
+            return Err(GatewayError::Internal(format!(
+                "CDP Runtime.evaluate exception: {msg}"
             )));
         }
 
@@ -762,17 +850,20 @@ async fn cleanup_cdp_context(
 
 struct EphemeralSsrfProxy {
     addr: SocketAddr,
+    block_nonce: String,
     shutdown: athena_mcp::CancellationToken,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
 impl EphemeralSsrfProxy {
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         ssrf_policy: SsrfPolicy,
         blocked_ports: HashSet<u16>,
         gated_hosts: Option<Arc<ZeroBypassAcquirer>>,
         dns_cache: Arc<BoundedDnsCache>,
         telemetry: Arc<Tier2ProxyTelemetry>,
+        session_telemetry: Arc<Tier2ProxyTelemetry>,
         max_body_bytes: usize,
         deadline: tokio::time::Instant,
     ) -> GatewayResult<Self> {
@@ -782,17 +873,30 @@ impl EphemeralSsrfProxy {
         let addr = listener
             .local_addr()
             .map_err(|e| GatewayError::Internal(format!("tier2 proxy addr failed: {e}")))?;
+        let block_nonce = format!(
+            "{:016x}{:016x}",
+            rand::random::<u64>(),
+            rand::random::<u64>()
+        );
         let shutdown = athena_mcp::CancellationToken::new();
         let shutdown_clone = shutdown.clone();
+        let per_conn_cap = max_body_bytes
+            .saturating_mul(2)
+            .clamp(2 * 1024 * 1024, 32 * 1024 * 1024);
+        let total_cap = max_body_bytes
+            .saturating_mul(4)
+            .clamp(4 * 1024 * 1024, 32 * 1024 * 1024);
         let shared = Arc::new(ProxySharedState {
             ssrf_policy,
             blocked_ports,
             gated_hosts,
             dns_cache,
             telemetry,
-            max_response_bytes: max_body_bytes
-                .saturating_mul(2)
-                .clamp(2 * 1024 * 1024, 32 * 1024 * 1024),
+            session_telemetry,
+            block_nonce: block_nonce.clone(),
+            max_response_bytes: per_conn_cap,
+            max_total_bytes: total_cap,
+            total_proxied_bytes: AtomicUsize::new(0),
             deadline,
         });
 
@@ -819,6 +923,7 @@ impl EphemeralSsrfProxy {
 
         Ok(Self {
             addr,
+            block_nonce,
             shutdown,
             accept_task,
         })
@@ -826,6 +931,10 @@ impl EphemeralSsrfProxy {
 
     fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    fn block_nonce(&self) -> &str {
+        &self.block_nonce
     }
 }
 
@@ -842,14 +951,76 @@ struct ProxySharedState {
     gated_hosts: Option<Arc<ZeroBypassAcquirer>>,
     dns_cache: Arc<BoundedDnsCache>,
     telemetry: Arc<Tier2ProxyTelemetry>,
+    session_telemetry: Arc<Tier2ProxyTelemetry>,
+    block_nonce: String,
     max_response_bytes: usize,
+    max_total_bytes: usize,
+    total_proxied_bytes: AtomicUsize,
     deadline: tokio::time::Instant,
 }
 
-async fn write_proxy_forbidden(client: &mut TcpStream, reason: &str) {
+impl ProxySharedState {
+    fn record_blocked(&self, target: &str) {
+        self.telemetry.record_blocked(target);
+        self.session_telemetry.record_blocked(target);
+    }
+
+    fn record_blocked_authority(&self, host: &str, port: u16) {
+        self.telemetry.record_blocked_authority(host, port);
+        self.session_telemetry.record_blocked_authority(host, port);
+    }
+
+    fn record_allowed(&self) {
+        self.telemetry.record_allowed();
+        self.session_telemetry.record_allowed();
+    }
+    fn try_reserve_bytes(&self, conn_total: &mut usize, add: usize) -> bool {
+        let next_conn = conn_total.saturating_add(add);
+        if next_conn > self.max_response_bytes {
+            return false;
+        }
+        let prev_global = self.total_proxied_bytes.fetch_add(add, Ordering::AcqRel);
+        if prev_global.saturating_add(add) > self.max_total_bytes {
+            return false;
+        }
+        *conn_total = next_conn;
+        true
+    }
+}
+
+fn is_valid_http_method_token(method: &str) -> bool {
+    !method.is_empty()
+        && method.len() <= 24
+        && method.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn has_header_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+async fn write_proxy_forbidden(client: &mut TcpStream, reason: &str, nonce: &str) {
     let body = format!("ATHENA_PROXY_SSRF_BLOCKED: {reason}");
     let resp = format!(
-        "HTTP/1.1 403 Forbidden\r\n{PROXY_BLOCKED_HEADER}: SSRF_DENIED\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 403 Forbidden\r\n{PROXY_BLOCKED_HEADER}: {nonce}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = client.write_all(resp.as_bytes()).await;
@@ -891,6 +1062,59 @@ async fn read_http_head(
     }
 }
 
+async fn read_http_head_buffered(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Option<usize> {
+    if let Some(pos) = find_header_end(buf) {
+        return Some(pos);
+    }
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(buf) {
+            return Some(pos);
+        }
+        if buf.len() > MAX_PROXY_HEADER_BYTES {
+            return None;
+        }
+    }
+}
+
+async fn read_crlf_line_buffered(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<u8>> {
+    let mut tmp = [0u8; 1024];
+    loop {
+        if let Some(idx) = buf.windows(2).position(|w| w == b"\r\n") {
+            let line: Vec<u8> = buf.drain(..idx + 2).collect();
+            return Some(line);
+        }
+        if buf.len() > max_len {
+            return None;
+        }
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
@@ -913,6 +1137,19 @@ fn parse_connect_authority(authority: &str) -> Option<(String, u16)> {
     }
 }
 
+fn canonical_host_header(host: &str, port: u16, default_port: u16) -> String {
+    let disp = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == default_port {
+        disp
+    } else {
+        format!("{disp}:{port}")
+    }
+}
+
 async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedState>) {
     let Some((buf, header_end)) = read_http_head(&mut client, state.deadline).await else {
         return;
@@ -920,7 +1157,8 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
     let head_str = match std::str::from_utf8(&buf[..header_end]) {
         Ok(s) => s,
         Err(_) => {
-            write_proxy_forbidden(&mut client, "non-utf8 request headers").await;
+            write_proxy_forbidden(&mut client, "non-utf8 request headers", &state.block_nonce)
+                .await;
             return;
         }
     };
@@ -932,35 +1170,50 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
     let (Some(method), Some(raw_target), Some(_version)) =
         (parts.next(), parts.next(), parts.next())
     else {
-        write_proxy_forbidden(&mut client, "malformed request line").await;
+        write_proxy_forbidden(&mut client, "malformed request line", &state.block_nonce).await;
         return;
     };
+    if parts.next().is_some() || !is_valid_http_method_token(method) || has_header_ctl(raw_target) {
+        state.record_blocked(raw_target);
+        write_proxy_forbidden(
+            &mut client,
+            "invalid request line token",
+            &state.block_nonce,
+        )
+        .await;
+        return;
+    }
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = parse_connect_authority(raw_target) else {
-            state.telemetry.record_blocked(raw_target);
-            write_proxy_forbidden(&mut client, "invalid CONNECT authority").await;
+            state.record_blocked(raw_target);
+            write_proxy_forbidden(&mut client, "invalid CONNECT authority", &state.block_nonce)
+                .await;
             return;
         };
         let probe_url = format_probe_url(&host, port);
         let validated = match validate_and_canonicalize_url(&probe_url, &state.ssrf_policy) {
             Ok(v) => v,
             Err(e) => {
-                state.telemetry.record_blocked(raw_target);
-                write_proxy_forbidden(&mut client, &e.to_string()).await;
+                state.record_blocked(raw_target);
+                state.record_blocked_authority(&host, port);
+                write_proxy_forbidden(&mut client, &e.to_string(), &state.block_nonce).await;
                 return;
             }
         };
         if state.blocked_ports.contains(&validated.port) {
-            state.telemetry.record_blocked(raw_target);
-            write_proxy_forbidden(&mut client, "blocked destination port").await;
+            state.record_blocked(raw_target);
+            state.record_blocked_authority(&validated.host, validated.port);
+            write_proxy_forbidden(&mut client, "blocked destination port", &state.block_nonce)
+                .await;
             return;
         }
         if let Some(ref acq) = state.gated_hosts
             && acq.is_gated_host(&validated.host)
         {
-            state.telemetry.record_blocked(raw_target);
-            write_proxy_forbidden(&mut client, "gated host denied").await;
+            state.record_blocked(raw_target);
+            state.record_blocked_authority(&validated.host, validated.port);
+            write_proxy_forbidden(&mut client, "gated host denied", &state.block_nonce).await;
             return;
         }
         let pool_key = match resolve_and_pin_target_with_deadline(
@@ -973,8 +1226,11 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
         {
             Ok(k) => k,
             Err(e) => {
-                state.telemetry.record_blocked(raw_target);
-                write_proxy_forbidden(&mut client, &e.to_string()).await;
+                state.record_blocked(raw_target);
+                state
+                    .telemetry
+                    .record_blocked_authority(&validated.host, validated.port);
+                write_proxy_forbidden(&mut client, &e.to_string(), &state.block_nonce).await;
                 return;
             }
         };
@@ -984,7 +1240,7 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
             write_proxy_bad_gateway(&mut client, "upstream connect failed").await;
             return;
         };
-        state.telemetry.record_allowed();
+        state.record_allowed();
         if client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -992,53 +1248,120 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
         {
             return;
         }
-        let cap = state.max_response_bytes;
-        let _ = tunnel_capped(&mut client, &mut upstream, cap, state.deadline).await;
+        let pipelined = &buf[header_end..];
+        if !pipelined.is_empty() {
+            let mut init_conn = 0usize;
+            if !state.try_reserve_bytes(&mut init_conn, pipelined.len())
+                || tokio::time::timeout_at(state.deadline, upstream.write_all(pipelined))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+        }
+        let _ = tunnel_capped(&mut client, &mut upstream, &state).await;
         return;
     }
 
     // Plain HTTP proxy request (e.g. `GET http://host[:port]/path HTTP/1.1`).
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut host_header: Option<String> = None;
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     for line in lines {
         if line.is_empty() {
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("host") {
-                host_header = Some(val.to_owned());
-            } else if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().unwrap_or(usize::MAX);
-            }
-            if !key.eq_ignore_ascii_case("proxy-connection")
-                && !key.eq_ignore_ascii_case("proxy-authorization")
-                && !key.eq_ignore_ascii_case("connection")
+        let Some((k, v)) = line.split_once(':') else {
+            state.record_blocked(raw_target);
+            write_proxy_forbidden(&mut client, "malformed proxy header", &state.block_nonce).await;
+            return;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || has_header_ctl(key) || has_header_ctl(val) {
+            state.record_blocked(raw_target);
+            write_proxy_forbidden(
+                &mut client,
+                "invalid proxy header control bytes",
+                &state.block_nonce,
+            )
+            .await;
+            return;
+        }
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            state.record_blocked(raw_target);
+            write_proxy_forbidden(
+                &mut client,
+                "chunked proxy request bodies are forbidden",
+                &state.block_nonce,
+            )
+            .await;
+            return;
+        }
+        if key.eq_ignore_ascii_case("host") {
+            host_header = Some(val.to_owned());
+            continue;
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            let Ok(parsed_cl) = val.parse::<usize>() else {
+                state.record_blocked(raw_target);
+                write_proxy_forbidden(
+                    &mut client,
+                    "invalid proxy Content-Length",
+                    &state.block_nonce,
+                )
+                .await;
+                return;
+            };
+            if let Some(prev) = content_length
+                && prev != parsed_cl
             {
-                headers.push((key.to_owned(), val.to_owned()));
+                state.record_blocked(raw_target);
+                write_proxy_forbidden(
+                    &mut client,
+                    "conflicting Content-Length headers",
+                    &state.block_nonce,
+                )
+                .await;
+                return;
             }
+            content_length = Some(parsed_cl);
+        }
+        if !key.eq_ignore_ascii_case("proxy-connection")
+            && !key.eq_ignore_ascii_case("proxy-authorization")
+            && !key.eq_ignore_ascii_case("connection")
+            && !key.eq_ignore_ascii_case("keep-alive")
+            && !key.eq_ignore_ascii_case("upgrade")
+            && !key.eq_ignore_ascii_case("te")
+        {
+            headers.push((key.to_owned(), val.to_owned()));
         }
     }
 
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_PROXY_REQ_BODY_BYTES {
-        state.telemetry.record_blocked(raw_target);
-        write_proxy_forbidden(&mut client, "proxy request body too large").await;
+        state.record_blocked(raw_target);
+        write_proxy_forbidden(
+            &mut client,
+            "proxy request body too large",
+            &state.block_nonce,
+        )
+        .await;
         return;
     }
 
     let target_url = if raw_target.starts_with('/') {
         let Some(h) = host_header.as_deref() else {
-            state.telemetry.record_blocked(raw_target);
-            write_proxy_forbidden(&mut client, "missing Host header").await;
+            state.record_blocked(raw_target);
+            write_proxy_forbidden(&mut client, "missing Host header", &state.block_nonce).await;
             return;
         };
         match Url::parse(&format!("http://{h}{raw_target}")) {
             Ok(u) => u,
             Err(_) => {
-                state.telemetry.record_blocked(raw_target);
-                write_proxy_forbidden(&mut client, "invalid proxy request URL").await;
+                state.record_blocked(raw_target);
+                write_proxy_forbidden(&mut client, "invalid proxy request URL", &state.block_nonce)
+                    .await;
                 return;
             }
         }
@@ -1046,37 +1369,49 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
         match Url::parse(raw_target) {
             Ok(u) => u,
             Err(_) => {
-                state.telemetry.record_blocked(raw_target);
-                write_proxy_forbidden(&mut client, "invalid proxy target URI").await;
+                state.record_blocked(raw_target);
+                write_proxy_forbidden(&mut client, "invalid proxy target URI", &state.block_nonce)
+                    .await;
                 return;
             }
         }
     };
 
     if !target_url.scheme().eq_ignore_ascii_case("http") {
-        state.telemetry.record_blocked(target_url.as_str());
-        write_proxy_forbidden(&mut client, "non-http plain proxy target denied").await;
+        state.record_blocked(target_url.as_str());
+        write_proxy_forbidden(
+            &mut client,
+            "non-http plain proxy target denied",
+            &state.block_nonce,
+        )
+        .await;
         return;
     }
 
     let validated = match validate_and_canonicalize_url(target_url.as_str(), &state.ssrf_policy) {
         Ok(v) => v,
         Err(e) => {
-            state.telemetry.record_blocked(target_url.as_str());
-            write_proxy_forbidden(&mut client, &e.to_string()).await;
+            state.record_blocked(target_url.as_str());
+            if let (Some(h), Some(p)) = (target_url.host_str(), target_url.port_or_known_default())
+            {
+                state.record_blocked_authority(h, p);
+            }
+            write_proxy_forbidden(&mut client, &e.to_string(), &state.block_nonce).await;
             return;
         }
     };
     if state.blocked_ports.contains(&validated.port) {
-        state.telemetry.record_blocked(target_url.as_str());
-        write_proxy_forbidden(&mut client, "blocked destination port").await;
+        state.record_blocked(target_url.as_str());
+        state.record_blocked_authority(&validated.host, validated.port);
+        write_proxy_forbidden(&mut client, "blocked destination port", &state.block_nonce).await;
         return;
     }
     if let Some(ref acq) = state.gated_hosts
         && acq.is_gated_host(&validated.host)
     {
-        state.telemetry.record_blocked(target_url.as_str());
-        write_proxy_forbidden(&mut client, "gated host denied").await;
+        state.record_blocked(target_url.as_str());
+        state.record_blocked_authority(&validated.host, validated.port);
+        write_proxy_forbidden(&mut client, "gated host denied", &state.block_nonce).await;
         return;
     }
 
@@ -1090,13 +1425,17 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
     {
         Ok(k) => k,
         Err(e) => {
-            state.telemetry.record_blocked(target_url.as_str());
-            write_proxy_forbidden(&mut client, &e.to_string()).await;
+            state.record_blocked(target_url.as_str());
+            state.record_blocked_authority(&validated.host, validated.port);
+            write_proxy_forbidden(&mut client, &e.to_string(), &state.block_nonce).await;
             return;
         }
     };
 
     let mut req_body = buf[header_end..].to_vec();
+    if req_body.len() > content_length {
+        req_body.truncate(content_length);
+    }
     while req_body.len() < content_length {
         let mut chunk = [0u8; 4096];
         let to_read = (content_length - req_body.len()).min(chunk.len());
@@ -1112,25 +1451,17 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
         write_proxy_bad_gateway(&mut client, "upstream connect failed").await;
         return;
     };
-    state.telemetry.record_allowed();
+    state.record_allowed();
 
     let path_and_query = match validated.url.query() {
         Some(q) => format!("{}?{q}", validated.url.path()),
         None => validated.url.path().to_owned(),
     };
     let mut out_req = format!("{method} {path_and_query} HTTP/1.1\r\n");
-    if host_header.is_none() {
-        let host_disp = if validated.host.contains(':') {
-            format!("[{}]", validated.host)
-        } else {
-            validated.host.clone()
-        };
-        if validated.port == 80 {
-            out_req.push_str(&format!("Host: {host_disp}\r\n"));
-        } else {
-            out_req.push_str(&format!("Host: {host_disp}:{}\r\n", validated.port));
-        }
-    }
+    out_req.push_str(&format!(
+        "Host: {}\r\n",
+        canonical_host_header(&validated.host, validated.port, 80)
+    ));
     for (k, v) in headers {
         out_req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -1150,30 +1481,253 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
         return;
     }
 
-    let mut total_forwarded = 0usize;
-    let mut rbuf = [0u8; 8192];
-    loop {
-        let n = match tokio::time::timeout_at(state.deadline, upstream.read(&mut rbuf)).await {
-            Ok(Ok(n)) => n,
-            _ => break,
-        };
-        if n == 0 {
+    forward_http_response_framed(method, &mut upstream, &mut client, &state).await;
+    let _ = client.flush().await;
+    let _ = client.shutdown().await;
+}
+
+/// Forwards a single upstream HTTP/1.x response with exact HTTP/1.1 body framing
+/// (`HEAD`/`204`/`304`, `Transfer-Encoding: chunked`, `Content-Length`, or close-delimited),
+/// forcing `Connection: close` and stripping any upstream spoof of `PROXY_BLOCKED_HEADER`.
+async fn forward_http_response_framed(
+    method: &str,
+    upstream: &mut TcpStream,
+    client: &mut TcpStream,
+    state: &ProxySharedState,
+) {
+    let mut carry = Vec::with_capacity(4096);
+    let mut conn_forwarded = 0usize;
+
+    let (status_code, is_chunked, content_length) = {
+        let mut parsed = None;
+        for _ in 0..4 {
+            let Some(head_end) =
+                read_http_head_buffered(upstream, &mut carry, state.deadline).await
+            else {
+                return;
+            };
+            let head_bytes: Vec<u8> = carry.drain(..head_end).collect();
+            let Ok(head_str) = std::str::from_utf8(&head_bytes) else {
+                return;
+            };
+            let mut lines = head_str.split("\r\n");
+            let Some(status_line) = lines.next() else {
+                return;
+            };
+            let code = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(200);
+            if (100..200).contains(&code) && code != 101 {
+                continue;
+            }
+
+            let mut chunked = false;
+            let mut cl: Option<usize> = None;
+            let mut rewritten = String::with_capacity(head_bytes.len() + 32);
+            rewritten.push_str(status_line);
+            rewritten.push_str("\r\n");
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("connection")
+                        || key.eq_ignore_ascii_case("keep-alive")
+                        || key.eq_ignore_ascii_case("proxy-connection")
+                        || key.eq_ignore_ascii_case(PROXY_BLOCKED_HEADER)
+                    {
+                        continue;
+                    }
+                    if key.eq_ignore_ascii_case("transfer-encoding")
+                        && val.to_ascii_lowercase().contains("chunked")
+                    {
+                        chunked = true;
+                    } else if key.eq_ignore_ascii_case("content-length")
+                        && let Ok(parsed_cl) = val.parse::<usize>()
+                    {
+                        cl = Some(parsed_cl);
+                    }
+                    rewritten.push_str(key);
+                    rewritten.push_str(": ");
+                    rewritten.push_str(val);
+                    rewritten.push_str("\r\n");
+                }
+            }
+            rewritten.push_str("Connection: close\r\n\r\n");
+
+            if !state.try_reserve_bytes(&mut conn_forwarded, rewritten.len()) {
+                return;
+            }
+            if tokio::time::timeout_at(state.deadline, client.write_all(rewritten.as_bytes()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            parsed = Some((code, chunked, cl));
             break;
         }
-        total_forwarded = total_forwarded.saturating_add(n);
-        if total_forwarded > state.max_response_bytes {
-            break;
+        let Some(p) = parsed else {
+            return;
+        };
+        p
+    };
+
+    if method.eq_ignore_ascii_case("HEAD")
+        || status_code == 204
+        || status_code == 304
+        || (100..200).contains(&status_code)
+    {
+        return;
+    }
+
+    if is_chunked {
+        loop {
+            let Some(size_line) =
+                read_crlf_line_buffered(upstream, &mut carry, 4096, state.deadline).await
+            else {
+                return;
+            };
+            let Ok(size_str) = std::str::from_utf8(&size_line) else {
+                return;
+            };
+            let hex_part = size_str
+                .trim_end_matches("\r\n")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                return;
+            };
+            if !state.try_reserve_bytes(&mut conn_forwarded, size_line.len())
+                || tokio::time::timeout_at(state.deadline, client.write_all(&size_line))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            if chunk_len == 0 {
+                for _ in 0..64 {
+                    let Some(trailer) =
+                        read_crlf_line_buffered(upstream, &mut carry, 8192, state.deadline).await
+                    else {
+                        return;
+                    };
+                    if !state.try_reserve_bytes(&mut conn_forwarded, trailer.len())
+                        || tokio::time::timeout_at(state.deadline, client.write_all(&trailer))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    if trailer == b"\r\n" {
+                        return;
+                    }
+                }
+                return;
+            }
+            let rem = chunk_len.saturating_add(2);
+            if !forward_exact_bytes(
+                upstream,
+                client,
+                &mut carry,
+                rem,
+                state,
+                &mut conn_forwarded,
+            )
+            .await
+            {
+                return;
+            }
+        }
+    } else if let Some(cl) = content_length {
+        let _ =
+            forward_exact_bytes(upstream, client, &mut carry, cl, state, &mut conn_forwarded).await;
+    } else {
+        if !carry.is_empty() {
+            if !state.try_reserve_bytes(&mut conn_forwarded, carry.len())
+                || tokio::time::timeout_at(state.deadline, client.write_all(&carry))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            carry.clear();
+        }
+        let mut rbuf = [0u8; 8192];
+        loop {
+            let n = match tokio::time::timeout_at(state.deadline, upstream.read(&mut rbuf)).await {
+                Ok(Ok(n)) => n,
+                _ => break,
+            };
+            if n == 0 {
+                break;
+            }
+            if !state.try_reserve_bytes(&mut conn_forwarded, n) {
+                break;
+            }
+            if tokio::time::timeout_at(state.deadline, client.write_all(&rbuf[..n]))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
+async fn forward_exact_bytes(
+    upstream: &mut TcpStream,
+    client: &mut TcpStream,
+    carry: &mut Vec<u8>,
+    mut remaining: usize,
+    state: &ProxySharedState,
+    conn_forwarded: &mut usize,
+) -> bool {
+    if !carry.is_empty() && remaining > 0 {
+        let take = carry.len().min(remaining);
+        if !state.try_reserve_bytes(conn_forwarded, take) {
+            return false;
+        }
+        if tokio::time::timeout_at(state.deadline, client.write_all(&carry[..take]))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        carry.drain(..take);
+        remaining -= take;
+    }
+    let mut rbuf = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(rbuf.len());
+        let n =
+            match tokio::time::timeout_at(state.deadline, upstream.read(&mut rbuf[..want])).await {
+                Ok(Ok(n)) => n,
+                _ => return false,
+            };
+        if n == 0 {
+            return false;
+        }
+        if !state.try_reserve_bytes(conn_forwarded, n) {
+            return false;
         }
         if tokio::time::timeout_at(state.deadline, client.write_all(&rbuf[..n]))
             .await
             .is_err()
         {
-            break;
+            return false;
         }
+        remaining -= n;
     }
-    let _ = client.flush().await;
-    let _ = client.shutdown().await;
+    true
 }
+
 async fn dial_pinned_addrs(
     addrs: &[SocketAddr],
     deadline: tokio::time::Instant,
@@ -1195,13 +1749,13 @@ async fn dial_pinned_addrs(
 async fn tunnel_capped(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
-    max_bytes: usize,
-    deadline: tokio::time::Instant,
+    state: &ProxySharedState,
 ) -> std::io::Result<()> {
+    let abort = athena_mcp::CancellationToken::new();
     let (mut cr, mut cw) = client.split();
     let (mut ur, mut uw) = upstream.split();
-    let c_to_u = copy_with_cap(&mut cr, &mut uw, max_bytes, deadline);
-    let u_to_c = copy_with_cap(&mut ur, &mut cw, max_bytes, deadline);
+    let c_to_u = copy_with_cap(&mut cr, &mut uw, state, &abort);
+    let u_to_c = copy_with_cap(&mut ur, &mut cw, state, &abort);
     let _ = tokio::join!(c_to_u, u_to_c);
     Ok(())
 }
@@ -1209,32 +1763,52 @@ async fn tunnel_capped(
 async fn copy_with_cap<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
-    max_bytes: usize,
-    deadline: tokio::time::Instant,
+    state: &ProxySharedState,
+    abort: &athena_mcp::CancellationToken,
 ) -> std::io::Result<usize> {
     let mut buf = [0u8; 8192];
-    let mut total = 0usize;
+    let mut conn_total = 0usize;
     loop {
-        let n = match tokio::time::timeout_at(deadline, reader.read(&mut buf)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => break,
+        let read_fut = tokio::time::timeout_at(state.deadline, reader.read(&mut buf));
+        let n = tokio::select! {
+            _ = abort.cancelled() => break,
+            res = read_fut => match res {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    abort.cancel();
+                    return Err(e);
+                }
+                Err(_) => {
+                    abort.cancel();
+                    break;
+                }
+            }
         };
         if n == 0 {
             break;
         }
-        total = total.saturating_add(n);
-        if total > max_bytes {
+        if !state.try_reserve_bytes(&mut conn_total, n) {
+            abort.cancel();
             break;
         }
-        match tokio::time::timeout_at(deadline, writer.write_all(&buf[..n])).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => break,
+        let write_fut = tokio::time::timeout_at(state.deadline, writer.write_all(&buf[..n]));
+        tokio::select! {
+            _ = abort.cancelled() => break,
+            res = write_fut => match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    abort.cancel();
+                    return Err(e);
+                }
+                Err(_) => {
+                    abort.cancel();
+                    break;
+                }
+            }
         }
     }
     let _ = writer.shutdown().await;
-    Ok(total)
+    Ok(conn_total)
 }
 
 // ---------------------------------------------------------------------------
@@ -1391,6 +1965,8 @@ impl LocalChromeProcess {
             "--use-mock-keychain",
             "--password-store=basic",
             "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
+            "--disable-quic",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=0",
         ]);
@@ -1525,7 +2101,9 @@ async fn terminate_chrome_process_group(
                 .status()
                 .await;
         }
-        let _ = tokio::time::timeout(Duration::from_millis(150), child.wait()).await;
+        // Brief grace pause without reaping `child` first so the leader PID stays pinned in
+        // the process table until `-KILL -pgid` completes (eliminating any PID-reuse window).
+        tokio::time::sleep(Duration::from_millis(60)).await;
         // ALWAYS SIGKILL the entire process group unconditionally so Chrome helper
         // processes (GPU/Network/Utility) cannot outlive the main browser or recreate
         // files in `--user-data-dir` after main child exits.
@@ -1603,26 +2181,27 @@ impl AsyncWrite for CdpIoStream {
     }
 }
 
-async fn connect_cdp_ws(
+fn validate_cdp_ws_url(
     ws_url: &Url,
     ssrf_policy: &SsrfPolicy,
-    dns_cache: &BoundedDnsCache,
-    custom_root_certs_der: &[Vec<u8>],
-    max_body_bytes: usize,
-    deadline: tokio::time::Instant,
-) -> GatewayResult<CdpClient> {
+) -> GatewayResult<(bool, ValidatedTarget)> {
     let is_tls = match ws_url.scheme().to_ascii_lowercase().as_str() {
         "ws" => false,
         "wss" => true,
         other => {
             return Err(GatewayError::InvalidRequest(format!(
-                "unsupported CDP WebSocket scheme `{other}`"
+                "tier2 remote CDP URL must use ws:// or wss:// (got `{other}`)"
             )));
         }
     };
-    let host = ws_url
-        .host_str()
-        .ok_or_else(|| GatewayError::InvalidRequest("CDP WebSocket URL missing host".to_owned()))?;
+    if !ws_url.username().is_empty() || ws_url.password().is_some() {
+        return Err(GatewayError::InvalidRequest(
+            "tier2 remote CDP URL must not contain userinfo credentials".to_owned(),
+        ));
+    }
+    let host = ws_url.host_str().ok_or_else(|| {
+        GatewayError::InvalidRequest("tier2 remote CDP URL missing host".to_owned())
+    })?;
     let port = ws_url.port().unwrap_or(if is_tls { 443 } else { 80 });
     let http_scheme = if is_tls { "https" } else { "http" };
     let bracketed = if host.contains(':') && !host.starts_with('[') {
@@ -1632,6 +2211,19 @@ async fn connect_cdp_ws(
     };
     let probe_url = format!("{http_scheme}://{bracketed}:{port}/");
     let target = validate_and_canonicalize_url(&probe_url, ssrf_policy)?;
+    Ok((is_tls, target))
+}
+
+async fn connect_cdp_ws(
+    ws_url: &Url,
+    ssrf_policy: &SsrfPolicy,
+    dns_cache: &BoundedDnsCache,
+    custom_root_certs_der: &[Vec<u8>],
+    max_body_bytes: usize,
+    deadline: tokio::time::Instant,
+) -> GatewayResult<CdpClient> {
+    let (is_tls, target) = validate_cdp_ws_url(ws_url, ssrf_policy)?;
+    let port = target.port;
     let pool_key =
         resolve_and_pin_target_with_deadline(&target, ssrf_policy, deadline, Some(dns_cache))
             .await?;
@@ -1691,12 +2283,15 @@ struct PageRenderState {
     max_body_bytes: usize,
     max_total_bytes: usize,
     ssrf_blocked_main_nav: Option<String>,
+    oversized_main_nav: Option<usize>,
     is_local_proxied: bool,
+    proxy_block_nonce: Option<String>,
     ssrf_policy: SsrfPolicy,
     blocked_ports: HashSet<u16>,
     gated_hosts: Option<Arc<ZeroBypassAcquirer>>,
     dns_cache: Arc<BoundedDnsCache>,
     proxy_telemetry: Option<Arc<Tier2ProxyTelemetry>>,
+    session_telemetry: Option<Arc<Tier2ProxyTelemetry>>,
     deadline: tokio::time::Instant,
 }
 
@@ -1858,6 +2453,12 @@ impl CdpClient {
                 let is_main_doc = resource_type == "Document"
                     && (state.main_frame_id.is_none()
                         || state.main_frame_id.as_deref() == frame_id);
+                if is_main_doc
+                    && state.main_frame_id.is_none()
+                    && let Some(fid) = frame_id
+                {
+                    state.main_frame_id = Some(fid.to_owned());
+                }
 
                 let resp_status = params
                     .get("responseStatusCode")
@@ -1963,7 +2564,20 @@ impl CdpClient {
                         }
                     }
 
-                    if parsed_headers.contains_key(PROXY_BLOCKED_HEADER) {
+                    let proxy_hdr_matched =
+                        parsed_headers.get(PROXY_BLOCKED_HEADER).is_some_and(|val| {
+                            match state.proxy_block_nonce.as_deref() {
+                                Some(expected) => val.trim() == expected,
+                                None => !val.trim().is_empty(),
+                            }
+                        });
+                    let connect_proxy_blocked = has_resp_error
+                        && state
+                            .session_telemetry
+                            .as_ref()
+                            .or(state.proxy_telemetry.as_ref())
+                            .is_some_and(|tel| tel.was_url_authority_blocked(req_url));
+                    if proxy_hdr_matched || connect_proxy_blocked {
                         if is_main_doc {
                             state.ssrf_blocked_main_nav = Some(req_url.to_owned());
                         }
@@ -1976,6 +2590,20 @@ impl CdpClient {
                             .await;
                         return Ok(());
                     }
+                    if has_resp_error {
+                        let reason = params
+                            .get("responseErrorReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Failed");
+                        let _ = self
+                            .send_cmd_raw(
+                                Some(session_id),
+                                "Fetch.failRequest",
+                                json!({ "requestId": req_id, "errorReason": reason }),
+                            )
+                            .await;
+                        return Ok(());
+                    }
 
                     if let Some(cl_raw) = parsed_headers.get("content-length")
                         && let Ok(cl) = cl_raw.trim().parse::<usize>()
@@ -1984,6 +2612,9 @@ impl CdpClient {
                         let exceeds_total =
                             state.total_response_bytes.saturating_add(cl) > state.max_total_bytes;
                         if exceeds_doc || exceeds_total {
+                            if is_main_doc {
+                                state.oversized_main_nav = Some(cl);
+                            }
                             let _ = self
                                 .send_cmd_raw(
                                     Some(session_id),
@@ -2033,6 +2664,21 @@ impl CdpClient {
             "Network.loadingFailed" => {
                 state.inflight_requests = state.inflight_requests.saturating_sub(1);
                 state.last_network_activity = Instant::now();
+                let err_text = params
+                    .get("errorText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let is_doc = params.get("type").and_then(Value::as_str) == Some("Document");
+                if is_doc
+                    && err_text.contains("ERR_TUNNEL_CONNECTION_FAILED")
+                    && state.ssrf_blocked_main_nav.is_none()
+                    && state
+                        .session_telemetry
+                        .as_ref()
+                        .is_some_and(|t| t.snapshot().1 > 0)
+                {
+                    state.ssrf_blocked_main_nav = Some(err_text.to_owned());
+                }
             }
             "Page.frameStartedNavigating" | "Page.frameStartedLoading" => {
                 if let Some(fid) = params.get("frameId").and_then(Value::as_str)
@@ -2138,6 +2784,7 @@ mod tests {
             Some(acq),
             dns_cache,
             Arc::clone(&tel),
+            Arc::new(Tier2ProxyTelemetry::default()),
             1024 * 1024,
             deadline,
         )
@@ -2310,6 +2957,533 @@ mod tests {
                 "expected Fetch.failRequest for {expected}, got {failed:?}"
             );
         }
+        srv.abort();
+    }
+
+    fn generate_ephemeral_loopback_tls_der(dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let ca_key = dir.join("ca.key");
+        let ca_pem = dir.join("ca.pem");
+        let ca_der = dir.join("ca.der");
+        let srv_key_pem = dir.join("srv.key.pem");
+        let srv_key_der = dir.join("srv.key.der");
+        let srv_csr = dir.join("srv.csr");
+        let srv_pem = dir.join("srv.pem");
+        let srv_der = dir.join("srv.der");
+        let ext = dir.join("ext.cnf");
+        fs::write(
+            &ext,
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
+        )
+        .unwrap();
+
+        let cmds: &[&[&str]] = &[
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=AthenaTestCA",
+                "-keyout",
+                ca_key.to_str().unwrap(),
+                "-out",
+                ca_pem.to_str().unwrap(),
+            ],
+            &[
+                "x509",
+                "-in",
+                ca_pem.to_str().unwrap(),
+                "-outform",
+                "DER",
+                "-out",
+                ca_der.to_str().unwrap(),
+            ],
+            &[
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-keyout",
+                srv_key_pem.to_str().unwrap(),
+                "-out",
+                srv_csr.to_str().unwrap(),
+            ],
+            &[
+                "x509",
+                "-req",
+                "-in",
+                srv_csr.to_str().unwrap(),
+                "-CA",
+                ca_pem.to_str().unwrap(),
+                "-CAkey",
+                ca_key.to_str().unwrap(),
+                "-CAcreateserial",
+                "-days",
+                "1",
+                "-extfile",
+                ext.to_str().unwrap(),
+                "-out",
+                srv_pem.to_str().unwrap(),
+            ],
+            &[
+                "x509",
+                "-in",
+                srv_pem.to_str().unwrap(),
+                "-outform",
+                "DER",
+                "-out",
+                srv_der.to_str().unwrap(),
+            ],
+            &[
+                "pkcs8",
+                "-topk8",
+                "-nocrypt",
+                "-in",
+                srv_key_pem.to_str().unwrap(),
+                "-outform",
+                "DER",
+                "-out",
+                srv_key_der.to_str().unwrap(),
+            ],
+        ];
+        for args in cmds {
+            let st = std::process::Command::new("openssl")
+                .args(*args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("openssl command");
+            assert!(st.success(), "openssl failed for args {args:?}");
+        }
+        (
+            fs::read(&ca_der).unwrap(),
+            fs::read(&srv_der).unwrap(),
+            fs::read(&srv_key_der).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn ephemeral_ssrf_proxy_frames_keepalive_chunked_rewrites_host_strips_spoof_and_tunnels_tls_connect()
+     {
+        // 1. Raw HTTP/1.1 server that IGNORES Connection: close, holds socket open for 10s,
+        //    echoes the received Host header, and tries to spoof `x-athena-proxy-blocked`.
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = s.read(&mut req_buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req_txt.lines().next().unwrap_or("");
+                    let seen_host = req_txt
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if first_line.contains("/chunked") {
+                        let chunk1 = "hello-";
+                        let chunk2 = "chunked-keepalive";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n{PROXY_BLOCKED_HEADER}: SPOOFED\r\n\r\n{:x}\r\n{chunk1}\r\n{:x}\r\n{chunk2}\r\n0\r\n\r\n",
+                            chunk1.len(),
+                            chunk2.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.flush().await;
+                        // Hold socket open intentionally (ignoring Connection: close)!
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    } else {
+                        let body = format!("seen_host={seen_host}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: {}\r\n{PROXY_BLOCKED_HEADER}: SPOOFED\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.flush().await;
+                        // Hold socket open intentionally!
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                });
+            }
+        });
+
+        let dns_cache = Arc::new(BoundedDnsCache::default());
+        let tel = Arc::new(Tier2ProxyTelemetry::default());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let proxy = EphemeralSsrfProxy::start(
+            SsrfPolicy::loopback_for_tests(false),
+            HashSet::new(),
+            None,
+            Arc::clone(&dns_cache),
+            Arc::clone(&tel),
+            Arc::new(Tier2ProxyTelemetry::default()),
+            128 * 1024,
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        // 1a. Mismatched Host header + upstream keep-alive hang + spoofed proxy-blocked header
+        let t0 = Instant::now();
+        let req_host_smuggle = format!(
+            "GET http://{up_addr}/echo-host HTTP/1.1\r\nHost: 169.254.169.254\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let resp1 = send_proxy_raw(proxy.addr(), &req_host_smuggle).await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "keep-alive upstream must NOT hang proxy until 10s deadline; elapsed={:?}",
+            t0.elapsed()
+        );
+        assert!(resp1.starts_with("HTTP/1.1 200 OK"), "resp1={resp1:?}");
+        assert!(
+            resp1.contains(&format!("seen_host=Host: {up_addr}")),
+            "proxy must synthesize canonical Host from validated target, got: {resp1:?}"
+        );
+        assert!(
+            !resp1.contains("169.254.169.254"),
+            "mismatched client Host must never reach upstream: {resp1:?}"
+        );
+        assert!(
+            !resp1.to_ascii_lowercase().contains(PROXY_BLOCKED_HEADER),
+            "upstream spoof of {PROXY_BLOCKED_HEADER} must be stripped: {resp1:?}"
+        );
+        assert!(
+            resp1.to_ascii_lowercase().contains("connection: close"),
+            "proxy must force Connection: close to browser: {resp1:?}"
+        );
+
+        // 1b. Chunked keep-alive upstream completes immediately without waiting for TCP FIN
+        let t1 = Instant::now();
+        let req_chunked =
+            format!("GET http://{up_addr}/chunked HTTP/1.1\r\nHost: {up_addr}\r\n\r\n");
+        let resp2 = send_proxy_raw(proxy.addr(), &req_chunked).await;
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "chunked keep-alive upstream must NOT hang proxy; elapsed={:?}",
+            t1.elapsed()
+        );
+        assert!(resp2.contains("hello-") && resp2.contains("chunked-keepalive"));
+        assert!(!resp2.to_ascii_lowercase().contains(PROXY_BLOCKED_HEADER));
+
+        // 1c. Request smuggling (Transfer-Encoding: chunked / conflicting Content-Length) blocked with per-proxy nonce!
+        let smuggle_te = format!(
+            "POST http://{up_addr}/upload HTTP/1.1\r\nHost: {up_addr}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        );
+        let resp_te = send_proxy_raw(proxy.addr(), &smuggle_te).await;
+        assert!(resp_te.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(resp_te.contains(proxy.block_nonce()));
+
+        let smuggle_cl = format!(
+            "POST http://{up_addr}/upload HTTP/1.1\r\nHost: {up_addr}\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\ntest"
+        );
+        let resp_cl = send_proxy_raw(proxy.addr(), &smuggle_cl).await;
+        assert!(resp_cl.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(resp_cl.contains(proxy.block_nonce()));
+
+        // 2. Real TLS server behind HTTPS `CONNECT` tunnel through `EphemeralSsrfProxy`!
+        let cert_dir = EphemeralDirGuard::create_private("athena-tls-connect-test").unwrap();
+        let (ca_der, srv_der, key_der) = generate_ephemeral_loopback_tls_der(cert_dir.path());
+        athena_net::http::initialize_tls_provider().unwrap();
+        let srv_cfg =
+            rustls::ServerConfig::builder_with_provider(athena_net::http::active_rustls_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        rustls::pki_types::CertificateDer::from(srv_der),
+                        rustls::pki_types::CertificateDer::from(ca_der.clone()),
+                    ],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
+                    ),
+                )
+                .unwrap();
+        let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let tls_task = tokio::spawn(async move {
+            if let Ok((tcp, _)) = tls_listener.accept().await
+                && let Ok(mut tls) = tls_acceptor.accept(tcp).await
+            {
+                let mut req = [0u8; 1024];
+                let _ = tls.read(&mut req).await;
+                let _ = tls
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nTLS_CONNECT_OK!!")
+                    .await;
+                let _ = tls.flush().await;
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        let mut c = TcpStream::connect(proxy.addr()).await.unwrap();
+        let connect_req = format!("CONNECT {tls_addr} HTTP/1.1\r\nHost: {tls_addr}\r\n\r\n");
+        c.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 256];
+        loop {
+            let n = c.read(&mut b).await.unwrap();
+            head.extend_from_slice(&b[..n]);
+            if find_header_end(&head).is_some() {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200 Connection Established"),
+            "CONNECT failed: {}",
+            String::from_utf8_lossy(&head)
+        );
+        let client_tls_cfg = build_rustls_client_config(&[ca_der]).unwrap();
+        let connector = TlsConnector::from(client_tls_cfg);
+        let server_name = ServerName::try_from("127.0.0.1".to_owned()).unwrap();
+        let mut tls_client = connector.connect(server_name, c).await.unwrap();
+        tls_client
+            .write_all(b"GET /secure HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut tls_resp = Vec::new();
+        let _ = tls_client.read_to_end(&mut tls_resp).await;
+        assert!(
+            String::from_utf8_lossy(&tls_resp).contains("TLS_CONNECT_OK!!"),
+            "HTTPS CONNECT tunnel response: {}",
+            String::from_utf8_lossy(&tls_resp)
+        );
+
+        // 3. CONNECT byte-cap abort terminates BOTH halves rapidly (NOT hanging until 10s deadline)!
+        let blast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blast_addr = blast_listener.local_addr().unwrap();
+        let blast_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = blast_listener.accept().await {
+                let chunk = vec![b'X'; 64 * 1024];
+                for _ in 0..100 {
+                    if s.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let t_blast = Instant::now();
+        let mut bc = TcpStream::connect(proxy.addr()).await.unwrap();
+        bc.write_all(
+            format!("CONNECT {blast_addr} HTTP/1.1\r\nHost: {blast_addr}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut drained = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), bc.read_to_end(&mut drained))
+            .await
+            .expect("CONNECT cap breach must close immediately without waiting for 10s deadline");
+        assert!(t_blast.elapsed() < Duration::from_secs(3));
+        assert!(
+            drained.len() <= 2 * 1024 * 1024 + 65_536,
+            "CONNECT tunnel must cap abusive upstream bytes, got {}",
+            drained.len()
+        );
+
+        // 4. DNS-rebinding TOCTOU simulation under SsrfPolicy::strict():
+        //    hostname pinned in dns_cache to 169.254.169.254 is blocked with authority recorded!
+        let strict_dns = Arc::new(BoundedDnsCache::default());
+        strict_dns.put(
+            "rebind.attacker.example",
+            443,
+            vec![SocketAddr::from(([169, 254, 169, 254], 443))],
+            Instant::now(),
+        );
+        let strict_tel = Arc::new(Tier2ProxyTelemetry::default());
+        let strict_proxy = EphemeralSsrfProxy::start(
+            SsrfPolicy::strict(),
+            HashSet::new(),
+            None,
+            strict_dns,
+            Arc::clone(&strict_tel),
+            Arc::new(Tier2ProxyTelemetry::default()),
+            128 * 1024,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let rebind_resp = send_proxy_raw(
+            strict_proxy.addr(),
+            "CONNECT rebind.attacker.example:443 HTTP/1.1\r\nHost: rebind.attacker.example:443\r\n\r\n",
+        )
+        .await;
+        assert!(rebind_resp.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(strict_tel.was_url_authority_blocked("https://rebind.attacker.example/secret"));
+
+        drop(strict_proxy);
+        drop(proxy);
+        up_task.abort();
+        tls_task.abort();
+        blast_task.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_cdp_wss_tls_end_to_end_handshake_and_startup_validation() {
+        // Startup fail-fast checks: userinfo and IMDS rejected immediately at `new()`!
+        assert!(
+            Tier2CdpProvider::new(Tier2CdpConfig::remote(
+                Url::parse("ws://user:secret@127.0.0.1:9222/devtools/browser/1").unwrap()
+            ))
+            .is_err(),
+            "remote CDP URL with userinfo MUST fail fast at construction"
+        );
+        assert!(
+            Tier2CdpProvider::new(Tier2CdpConfig::remote(
+                Url::parse("wss://169.254.169.254/devtools/browser/1").unwrap()
+            ))
+            .is_err(),
+            "remote CDP URL targeting IMDS MUST fail fast at construction"
+        );
+
+        let cert_dir = EphemeralDirGuard::create_private("athena-wss-cdp-test").unwrap();
+        let (ca_der, srv_der, key_der) = generate_ephemeral_loopback_tls_der(cert_dir.path());
+        athena_net::http::initialize_tls_provider().unwrap();
+        let srv_cfg =
+            rustls::ServerConfig::builder_with_provider(athena_net::http::active_rustls_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        rustls::pki_types::CertificateDer::from(srv_der),
+                        rustls::pki_types::CertificateDer::from(ca_der.clone()),
+                    ],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
+                    ),
+                )
+                .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wss_addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        let id = v.get("id").and_then(Value::as_u64);
+                        let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                        let reply = match method {
+                            "Target.createBrowserContext" => {
+                                Some(json!({"id": id, "result": {"browserContextId": "tls-ctx"}}))
+                            }
+                            "Target.createTarget" => {
+                                Some(json!({"id": id, "result": {"targetId": "tls-tgt"}}))
+                            }
+                            "Target.attachToTarget" => {
+                                Some(json!({"id": id, "result": {"sessionId": "tls-sess"}}))
+                            }
+                            "Page.enable"
+                            | "Network.enable"
+                            | "Runtime.enable"
+                            | "Fetch.enable"
+                            | "Target.closeTarget"
+                            | "Target.disposeBrowserContext" => {
+                                Some(json!({"id": id, "result": {}}))
+                            }
+                            "Page.navigate" => {
+                                let _ = ws
+                                    .send(Message::Text(
+                                        json!({"id": id, "result": {"frameId": "f1"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                let _ = ws
+                                    .send(Message::Text(
+                                        json!({
+                                            "sessionId": "tls-sess",
+                                            "method": "Page.loadEventFired",
+                                            "params": { "timestamp": 1.0 }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                                None
+                            }
+                            "Runtime.evaluate" => Some(json!({
+                                "id": id,
+                                "result": {
+                                    "result": {
+                                        "value": {
+                                            "href": "https://public.example.org/tls-cdp",
+                                            "contentType": "text/html",
+                                            "byteLen": 64,
+                                            "truncated": false,
+                                            "html": "<html><body><main><h1>WSS TLS CDP OK</h1></main></body></html>"
+                                        }
+                                    }
+                                }
+                            })),
+                            _ => None,
+                        };
+                        if let Some(r) = reply {
+                            let _ = ws.send(Message::Text(r.to_string().into())).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let wss_url = Url::parse(&format!("wss://{wss_addr}/devtools/browser/tls")).unwrap();
+
+        // 1. Without custom CA, TLS verification MUST fail closed!
+        let mut untrusted_cfg = Tier2CdpConfig::remote(wss_url.clone());
+        untrusted_cfg.network_idle_quiet_ms = 20;
+        let untrusted_provider = Tier2CdpProvider::new(untrusted_cfg).unwrap();
+        let untrusted_res = untrusted_provider
+            .fetch_rendered(Tier2BrowserRequest {
+                url: Url::parse("https://public.example.org/tls-cdp").unwrap(),
+                tenant: "t-wss-fail".to_owned(),
+                trigger: athena_core::BrowserRenderTrigger::EmptyJsShell,
+                timeout_ms: 5_000,
+                max_body_bytes: 65_536,
+            })
+            .await;
+        assert!(
+            untrusted_res.is_err(),
+            "wss:// with untrusted self-signed cert MUST fail TLS verification"
+        );
+
+        // 2. With custom CA DER, full `CdpIoStream::Tls` + `wss://` CDP render MUST succeed!
+        let mut trusted_cfg = Tier2CdpConfig::remote(wss_url);
+        trusted_cfg.custom_root_certs_der = vec![ca_der];
+        trusted_cfg.network_idle_quiet_ms = 20;
+        let trusted_provider = Tier2CdpProvider::new(trusted_cfg).unwrap();
+        let resp = trusted_provider
+            .fetch_rendered(Tier2BrowserRequest {
+                url: Url::parse("https://public.example.org/tls-cdp").unwrap(),
+                tenant: "t-wss-ok".to_owned(),
+                trigger: athena_core::BrowserRenderTrigger::EmptyJsShell,
+                timeout_ms: 5_000,
+                max_body_bytes: 65_536,
+            })
+            .await
+            .expect("wss:// remote CDP over workspace rustls + custom CA must succeed");
+        assert_eq!(
+            resp.final_url.as_str(),
+            "https://public.example.org/tls-cdp"
+        );
+        assert!(String::from_utf8_lossy(&resp.body).contains("WSS TLS CDP OK"));
+
         srv.abort();
     }
 }

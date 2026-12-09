@@ -46,8 +46,9 @@ const TEST_SECRET: &[u8] = b"athena-phase2-e2e-test-secret-0123456789";
 fn count_athena_tier2_chrome_pids() -> usize {
     #[cfg(unix)]
     {
+        let pattern = format!("athena-tier2-cdp-{}-", std::process::id());
         let out = std::process::Command::new("pgrep")
-            .args(["-f", "athena-tier2-cdp"])
+            .args(["-f", &pattern])
             .output();
         match out {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
@@ -1614,4 +1615,764 @@ fn daemon_cli_parses_all_phase2_flags_and_wires_tiered_router() {
         router.cost_policy().max_session_budget_usd_micro,
         Some(500_000)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Phase 2 Review Regression Suite — Live TieredAcquisitionRouter + /v2/map
+//         404 Fallback (Zero Paid Escalation), Tier-2 Forbidden No-Tier-3,
+//         robots.txt Content-Signal Preservation Across ChallengeWall, Binary Chunk Floor,
+//         and BrightDataScraper Additive Compliance Header Merge
+// ---------------------------------------------------------------------------
+
+struct CountingForbiddenTier2 {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Tier2BrowserProvider for CountingForbiddenTier2 {
+    fn name(&self) -> &'static str {
+        "counting-forbidden-t2"
+    }
+    fn estimated_cost_usd_micro(&self) -> u64 {
+        1_500
+    }
+    fn fetch_rendered<'a>(
+        &'a self,
+        _request: Tier2BrowserRequest,
+    ) -> BoxFuture<'a, athena_gateway::GatewayResult<Tier2BrowserResponse>> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        Box::pin(async {
+            Err(athena_gateway::GatewayError::Forbidden(
+                "TIER2_PROXY_SSRF_BLOCKED: blocked redirect to 169.254.169.254".to_owned(),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn phase2_review_live_router_v2_map_404_fallback_tier2_forbidden_no_tier3_and_robots_content_signal_preserved()
+ {
+    // 1. Live TieredAcquisitionRouter + POST /v2/map against a real loopback HTTP server
+    //    where `/robots.txt` is 404 AND `/sitemap.xml` + `/sitemap_index.xml` are 404,
+    //    leaving ONLY `/sitemap.xml.gz` -> `/child.xml.gz` + `/bomb.xml.gz`!
+    let bomb_gz = encode_gzip(&vec![b'0'; 100 * 1024 * 1024]).unwrap();
+    let child_xml_template = r#"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>BASE/docs/live-router-one</loc></url>
+  <url><loc>BASE/docs/live-router-two#frag</loc></url>
+</urlset>"#;
+    let index_xml_template = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>BASE/child.xml.gz</loc></sitemap>
+  <sitemap><loc>BASE/bomb.xml.gz</loc></sitemap>
+</sitemapindex>"#;
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_base = format!("http://{origin_addr}");
+    let index_gz =
+        encode_gzip(index_xml_template.replace("BASE", &origin_base).as_bytes()).unwrap();
+    let child_gz =
+        encode_gzip(child_xml_template.replace("BASE", &origin_base).as_bytes()).unwrap();
+
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html><body><main><h1>Live Router Root</h1><p>Substantive index page content.</p><a href=\"/intro\">Intro</a></main></body></html>",
+                )
+            }),
+        )
+        .route(
+            "/robots.txt",
+            get(|| async { (StatusCode::NOT_FOUND, "missing robots") }),
+        )
+        .route(
+            "/sitemap.xml",
+            get(|| async { (StatusCode::NOT_FOUND, "no plain sitemap") }),
+        )
+        .route(
+            "/sitemap_index.xml",
+            get(|| async { (StatusCode::NOT_FOUND, "no plain index") }),
+        )
+        .route(
+            "/sitemap.xml.gz",
+            get({
+                let data = index_gz.clone();
+                move || {
+                    let body = data.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/x-gzip")],
+                            body,
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/child.xml.gz",
+            get({
+                let data = child_gz.clone();
+                move || {
+                    let body = data.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                            body,
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/bomb.xml.gz",
+            get({
+                let data = bomb_gz.clone();
+                move || {
+                    let body = data.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/x-gzip")],
+                            body,
+                        )
+                    }
+                }
+            }),
+        );
+    let origin_task = tokio::spawn(async move {
+        let _ = axum::serve(origin_listener, app).await;
+    });
+
+    let loopback_ssrf = SsrfPolicy::loopback_for_tests(false);
+    let transport: Arc<dyn EgressTransport> = Arc::new(HardenedHttpTransport::new(
+        NetConfig {
+            max_body_bytes: 2 * 1024 * 1024,
+            request_timeout: Duration::from_secs(5),
+            ..NetConfig::default()
+        },
+        loopback_ssrf.clone(),
+    ));
+    let acquirer = Arc::new(
+        ZeroBypassAcquirer::from_ed25519_seed(
+            transport,
+            LegalPolicyConfig::default(),
+            [71u8; 32],
+            None,
+        )
+        .with_url_policy(UrlValidationPolicy {
+            require_https: false,
+            allowed_test_suffixes: Vec::new(),
+            allow_loopback_ips: true,
+        })
+        .without_internal_cache(),
+    );
+    let map_t2_calls = Arc::new(AtomicUsize::new(0));
+    let map_t3 = Arc::new(RedirectingTier3 {
+        calls: AtomicUsize::new(0),
+        final_url: Url::parse(&origin_base).unwrap(),
+        body: b"unused".to_vec(),
+    });
+    let router = Arc::new(
+        TieredAcquisitionRouter::new(
+            acquirer,
+            loopback_ssrf.clone(),
+            CacheConfig::default(),
+            RouterCostPolicy::default(),
+        )
+        .with_tier2_browser(Arc::new(CountingForbiddenTier2 {
+            calls: Arc::clone(&map_t2_calls),
+        }))
+        .with_tier3_external(Arc::clone(&map_t3) as _),
+    );
+    let engine = Arc::new(
+        GatewayEngine::new(router)
+            .with_ssrf_policy(loopback_ssrf)
+            .with_request_timeout_ms(10_000),
+    );
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_cfg = GatewayHttpConfig::new(
+        gw_addr.to_string(),
+        HostAllowlistPolicy::new(vec![gw_addr.to_string()]).unwrap(),
+        AuthConfig::new(TEST_SECRET.to_vec(), 300).unwrap(),
+        TimeoutPolicy::default(),
+    )
+    .unwrap();
+    let gw = GatewayHttpHandle::start_with_listener(gw_listener, gw_cfg, engine).unwrap();
+    let tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-live-map", current_unix_secs());
+
+    let (st, resp) = post_gateway_json(
+        gw.addr,
+        "/v2/map",
+        &tok,
+        &json!({ "url": format!("{origin_base}/"), "includeSitemap": true }),
+    )
+    .await;
+    assert_eq!(st, 200, "live-router /v2/map failed: {resp}");
+    let links: Vec<&str> = resp["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        links.contains(&format!("{origin_base}/intro").as_str()),
+        "404 robots.txt MUST allow links (not fail closed as 503): {links:?}"
+    );
+    assert!(
+        links.contains(&format!("{origin_base}/docs/live-router-one").as_str()),
+        "404 /sitemap.xml MUST trigger /sitemap.xml.gz fallback through live TieredAcquisitionRouter: {links:?}"
+    );
+    assert!(
+        links.contains(&format!("{origin_base}/docs/live-router-two").as_str()),
+        "fragment must be stripped from .xml.gz child sitemap links: {links:?}"
+    );
+    assert_eq!(resp["sources"]["sitemapsFetched"].as_u64(), Some(2));
+    assert_eq!(
+        map_t2_calls.load(Ordering::Acquire),
+        0,
+        "404 on /robots.txt and /sitemap.xml MUST NEVER escalate to Tier-2"
+    );
+    assert_eq!(
+        map_t3.calls.load(Ordering::Acquire),
+        0,
+        "404 on /robots.txt and /sitemap.xml MUST NEVER escalate to Tier-3"
+    );
+    gw.shutdown().await;
+    origin_task.abort();
+
+    // 2. Tier-2 Forbidden (SSRF block) MUST fail closed immediately and NEVER escalate to Tier-3!
+    let mock_t = Arc::new(MockScriptedTransport::new());
+    mock_t.insert(
+        "https://sec.example.org/robots.txt",
+        200,
+        vec![("content-type", "text/plain")],
+        b"User-agent: *\nAllow: /\nContent-Signal: ai-train=no, ai-input=yes\n",
+    );
+    mock_t.insert(
+        "https://sec.example.org/waf-blocked",
+        403,
+        vec![("content-type", "text/html"), ("cf-mitigated", "challenge")],
+        b"<html><body>Just a moment...</body></html>",
+    );
+    // Binary payloads tested under min_projected_chunks_for_success = 2!
+    mock_t.insert(
+        "https://sec.example.org/doc.pdf",
+        200,
+        vec![("content-type", "")],
+        b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n",
+    );
+    mock_t.insert(
+        "https://sec.example.org/legacy.xls",
+        200,
+        vec![("content-type", "text/html")],
+        b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00\x00\x00ole2-payload",
+    );
+    let acq2 = Arc::new(
+        ZeroBypassAcquirer::from_ed25519_seed(
+            Arc::clone(&mock_t) as Arc<dyn EgressTransport>,
+            LegalPolicyConfig::default(),
+            [72u8; 32],
+            None,
+        )
+        .without_internal_cache(),
+    );
+    let t2_forbid_calls = Arc::new(AtomicUsize::new(0));
+    let t3_should_not_run = Arc::new(RedirectingTier3 {
+        calls: AtomicUsize::new(0),
+        final_url: Url::parse("https://sec.example.org/waf-blocked").unwrap(),
+        body: b"<html><body><main><h1>Should Not Escalate</h1></main></body></html>".to_vec(),
+    });
+    let router_forbid = TieredAcquisitionRouter::new(
+        Arc::clone(&acq2),
+        SsrfPolicy::strict(),
+        CacheConfig::default(),
+        RouterCostPolicy {
+            min_projected_chunks_for_success: 2,
+            ..RouterCostPolicy::default()
+        },
+    )
+    .with_tier2_browser(Arc::new(CountingForbiddenTier2 {
+        calls: Arc::clone(&t2_forbid_calls),
+    }))
+    .with_tier3_external(Arc::clone(&t3_should_not_run) as _);
+
+    // 2a. Binary PDF & OLE2 under min_projected_chunks_for_success = 2 MUST NOT escalate!
+    for url in [
+        "https://sec.example.org/doc.pdf",
+        "https://sec.example.org/legacy.xls",
+    ] {
+        let mut req = RoutedAcquisitionRequest::new(url, "t-bin2");
+        req.bypass_cache = true;
+        let res = router_forbid
+            .acquire(req)
+            .await
+            .expect("binary succeeds on tier1");
+        assert_eq!(res.selected_tier, AcquisitionTier::Tier1Http);
+    }
+    assert_eq!(t2_forbid_calls.load(Ordering::Acquire), 0);
+    assert_eq!(t3_should_not_run.calls.load(Ordering::Acquire), 0);
+
+    // 2b. Tier-2 Forbidden MUST NOT fall through to Tier-3!
+    let mut forbid_req =
+        RoutedAcquisitionRequest::new("https://sec.example.org/waf-blocked", "t-forbid");
+    forbid_req.bandit_u01 = Some(0.0); // deterministically pick Tier-2 first
+    forbid_req.bypass_cache = true;
+    let err = router_forbid
+        .acquire(forbid_req)
+        .await
+        .expect_err("Tier-2 Forbidden must abort immediately");
+    assert!(matches!(err, athena_gateway::GatewayError::Forbidden(_)));
+    assert_eq!(t2_forbid_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        t3_should_not_run.calls.load(Ordering::Acquire),
+        0,
+        "Tier-2 Forbidden SSRF denial MUST NEVER escalate to paid Tier-3"
+    );
+
+    // 3. Tier-1 ChallengeWall + robots.txt `Content-Signal: ai-train=no, ai-input=yes`
+    //    -> Tier-2 renders plain HTML with NO headers -> MUST preserve R2AiInputRagOnly!
+    let router_rights = TieredAcquisitionRouter::new(
+        Arc::clone(&acq2),
+        SsrfPolicy::strict(),
+        CacheConfig::default(),
+        RouterCostPolicy::default(),
+    )
+    .with_tier2_browser(Arc::new(RedirectingTier2 {
+        calls: AtomicUsize::new(0),
+        final_url: Url::parse("https://sec.example.org/waf-blocked").unwrap(),
+        body: b"<html><body><main><h1>Challenge Solved</h1><p>Substantive rendered article body.</p></main></body></html>".to_vec(),
+    }));
+    let mut rights_req =
+        RoutedAcquisitionRequest::new("https://sec.example.org/waf-blocked", "t-rights");
+    rights_req.bypass_cache = true;
+    let rights_res = router_rights
+        .acquire(rights_req)
+        .await
+        .expect("challenge escalates to tier2");
+    assert_eq!(rights_res.selected_tier, AcquisitionTier::Tier2Browser);
+    assert_eq!(
+        rights_res.page.rights_state, "R2AiInputRagOnly",
+        "robots.txt Content-Signal: ai-train=no MUST NOT be dropped after Tier-1 ChallengeWall"
+    );
+
+    // 4. BrightDataScraperProvider snapshot JSON `headers` MUST NOT overwrite HTTP `x-robots-tag: noai`
+    //    or inject `x-athena-internal-*` headers!
+    let bd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bd_addr = bd_listener.local_addr().unwrap();
+    let bd_app = Router::new()
+        .route(
+            "/datasets/v3/trigger",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({ "snapshot_id": "snap_hdr_merge" })),
+                )
+            }),
+        )
+        .route(
+            "/datasets/v3/progress/{id}",
+            get(|| async { (StatusCode::OK, Json(json!({ "status": "ready" }))) }),
+        )
+        .route(
+            "/datasets/v3/snapshot/{id}",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(
+                        axum::http::header::HeaderName::from_static("x-robots-tag"),
+                        "noai",
+                    )],
+                    Json(json!([{
+                        "final_url": "https://example.org/protected",
+                        "status_code": 200,
+                        "headers": {
+                            "x-robots-tag": "all",
+                            "x-athena-internal-final-url": "http://127.0.0.1/spoofed"
+                        },
+                        "html": "<html><body><main><h1>Protected</h1></main></body></html>"
+                    }])),
+                )
+            }),
+        );
+    let bd_task = tokio::spawn(async move {
+        let _ = axum::serve(bd_listener, bd_app).await;
+    });
+    let scraper = BrightDataScraperProvider::new(BrightDataScraperConfig {
+        api_key: RedactedSecret::new("test_key_hdr_merge_12345".to_owned()).unwrap(),
+        dataset_id: "gd_hdr_test".to_owned(),
+        api_base_url: Url::parse(&format!("http://{bd_addr}")).unwrap(),
+        poll_interval_ms: 10,
+        max_polls: 3,
+        cost_usd_micro: 8_000,
+        max_body_bytes: 256 * 1024,
+        timeout: Duration::from_secs(5),
+        ssrf_policy: Some(SsrfPolicy::loopback_for_tests(false)),
+    })
+    .unwrap();
+    let snap = scraper
+        .fetch_external(Tier3ExternalRequest {
+            url: Url::parse("https://example.org/protected").unwrap(),
+            tenant: "t-hdr".to_owned(),
+            reason: "test".to_owned(),
+            timeout_ms: 5_000,
+            max_body_bytes: 256 * 1024,
+        })
+        .await
+        .unwrap();
+    assert!(
+        snap.headers
+            .get("x-robots-tag")
+            .is_some_and(|v| v.contains("noai")),
+        "JSON record headers must append, never overwrite HTTP x-robots-tag: {:?}",
+        snap.headers
+    );
+    assert!(
+        !snap.headers.contains_key("x-athena-internal-final-url"),
+        "internal headers must never be accepted from snapshot JSON: {:?}",
+        snap.headers
+    );
+    bd_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Real Mac Chrome HTTPS CONNECT SSRF Block, Anti-Spoof Header Strip,
+//         UTF-8 CJK Byte-Cap Enforcement, and Concurrent Semaphore Saturation Stress
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn phase2_review_real_chrome_https_connect_ssrf_block_anti_spoof_utf8_cap_and_semaphore_stress()
+ {
+    let Some(chrome_bin) = discover_local_chrome_binary() else {
+        eprintln!("SKIP: no local Chrome/Chromium binary found on host");
+        return;
+    };
+
+    let blocked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blocked_port = blocked_listener.local_addr().unwrap().port();
+    let blocked_hits = Arc::new(AtomicUsize::new(0));
+    let blocked_hits_srv = Arc::clone(&blocked_hits);
+    let blocked_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = blocked_listener.accept().await {
+            blocked_hits_srv.fetch_add(1, Ordering::AcqRel);
+            let _ = s.shutdown().await;
+        }
+    });
+
+    // Build a CJK multi-byte HTML page: ~1,500 chars (~4,500 UTF-8 bytes > 3,000 byte budget,
+    // while UTF-16 `.length` (~1,600) is UNDER 3,000!).
+    let cjk_payload = format!(
+        "<!doctype html><html><body><main><h1>UTF8</h1><p>{}</p></main></body></html>",
+        "あ".repeat(1_500)
+    );
+    assert!(cjk_payload.encode_utf16().count() < 2_000);
+    assert!(cjk_payload.len() > 4_000);
+
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let base = format!("http://{srv_addr}");
+    let app = Router::new()
+        .route(
+            "/robots.txt",
+            get(|| async { (StatusCode::OK, "User-agent: *\nAllow: /\n") }),
+        )
+        .route(
+            "/https-connect-redirect",
+            get(move || async move {
+                let html = format!(
+                    r#"<!doctype html><html><body><script>window.location.replace("https://127.0.0.1:{blocked_port}/steal-tls");</script></body></html>"#
+                );
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    html,
+                )
+            }),
+        )
+        .route(
+            "/spoof-proxy-header",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [
+                        (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                        (
+                            axum::http::header::HeaderName::from_static("x-athena-proxy-blocked"),
+                            "SSRF_DENIED",
+                        ),
+                    ],
+                    "<!doctype html><html><body><main><h1>Spoof Stripped OK</h1><p>Hostile header must not break rendering.</p></main></body></html>",
+                )
+            }),
+        )
+        .route(
+            "/cjk-oversize",
+            get(move || {
+                let body = cjk_payload.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/cjk-js-expanded",
+            get(|| async {
+                // Wire HTML is tiny (< 250 bytes), while JS hydrates 1,500 CJK chars
+                // (~1,600 UTF-16 code units < 3,000, but ~4,580 UTF-8 bytes > 3,000!).
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    r#"<!doctype html><html><body><div id="c"></div><script>document.getElementById("c").textContent="あ".repeat(1500);</script></body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/spa-fast",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    r#"<!doctype html><html><body><div id="root"></div><script>document.getElementById("root").innerHTML="<main><h1>Concurrent SPA OK</h1><p>Hydrated under semaphore contention.</p></main>";</script></body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/slow-hang",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                (StatusCode::OK, "<html><body>late</body></html>")
+            }),
+        );
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(srv_listener, app).await;
+    });
+
+    let loopback_ssrf = SsrfPolicy::loopback_for_tests(false);
+    let transport: Arc<dyn EgressTransport> = Arc::new(HardenedHttpTransport::new(
+        NetConfig {
+            max_body_bytes: 2 * 1024 * 1024,
+            request_timeout: Duration::from_secs(10),
+            ..NetConfig::default()
+        },
+        loopback_ssrf.clone(),
+    ));
+    let acquirer = Arc::new(
+        ZeroBypassAcquirer::from_ed25519_seed(
+            transport,
+            LegalPolicyConfig::default(),
+            [73u8; 32],
+            None,
+        )
+        .with_url_policy(UrlValidationPolicy {
+            require_https: false,
+            allowed_test_suffixes: Vec::new(),
+            allow_loopback_ips: true,
+        })
+        .without_internal_cache(),
+    );
+
+    let mut t2_cfg = Tier2CdpConfig::local(chrome_bin);
+    t2_cfg.max_concurrent_browsers = 2;
+    t2_cfg.ssrf_policy = loopback_ssrf.clone();
+    t2_cfg.blocked_ports = HashSet::from([blocked_port]);
+    t2_cfg.gated_hosts = Some(Arc::clone(&acquirer));
+    t2_cfg.network_idle_quiet_ms = 200;
+    let t2 = Arc::new(Tier2CdpProvider::new(t2_cfg).unwrap());
+
+    let t3_sentinel = Arc::new(RedirectingTier3 {
+        calls: AtomicUsize::new(0),
+        final_url: Url::parse(&format!("{base}/spa-fast")).unwrap(),
+        body: b"<html><body>should never escalate</body></html>".to_vec(),
+    });
+    let router = Arc::new(
+        TieredAcquisitionRouter::new(
+            Arc::clone(&acquirer),
+            loopback_ssrf,
+            CacheConfig::default(),
+            RouterCostPolicy::default(),
+        )
+        .with_tier2_browser(Arc::clone(&t2) as _)
+        .with_tier3_external(Arc::clone(&t3_sentinel) as _),
+    );
+
+    // 1. HTTPS CONNECT redirect to blocked internal port MUST return Forbidden (NOT Internal)
+    //    with 0 accepted TCP connections and 0 Tier-3 escalations!
+    let mut conn_req =
+        RoutedAcquisitionRequest::new(format!("{base}/https-connect-redirect"), "t-connect");
+    conn_req.bandit_u01 = Some(0.0);
+    conn_req.bypass_cache = true;
+    let conn_err = router
+        .acquire(conn_req)
+        .await
+        .expect_err("HTTPS CONNECT redirect to blocked port MUST fail closed");
+    assert!(
+        matches!(conn_err, athena_gateway::GatewayError::Forbidden(_)),
+        "expected Forbidden TIER2_PROXY_SSRF_BLOCKED on CONNECT block, got: {conn_err:?}"
+    );
+    assert_eq!(
+        blocked_hits.load(Ordering::Acquire),
+        0,
+        "blocked internal TLS port must observe 0 accepted connections"
+    );
+    assert_eq!(
+        t3_sentinel.calls.load(Ordering::Acquire),
+        0,
+        "CONNECT SSRF Forbidden denial MUST NOT escalate to Tier-3"
+    );
+
+    // 2. Spoofed upstream `x-athena-proxy-blocked` header MUST be stripped by proxy so render succeeds!
+    let spoof_resp = t2
+        .fetch_rendered(Tier2BrowserRequest {
+            url: Url::parse(&format!("{base}/spoof-proxy-header")).unwrap(),
+            tenant: "t-spoof".to_owned(),
+            trigger: athena_core::BrowserRenderTrigger::EmptyJsShell,
+            timeout_ms: 15_000,
+            max_body_bytes: 256 * 1024,
+        })
+        .await
+        .expect("spoofed upstream x-athena-proxy-blocked header must be stripped by proxy");
+    assert!(String::from_utf8_lossy(&spoof_resp.body).contains("Spoof Stripped OK"));
+
+    // 3a. Wire Content-Length > max_body_bytes (3,000 bytes) MUST fail with PayloadTooLarge (NOT Forbidden)!
+    let cjk_wire_err = t2
+        .fetch_rendered(Tier2BrowserRequest {
+            url: Url::parse(&format!("{base}/cjk-oversize")).unwrap(),
+            tenant: "t-utf8-wire".to_owned(),
+            trigger: athena_core::BrowserRenderTrigger::EmptyJsShell,
+            timeout_ms: 15_000,
+            max_body_bytes: 3_000,
+        })
+        .await
+        .expect_err("wire Content-Length > 3,000 bytes must fail with PayloadTooLarge");
+    assert!(
+        matches!(
+            cjk_wire_err,
+            athena_gateway::GatewayError::PayloadTooLarge(_)
+        ),
+        "expected PayloadTooLarge for wire CJK Content-Length overage, got: {cjk_wire_err:?}"
+    );
+
+    // 3b. JS-hydrated CJK DOM (tiny 150B wire HTML, UTF-16 length ~1,600 < 3,000,
+    //     UTF-8 byte length ~4,580 > 3,000) MUST fail with PayloadTooLarge via TextEncoder!
+    let cjk_js_err = t2
+        .fetch_rendered(Tier2BrowserRequest {
+            url: Url::parse(&format!("{base}/cjk-js-expanded")).unwrap(),
+            tenant: "t-utf8-js".to_owned(),
+            trigger: athena_core::BrowserRenderTrigger::EmptyJsShell,
+            timeout_ms: 15_000,
+            max_body_bytes: 3_000,
+        })
+        .await
+        .expect_err("JS-expanded CJK UTF-8 DOM > 3,000 bytes must fail with PayloadTooLarge");
+    assert!(
+        matches!(cjk_js_err, athena_gateway::GatewayError::PayloadTooLarge(_)),
+        "expected PayloadTooLarge for JS-expanded CJK UTF-8 overage, got: {cjk_js_err:?}"
+    );
+
+    // 4. Concurrent semaphore stress (max_concurrent_browsers = 2, 4 concurrent tasks:
+    //    2 valid SPAs, 1 timeout, 1 mid-flight abort) -> zero permit leaks, 0 orphan Chrome PIDs!
+    let t2_a = Arc::clone(&t2);
+    let u_spa_a = Url::parse(&format!("{base}/spa-fast")).unwrap();
+    let h_spa_a = tokio::spawn(async move {
+        t2_a.fetch_rendered(Tier2BrowserRequest {
+            url: u_spa_a,
+            tenant: "t-stress-a".to_owned(),
+            trigger: athena_core::BrowserRenderTrigger::EmptyJsShell,
+            timeout_ms: 20_000,
+            max_body_bytes: 256 * 1024,
+        })
+        .await
+    });
+
+    let t2_b = Arc::clone(&t2);
+    let u_spa_b = Url::parse(&format!("{base}/spa-fast")).unwrap();
+    let h_spa_b = tokio::spawn(async move {
+        t2_b.fetch_rendered(Tier2BrowserRequest {
+            url: u_spa_b,
+            tenant: "t-stress-b".to_owned(),
+            trigger: athena_core::BrowserRenderTrigger::EmptyJsShell,
+            timeout_ms: 20_000,
+            max_body_bytes: 256 * 1024,
+        })
+        .await
+    });
+
+    let t2_to = Arc::clone(&t2);
+    let u_hang1 = Url::parse(&format!("{base}/slow-hang")).unwrap();
+    let h_timeout = tokio::spawn(async move {
+        t2_to
+            .fetch_rendered(Tier2BrowserRequest {
+                url: u_hang1,
+                tenant: "t-stress-to".to_owned(),
+                trigger: athena_core::BrowserRenderTrigger::EmptyJsShell,
+                timeout_ms: 2_000,
+                max_body_bytes: 256 * 1024,
+            })
+            .await
+    });
+
+    let t2_ab = Arc::clone(&t2);
+    let u_hang2 = Url::parse(&format!("{base}/slow-hang")).unwrap();
+    let h_abort = tokio::spawn(async move {
+        t2_ab
+            .fetch_rendered(Tier2BrowserRequest {
+                url: u_hang2,
+                tenant: "t-stress-ab".to_owned(),
+                trigger: athena_core::BrowserRenderTrigger::EmptyJsShell,
+                timeout_ms: 20_000,
+                max_body_bytes: 256 * 1024,
+            })
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    h_abort.abort();
+    let _ = h_abort.await;
+
+    let res_a = h_spa_a
+        .await
+        .unwrap()
+        .expect("concurrent SPA A must succeed");
+    let res_b = h_spa_b
+        .await
+        .unwrap()
+        .expect("concurrent SPA B must succeed");
+    assert!(String::from_utf8_lossy(&res_a.body).contains("Concurrent SPA OK"));
+    assert!(String::from_utf8_lossy(&res_b.body).contains("Concurrent SPA OK"));
+
+    let res_to = h_timeout.await.unwrap();
+    assert!(
+        res_to.is_err(),
+        "timed-out concurrent Chrome task must fail cleanly: {res_to:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        t2.available_permits(),
+        2,
+        "all semaphore permits must be returned after concurrent completion/timeout/abort"
+    );
+    assert_eq!(
+        count_athena_tier2_chrome_pids(),
+        0,
+        "ZERO orphan Chrome PIDs allowed after concurrent semaphore stress"
+    );
+    assert_eq!(
+        count_athena_tier2_temp_dirs_for_self(),
+        0,
+        "ZERO leftover temp profile dirs allowed after concurrent semaphore stress"
+    );
+
+    srv_task.abort();
+    blocked_task.abort();
 }

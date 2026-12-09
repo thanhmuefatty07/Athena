@@ -221,6 +221,14 @@ impl PageFetcher for AcquirerPageFetcher {
                 AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
             ) && res.rights_state != RightsState::R0DeniedOrProhibited;
             if !ok {
+                if res.status == AcquisitionStatus::HttpError
+                    && matches!(res.http_status, 404 | 410)
+                {
+                    return Err(GatewayError::NotFound(format!(
+                        "origin returned HTTP {} for {}",
+                        res.http_status, res.final_url
+                    )));
+                }
                 return Err(GatewayError::Forbidden(format!(
                     "acquisition denied ({:?}, http={}, rights={:?})",
                     res.status, res.http_status, res.rights_state
