@@ -149,7 +149,8 @@ function scanValueForSecurity(
         const childStrict =
           low === 'surfaceupdate'
             ? true
-            : inDataModel && low === 'valuestring'
+            : inDataModel &&
+                (low === 'valuestring' || low === 'value' || low === 'valuemap' || low === 'contents')
               ? entryKeyIsUrl || strictField
               : strictField || isUrlOrActionKey(low);
         scanValueForSecurity(desc.value, `${path}.${key}`, rejections, childInDm, childStrict);
@@ -209,7 +210,11 @@ export function resolveA2uiBinding(
       const parts = obj.path.split('/').filter(Boolean);
       let cursor: unknown = dataModel;
       for (const part of parts) {
-        if (cursor && typeof cursor === 'object' && part in (cursor as Record<string, unknown>)) {
+        if (
+          cursor &&
+          typeof cursor === 'object' &&
+          Object.prototype.hasOwnProperty.call(cursor, part)
+        ) {
           cursor = (cursor as Record<string, unknown>)[part];
         } else {
           return obj.path;
@@ -298,18 +303,6 @@ export function validateA2uiSurfaceMessages(messages: unknown): A2uiValidationRe
           compProps && typeof compProps === 'object' && !Array.isArray(compProps)
             ? (compProps as Record<string, unknown>)
             : {};
-        if (compType === 'Image') {
-          const rawUrl = resolveA2uiBinding(propsObj.url ?? propsObj.src, dataModel);
-          if (rawUrl && !sanitizeImageSrc(rawUrl)) {
-            rejections.push({
-              code: 'A2UI_UNSAFE_IMAGE_URL',
-              message: `Blocked unsafe Image URL on "${id}".`,
-              componentId: id,
-              componentType: 'Image',
-            });
-            continue;
-          }
-        }
         components.set(id, {
           id,
           type: compType as AllowedA2uiComponentName,
@@ -324,9 +317,23 @@ export function validateA2uiSurfaceMessages(messages: unknown): A2uiValidationRe
     }
   }
 
-  // Post-pass: re-validate every Image component once all dataModelUpdate messages are applied
+  // Post-pass: validate all bound URL/action props and Image sources once all dataModelUpdate messages are applied
   for (const [id, comp] of Array.from(components.entries())) {
-    if (comp.type !== 'Image') continue;
+    for (const [propKey, propVal] of Object.entries(comp.props)) {
+      if (!isUrlOrActionKey(propKey.toLowerCase())) continue;
+      const resolved = resolveA2uiBinding(propVal, dataModel);
+      if (resolved && XSS_PATTERNS.some((pat) => pat.test(resolved))) {
+        components.delete(id);
+        rejections.push({
+          code: 'A2UI_XSS_PAYLOAD_REJECTED',
+          message: `Blocked unsafe resolved "${propKey}" binding on "${id}".`,
+          componentId: id,
+          componentType: comp.type,
+        });
+        break;
+      }
+    }
+    if (comp.type !== 'Image' || !components.has(id)) continue;
     const rawUrl = resolveA2uiBinding(comp.props.url ?? comp.props.src, dataModel);
     if (rawUrl && !sanitizeImageSrc(rawUrl)) {
       components.delete(id);

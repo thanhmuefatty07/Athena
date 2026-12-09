@@ -406,28 +406,125 @@ fn resolve_driver_script(override_path: Option<&str>) -> GatewayResult<PathBuf> 
     ))
 }
 
-async fn terminate_process_group_and_child(child: &mut tokio::process::Child) {
+#[cfg(unix)]
+fn signal_process_group_sync(pgid: u32, signal_flag: &str) {
+    let target = format!("-{pgid}");
+    let primary = std::process::Command::new("/bin/kill")
+        .args([signal_flag, &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if primary.is_err() {
+        let _ = std::process::Command::new("kill")
+            .args([signal_flag, &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// RAII guard guaranteeing the entire Unix process group (`-pgid`) is killed even if the
+/// owning async future is cancelled/dropped mid-flight (e.g., by HTTP `backend_execution_timeout`).
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        Self {
+            #[cfg(unix)]
+            pgid: child.id(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            signal_process_group_sync(pgid, "-KILL");
+        }
+    }
+}
+
+/// RAII guard guaranteeing ephemeral browser QA temp dirs are removed on success, error,
+/// timeout, or future cancellation.
+struct EphemeralDirGuard(Option<PathBuf>);
+
+impl EphemeralDirGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self(path)
+    }
+
+    async fn cleanup_async(mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
+        }
+    }
+}
+
+impl Drop for EphemeralDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+async fn terminate_process_group_and_child(
+    child: &mut tokio::process::Child,
+    pg_guard: &mut ProcessGroupGuard,
+) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         let pgid = format!("-{pid}");
-        let _ = tokio::process::Command::new("kill")
+        let term = tokio::process::Command::new("/bin/kill")
             .args(["-TERM", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await;
+        if term.is_err() {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-TERM", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = tokio::process::Command::new("kill")
+        let kill_res = tokio::process::Command::new("/bin/kill")
             .args(["-KILL", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await;
+        if kill_res.is_err() {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-KILL", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
     }
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    pg_guard.disarm();
 }
 
 async fn run_browser_driver_async(
@@ -463,6 +560,7 @@ async fn run_browser_driver_async(
     let mut child = cmd
         .spawn()
         .map_err(|e| GatewayError::QaDriver(format!("failed launching node qa-driver: {e}")))?;
+    let mut pg_guard = ProcessGroupGuard::new(&child);
 
     let mut stdout_pipe = child
         .stdout
@@ -491,9 +589,12 @@ async fn run_browser_driver_async(
     });
 
     let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(st)) => st,
+        Ok(Ok(st)) => {
+            pg_guard.disarm();
+            st
+        }
         Ok(Err(e)) => {
-            terminate_process_group_and_child(&mut child).await;
+            terminate_process_group_and_child(&mut child, &mut pg_guard).await;
             stdout_task.abort();
             stderr_task.abort();
             return Err(GatewayError::QaDriver(format!(
@@ -501,7 +602,7 @@ async fn run_browser_driver_async(
             )));
         }
         Err(_) => {
-            terminate_process_group_and_child(&mut child).await;
+            terminate_process_group_and_child(&mut child, &mut pg_guard).await;
             stdout_task.abort();
             stderr_task.abort();
             return Err(GatewayError::Timeout("qa-driver timed out".to_owned()));
@@ -935,7 +1036,7 @@ async fn execute_qa_run_for_tenant(
         }
 
         let mut iter_browser_out_dir: Option<PathBuf> = None;
-        let mut iter_temp_dir_to_cleanup: Option<PathBuf> = None;
+        let mut iter_temp_dir_guard = EphemeralDirGuard::new(None);
         if req.mode == QaRunMode::Browser
             && let Some(ref driver_path) = resolved_driver
         {
@@ -957,7 +1058,7 @@ async fn execute_qa_run_for_tenant(
             let iter_out = base_out.join(format!("iter-{iter_idx}"));
             iter_browser_out_dir = Some(iter_out.clone());
             if is_ephemeral {
-                iter_temp_dir_to_cleanup = Some(base_out);
+                iter_temp_dir_guard = EphemeralDirGuard::new(Some(base_out));
             }
             let lighthouse = req.milestone_lighthouse && iter_idx == max_iterations;
 
@@ -1051,9 +1152,7 @@ async fn execute_qa_run_for_tenant(
                 select_browser_screenshot_base64(cap, iter_browser_out_dir.as_deref())
             })
         });
-        if let Some(cleanup_dir) = iter_temp_dir_to_cleanup {
-            let _ = fs::remove_dir_all(&cleanup_dir);
-        }
+        iter_temp_dir_guard.cleanup_async().await;
 
         if let (Some(exp), Some(act)) = (req.expected_png_base64.as_ref(), resolved_actual_b64) {
             let diff_req = DesignDiffRequest {

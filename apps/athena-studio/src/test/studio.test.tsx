@@ -578,5 +578,93 @@ describe('Athena Blueprint Studio', () => {
     ]);
     expect(blockedUrlKey.valid).toBe(false);
     expect(blockedUrlKey.rejections.some((r) => r.code === 'A2UI_XSS_PAYLOAD_REJECTED')).toBe(true);
+
+    // Valid standard-order bound Image (surfaceUpdate before dataModelUpdate) must pass
+    const validBoundImg = validateA2uiSurfaceMessages([
+      { beginRendering: { surfaceId: 'img-ok', root: 'img-1' } },
+      {
+        surfaceUpdate: {
+          surfaceId: 'img-ok',
+          components: [
+            { id: 'img-1', component: { Image: { url: { path: '/doc/heroUrl' }, alt: 'Hero' } } },
+          ],
+        },
+      },
+      {
+        dataModelUpdate: {
+          surfaceId: 'img-ok',
+          contents: [
+            { key: 'doc', valueMap: [{ key: 'heroUrl', valueString: 'https://example.com/hero.png' }] },
+          ],
+        },
+      },
+    ]);
+    expect(validBoundImg.valid).toBe(true);
+    expect(validBoundImg.rejections).toHaveLength(0);
+
+    // `value` carrier and nested `valueMap` under URL keys must be rejected
+    const valueCarrier = validateA2uiSurfaceMessages([
+      { beginRendering: { surfaceId: 'xss-val', root: 't1' } },
+      {
+        surfaceUpdate: {
+          surfaceId: 'xss-val',
+          components: [{ id: 't1', component: { Text: { text: { path: '/doc/sourceUrl' } } } }],
+        },
+      },
+      {
+        dataModelUpdate: {
+          surfaceId: 'xss-val',
+          contents: [
+            { key: 'doc', valueMap: [{ key: 'sourceUrl', value: 'javascript:alert(1)' }] },
+          ],
+        },
+      },
+    ]);
+    expect(valueCarrier.valid).toBe(false);
+
+    const nestedUrlMap = validateA2uiSurfaceMessages([
+      { beginRendering: { surfaceId: 'xss-nested', root: 't1' } },
+      {
+        surfaceUpdate: {
+          surfaceId: 'xss-nested',
+          components: [{ id: 't1', component: { Text: { text: { path: '/doc/url/primary' } } } }],
+        },
+      },
+      {
+        dataModelUpdate: {
+          surfaceId: 'xss-nested',
+          contents: [
+            {
+              key: 'doc',
+              valueMap: [
+                { key: 'url', valueMap: [{ key: 'primary', valueString: 'javascript:alert(1)' }] },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+    expect(nestedUrlMap.valid).toBe(false);
+
+    // Bound Image/Button resolving to unsafe URL via non-URL key name must be rejected
+    const boundUnsafeAction = validateA2uiSurfaceMessages([
+      { beginRendering: { surfaceId: 'xss-bind', root: 'b1' } },
+      {
+        surfaceUpdate: {
+          surfaceId: 'xss-bind',
+          components: [{ id: 'b1', component: { Button: { label: 'Go', action: { path: '/doc/note' } } } }],
+        },
+      },
+      {
+        dataModelUpdate: {
+          surfaceId: 'xss-bind',
+          contents: [
+            { key: 'doc', valueMap: [{ key: 'note', valueString: 'javascript:alert(1)' }] },
+          ],
+        },
+      },
+    ]);
+    expect(boundUnsafeAction.valid).toBe(false);
+    expect(boundUnsafeAction.rejections.some((r) => r.code === 'A2UI_XSS_PAYLOAD_REJECTED')).toBe(true);
   });
 });

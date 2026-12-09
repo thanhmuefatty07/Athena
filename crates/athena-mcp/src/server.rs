@@ -625,11 +625,11 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                         let max_out = self.max_output_bytes;
                         let body = res.body.clone();
                         let ct = res.content_type.clone();
-                        let url_owned = url.to_owned();
+                        let final_url_owned = res.final_url.as_str().to_owned();
                         let fmt_owned = format.clone();
                         let projected_res = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
-                            let parsed_url = parse_base_url(&url_owned)
+                            let parsed_url = parse_base_url(&final_url_owned)
                                 .map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
                             let opts = ProjectionOptions {
                                 budget,
@@ -686,6 +686,7 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                             "meta": {
                                 "status": res.status,
                                 "http_status": res.http_status,
+                                "final_url": res.final_url.as_str(),
                                 "rights_state": res.rights_state,
                                 "cost_micro_usd": res.cost_micro_usd
                             }
@@ -921,7 +922,9 @@ impl McpRuntimeState {
     pub fn from_config(cfg: HardenedMcpConfig) -> McpResult<Arc<Self>> {
         cfg.timeouts.validate()?;
         if let Some(tok) = cfg.auth.static_bearer_token()
-            && tok.len() < crate::auth::MIN_AUTH_SECRET_BYTES
+            && (tok.trim().len() < crate::auth::MIN_AUTH_SECRET_BYTES
+                || tok.trim() != tok
+                || tok.bytes().any(|b| b.is_ascii_control()))
         {
             return Err(McpError::InvalidConfig(format!(
                 "static bearer token must be at least {} bytes",

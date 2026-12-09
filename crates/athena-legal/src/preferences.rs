@@ -404,12 +404,10 @@ pub fn is_likely_html_content(content_type: Option<&str>, body: &[u8]) -> bool {
         || body.starts_with(b"GIF89a")
         || body.starts_with(b"RIFF")
         || body.starts_with(b"\x1F\x8B")
+        || body.starts_with(b"\x7FELF")
+        || body.starts_with(b"\xFD7zXZ\x00")
+        || body.starts_with(b"BZh")
     {
-        return false;
-    }
-    let has_utf16_bom = body.starts_with(b"\xFF\xFE") || body.starts_with(b"\xFE\xFF");
-    let sniff_len = body.len().min(256);
-    if !has_utf16_bom && body[..sniff_len].contains(&0u8) {
         return false;
     }
     if let Some(ct_raw) = content_type {
@@ -423,8 +421,31 @@ pub fn is_likely_html_content(content_type: Option<&str>, body: &[u8]) -> bool {
             return mime == "text/html" || mime == "application/xhtml+xml" || mime.contains("html");
         }
     }
-    // Empty Content-Type fallback: sniff trimmed leading markup without parsing arbitrary binaries.
-    let trimmed = body
+    // Empty Content-Type fallback: handle UTF-16LE/BE BOM and UTF-8 BOM without skipping <meta>.
+    if body.starts_with(b"\xFF\xFE") || body.starts_with(b"\xFE\xFF") {
+        let le = body[0] == 0xFF;
+        let units: Vec<u16> = body[2..body.len().min(130)]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| {
+                if le {
+                    u16::from_le_bytes(c)
+                } else {
+                    u16::from_be_bytes(c)
+                }
+            })
+            .collect();
+        let decoded = String::from_utf16_lossy(&units);
+        let head = decoded.trim_start().to_ascii_lowercase();
+        return head.starts_with('<') && !head.starts_with("<?xml");
+    }
+    let sniff_len = body.len().min(256);
+    if body[..sniff_len].contains(&0u8) {
+        return false;
+    }
+    let body_no_bom = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+    let trimmed = body_no_bom
         .iter()
         .skip_while(|&&b| b.is_ascii_whitespace())
         .copied()

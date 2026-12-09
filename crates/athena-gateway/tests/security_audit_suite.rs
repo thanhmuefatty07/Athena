@@ -1797,3 +1797,571 @@ async fn phase1_v2_crawl_map_and_sandbox_wasmtime_version() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase1_review_qa_loop_future_cancel_kills_grandchild_group_and_cleans_tempdir() {
+    use athena_gateway::qa_loop::{QaRunMode, QaRunRequest, execute_qa_run_with_ledger};
+
+    let dir = std::env::temp_dir().join(format!("athena-qa-cancel-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let pid_file = dir.join("grandchild.pid");
+    let script = dir.join("hang_driver.mjs");
+    let js = format!(
+        "import {{ spawn }} from 'node:child_process';\nimport {{ writeFileSync }} from 'node:fs';\nconst g = spawn('sleep', ['45'], {{ stdio: 'ignore' }});\nwriteFileSync({}, String(g.pid));\nsetInterval(() => {{}}, 1000);\n",
+        serde_json::to_string(pid_file.to_str().expect("utf8 path")).expect("json str")
+    );
+    std::fs::write(&script, js).expect("write script");
+
+    let req = QaRunRequest {
+        mode: QaRunMode::Browser,
+        url: Some("https://example.com".to_owned()),
+        driver_script: Some(script.to_string_lossy().into_owned()),
+        max_iterations: Some(1),
+        ..QaRunRequest::default()
+    };
+
+    // Simulate Axum backend_execution_timeout dropping the handler future mid-flight.
+    let timed = tokio::time::timeout(
+        Duration::from_millis(450),
+        execute_qa_run_with_ledger(None, req),
+    )
+    .await;
+    assert!(timed.is_err(), "expected outer timeout to cancel future");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    #[cfg(unix)]
+    {
+        let gpid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file must have been written")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &gpid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "grandchild PID {gpid} must be terminated when QA future is cancelled"
+        );
+    }
+
+    let prefix = format!("athena-qa-run-{}-", std::process::id());
+    let leaked: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .expect("read temp dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "ephemeral QA temp dir leaked after cancellation: {leaked:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn phase1_review_h2_preface_idle_timeout_prevents_dos_and_h1_pipelining_works() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut cfg = GatewayHttpConfig::new(
+        addr.to_string(),
+        HostAllowlistPolicy::new(vec![addr.to_string()]).expect("host"),
+        AuthConfig::new(TEST_SECRET.to_vec(), 300).expect("auth"),
+        TimeoutPolicy {
+            header_read_timeout: Duration::from_millis(150),
+            body_read_timeout: Duration::from_millis(200),
+            keep_alive_timeout: Duration::from_millis(200),
+            backend_execution_timeout: Duration::from_secs(2),
+            max_request_body_bytes: 1024 * 1024,
+        },
+    )
+    .expect("cfg");
+    cfg.max_connections = 1;
+    let engine = Arc::new(GatewayEngine::new(Arc::new(FixturePageFetcher::new())));
+    let handle = GatewayHttpHandle::start_with_listener(listener, cfg, engine).expect("start");
+
+    // Attacker sends ONLY 24-byte HTTP/2 preface and holds socket silent -> must time out!
+    let mut attacker = TcpStream::connect(addr).await.expect("connect attacker");
+    attacker
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .expect("write h2 preface");
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let tok = issue_hmac_bearer_token(TEST_SECRET, "victim", current_unix_secs());
+    let req = format!(
+        "GET /v2/health HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+    );
+    let victim_out = tokio::time::timeout(Duration::from_millis(800), async {
+        let mut s = TcpStream::connect(addr).await.expect("victim connect");
+        s.write_all(req.as_bytes()).await.expect("victim write");
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.expect("victim read");
+        String::from_utf8_lossy(&out).into_owned()
+    })
+    .await
+    .expect("victim must NOT be blocked by idle 24-byte HTTP/2 preface socket");
+    assert!(
+        victim_out.starts_with("HTTP/1.1 200"),
+        "expected 200 OK after idle H2 eviction, got: {victim_out}"
+    );
+    drop(attacker);
+
+    // Pipelined HTTP/1.1 requests + chunked payload containing literal `0\r\n\r\n`
+    let mut pipe = TcpStream::connect(addr).await.expect("pipe connect");
+    let body_with_chunk_sentinel = json!({
+        "html": "<html><body><main><h1>Chunk</h1><p>Literal 0\r\n\r\n marker inside payload</p></main></body></html>",
+        "baseUrl": "https://pipe.example.org/",
+        "formats": ["markdown"]
+    });
+    let payload_str = serde_json::to_string(&body_with_chunk_sentinel).expect("json");
+    let pipe_req = format!(
+        "POST /v2/extract HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload_str}GET /v2/health HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n",
+        payload_str.len()
+    );
+    pipe.write_all(pipe_req.as_bytes())
+        .await
+        .expect("write pipelined");
+    let mut pout = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), pipe.read_to_end(&mut pout))
+        .await
+        .expect("pipe read timeout")
+        .expect("pipe read");
+    let pstr = String::from_utf8_lossy(&pout);
+    assert_eq!(
+        pstr.matches("HTTP/1.1 200").count(),
+        2,
+        "both pipelined HTTP/1.1 responses must succeed: {pstr}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[test]
+fn phase1_review_css_prefix_alias_mutual_cycle_and_style_tag_boundary() {
+    use athena_design_audit::css::extract_design_tokens_from_html;
+
+    let sheet = StyleSheet::parse_blocks(vec![
+        ":root { --brand-500: #1A2B3C; --brand: var(--brand-500); --a: var(--b); --b: var(--a); --shared: #224466; }",
+    ]);
+    // Prefix custom-property alias MUST NOT falsely trigger self-cycle detection.
+    assert_eq!(sheet.resolve_var("var(--brand, #FF0000)"), "#1A2B3C");
+    // Mutual cycle MUST unwind cleanly to outer fallback.
+    assert_eq!(sheet.resolve_var("var(--a, #123456)"), "#123456");
+    // DAG reuse of the same variable across siblings MUST resolve both occurrences.
+    assert_eq!(
+        sheet.resolve_var("linear-gradient(var(--shared), var(--shared))"),
+        "linear-gradient(#224466, #224466)"
+    );
+    // Custom tags starting with `<style` (`<style-guide>`, `<stylesheet>`) must NOT break real `<style>`.
+    let tokens = extract_design_tokens_from_html(
+        r#"<style-guide>color:#FF0000</style-guide><stylesheet href="a.css"><style type="text/css">body { color: #112233; }</style>"#,
+    );
+    assert!(
+        tokens.colors.contains(&"#112233".to_owned()),
+        "expected #112233, got {:?}",
+        tokens.colors
+    );
+    assert!(
+        !tokens.colors.contains(&"#FF0000".to_owned()),
+        "must ignore <style-guide> non-style element: {:?}",
+        tokens.colors
+    );
+}
+
+#[tokio::test]
+async fn phase1_review_preferences_utf8_utf16_bom_and_nul_in_html_enforce_noindex() {
+    let bom_html = b"\xEF\xBB\xBF<!DOCTYPE html><html><head><meta name=\"robots\" content=\"noindex, noai\"></head><body>Secret</body></html>";
+    let nul_html = b"<html><head><!-- \x00 --><meta name=\"robots\" content=\"noindex, noai\"></head><body>Secret</body></html>";
+    let utf16_html = b"\xFF\xFE<\x00h\x00t\x00m\x00l\x00>\x00";
+
+    assert!(is_likely_html_content(None, bom_html));
+    assert!(is_likely_html_content(
+        Some("text/html; charset=utf-8"),
+        nul_html
+    ));
+    assert!(is_likely_html_content(None, utf16_html));
+
+    struct BomTransport;
+    impl EgressTransport for BomTransport {
+        fn name(&self) -> &'static str {
+            "bom-transport"
+        }
+        fn fetch<'a>(
+            &'a self,
+            req: EgressRequest,
+        ) -> BoxFuture<'a, athena_core::CoreResult<EgressResponse>> {
+            Box::pin(async move {
+                if req.url.path() == "/robots.txt" {
+                    return Ok(EgressResponse {
+                        status: 200,
+                        final_url: req.url,
+                        headers: vec![],
+                        content_type: Some("text/plain".to_owned()),
+                        etag: None,
+                        body: Bytes::from_static(b"User-agent: *\nAllow: /\n"),
+                        protocol: "http/1.1".to_owned(),
+                        tls_backend: None,
+                        revalidated_304: false,
+                        provenance: OuterLayerProvenance::default(),
+                    });
+                }
+                let (ct, body): (Option<String>, &'static [u8]) = if req.url.path() == "/bom" {
+                    (
+                        None,
+                        b"\xEF\xBB\xBF<!DOCTYPE html><html><head><meta name=\"robots\" content=\"noindex, noai\"></head><body>Secret</body></html>",
+                    )
+                } else {
+                    (
+                        Some("text/html; charset=utf-8".to_owned()),
+                        b"<html><head><!-- \x00 --><meta name=\"robots\" content=\"noindex, noai\"></head><body>Secret</body></html>",
+                    )
+                };
+                Ok(EgressResponse {
+                    status: 200,
+                    final_url: req.url,
+                    headers: ct
+                        .as_ref()
+                        .map(|v| vec![("content-type".to_owned(), v.clone())])
+                        .unwrap_or_default(),
+                    content_type: ct,
+                    etag: None,
+                    body: Bytes::from_static(body),
+                    protocol: "http/1.1".to_owned(),
+                    tls_backend: None,
+                    revalidated_304: false,
+                    provenance: OuterLayerProvenance::default(),
+                })
+            })
+        }
+    }
+
+    let url_policy = UrlValidationPolicy {
+        allowed_test_suffixes: vec![".c9.test".to_owned()],
+        ..UrlValidationPolicy::default()
+    };
+    let acq = ZeroBypassAcquirer::new(
+        Arc::new(BomTransport),
+        LegalPolicyConfig::default(),
+        [11u8; 32].into(),
+        None,
+    )
+    .with_url_policy(url_policy);
+
+    let r_bom = acq
+        .fetch(
+            "https://bom.c9.test/bom",
+            FetchOptions::new(Purpose::AiInput, "t1"),
+        )
+        .await;
+    assert_eq!(
+        r_bom.status,
+        AcquisitionStatus::PolicyDenied,
+        "UTF-8 BOM HTML without Content-Type must still enforce <meta noindex, noai>"
+    );
+    let r_nul = acq
+        .fetch(
+            "https://bom.c9.test/nul",
+            FetchOptions::new(Purpose::AiInput, "t2"),
+        )
+        .await;
+    assert_eq!(
+        r_nul.status,
+        AcquisitionStatus::PolicyDenied,
+        "text/html with embedded NUL byte must still enforce <meta noindex, noai>"
+    );
+}
+
+#[test]
+fn phase1_review_a2ui_bound_url_and_value_map_xss_blocked_while_valid_bound_image_allowed() {
+    // 1. Bound Image URL resolving to javascript: via benign key name MUST be rejected.
+    let bound_js = vec![
+        json!({ "beginRendering": { "surfaceId": "s1", "root": "img-1" } }),
+        json!({ "surfaceUpdate": { "surfaceId": "s1", "components": [{ "id": "img-1", "component": { "Image": { "url": { "path": "/doc/note" } } } }] } }),
+        json!({ "dataModelUpdate": { "surfaceId": "s1", "contents": [{ "key": "doc", "valueMap": [{ "key": "note", "valueString": "javascript:alert(1)" }] }] } }),
+    ];
+    assert!(validate_a2ui_messages(&bound_js).is_err());
+
+    // 2. Bound Image URL resolving to base64 SVG data URI MUST be rejected.
+    let bound_svg = vec![
+        json!({ "beginRendering": { "surfaceId": "s2", "root": "img-1" } }),
+        json!({ "surfaceUpdate": { "surfaceId": "s2", "components": [{ "id": "img-1", "component": { "Image": { "url": { "path": "/doc/note" } } } }] } }),
+        json!({ "dataModelUpdate": { "surfaceId": "s2", "contents": [{ "key": "doc", "valueMap": [{ "key": "note", "valueString": "data:image/svg+xml;base64,PHN2Zy8+" }] }] } }),
+    ];
+    assert!(validate_a2ui_messages(&bound_svg).is_err());
+
+    // 3. `value` carrier under URL key MUST be rejected.
+    let value_carrier = vec![
+        json!({ "beginRendering": { "surfaceId": "s3", "root": "t-1" } }),
+        json!({ "surfaceUpdate": { "surfaceId": "s3", "components": [{ "id": "t-1", "component": { "Text": { "text": { "path": "/doc/sourceUrl" } } } }] } }),
+        json!({ "dataModelUpdate": { "surfaceId": "s3", "contents": [{ "key": "doc", "valueMap": [{ "key": "sourceUrl", "value": "javascript:alert(1)" }] }] } }),
+    ];
+    assert!(validate_a2ui_messages(&value_carrier).is_err());
+
+    // 4. Nested `valueMap` under URL key MUST be rejected.
+    let nested_map = vec![
+        json!({ "beginRendering": { "surfaceId": "s4", "root": "t-1" } }),
+        json!({ "surfaceUpdate": { "surfaceId": "s4", "components": [{ "id": "t-1", "component": { "Text": { "text": { "path": "/doc/url/primary" } } } }] } }),
+        json!({ "dataModelUpdate": { "surfaceId": "s4", "contents": [{ "key": "doc", "valueMap": [{ "key": "url", "valueMap": [{ "key": "primary", "valueString": "javascript:alert(1)" }] }] }] } }),
+    ];
+    assert!(validate_a2ui_messages(&nested_map).is_err());
+
+    // 5. Valid standard-order bound Image (`surfaceUpdate` BEFORE `dataModelUpdate`) MUST pass.
+    let valid_bound_img = vec![
+        json!({ "beginRendering": { "surfaceId": "s5", "root": "img-1" } }),
+        json!({ "surfaceUpdate": { "surfaceId": "s5", "components": [{ "id": "img-1", "component": { "Image": { "url": { "path": "/doc/heroUrl" }, "alt": "Hero" } } }] } }),
+        json!({ "dataModelUpdate": { "surfaceId": "s5", "contents": [{ "key": "doc", "valueMap": [{ "key": "heroUrl", "valueString": "https://example.com/hero.png" }] }] } }),
+    ];
+    assert_eq!(
+        validate_a2ui_messages(&valid_bound_img).expect("valid bound img"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn phase1_review_mcp_default_executor_final_url_acquirer_305_and_auth_whitespace() {
+    use athena_core::ParseBudget;
+    use athena_mcp::{AuthenticatedTenant, DefaultMcpToolExecutor, McpToolExecutor};
+
+    // Whitespace-only or control-char static bearer tokens must be rejected fail-closed.
+    let base_auth = AuthConfig::new(TEST_SECRET.to_vec(), 300).expect("auth");
+    assert!(
+        base_auth
+            .clone()
+            .with_static_bearer_token("                ")
+            .is_err()
+    );
+    assert!(
+        base_auth
+            .clone()
+            .with_static_bearer_token("valid-secret-token\n")
+            .is_err()
+    );
+    assert!(
+        base_auth
+            .clone()
+            .with_static_bearer_token(" valid-secret-token ")
+            .is_err()
+    );
+
+    struct Redir305Transport;
+    impl EgressTransport for Redir305Transport {
+        fn name(&self) -> &'static str {
+            "redir-305"
+        }
+        fn fetch<'a>(
+            &'a self,
+            req: EgressRequest,
+        ) -> BoxFuture<'a, athena_core::CoreResult<EgressResponse>> {
+            Box::pin(async move {
+                let u = req.url.as_str().to_owned();
+                if u.ends_with("/robots.txt") {
+                    return Ok(EgressResponse {
+                        status: 200,
+                        final_url: req.url,
+                        headers: vec![],
+                        content_type: Some("text/plain".to_owned()),
+                        etag: None,
+                        body: Bytes::from_static(b"User-agent: *\nAllow: /\n"),
+                        protocol: "http/1.1".to_owned(),
+                        tls_backend: None,
+                        revalidated_304: false,
+                        provenance: OuterLayerProvenance::default(),
+                    });
+                }
+                if u == "https://a.c9.test/old" {
+                    return Ok(EgressResponse {
+                        status: 301,
+                        final_url: req.url,
+                        headers: vec![(
+                            "location".to_owned(),
+                            "https://b.c9.test/dir/new".to_owned(),
+                        )],
+                        content_type: None,
+                        etag: None,
+                        body: Bytes::new(),
+                        protocol: "http/1.1".to_owned(),
+                        tls_backend: None,
+                        revalidated_304: false,
+                        provenance: OuterLayerProvenance::default(),
+                    });
+                }
+                if u == "https://b.c9.test/dir/new" {
+                    return Ok(EgressResponse {
+                        status: 200,
+                        final_url: req.url,
+                        headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+                        content_type: Some("text/html".to_owned()),
+                        etag: None,
+                        body: Bytes::from_static(
+                            b"<html><body><main><h1>Moved</h1><p><a href=\"chapter2.html\">Next chapter</a></p></main></body></html>",
+                        ),
+                        protocol: "http/1.1".to_owned(),
+                        tls_backend: None,
+                        revalidated_304: false,
+                        provenance: OuterLayerProvenance::default(),
+                    });
+                }
+                if u == "https://a.c9.test/use-proxy" {
+                    return Ok(EgressResponse {
+                        status: 305,
+                        final_url: req.url,
+                        headers: vec![(
+                            "location".to_owned(),
+                            "https://b.c9.test/dir/new".to_owned(),
+                        )],
+                        content_type: None,
+                        etag: None,
+                        body: Bytes::new(),
+                        protocol: "http/1.1".to_owned(),
+                        tls_backend: None,
+                        revalidated_304: false,
+                        provenance: OuterLayerProvenance::default(),
+                    });
+                }
+                unreachable!("unexpected url {u}")
+            })
+        }
+    }
+
+    let url_policy = UrlValidationPolicy {
+        allowed_test_suffixes: vec![".c9.test".to_owned()],
+        ..UrlValidationPolicy::default()
+    };
+    let acq = Arc::new(
+        ZeroBypassAcquirer::new(
+            Arc::new(Redir305Transport),
+            LegalPolicyConfig::default(),
+            [13u8; 32].into(),
+            None,
+        )
+        .with_url_policy(url_policy),
+    );
+
+    // 1. Standalone MCP `athena_fetch` must propagate `res.final_url` into DOM base URL & meta.
+    let exec = DefaultMcpToolExecutor::new(Some(Arc::clone(&acq)), ParseBudget::default(), false);
+    let out = exec
+        .execute(
+            "athena_fetch",
+            &json!({ "url": "https://a.c9.test/old", "format": "toon" }),
+            &AuthenticatedTenant("tenant-mcp".to_owned()),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("mcp fetch");
+    assert_eq!(out.status_code, 200);
+    assert_eq!(
+        out.payload["meta"]["final_url"],
+        "https://b.c9.test/dir/new"
+    );
+    let aae_text = out.payload["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        aae_text.contains("https://b.c9.test/dir/new"),
+        "MCP athena_fetch must resolve relative links against final_url, got: {aae_text}"
+    );
+
+    // 2. Non-redirect 305 Use Proxy must fail closed as HttpError (not follow Location).
+    let r305 = acq
+        .fetch(
+            "https://a.c9.test/use-proxy",
+            FetchOptions::new(Purpose::AiInput, "t305"),
+        )
+        .await;
+    assert_eq!(r305.status, AcquisitionStatus::HttpError);
+    assert_eq!(r305.http_status, 305);
+}
+
+#[tokio::test]
+async fn phase1_review_ag_ui_client_disconnect_cancels_inflight_scrape() {
+    use std::sync::atomic::AtomicBool;
+
+    struct SlowCancelFetcher {
+        started: Arc<Notify>,
+        completed: Arc<AtomicBool>,
+    }
+    impl PageFetcher for SlowCancelFetcher {
+        fn resolve_dns<'a>(
+            &'a self,
+            _: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, GatewayResult<Vec<SocketAddr>>> {
+            Box::pin(async move {
+                Ok(vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                    port,
+                )])
+            })
+        }
+        fn fetch_page<'a>(
+            &'a self,
+            url: &'a str,
+            _: &'a str,
+            _: bool,
+        ) -> BoxFuture<'a, GatewayResult<FetchedPage>> {
+            let started = Arc::clone(&self.started);
+            let completed = Arc::clone(&self.completed);
+            let u = url.to_owned();
+            Box::pin(async move {
+                started.notify_waiters();
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                completed.store(true, Ordering::Release);
+                Ok(FetchedPage {
+                    final_url: u,
+                    status_code: 200,
+                    content_type: "text/html".to_owned(),
+                    body: b"<html><body>done</body></html>".to_vec(),
+                    headers: HashMap::new(),
+                    rights_state: "R2AiInputRagOnly".to_owned(),
+                    from_cache: false,
+                    cost_micro_usd: 0,
+                    receipt_signed: false,
+                })
+            })
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    let completed = Arc::new(AtomicBool::new(false));
+    let fetcher = Arc::new(SlowCancelFetcher {
+        started: Arc::clone(&started),
+        completed: Arc::clone(&completed),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let cfg = GatewayHttpConfig::new(
+        addr.to_string(),
+        HostAllowlistPolicy::new(vec![addr.to_string()]).expect("host"),
+        AuthConfig::new(TEST_SECRET.to_vec(), 300).expect("auth"),
+        TimeoutPolicy::default(),
+    )
+    .expect("cfg");
+    let engine = Arc::new(GatewayEngine::new(fetcher));
+    let handle = GatewayHttpHandle::start_with_listener(listener, cfg, engine).expect("start");
+    let tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-agui-cancel", current_unix_secs());
+
+    {
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        let body = r#"{"url":"https://slow.example.org/page"}"#;
+        let req = format!(
+            "POST /v2/ag-ui/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.expect("read initial SSE");
+        assert!(n > 0);
+        // Drop TCP socket immediately before the 350ms scrape completes.
+    }
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(
+        !completed.load(Ordering::Acquire),
+        "AG-UI in-flight scrape must be cancelled immediately when SSE client disconnects"
+    );
+    handle.shutdown().await;
+}

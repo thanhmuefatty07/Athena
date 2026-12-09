@@ -54,9 +54,12 @@ impl AuthConfig {
     /// both `/mcp` and `/v2/*` with duplicate-header and conflicting-tenant checks.
     pub fn with_static_bearer_token(mut self, token: impl Into<String>) -> McpResult<Self> {
         let token = token.into();
-        if token.len() < MIN_AUTH_SECRET_BYTES {
+        if token.trim().len() < MIN_AUTH_SECRET_BYTES
+            || token.trim() != token
+            || token.bytes().any(|b| b.is_ascii_control())
+        {
             return Err(McpError::InvalidConfig(format!(
-                "static bearer token must be at least {MIN_AUTH_SECRET_BYTES} bytes"
+                "static bearer token must be at least {MIN_AUTH_SECRET_BYTES} non-whitespace ASCII bytes without control characters"
             )));
         }
         self.static_bearer_token = Some(token);

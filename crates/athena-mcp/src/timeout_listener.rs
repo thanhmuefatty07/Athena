@@ -138,6 +138,7 @@ pub struct BoundedTimeoutStream {
     is_head_request: bool,
     resp_write_state: ResponseWriteState,
     resp_hdr_buf: Vec<u8>,
+    h2_next_deadline: Option<Instant>,
     deadline: Option<Pin<Box<Sleep>>>,
     _conn_permit: Option<OwnedSemaphorePermit>,
 }
@@ -170,6 +171,7 @@ impl BoundedTimeoutStream {
             is_head_request: false,
             resp_write_state: ResponseWriteState::Idle,
             resp_hdr_buf: Vec::new(),
+            h2_next_deadline: None,
             deadline: Some(Box::pin(tokio::time::sleep_until(
                 Instant::now() + header_timeout,
             ))),
@@ -228,7 +230,9 @@ impl BoundedTimeoutStream {
                     if self.h2_match_len == H2_CLIENT_PREFACE.len() {
                         self.phase = StreamReadPhase::Http2Active;
                         self.h2_possible = false;
-                        self.deadline = None;
+                        let target = Instant::now() + self.keep_alive_timeout;
+                        self.h2_next_deadline = Some(target);
+                        self.deadline = Some(Box::pin(tokio::time::sleep_until(target)));
                         self.resp_hdr_buf.clear();
                         return Ok(());
                     }
@@ -252,7 +256,10 @@ impl BoundedTimeoutStream {
     }
 
     fn observe_response_bytes(&mut self, mut bytes: &[u8]) {
-        if self.phase != StreamReadPhase::HeadersComplete {
+        if !matches!(
+            self.phase,
+            StreamReadPhase::HeadersComplete | StreamReadPhase::KeepAliveIdle
+        ) {
             return;
         }
         while !bytes.is_empty() {
@@ -431,9 +438,8 @@ impl BoundedTimeoutStream {
         match self.phase {
             StreamReadPhase::ReadingHeaders => "http header read timeout (F-MCP-03)",
             StreamReadPhase::KeepAliveIdle => "http keep-alive idle timeout (F-MCP-03)",
-            StreamReadPhase::HeadersComplete | StreamReadPhase::Http2Active => {
-                "http stream timeout (F-MCP-03)"
-            }
+            StreamReadPhase::HeadersComplete => "http stream timeout (F-MCP-03)",
+            StreamReadPhase::Http2Active => "http2 idle timeout (F-MCP-03)",
         }
     }
 
@@ -515,7 +521,57 @@ impl AsyncRead for BoundedTimeoutStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if self.phase == StreamReadPhase::Http2Active {
-            return Pin::new(&mut self.inner).poll_read(cx, buf);
+            if let Some(deadline) = self.deadline.as_mut()
+                && deadline.as_mut().poll(cx).is_ready()
+            {
+                let now = Instant::now();
+                if let Some(target) = self.h2_next_deadline
+                    && target > now
+                {
+                    let mut sleep = Box::pin(tokio::time::sleep_until(target));
+                    let _ = sleep.as_mut().poll(cx);
+                    self.deadline = Some(sleep);
+                } else {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        self.timeout_message(),
+                    )));
+                }
+            }
+            let before = buf.filled().len();
+            return match Pin::new(&mut self.inner).poll_read(cx, buf) {
+                Poll::Ready(Ok(())) => {
+                    if buf.filled().len() > before {
+                        let target = Instant::now() + self.keep_alive_timeout;
+                        self.h2_next_deadline = Some(target);
+                        let mut sleep = Box::pin(tokio::time::sleep_until(target));
+                        let _ = sleep.as_mut().poll(cx);
+                        self.deadline = Some(sleep);
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    if let Some(deadline) = self.deadline.as_mut()
+                        && deadline.as_mut().poll(cx).is_ready()
+                    {
+                        let now = Instant::now();
+                        if let Some(target) = self.h2_next_deadline
+                            && target > now
+                        {
+                            let mut sleep = Box::pin(tokio::time::sleep_until(target));
+                            let _ = sleep.as_mut().poll(cx);
+                            self.deadline = Some(sleep);
+                        } else {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                self.timeout_message(),
+                            )));
+                        }
+                    }
+                    Poll::Pending
+                }
+            };
         }
 
         if self.phase == StreamReadPhase::HeadersComplete
@@ -560,6 +616,11 @@ impl AsyncRead for BoundedTimeoutStream {
                             if let Err(err) = self.advance_header_terminator(&newly_read) {
                                 return Poll::Ready(Err(err));
                             }
+                            if self.phase == StreamReadPhase::Http2Active
+                                && let Some(deadline) = self.deadline.as_mut()
+                            {
+                                let _ = deadline.as_mut().poll(cx);
+                            }
                         }
                         StreamReadPhase::HeadersComplete | StreamReadPhase::Http2Active => {}
                     }
@@ -591,11 +652,22 @@ impl AsyncWrite for BoundedTimeoutStream {
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = res
             && n > 0
-            && self.phase == StreamReadPhase::HeadersComplete
         {
-            self.observe_response_bytes(&buf[..n]);
-            if self.resp_write_state == ResponseWriteState::Complete {
-                self.arm_keep_alive_deadline(cx);
+            match self.phase {
+                StreamReadPhase::Http2Active => {
+                    self.h2_next_deadline = Some(Instant::now() + self.keep_alive_timeout);
+                }
+                StreamReadPhase::HeadersComplete | StreamReadPhase::KeepAliveIdle => {
+                    if self.phase == StreamReadPhase::KeepAliveIdle {
+                        self.phase = StreamReadPhase::HeadersComplete;
+                        self.deadline = None;
+                    }
+                    self.observe_response_bytes(&buf[..n]);
+                    if self.resp_write_state == ResponseWriteState::Complete {
+                        self.arm_keep_alive_deadline(cx);
+                    }
+                }
+                StreamReadPhase::ReadingHeaders => {}
             }
         }
         res
@@ -621,21 +693,32 @@ impl AsyncWrite for BoundedTimeoutStream {
         let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         if let Poll::Ready(Ok(mut remaining)) = res
             && remaining > 0
-            && self.phase == StreamReadPhase::HeadersComplete
         {
-            for slice in bufs {
-                if remaining == 0 {
-                    break;
+            match self.phase {
+                StreamReadPhase::Http2Active => {
+                    self.h2_next_deadline = Some(Instant::now() + self.keep_alive_timeout);
                 }
-                let data: &[u8] = slice;
-                let take = remaining.min(data.len());
-                if take > 0 {
-                    self.observe_response_bytes(&data[..take]);
-                    remaining -= take;
+                StreamReadPhase::HeadersComplete | StreamReadPhase::KeepAliveIdle => {
+                    if self.phase == StreamReadPhase::KeepAliveIdle {
+                        self.phase = StreamReadPhase::HeadersComplete;
+                        self.deadline = None;
+                    }
+                    for slice in bufs {
+                        if remaining == 0 {
+                            break;
+                        }
+                        let data: &[u8] = slice;
+                        let take = remaining.min(data.len());
+                        if take > 0 {
+                            self.observe_response_bytes(&data[..take]);
+                            remaining -= take;
+                        }
+                    }
+                    if self.resp_write_state == ResponseWriteState::Complete {
+                        self.arm_keep_alive_deadline(cx);
+                    }
                 }
-            }
-            if self.resp_write_state == ResponseWriteState::Complete {
-                self.arm_keep_alive_deadline(cx);
+                StreamReadPhase::ReadingHeaders => {}
             }
         }
         res

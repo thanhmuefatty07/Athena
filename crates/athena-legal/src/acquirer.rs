@@ -551,7 +551,7 @@ impl ZeroBypassAcquirer {
                 match res {
                     Ok(resp) => {
                         let code = resp.status;
-                        if (300..400).contains(&code) && code != 304 {
+                        if matches!(code, 301 | 302 | 303 | 307 | 308) {
                             let loc = resp
                                 .headers
                                 .iter()
@@ -1106,6 +1106,18 @@ impl ZeroBypassAcquirer {
                             .as_deref()
                             .and_then(|u| Url::parse(u).ok())
                             .unwrap_or_else(|| parsed_url.clone());
+                        if let Some(final_host) = cached_final_url.host_str()
+                            && self.is_gated_host(&final_host.to_ascii_lowercase())
+                        {
+                            return self.finalize_denied(
+                                cached_final_url.as_str(),
+                                Some(&cached_final_url),
+                                &opts,
+                                AcquisitionStatus::AbstainedGatedExclusive,
+                                451,
+                                &HashMap::new(),
+                            );
+                        }
                         let body_vec = entry.body.to_vec();
                         let saved = body_vec.len();
                         self.record_ledger(
@@ -1206,7 +1218,7 @@ impl ZeroBypassAcquirer {
                     hop_resp.etag.as_deref(),
                 );
 
-                if (300..400).contains(&hop_code) && hop_code != 304 {
+                if matches!(hop_code, 301 | 302 | 303 | 307 | 308) {
                     self.rate
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)

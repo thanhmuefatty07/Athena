@@ -347,9 +347,12 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
                     "required bearer token env `{var}` is not set"
                 ))
             })?;
-            if tok.len() < MIN_AUTH_SECRET_BYTES {
+            if tok.trim().len() < MIN_AUTH_SECRET_BYTES
+                || tok.trim() != tok
+                || tok.bytes().any(|b| b.is_ascii_control())
+            {
                 return Err(GatewayError::InvalidRequest(format!(
-                    "bearer token env `{var}` must be at least {MIN_AUTH_SECRET_BYTES} bytes"
+                    "bearer token env `{var}` must be at least {MIN_AUTH_SECRET_BYTES} non-whitespace bytes without control characters"
                 )));
             }
             Some(tok)

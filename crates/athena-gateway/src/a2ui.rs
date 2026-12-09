@@ -132,6 +132,8 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
     let mut defined_ids: HashSet<String> = HashSet::new();
     let mut begin_roots: Vec<String> = Vec::new();
     let mut saw_surface_update = false;
+    let mut data_model = serde_json::Map::new();
+    let mut bound_components: Vec<(String, serde_json::Map<String, Value>)> = Vec::new();
 
     for (idx, msg) in messages.iter().enumerate() {
         let Some(obj) = msg.as_object() else {
@@ -208,11 +210,14 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
                                 "A2UI component `{cid}` must specify exactly one component type"
                             )));
                         }
-                        for comp_type in comp_spec.keys() {
+                        for (comp_type, comp_props) in comp_spec {
                             if !ALLOWED_A2UI_COMPONENTS.contains(&comp_type.as_str()) {
                                 return Err(GatewayError::Forbidden(format!(
                                     "A2UI component type `{comp_type}` is not in the standard allowlist"
                                 )));
+                            }
+                            if let Some(props_obj) = comp_props.as_object() {
+                                bound_components.push((comp_type.clone(), props_obj.clone()));
                             }
                         }
                     }
@@ -230,10 +235,13 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
                             )
                         })?;
                     validate_identifier(surface_id, "surfaceId")?;
-                    if !dm.contains_key("contents") {
+                    let Some(contents_val) = dm.get("contents") else {
                         return Err(GatewayError::InvalidRequest(
                             "DataModelUpdate missing `contents`".to_owned(),
                         ));
+                    };
+                    if let Some(entries) = contents_val.as_array() {
+                        apply_data_model_entries(&mut data_model, entries, 0);
                     }
                 }
                 "beginRendering" | "BeginRendering" => {
@@ -288,6 +296,10 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
                 )));
             }
         }
+    }
+
+    for (comp_type, props) in &bound_components {
+        validate_component_bound_urls(comp_type, props, &data_model)?;
     }
 
     Ok(total_components)
@@ -393,7 +405,12 @@ fn validate_value_safety(
                 let child_in_dm = in_data_model || low == "datamodelupdate";
                 let child_strict = if low == "surfaceupdate" {
                     true
-                } else if in_data_model && low == "valuestring" {
+                } else if in_data_model
+                    && matches!(
+                        low.as_str(),
+                        "valuestring" | "value" | "valuemap" | "contents"
+                    )
+                {
                     entry_key_is_url || strict_field
                 } else {
                     strict_field || is_url_or_action_key(&low)
@@ -404,6 +421,127 @@ fn validate_value_safety(
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
     }
+}
+
+fn validate_strict_string_safety(s: &str) -> GatewayResult<()> {
+    let low = s.to_ascii_lowercase();
+    for pat in STRICT_PROP_PATTERNS {
+        if low.contains(pat) {
+            return Err(GatewayError::Forbidden(format!(
+                "A2UI bound URL/action rejected due to forbidden pattern `{pat}`"
+            )));
+        }
+    }
+    if has_inline_event_handler_attr(&low) {
+        return Err(GatewayError::Forbidden(
+            "A2UI bound URL/action rejected due to inline event handler pattern".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_safe_image_src(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || validate_strict_string_safety(trimmed).is_err() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("https://") || low.starts_with("http://") {
+        return true;
+    }
+    if let Some(rest) = low
+        .strip_prefix("data:image/png;base64,")
+        .or_else(|| low.strip_prefix("data:image/jpeg;base64,"))
+        .or_else(|| low.strip_prefix("data:image/jpg;base64,"))
+        .or_else(|| low.strip_prefix("data:image/webp;base64,"))
+    {
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    }
+    false
+}
+
+fn apply_data_model_entries(
+    target: &mut serde_json::Map<String, Value>,
+    entries: &[Value],
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    for item in entries {
+        let Some(entry) = item.as_object() else {
+            continue;
+        };
+        let Some(key) = entry.get("key").and_then(Value::as_str) else {
+            continue;
+        };
+        if key.is_empty() || FORBIDDEN_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        if let Some(s) = entry.get("valueString").and_then(Value::as_str) {
+            target.insert(key.to_owned(), Value::String(s.to_owned()));
+        } else if let Some(n) = entry.get("valueNumber") {
+            target.insert(key.to_owned(), n.clone());
+        } else if let Some(b) = entry.get("valueBoolean") {
+            target.insert(key.to_owned(), b.clone());
+        } else if let Some(vm) = entry.get("valueMap").and_then(Value::as_array) {
+            let mut nested = serde_json::Map::new();
+            apply_data_model_entries(&mut nested, vm, depth + 1);
+            target.insert(key.to_owned(), Value::Object(nested));
+        } else if let Some(v) = entry.get("value") {
+            target.insert(key.to_owned(), v.clone());
+        }
+    }
+}
+
+fn resolve_binding_value<'a>(
+    raw: &'a Value,
+    data_model: &'a serde_json::Map<String, Value>,
+) -> Option<&'a str> {
+    if let Some(s) = raw.as_str() {
+        return Some(s);
+    }
+    let obj = raw.as_object()?;
+    if let Some(lit) = obj.get("literalString").and_then(Value::as_str) {
+        return Some(lit);
+    }
+    let path = obj.get("path").and_then(Value::as_str)?;
+    let mut parts = path.split('/').filter(|p| !p.is_empty());
+    let first = parts.next()?;
+    let mut cursor = data_model.get(first)?;
+    for part in parts {
+        cursor = cursor.as_object()?.get(part)?;
+    }
+    cursor.as_str()
+}
+
+fn validate_component_bound_urls(
+    comp_type: &str,
+    props: &serde_json::Map<String, Value>,
+    data_model: &serde_json::Map<String, Value>,
+) -> GatewayResult<()> {
+    for (prop_k, prop_v) in props {
+        let low = prop_k.to_ascii_lowercase();
+        if !is_url_or_action_key(&low) {
+            continue;
+        }
+        if let Some(resolved) = resolve_binding_value(prop_v, data_model) {
+            validate_strict_string_safety(resolved)?;
+        }
+    }
+    if comp_type == "Image"
+        && let Some(raw_url_val) = props.get("url").or_else(|| props.get("src"))
+        && let Some(resolved) = resolve_binding_value(raw_url_val, data_model)
+        && !is_safe_image_src(resolved)
+    {
+        return Err(GatewayError::Forbidden(
+            "A2UI Image component resolved to an unsafe URL scheme".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Generates a validated declarative A2UI v0.8+ surface from extracted document fields.

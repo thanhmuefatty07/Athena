@@ -277,10 +277,13 @@ impl StyleSheet {
     }
 
     /// Resolves nested CSS `var(--name, fallback)` expressions against `:root` custom properties
-    /// with balanced-parenthesis matching, cycle/depth bounds, and an `8 KiB` output ceiling.
+    /// with balanced-parenthesis matching, exact call-stack cycle detection (handling both
+    /// prefix aliases like `--brand: var(--brand-500)` and mutual cycles like `--a <-> --b`),
+    /// depth/expansion budgets, and an `8 KiB` output ceiling.
     pub fn resolve_var(&self, val: &str) -> String {
         const MAX_VAR_EXPANSION_BYTES: usize = 8 * 1024;
-        const MAX_VAR_PASSES: usize = 16;
+        const MAX_VAR_DEPTH: usize = 16;
+        const MAX_VAR_EXPANSIONS: usize = 64;
 
         let trimmed = val.trim();
         if trimmed.len() > MAX_VAR_EXPANSION_BYTES {
@@ -289,59 +292,125 @@ impl StyleSheet {
         if !contains_var_call_ascii(trimmed) {
             return trimmed.to_owned();
         }
-        let mut out = trimmed.to_owned();
-        for _ in 0..MAX_VAR_PASSES {
-            let Some((start, open_paren, close_paren)) = find_first_balanced_var_call(&out) else {
+        let mut active: Vec<String> = Vec::new();
+        let mut expansions = 0usize;
+        let out = self
+            .resolve_var_inner(
+                trimmed,
+                &mut active,
+                0,
+                &mut expansions,
+                MAX_VAR_DEPTH,
+                MAX_VAR_EXPANSIONS,
+                MAX_VAR_EXPANSION_BYTES,
+            )
+            .unwrap_or_default();
+        if out.len() > MAX_VAR_EXPANSION_BYTES {
+            truncate_utf8(&out, MAX_VAR_EXPANSION_BYTES).to_owned()
+        } else {
+            out
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_var_inner(
+        &self,
+        input: &str,
+        active: &mut Vec<String>,
+        depth: usize,
+        expansions: &mut usize,
+        max_depth: usize,
+        max_expansions: usize,
+        max_bytes: usize,
+    ) -> Option<String> {
+        if depth > max_depth {
+            return None;
+        }
+        if !contains_var_call_ascii(input) {
+            return Some(truncate_utf8(input, max_bytes).to_owned());
+        }
+        let mut out = String::with_capacity(input.len().min(max_bytes));
+        let mut cursor = 0usize;
+        while cursor < input.len() && out.len() < max_bytes {
+            let slice = &input[cursor..];
+            let Some((rel_start, rel_open, rel_close)) = find_first_balanced_var_call(slice) else {
+                let rem = max_bytes.saturating_sub(out.len());
+                out.push_str(truncate_utf8(slice, rem));
                 break;
             };
-            let inner = out[open_paren + 1..close_paren].trim();
-            let (var_name, fallback) = split_top_level_comma(inner);
-            let var_name = var_name.trim();
-            let replacement = self
-                .vars
-                .get(var_name)
-                .map(String::as_str)
-                .or(fallback.map(str::trim))
-                .unwrap_or("");
-
-            if let Some(raw_val) = self.vars.get(var_name)
-                && raw_val.contains(var_name)
-            {
-                let safe_fb = fallback.map(str::trim).unwrap_or("");
-                let new_len = start + safe_fb.len() + (out.len() - (close_paren + 1));
-                if new_len > MAX_VAR_EXPANSION_BYTES {
-                    break;
-                }
-                let mut next = String::with_capacity(new_len);
-                next.push_str(&out[..start]);
-                next.push_str(safe_fb);
-                next.push_str(&out[close_paren + 1..]);
-                out = next;
-                continue;
-            }
-
-            let new_len = start
-                .saturating_add(replacement.len())
-                .saturating_add(out.len().saturating_sub(close_paren + 1));
-            if new_len > MAX_VAR_EXPANSION_BYTES {
-                let mut next = String::with_capacity(MAX_VAR_EXPANSION_BYTES);
-                next.push_str(&out[..start]);
-                let rem = MAX_VAR_EXPANSION_BYTES.saturating_sub(next.len());
-                next.push_str(truncate_utf8(replacement, rem));
-                out = next;
+            let prefix = &slice[..rel_start];
+            let rem_before = max_bytes.saturating_sub(out.len());
+            out.push_str(truncate_utf8(prefix, rem_before));
+            if out.len() >= max_bytes {
                 break;
             }
 
-            let mut next = String::with_capacity(new_len);
-            next.push_str(&out[..start]);
-            next.push_str(replacement);
-            next.push_str(&out[close_paren + 1..]);
-            out = next;
+            if *expansions >= max_expansions {
+                let rem = max_bytes.saturating_sub(out.len());
+                out.push_str(truncate_utf8(&slice[rel_start..=rel_close], rem));
+                cursor += rel_close + 1;
+                continue;
+            }
+            *expansions += 1;
+
+            let inner = slice[rel_open + 1..rel_close].trim();
+            let (var_name_raw, fallback_raw) = split_top_level_comma(inner);
+            let var_name = var_name_raw.trim();
+
+            let mut cyclic_failure = false;
+            let resolved_var: Option<String> = if let Some(raw_val) = self.vars.get(var_name) {
+                if active.iter().any(|k| k == var_name) {
+                    cyclic_failure = true;
+                    None
+                } else {
+                    active.push(var_name.to_owned());
+                    let inner_res = self.resolve_var_inner(
+                        raw_val.trim(),
+                        active,
+                        depth + 1,
+                        expansions,
+                        max_depth,
+                        max_expansions,
+                        max_bytes,
+                    );
+                    active.pop();
+                    if inner_res.is_none() {
+                        cyclic_failure = true;
+                    }
+                    inner_res
+                }
+            } else {
+                None
+            };
+
+            let replacement = match resolved_var {
+                Some(v) => v,
+                None => match fallback_raw.map(str::trim) {
+                    Some(fb) => self
+                        .resolve_var_inner(
+                            fb,
+                            active,
+                            depth + 1,
+                            expansions,
+                            max_depth,
+                            max_expansions,
+                            max_bytes,
+                        )
+                        .unwrap_or_default(),
+                    None => {
+                        if cyclic_failure && !active.is_empty() {
+                            return None;
+                        }
+                        String::new()
+                    }
+                },
+            };
+
+            let rem_after = max_bytes.saturating_sub(out.len());
+            out.push_str(truncate_utf8(&replacement, rem_after));
+            cursor += rel_close + 1;
         }
-        if out.len() > MAX_VAR_EXPANSION_BYTES {
-            out = truncate_utf8(&out, MAX_VAR_EXPANSION_BYTES).to_owned();
-        }
-        out
+        Some(out)
     }
 
     /// Collects matching stylesheet declarations + inline declarations for a node into [`ComputedHint`].
@@ -1143,14 +1212,37 @@ pub fn extract_design_tokens_from_html(html: &str) -> ExtractedCssTokens {
     let mut cursor = 0usize;
     while let Some(rel) = lower[cursor..].find("<style") {
         let start_tag = cursor + rel;
+        let after_name = start_tag + "<style".len();
+        let valid_tag_boundary = lower
+            .as_bytes()
+            .get(after_name)
+            .is_some_and(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace());
+        if !valid_tag_boundary {
+            cursor = after_name;
+            continue;
+        }
         let Some(open_end_rel) = html[start_tag..].find('>') else {
             break;
         };
         let content_start = start_tag + open_end_rel + 1;
-        let Some(close_rel) = lower[content_start..].find("</style") else {
+        let mut search_close = content_start;
+        let mut found_close: Option<usize> = None;
+        while let Some(close_rel) = lower[search_close..].find("</style") {
+            let candidate = search_close + close_rel;
+            let after_close = candidate + "</style".len();
+            let close_ok = lower
+                .as_bytes()
+                .get(after_close)
+                .is_none_or(|&b| b == b'>' || b.is_ascii_whitespace());
+            if close_ok {
+                found_close = Some(candidate);
+                break;
+            }
+            search_close = after_close;
+        }
+        let Some(content_end) = found_close else {
             break;
         };
-        let content_end = content_start + close_rel;
         if html.is_char_boundary(content_start) && html.is_char_boundary(content_end) {
             style_blocks.push(&html[content_start..content_end]);
         }

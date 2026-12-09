@@ -164,7 +164,7 @@ async fn start_ag_ui_stream(
             return;
         }
 
-        let exec_res: GatewayResult<(String, Option<String>, Option<String>)> =
+        let work = async {
             if let Some(url) = req.url {
                 let formats = if req.formats.is_empty() {
                     vec!["markdown".to_owned()]
@@ -244,11 +244,20 @@ async fn start_ag_ui_stream(
                     Some("Athena Gateway Status".to_owned()),
                     None,
                 ))
-            };
+            }
+        };
+
+        let exec_res: GatewayResult<(String, Option<String>, Option<String>)> = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            res = work => res,
+        };
 
         match exec_res {
             Ok((tool_result_text, title, content_blake3)) => {
-                let summary_text = if tool_result_text.len() > 2_048 {
+                let summary_text = if tool_result_text.is_empty() {
+                    "Completed Athena acquisition step.".to_owned()
+                } else if tool_result_text.len() > 2_048 {
                     let mut cut = 2_048;
                     while cut > 0 && !tool_result_text.is_char_boundary(cut) {
                         cut -= 1;
