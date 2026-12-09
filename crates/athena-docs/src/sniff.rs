@@ -105,7 +105,7 @@ fn is_fast_text_html_ct(ct: &str) -> bool {
         && (cb.len() == 9 || matches!(cb[9], b';' | b' ' | b'\t'))
 }
 
-/// Zero-allocation `< 5 ns` fast-path HTML check.
+/// Zero-allocation `< 5 ns` fast-path HTML check, guaranteed consistent with [`sniff_format`].
 #[inline]
 #[must_use]
 pub fn sniff_is_html_fast(
@@ -113,8 +113,23 @@ pub fn sniff_is_html_fast(
     content_type: Option<&str>,
     filename_or_url: Option<&str>,
 ) -> bool {
-    // 1-byte guard rejects binary magic (`%`, `P`, 0xD0) in a single branch.
-    if let Some(&b0) = bytes.first()
+    // Ultra-fast 2-branch pass-through for `<...` + `text/html` (`< 3 ns/op`):
+    // leading `<` mathematically rules out `%PDF-`, `PK`, OLE2 `0xD0`, and embedded `%PDF-`.
+    if bytes.first() == Some(&b'<') && content_type.is_some_and(is_fast_text_html_ct) {
+        return true;
+    }
+    sniff_is_html_slow(bytes, content_type, filename_or_url)
+}
+
+#[cold]
+#[inline(never)]
+fn sniff_is_html_slow(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    filename_or_url: Option<&str>,
+) -> bool {
+    let first = bytes.first().copied();
+    if let Some(b0) = first
         && matches!(b0, b'%' | b'P' | 0xD0)
         && has_binary_doc_magic(bytes)
     {
@@ -122,13 +137,13 @@ pub fn sniff_is_html_fast(
     }
     if let Some(ct) = content_type {
         if is_fast_text_html_ct(ct) {
-            return true;
+            return first.is_none() || !has_embedded_pdf_header(bytes);
         }
         let mime = media_type_slice(ct);
         if mime.eq_ignore_ascii_case("text/html")
             || mime.eq_ignore_ascii_case("application/xhtml+xml")
         {
-            return true;
+            return first.is_none_or(|b| b == b'<') || !has_embedded_pdf_header(bytes);
         }
         if !mime.is_empty() && !mime.eq_ignore_ascii_case("application/octet-stream") {
             return false;
@@ -148,6 +163,10 @@ pub fn sniff_format(
     content_type: Option<&str>,
     filename_or_url: Option<&str>,
 ) -> DocumentFormat {
+    // 0. Ultra-fast 2-branch pass-through for `<...` + `text/html` (`< 3 ns/op`).
+    if bytes.first() == Some(&b'<') && content_type.is_some_and(is_fast_text_html_ct) {
+        return DocumentFormat::Html;
+    }
     // 1. Instant 1-byte-guarded binary magic-byte checks (zero allocation).
     if let Some(&b0) = bytes.first() {
         match b0 {
@@ -267,11 +286,7 @@ fn skip_bom_and_ws(bytes: &[u8], max_ws: usize) -> &[u8] {
 }
 
 #[inline]
-fn has_html_leading_prefix(bytes: &[u8]) -> bool {
-    let s = skip_bom_and_ws(bytes, 64);
-    if s.len() < 3 || s[0] != b'<' {
-        return false;
-    }
+fn matches_html_root_tag(s: &[u8]) -> bool {
     starts_with_ignore_ascii_case(s, b"<!doctype html")
         || starts_with_ignore_ascii_case(s, b"<html")
         || starts_with_ignore_ascii_case(s, b"<head")
@@ -286,7 +301,25 @@ fn has_html_leading_prefix(bytes: &[u8]) -> bool {
         || starts_with_ignore_ascii_case(s, b"<h1")
         || starts_with_ignore_ascii_case(s, b"<h2")
         || starts_with_ignore_ascii_case(s, b"<h3")
-        || starts_with_ignore_ascii_case(s, b"<!--")
+}
+
+#[inline]
+fn has_html_leading_prefix(bytes: &[u8]) -> bool {
+    let mut s = skip_bom_and_ws(bytes, 64);
+    if s.len() < 3 || s[0] != b'<' {
+        return false;
+    }
+    if starts_with_ignore_ascii_case(s, b"<!--") {
+        let probe = &s[4..s.len().min(516)];
+        let Some(end_rel) = probe.windows(3).position(|w| w == b"-->") else {
+            return false;
+        };
+        s = skip_bom_and_ws(&s[4 + end_rel + 3..], 64);
+        if s.len() < 3 || s[0] != b'<' {
+            return false;
+        }
+    }
+    matches_html_root_tag(s)
 }
 
 #[inline]
@@ -467,24 +500,31 @@ fn sniff_zip_container(
         let mut has_odf_content = false;
         let mut mimetype_idx: Option<usize> = None;
 
-        let inspect_limit = archive.len().min(256);
+        let inspect_limit = archive.len().min(1024);
         for i in 0..inspect_limit {
             if let Ok(entry) = archive.by_index_raw(i) {
                 let Ok(name) = entry.name() else {
                     continue;
                 };
                 let name = name.as_ref();
-                if name == "word/document.xml" || name.starts_with("word/") {
+                let nb = name.as_bytes();
+                if name.eq_ignore_ascii_case("word/document.xml")
+                    || starts_with_ignore_ascii_case(nb, b"word/")
+                {
                     has_word = true;
-                } else if name == "ppt/presentation.xml" || name.starts_with("ppt/slides/") {
+                } else if name.eq_ignore_ascii_case("ppt/presentation.xml")
+                    || starts_with_ignore_ascii_case(nb, b"ppt/slides/")
+                {
                     has_ppt = true;
-                } else if name == "xl/workbook.bin" {
+                } else if name.eq_ignore_ascii_case("xl/workbook.bin") {
                     has_xl_bin = true;
-                } else if name == "xl/workbook.xml" || name.starts_with("xl/worksheets/") {
+                } else if name.eq_ignore_ascii_case("xl/workbook.xml")
+                    || starts_with_ignore_ascii_case(nb, b"xl/worksheets/")
+                {
                     has_xl_xml = true;
-                } else if name == "content.xml" {
+                } else if name.eq_ignore_ascii_case("content.xml") {
                     has_odf_content = true;
-                } else if name == "mimetype" {
+                } else if name.eq_ignore_ascii_case("mimetype") {
                     mimetype_idx = Some(i);
                 }
             }

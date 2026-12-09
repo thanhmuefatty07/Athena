@@ -881,3 +881,93 @@ async fn html_8_fixture_recall_100pct_zero_ipi_and_zero_latency_regression() {
     assert_eq!(recalled, 8);
     assert_eq!(ipi_leaks, 0);
 }
+
+#[tokio::test]
+async fn e2e_docs_singleflight_coalescing_and_inline_xml_auto_routing() {
+    let fetcher = Arc::new(FixturePageFetcher::new());
+    let engine = Arc::new(GatewayEngine::new(fetcher));
+    let pdf = build_pdf_fixture();
+
+    // 1. 12 concurrent identical `extract_bytes` calls coalesce cleanly via `docs_flights`!
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        let eng = Arc::clone(&engine);
+        let bytes = pdf.clone();
+        handles.push(tokio::spawn(async move {
+            eng.extract_bytes_with_cache_control(
+                bytes,
+                "https://docs.example/coalesce.pdf",
+                None,
+                None,
+                &["toon".to_owned(), "markdown".to_owned()],
+                None,
+                true,
+                true,
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        let payload = h.await.expect("join").expect("extract ok");
+        assert_eq!(payload.document_format.as_deref(), Some("pdf"));
+        assert!(
+            payload
+                .markdown
+                .as_deref()
+                .unwrap_or("")
+                .contains("Quarterly Financial Brief")
+        );
+        assert!(payload.toon.is_some());
+    }
+
+    // 2. Sorted format cache key: `["markdown","toon"]` hits same cache key as `["toon","markdown"]`
+    let p1 = engine
+        .extract_bytes(
+            pdf.clone(),
+            "https://docs.example/order.pdf",
+            None,
+            None,
+            &["toon".to_owned(), "markdown".to_owned()],
+            None,
+            true,
+        )
+        .await
+        .expect("first extract");
+    let p2 = engine
+        .extract_bytes(
+            pdf,
+            "https://docs.example/order.pdf",
+            None,
+            None,
+            &["markdown".to_owned(), "toon".to_owned()],
+            None,
+            true,
+        )
+        .await
+        .expect("cached extract");
+    assert!(
+        Arc::ptr_eq(&p1, &p2),
+        "format order must share canonical docs cache entry"
+    );
+
+    // 3. Inline `<?xml ...?>` sent in `html` field without `content_type`/`filename` routes to XML parser!
+    let gw = start_gateway(Arc::clone(&engine)).await;
+    let (st_xml, body_xml) = http_post_json(
+        gw.addr,
+        "/v2/extract",
+        &json!({
+            "html": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed><title>Inline XML Auto</title><entry>Zero-XXE Parsed</entry></feed>",
+            "baseUrl": "https://docs.example/feed"
+        }),
+    )
+    .await;
+    assert_eq!(st_xml, 200, "body={body_xml}");
+    assert_eq!(body_xml["data"]["metadata"]["documentFormat"], json!("xml"));
+    assert!(
+        body_xml["data"]["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Zero-XXE Parsed"),
+        "body={body_xml}"
+    );
+}

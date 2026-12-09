@@ -20,32 +20,128 @@ pub struct OfficeParseOutcome {
 // DOCX (word/document.xml + docProps/core.xml + word/_rels/document.xml.rels)
 // ============================================================================
 
+#[derive(Debug, Clone, Default)]
+struct DocxStyleDef {
+    based_on: Option<String>,
+    explicit_vanish: Option<bool>,
+    explicit_zero_size: Option<bool>,
+    outline_level: Option<u8>,
+}
+
+#[derive(Debug, Default)]
+struct DocxStyleMap {
+    styles: HashMap<String, DocxStyleDef>,
+}
+
+impl DocxStyleMap {
+    fn is_hidden(&self, style_id: &str) -> bool {
+        let mut cur = Some(style_id);
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..32 {
+            let Some(id) = cur else { break };
+            if !visited.insert(id) {
+                break;
+            }
+            let Some(def) = self.styles.get(id) else {
+                break;
+            };
+            if let Some(v) = def.explicit_vanish {
+                return v;
+            }
+            if let Some(z) = def.explicit_zero_size {
+                return z;
+            }
+            cur = def.based_on.as_deref();
+        }
+        false
+    }
+
+    fn heading_level(&self, style_id: &str) -> Option<u8> {
+        if let Some(lvl) = heading_level_from_word_style(style_id) {
+            return Some(lvl);
+        }
+        let mut cur = Some(style_id);
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..32 {
+            let Some(id) = cur else { break };
+            if !visited.insert(id) {
+                break;
+            }
+            if let Some(lvl) = heading_level_from_word_style(id) {
+                return Some(lvl);
+            }
+            let Some(def) = self.styles.get(id) else {
+                break;
+            };
+            if let Some(lvl) = def.outline_level {
+                return Some(lvl);
+            }
+            cur = def.based_on.as_deref();
+        }
+        None
+    }
+}
+
+#[derive(Debug, Default)]
+struct DocxParaState {
+    text: String,
+    heading_level: Option<u8>,
+    is_list: bool,
+    style_hidden: bool,
+    links: Vec<u32>,
+    in_p_pr: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VMergeKind {
+    None,
+    Restart,
+    Continue,
+}
+
 pub fn parse_docx(bytes: &[u8], budget: &DocsBudget) -> DocsResult<OfficeParseOutcome> {
     let deadline = budget.deadline();
     let mut archive = SafeZipArchive::open(bytes, *budget, deadline, "docx")?;
     let mut builder = DocumentBuilder::new(*budget);
 
-    if let Some(core_bytes) = archive.read_entry_optional("docProps/core.xml")?
+    if let Some(core_bytes) = archive.read_entry_optional_ci("docProps/core.xml")?
         && let Some(title) = extract_dc_title(&core_bytes, budget, deadline, "docx")?
     {
         builder.set_title_if_empty(&title);
     }
 
+    let styles = if let Some(styles_bytes) = archive.read_entry_optional_ci("word/styles.xml")? {
+        parse_docx_styles_xml(&styles_bytes, budget, deadline)?
+    } else {
+        DocxStyleMap::default()
+    };
+
     let rels =
-        if let Some(rels_bytes) = archive.read_entry_optional("word/_rels/document.xml.rels")? {
+        if let Some(rels_bytes) = archive.read_entry_optional_ci("word/_rels/document.xml.rels")? {
             extract_ooxml_hyperlink_rels(&rels_bytes, budget, deadline, "docx")?
         } else {
             HashMap::new()
         };
 
-    let Some(doc_bytes) = archive.read_entry_optional("word/document.xml")? else {
-        return Err(DocsError::MalformedDocument {
-            format: "docx",
-            detail: "missing word/document.xml".to_owned(),
-        });
+    let doc_bytes = match archive.read_entry_optional_ci("word/document.xml")? {
+        Some(b) => b,
+        None => {
+            if let Some(root_rels) = archive.read_entry_optional_ci("_rels/.rels")?
+                && let Some(target) =
+                    resolve_ooxml_main_doc_target(&root_rels, budget, deadline, "docx")?
+                && let Some(b) = archive.read_entry_optional_ci(&target)?
+            {
+                b
+            } else {
+                return Err(DocsError::MalformedDocument {
+                    format: "docx",
+                    detail: "missing word/document.xml".to_owned(),
+                });
+            }
+        }
     };
 
-    parse_docx_document_xml(&doc_bytes, &rels, &mut builder, budget, deadline)?;
+    parse_docx_document_xml(&doc_bytes, &rels, &styles, &mut builder, budget, deadline)?;
     let (document, truncated) = builder.finish();
     Ok(OfficeParseOutcome {
         document,
@@ -53,9 +149,177 @@ pub fn parse_docx(bytes: &[u8], budget: &DocsBudget) -> DocsResult<OfficeParseOu
     })
 }
 
+fn resolve_ooxml_main_doc_target(
+    xml_bytes: &[u8],
+    budget: &DocsBudget,
+    deadline: ParseDeadline,
+    format: &'static str,
+) -> DocsResult<Option<String>> {
+    let (xml_str, _) = decode_xml_bytes(xml_bytes);
+    let mut reader = Reader::from_str(&xml_str);
+    let mut depth = 0usize;
+    loop {
+        deadline.check(format)?;
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::DocType(_)) => {
+                return Err(DocsError::XxeRejected {
+                    detail: "DTD/DOCTYPE declaration forbidden in _rels/.rels".to_owned(),
+                });
+            }
+            Ok(Event::Start(ref e)) => {
+                depth += 1;
+                if depth > budget.max_xml_depth {
+                    break;
+                }
+                if e.local_name().as_ref() == "Relationship"
+                    && attr_val_by_local(e, "Type").is_some_and(|t| t.ends_with("/officeDocument"))
+                    && let Some(target) = attr_val_by_local(e, "Target")
+                {
+                    let cleaned = target.trim_start_matches('/');
+                    if !cleaned.is_empty() {
+                        return Ok(Some(cleaned.to_owned()));
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == "Relationship"
+                    && attr_val_by_local(e, "Type").is_some_and(|t| t.ends_with("/officeDocument"))
+                    && let Some(target) = attr_val_by_local(e, "Target")
+                {
+                    let cleaned = target.trim_start_matches('/');
+                    if !cleaned.is_empty() {
+                        return Ok(Some(cleaned.to_owned()));
+                    }
+                }
+            }
+            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn parse_docx_styles_xml(
+    xml_bytes: &[u8],
+    budget: &DocsBudget,
+    deadline: ParseDeadline,
+) -> DocsResult<DocxStyleMap> {
+    let (xml_str, _) = decode_xml_bytes(xml_bytes);
+    let mut reader = Reader::from_str(&xml_str);
+    let mut depth = 0usize;
+    let mut events_seen = 0usize;
+    let mut map = DocxStyleMap::default();
+    let mut cur_id: Option<String> = None;
+    let mut cur_def = DocxStyleDef::default();
+    let mut in_r_pr = false;
+    let mut in_p_pr = false;
+
+    loop {
+        events_seen += 1;
+        if events_seen & 1023 == 0 {
+            deadline.check("docx")?;
+        }
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::DocType(_)) => {
+                return Err(DocsError::XxeRejected {
+                    detail: "DTD/DOCTYPE declaration forbidden in word/styles.xml".to_owned(),
+                });
+            }
+            Ok(Event::Start(ref e)) => {
+                depth += 1;
+                if depth > budget.max_xml_depth {
+                    return Err(DocsError::MalformedDocument {
+                        format: "docx",
+                        detail: format!("XML nesting exceeded max depth {}", budget.max_xml_depth),
+                    });
+                }
+                match e.local_name().as_ref() {
+                    "style" => {
+                        cur_id = attr_val_by_local(e, "styleId");
+                        cur_def = DocxStyleDef::default();
+                        in_r_pr = false;
+                        in_p_pr = false;
+                    }
+                    "basedOn" if cur_id.is_some() => cur_def.based_on = attr_val_by_local(e, "val"),
+                    "rPr" if cur_id.is_some() && !in_p_pr => in_r_pr = true,
+                    "pPr" if cur_id.is_some() => in_p_pr = true,
+                    "outlineLvl" if in_p_pr => {
+                        if let Some(v) = attr_val_by_local(e, "val")
+                            && let Ok(lvl) = v.parse::<u8>()
+                            && lvl < 6
+                        {
+                            cur_def.outline_level = Some(lvl + 1);
+                        }
+                    }
+                    "vanish" | "webHidden" | "specVanish" if in_r_pr => {
+                        cur_def.explicit_vanish = Some(is_ooxml_bool_enabled(e));
+                    }
+                    "sz" | "szCs" if in_r_pr => {
+                        if let Some(v) = attr_val_by_local(e, "val")
+                            && let Ok(hp) = v.parse::<u32>()
+                        {
+                            cur_def.explicit_zero_size = Some(hp < 2);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+                "basedOn" if cur_id.is_some() => cur_def.based_on = attr_val_by_local(e, "val"),
+                "outlineLvl" if in_p_pr => {
+                    if let Some(v) = attr_val_by_local(e, "val")
+                        && let Ok(lvl) = v.parse::<u8>()
+                        && lvl < 6
+                    {
+                        cur_def.outline_level = Some(lvl + 1);
+                    }
+                }
+                "vanish" | "webHidden" | "specVanish" if in_r_pr => {
+                    cur_def.explicit_vanish = Some(is_ooxml_bool_enabled(e));
+                }
+                "sz" | "szCs" if in_r_pr => {
+                    if let Some(v) = attr_val_by_local(e, "val")
+                        && let Ok(hp) = v.parse::<u32>()
+                    {
+                        cur_def.explicit_zero_size = Some(hp < 2);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => {
+                depth = depth.saturating_sub(1);
+                match e.local_name().as_ref() {
+                    "rPr" => in_r_pr = false,
+                    "pPr" => in_p_pr = false,
+                    "style" => {
+                        if let Some(id) = cur_id.take() {
+                            map.styles.insert(id, std::mem::take(&mut cur_def));
+                        }
+                        in_r_pr = false;
+                        in_p_pr = false;
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) => {
+                return Err(DocsError::MalformedDocument {
+                    format: "docx",
+                    detail: format!("XML parse error in word/styles.xml: {e}"),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(map)
+}
+
 fn parse_docx_document_xml(
     xml_bytes: &[u8],
     rels: &HashMap<String, String>,
+    styles: &DocxStyleMap,
     builder: &mut DocumentBuilder,
     budget: &DocsBudget,
     deadline: ParseDeadline,
@@ -67,19 +331,17 @@ fn parse_docx_document_xml(
     let mut depth = 0usize;
     let mut events_seen = 0usize;
 
-    let mut in_paragraph = false;
-    let mut in_p_pr = false;
+    let mut para_stack: Vec<DocxParaState> = Vec::new();
     let mut in_run = false;
     let mut in_r_pr = false;
     let mut in_text = false;
     let mut in_deleted_depth = 0usize;
     let mut in_instr_depth = 0usize;
+    let mut mc_fallback_depth = 0usize;
 
-    let mut run_hidden = false;
-    let mut para_text = String::new();
-    let mut para_heading_level: Option<u8> = None;
-    let mut para_is_list = false;
-    let mut para_links: Vec<u32> = Vec::new();
+    let mut run_rstyle_hidden = false;
+    let mut run_explicit_vanish: Option<bool> = None;
+    let mut run_explicit_zero_sz: Option<bool> = None;
     let mut para_index = 0usize;
 
     let mut tbl_depth = 0usize;
@@ -91,7 +353,21 @@ fn parse_docx_document_xml(
     let mut cur_row_is_header = false;
     let mut cur_cell_text = String::new();
     let mut cur_cell_colspan = 1usize;
+    let mut cur_cell_vmerge = VMergeKind::None;
+    let mut vmerge_anchors: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut cur_row_col_cursor = 0usize;
     let mut table_index = 0usize;
+
+    let is_run_hidden =
+        |pstack: &[DocxParaState], rsh: bool, ev: Option<bool>, ez: Option<bool>| {
+            if ev == Some(true) || ez == Some(true) {
+                return true;
+            }
+            if ev == Some(false) {
+                return false;
+            }
+            rsh || pstack.last().is_some_and(|p| p.style_hidden)
+        };
 
     loop {
         events_seen += 1;
@@ -113,7 +389,15 @@ fn parse_docx_document_xml(
                         detail: format!("XML nesting exceeded max depth {}", budget.max_xml_depth),
                     });
                 }
-                match e.local_name().as_ref() {
+                let local = e.local_name();
+                if local.as_ref() == "Fallback" {
+                    mc_fallback_depth += 1;
+                    continue;
+                }
+                if mc_fallback_depth > 0 {
+                    continue;
+                }
+                match local.as_ref() {
                     "del" | "moveFrom" => {
                         in_deleted_depth += 1;
                         builder.record_ipi_blocked(1);
@@ -123,64 +407,94 @@ fn parse_docx_document_xml(
                         tbl_depth += 1;
                         if tbl_depth == 1 {
                             cur_table_rows.clear();
+                            vmerge_anchors.clear();
                         }
                     }
                     "tr" if tbl_depth == 1 => {
                         cur_row_cells.clear();
                         cur_row_is_header = false;
+                        cur_row_col_cursor = 0;
                     }
                     "trPr" if tbl_depth == 1 => in_tr_pr = true,
                     "tc" if tbl_depth == 1 => {
                         in_tc = true;
                         cur_cell_text.clear();
                         cur_cell_colspan = 1;
+                        cur_cell_vmerge = VMergeKind::None;
                     }
                     "tcPr" if tbl_depth == 1 && in_tc => in_tc_pr = true,
-                    "p" => {
-                        in_paragraph = true;
-                        para_text.clear();
-                        para_heading_level = None;
-                        para_is_list = false;
-                        para_links.clear();
+                    "p" => para_stack.push(DocxParaState::default()),
+                    "pPr" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.in_p_pr = true;
+                        }
                     }
-                    "pPr" if in_paragraph => in_p_pr = true,
-                    "numPr" if in_p_pr => para_is_list = true,
-                    "hyperlink" if in_paragraph => {
-                        if let Some(rid) = attr_val_by_local(e, "id")
+                    "numPr" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr
+                        {
+                            p.is_list = true;
+                        }
+                    }
+                    "hyperlink" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && let Some(rid) = attr_val_by_local(e, "id")
                             && let Some(target) = rels.get(&rid)
                             && let Some(lid) = builder.register_link(target)
-                            && !para_links.contains(&lid)
+                            && !p.links.contains(&lid)
                         {
-                            para_links.push(lid);
+                            p.links.push(lid);
                         }
                     }
-                    "r" if in_paragraph => {
+                    "r" if !para_stack.is_empty() => {
                         in_run = true;
-                        run_hidden = false;
+                        run_rstyle_hidden = false;
+                        run_explicit_vanish = None;
+                        run_explicit_zero_sz = None;
                     }
-                    "rPr" if in_run && !in_p_pr => in_r_pr = true,
-                    "t" if in_run && !in_p_pr => in_text = true,
-                    "vanish" | "webHidden" | "specVanish" if in_r_pr => {
-                        if is_ooxml_bool_enabled(e) {
-                            run_hidden = true;
+                    "rPr" if in_run && para_stack.last().is_some_and(|p| !p.in_p_pr) => {
+                        in_r_pr = true;
+                    }
+                    "t" if in_run && para_stack.last().is_some_and(|p| !p.in_p_pr) => {
+                        in_text = true;
+                    }
+                    "rStyle" if in_r_pr => {
+                        if let Some(val) = attr_val_by_local(e, "val")
+                            && styles.is_hidden(&val)
+                        {
+                            run_rstyle_hidden = true;
                         }
+                    }
+                    "vanish" | "webHidden" | "specVanish" if in_r_pr => {
+                        run_explicit_vanish = Some(is_ooxml_bool_enabled(e));
                     }
                     "sz" | "szCs" if in_r_pr => {
-                        if is_ooxml_zero_size(e) {
-                            run_hidden = true;
+                        if let Some(v) = attr_val_by_local(e, "val")
+                            && let Ok(hp) = v.parse::<u32>()
+                        {
+                            run_explicit_zero_sz = Some(hp < 2);
                         }
                     }
-                    "pStyle" if in_p_pr => {
-                        if let Some(val) = attr_val_by_local(e, "val") {
-                            para_heading_level = heading_level_from_word_style(&val);
+                    "pStyle" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr
+                            && let Some(val) = attr_val_by_local(e, "val")
+                        {
+                            p.heading_level = styles.heading_level(&val);
+                            if styles.is_hidden(&val) {
+                                p.style_hidden = true;
+                            }
                         }
                     }
-                    "outlineLvl" if in_p_pr && para_heading_level.is_none() => {
-                        if let Some(val) = attr_val_by_local(e, "val")
+                    "outlineLvl" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr
+                            && p.heading_level.is_none()
+                            && let Some(val) = attr_val_by_local(e, "val")
                             && let Ok(lvl) = val.parse::<u8>()
                             && lvl < 6
                         {
-                            para_heading_level = Some(lvl + 1);
+                            p.heading_level = Some(lvl + 1);
                         }
                     }
                     "gridSpan" if in_tc_pr => {
@@ -190,99 +504,172 @@ fn parse_docx_document_xml(
                             cur_cell_colspan = span.clamp(1, budget.max_table_cols);
                         }
                     }
-                    "tblHeader" if in_tr_pr && is_ooxml_bool_enabled(e) => {
-                        cur_row_is_header = true;
+                    "vMerge" if in_tc_pr => {
+                        cur_cell_vmerge = match attr_val_by_local(e, "val").as_deref() {
+                            Some("restart") => VMergeKind::Restart,
+                            _ => VMergeKind::Continue,
+                        };
+                    }
+                    "tblHeader" if in_tr_pr && is_ooxml_bool_enabled(e) => cur_row_is_header = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if mc_fallback_depth > 0 {
+                    continue;
+                }
+                match e.local_name().as_ref() {
+                    "rStyle" if in_r_pr => {
+                        if let Some(val) = attr_val_by_local(e, "val")
+                            && styles.is_hidden(&val)
+                        {
+                            run_rstyle_hidden = true;
+                        }
+                    }
+                    "vanish" | "webHidden" | "specVanish" if in_r_pr => {
+                        run_explicit_vanish = Some(is_ooxml_bool_enabled(e));
+                    }
+                    "sz" | "szCs" if in_r_pr => {
+                        if let Some(v) = attr_val_by_local(e, "val")
+                            && let Ok(hp) = v.parse::<u32>()
+                        {
+                            run_explicit_zero_sz = Some(hp < 2);
+                        }
+                    }
+                    "pStyle" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr
+                            && let Some(val) = attr_val_by_local(e, "val")
+                        {
+                            p.heading_level = styles.heading_level(&val);
+                            if styles.is_hidden(&val) {
+                                p.style_hidden = true;
+                            }
+                        }
+                    }
+                    "outlineLvl" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr
+                            && p.heading_level.is_none()
+                            && let Some(val) = attr_val_by_local(e, "val")
+                            && let Ok(lvl) = val.parse::<u8>()
+                            && lvl < 6
+                        {
+                            p.heading_level = Some(lvl + 1);
+                        }
+                    }
+                    "numPr" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr
+                        {
+                            p.is_list = true;
+                        }
+                    }
+                    "gridSpan" if in_tc_pr => {
+                        if let Some(val) = attr_val_by_local(e, "val")
+                            && let Ok(span) = val.parse::<usize>()
+                        {
+                            cur_cell_colspan = span.clamp(1, budget.max_table_cols);
+                        }
+                    }
+                    "vMerge" if in_tc_pr => {
+                        cur_cell_vmerge = match attr_val_by_local(e, "val").as_deref() {
+                            Some("restart") => VMergeKind::Restart,
+                            _ => VMergeKind::Continue,
+                        };
+                    }
+                    "tblHeader" if in_tr_pr && is_ooxml_bool_enabled(e) => cur_row_is_header = true,
+                    "tab"
+                        if in_run
+                            && !is_run_hidden(
+                                &para_stack,
+                                run_rstyle_hidden,
+                                run_explicit_vanish,
+                                run_explicit_zero_sz,
+                            )
+                            && in_deleted_depth == 0
+                            && in_instr_depth == 0 =>
+                    {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.text.push('\t');
+                        }
+                    }
+                    "br" | "cr"
+                        if in_run
+                            && !is_run_hidden(
+                                &para_stack,
+                                run_rstyle_hidden,
+                                run_explicit_vanish,
+                                run_explicit_zero_sz,
+                            )
+                            && in_deleted_depth == 0
+                            && in_instr_depth == 0 =>
+                    {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.text.push(' ');
+                        }
                     }
                     _ => {}
                 }
             }
-            Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
-                "vanish" | "webHidden" | "specVanish" if in_r_pr => {
-                    if is_ooxml_bool_enabled(e) {
-                        run_hidden = true;
-                    }
-                }
-                "sz" | "szCs" if in_r_pr => {
-                    if is_ooxml_zero_size(e) {
-                        run_hidden = true;
-                    }
-                }
-                "pStyle" if in_p_pr => {
-                    if let Some(val) = attr_val_by_local(e, "val") {
-                        para_heading_level = heading_level_from_word_style(&val);
-                    }
-                }
-                "outlineLvl" if in_p_pr && para_heading_level.is_none() => {
-                    if let Some(val) = attr_val_by_local(e, "val")
-                        && let Ok(lvl) = val.parse::<u8>()
-                        && lvl < 6
-                    {
-                        para_heading_level = Some(lvl + 1);
-                    }
-                }
-                "numPr" if in_p_pr => para_is_list = true,
-                "gridSpan" if in_tc_pr => {
-                    if let Some(val) = attr_val_by_local(e, "val")
-                        && let Ok(span) = val.parse::<usize>()
-                    {
-                        cur_cell_colspan = span.clamp(1, budget.max_table_cols);
-                    }
-                }
-                "tblHeader" if in_tr_pr && is_ooxml_bool_enabled(e) => {
-                    cur_row_is_header = true;
-                }
-                "tab" if in_run && !run_hidden && in_deleted_depth == 0 && in_instr_depth == 0 => {
-                    para_text.push('\t');
-                }
-                "br" | "cr"
-                    if in_run && !run_hidden && in_deleted_depth == 0 && in_instr_depth == 0 =>
-                {
-                    para_text.push(' ');
-                }
-                _ => {}
-            },
             Ok(Event::End(ref e)) => {
                 depth = depth.saturating_sub(1);
-                match e.local_name().as_ref() {
-                    "del" | "moveFrom" => {
-                        in_deleted_depth = in_deleted_depth.saturating_sub(1);
-                    }
+                let local = e.local_name();
+                if local.as_ref() == "Fallback" {
+                    mc_fallback_depth = mc_fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if mc_fallback_depth > 0 {
+                    continue;
+                }
+                match local.as_ref() {
+                    "del" | "moveFrom" => in_deleted_depth = in_deleted_depth.saturating_sub(1),
                     "instrText" => in_instr_depth = in_instr_depth.saturating_sub(1),
                     "t" => in_text = false,
                     "rPr" => in_r_pr = false,
                     "r" => {
-                        if run_hidden {
+                        if is_run_hidden(
+                            &para_stack,
+                            run_rstyle_hidden,
+                            run_explicit_vanish,
+                            run_explicit_zero_sz,
+                        ) {
                             builder.record_ipi_blocked(1);
                         }
                         in_run = false;
                         in_r_pr = false;
                         in_text = false;
-                        run_hidden = false;
+                        run_rstyle_hidden = false;
+                        run_explicit_vanish = None;
+                        run_explicit_zero_sz = None;
                     }
-                    "pPr" => in_p_pr = false,
+                    "pPr" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.in_p_pr = false;
+                        }
+                    }
                     "p" => {
-                        in_paragraph = false;
-                        in_p_pr = false;
-                        let cleaned = collapse_inline_whitespace(&para_text);
+                        let Some(p) = para_stack.pop() else { continue };
+                        let cleaned = collapse_inline_whitespace(&p.text);
                         if !cleaned.is_empty() {
-                            if tbl_depth >= 1 && in_tc {
+                            if tbl_depth >= 1 && in_tc && para_stack.is_empty() {
                                 if !cur_cell_text.is_empty() {
                                     cur_cell_text.push(' ');
                                 }
                                 cur_cell_text.push_str(&cleaned);
                             } else {
                                 para_index += 1;
-                                if let Some(lvl) = para_heading_level {
+                                if let Some(lvl) = p.heading_level {
                                     builder.push_heading(
                                         lvl,
                                         &cleaned,
                                         &format!("docx/h{lvl}[{para_index}]"),
                                     );
-                                } else if para_is_list {
+                                } else if p.is_list {
                                     builder.push_paragraph_with_links(
                                         ChunkRole::ListItem,
                                         &cleaned,
-                                        std::mem::take(&mut para_links),
+                                        p.links,
                                         None,
                                         &format!("docx/li[{para_index}]"),
                                     );
@@ -290,27 +677,54 @@ fn parse_docx_document_xml(
                                     builder.push_paragraph_with_links(
                                         ChunkRole::Paragraph,
                                         &cleaned,
-                                        std::mem::take(&mut para_links),
+                                        p.links,
                                         None,
                                         &format!("docx/p[{para_index}]"),
                                     );
                                 }
                             }
                         }
-                        para_text.clear();
                     }
                     "tcPr" => in_tc_pr = false,
                     "tc" if tbl_depth == 1 => {
                         in_tc = false;
                         in_tc_pr = false;
-                        if cur_row_cells.len() < budget.max_table_cols {
+                        let col_start = cur_row_col_cursor;
+                        let span = cur_cell_colspan.clamp(1, budget.max_table_cols);
+                        cur_row_col_cursor = cur_row_col_cursor.saturating_add(span);
+                        if vmerge_anchors.len() < cur_row_col_cursor.min(budget.max_table_cols) {
+                            vmerge_anchors
+                                .resize(cur_row_col_cursor.min(budget.max_table_cols), None);
+                        }
+                        if cur_cell_vmerge == VMergeKind::Continue {
+                            if let Some(Some((ar, ac))) = vmerge_anchors.get(col_start).copied()
+                                && let Some(row) = cur_table_rows.get_mut(ar)
+                                && let Some(cell) = row.cells.get_mut(ac)
+                            {
+                                cell.rowspan = cell.rowspan.saturating_add(1).min(32);
+                                let cont = std::mem::take(&mut cur_cell_text);
+                                if !cont.is_empty() {
+                                    if !cell.text.is_empty() {
+                                        cell.text.push(' ');
+                                    }
+                                    cell.text.push_str(&cont);
+                                }
+                            }
+                        } else if cur_row_cells.len() < budget.max_table_cols {
                             let is_header = cur_row_is_header || cur_table_rows.is_empty();
+                            let row_idx = cur_table_rows.len();
+                            let cell_idx = cur_row_cells.len();
                             cur_row_cells.push(Cell {
                                 text: std::mem::take(&mut cur_cell_text),
                                 rowspan: 1,
-                                colspan: cur_cell_colspan,
+                                colspan: span,
                                 is_header,
                             });
+                            let anchor = (cur_cell_vmerge == VMergeKind::Restart)
+                                .then_some((row_idx, cell_idx));
+                            for c in col_start..cur_row_col_cursor.min(vmerge_anchors.len()) {
+                                vmerge_anchors[c] = anchor;
+                            }
                         }
                     }
                     "trPr" => in_tr_pr = false,
@@ -331,6 +745,7 @@ fn parse_docx_document_xml(
                                 std::mem::take(&mut cur_table_rows),
                                 &format!("docx/table[{table_index}]"),
                             );
+                            vmerge_anchors.clear();
                         }
                         tbl_depth = tbl_depth.saturating_sub(1);
                     }
@@ -338,19 +753,52 @@ fn parse_docx_document_xml(
                 }
             }
             Ok(Event::Text(ref t)) => {
-                if in_text && !run_hidden && in_deleted_depth == 0 && in_instr_depth == 0 {
-                    para_text.push_str(&t.xml10_content());
+                if mc_fallback_depth == 0
+                    && in_text
+                    && !is_run_hidden(
+                        &para_stack,
+                        run_rstyle_hidden,
+                        run_explicit_vanish,
+                        run_explicit_zero_sz,
+                    )
+                    && in_deleted_depth == 0
+                    && in_instr_depth == 0
+                    && let Some(p) = para_stack.last_mut()
+                {
+                    p.text.push_str(&t.xml10_content());
                 }
             }
             Ok(Event::CData(ref c)) => {
-                if in_text && !run_hidden && in_deleted_depth == 0 && in_instr_depth == 0 {
-                    para_text.push_str(&c.xml10_content());
+                if mc_fallback_depth == 0
+                    && in_text
+                    && !is_run_hidden(
+                        &para_stack,
+                        run_rstyle_hidden,
+                        run_explicit_vanish,
+                        run_explicit_zero_sz,
+                    )
+                    && in_deleted_depth == 0
+                    && in_instr_depth == 0
+                    && let Some(p) = para_stack.last_mut()
+                {
+                    p.text.push_str(&c.xml10_content());
                 }
             }
             Ok(Event::GeneralRef(ref r)) => {
                 let resolved = resolve_safe_xml_ref(r)?;
-                if in_text && !run_hidden && in_deleted_depth == 0 && in_instr_depth == 0 {
-                    para_text.push_str(&resolved);
+                if mc_fallback_depth == 0
+                    && in_text
+                    && !is_run_hidden(
+                        &para_stack,
+                        run_rstyle_hidden,
+                        run_explicit_vanish,
+                        run_explicit_zero_sz,
+                    )
+                    && in_deleted_depth == 0
+                    && in_instr_depth == 0
+                    && let Some(p) = para_stack.last_mut()
+                {
+                    p.text.push_str(&resolved);
                 }
             }
             Err(e) => {
@@ -362,7 +810,6 @@ fn parse_docx_document_xml(
             _ => {}
         }
     }
-
     Ok(())
 }
 
@@ -375,7 +822,7 @@ pub fn parse_pptx(bytes: &[u8], budget: &DocsBudget) -> DocsResult<OfficeParseOu
     let mut archive = SafeZipArchive::open(bytes, *budget, deadline, "pptx")?;
     let mut builder = DocumentBuilder::new(*budget);
 
-    if let Some(core_bytes) = archive.read_entry_optional("docProps/core.xml")?
+    if let Some(core_bytes) = archive.read_entry_optional_ci("docProps/core.xml")?
         && let Some(title) = extract_dc_title(&core_bytes, budget, deadline, "pptx")?
     {
         builder.set_title_if_empty(&title);
@@ -400,7 +847,7 @@ pub fn parse_pptx(bytes: &[u8], budget: &DocsBudget) -> DocsResult<OfficeParseOu
         if builder.is_truncated() {
             break;
         }
-        if let Some(slide_bytes) = archive.read_entry_optional(&entry_name)? {
+        if let Some(slide_bytes) = archive.read_entry_optional_ci(&entry_name)? {
             parse_pptx_slide_xml(slide_num, &slide_bytes, &mut builder, budget, deadline)?;
         }
     }
@@ -413,7 +860,8 @@ pub fn parse_pptx(bytes: &[u8], budget: &DocsBudget) -> DocsResult<OfficeParseOu
 }
 
 fn parse_slide_index(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix("ppt/slides/slide")?;
+    let lower = name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("ppt/slides/slide")?;
     let num = rest.strip_suffix(".xml")?;
     num.parse::<u32>().ok()
 }
@@ -431,7 +879,8 @@ fn parse_pptx_slide_xml(
     let mut events_seen = 0usize;
 
     let mut slide_heading_emitted = false;
-    let mut in_shape_hidden = false;
+    let mut container_hidden_stack: Vec<bool> = Vec::new();
+    let mut hidden_container_depth = 0usize;
     let mut shape_is_title = false;
     let mut in_para = false;
     let mut para_is_list = false;
@@ -449,6 +898,16 @@ fn parse_pptx_slide_xml(
     let mut cur_colspan = 1usize;
     let mut cur_rowspan = 1usize;
     let mut tbl_idx = 0usize;
+
+    let mark_top_hidden = |stack: &mut [bool], hd: &mut usize, b: &mut DocumentBuilder| {
+        if let Some(top) = stack.last_mut()
+            && !*top
+        {
+            *top = true;
+            *hd += 1;
+            b.record_ipi_blocked(1);
+        }
+    };
 
     loop {
         events_seen += 1;
@@ -471,16 +930,29 @@ fn parse_pptx_slide_xml(
                     });
                 }
                 match e.local_name().as_ref() {
-                    "sp" => {
-                        in_shape_hidden = false;
-                        shape_is_title = false;
+                    "sld" => {
+                        if let Some(show) = attr_val_by_local(e, "show")
+                            && (show == "0" || show.eq_ignore_ascii_case("false"))
+                        {
+                            builder.record_ipi_blocked(1);
+                            return Ok(());
+                        }
+                    }
+                    "sp" | "grpSp" | "graphicFrame" => {
+                        container_hidden_stack.push(false);
+                        if e.local_name().as_ref() == "sp" {
+                            shape_is_title = false;
+                        }
                     }
                     "cNvPr" => {
                         if let Some(h) = attr_val_by_local(e, "hidden")
                             && (h == "1" || h.eq_ignore_ascii_case("true"))
                         {
-                            in_shape_hidden = true;
-                            builder.record_ipi_blocked(1);
+                            mark_top_hidden(
+                                &mut container_hidden_stack,
+                                &mut hidden_container_depth,
+                                builder,
+                            );
                         }
                     }
                     "ph" => {
@@ -538,8 +1010,11 @@ fn parse_pptx_slide_xml(
                     if let Some(h) = attr_val_by_local(e, "hidden")
                         && (h == "1" || h.eq_ignore_ascii_case("true"))
                     {
-                        in_shape_hidden = true;
-                        builder.record_ipi_blocked(1);
+                        mark_top_hidden(
+                            &mut container_hidden_stack,
+                            &mut hidden_container_depth,
+                            builder,
+                        );
                     }
                 }
                 "ph" => {
@@ -557,7 +1032,9 @@ fn parse_pptx_slide_xml(
                         run_hidden = true;
                     }
                 }
-                "br" if in_para && !in_shape_hidden && !run_hidden => para_text.push(' '),
+                "br" if in_para && hidden_container_depth == 0 && !run_hidden => {
+                    para_text.push(' ');
+                }
                 _ => {}
             },
             Ok(Event::End(ref e)) => {
@@ -575,7 +1052,7 @@ fn parse_pptx_slide_xml(
                     "p" => {
                         in_para = false;
                         let cleaned = collapse_inline_whitespace(&para_text);
-                        if !cleaned.is_empty() && !in_shape_hidden {
+                        if !cleaned.is_empty() && hidden_container_depth == 0 {
                             if in_tbl && in_tc {
                                 if !cur_cell_text.is_empty() {
                                     cur_cell_text.push(' ');
@@ -635,7 +1112,7 @@ fn parse_pptx_slide_xml(
                     }
                     "tbl" => {
                         in_tbl = false;
-                        if !tbl_rows.is_empty() {
+                        if !tbl_rows.is_empty() && hidden_container_depth == 0 {
                             if !slide_heading_emitted {
                                 slide_heading_emitted = true;
                                 builder.push_heading(
@@ -650,28 +1127,34 @@ fn parse_pptx_slide_xml(
                                 std::mem::take(&mut tbl_rows),
                                 &format!("pptx/slide{slide_num}/table[{tbl_idx}]"),
                             );
+                        } else {
+                            tbl_rows.clear();
                         }
                     }
-                    "sp" => {
-                        in_shape_hidden = false;
-                        shape_is_title = false;
+                    "sp" | "grpSp" | "graphicFrame" => {
+                        if container_hidden_stack.pop().unwrap_or(false) {
+                            hidden_container_depth = hidden_container_depth.saturating_sub(1);
+                        }
+                        if e.local_name().as_ref() == "sp" {
+                            shape_is_title = false;
+                        }
                     }
                     _ => {}
                 }
             }
             Ok(Event::Text(ref t)) => {
-                if in_text && !in_shape_hidden && !run_hidden {
+                if in_text && hidden_container_depth == 0 && !run_hidden {
                     para_text.push_str(&t.xml10_content());
                 }
             }
             Ok(Event::CData(ref c)) => {
-                if in_text && !in_shape_hidden && !run_hidden {
+                if in_text && hidden_container_depth == 0 && !run_hidden {
                     para_text.push_str(&c.xml10_content());
                 }
             }
             Ok(Event::GeneralRef(ref r)) => {
                 let resolved = resolve_safe_xml_ref(r)?;
-                if in_text && !in_shape_hidden && !run_hidden {
+                if in_text && hidden_container_depth == 0 && !run_hidden {
                     para_text.push_str(&resolved);
                 }
             }
@@ -684,7 +1167,6 @@ fn parse_pptx_slide_xml(
             _ => {}
         }
     }
-
     Ok(())
 }
 
@@ -692,30 +1174,44 @@ fn parse_pptx_slide_xml(
 // ODT (content.xml + styles.xml + meta.xml)
 // ============================================================================
 
+#[derive(Debug, Clone, Default)]
+struct OdtStyleDef {
+    parent: Option<String>,
+    explicit_hidden: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+struct OdtBlockState {
+    heading_level: Option<u8>,
+    text: String,
+    links: Vec<u32>,
+}
+
 pub fn parse_odt(bytes: &[u8], budget: &DocsBudget) -> DocsResult<OfficeParseOutcome> {
     let deadline = budget.deadline();
     let mut archive = SafeZipArchive::open(bytes, *budget, deadline, "odt")?;
     let mut builder = DocumentBuilder::new(*budget);
 
-    if let Some(meta_bytes) = archive.read_entry_optional("meta.xml")?
+    if let Some(meta_bytes) = archive.read_entry_optional_ci("meta.xml")?
         && let Some(title) = extract_dc_title(&meta_bytes, budget, deadline, "odt")?
     {
         builder.set_title_if_empty(&title);
     }
 
-    let mut hidden_styles: HashSet<String> = HashSet::new();
-    if let Some(styles_bytes) = archive.read_entry_optional("styles.xml")? {
-        collect_odt_hidden_styles(&styles_bytes, &mut hidden_styles, budget, deadline)?;
+    let mut style_defs: HashMap<String, OdtStyleDef> = HashMap::new();
+    if let Some(styles_bytes) = archive.read_entry_optional_ci("styles.xml")? {
+        collect_odt_style_defs(&styles_bytes, &mut style_defs, budget, deadline)?;
     }
 
-    let Some(content_bytes) = archive.read_entry_optional("content.xml")? else {
+    let Some(content_bytes) = archive.read_entry_optional_ci("content.xml")? else {
         return Err(DocsError::MalformedDocument {
             format: "odt",
             detail: "missing content.xml".to_owned(),
         });
     };
 
-    collect_odt_hidden_styles(&content_bytes, &mut hidden_styles, budget, deadline)?;
+    collect_odt_style_defs(&content_bytes, &mut style_defs, budget, deadline)?;
+    let hidden_styles = resolve_odt_hidden_styles(&style_defs);
     parse_odt_content_xml(
         &content_bytes,
         &hidden_styles,
@@ -731,9 +1227,32 @@ pub fn parse_odt(bytes: &[u8], budget: &DocsBudget) -> DocsResult<OfficeParseOut
     })
 }
 
-fn collect_odt_hidden_styles(
+fn resolve_odt_hidden_styles(defs: &HashMap<String, OdtStyleDef>) -> HashSet<String> {
+    let mut hidden = HashSet::new();
+    for name in defs.keys() {
+        let mut cur = Some(name.as_str());
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..32 {
+            let Some(st) = cur else { break };
+            if !visited.insert(st) {
+                break;
+            }
+            let Some(def) = defs.get(st) else { break };
+            if let Some(flag) = def.explicit_hidden {
+                if flag {
+                    hidden.insert(name.clone());
+                }
+                break;
+            }
+            cur = def.parent.as_deref();
+        }
+    }
+    hidden
+}
+
+fn collect_odt_style_defs(
     xml_bytes: &[u8],
-    hidden_styles: &mut HashSet<String>,
+    defs: &mut HashMap<String, OdtStyleDef>,
     budget: &DocsBudget,
     deadline: ParseDeadline,
 ) -> DocsResult<()> {
@@ -764,25 +1283,41 @@ fn collect_odt_hidden_styles(
                     });
                 }
                 match e.local_name().as_ref() {
-                    "style" => current_style = attr_val_by_local(e, "name"),
+                    "style" => {
+                        current_style = attr_val_by_local(e, "name");
+                        if let Some(ref st) = current_style
+                            && let Some(parent) = attr_val_by_local(e, "parent-style-name")
+                        {
+                            defs.entry(st.clone()).or_default().parent = Some(parent);
+                        }
+                    }
                     "text-properties" => {
                         if let Some(ref st) = current_style
-                            && is_odt_text_props_hidden(e)
+                            && let Some(flag) = odt_text_props_hidden_state(e)
                         {
-                            hidden_styles.insert(st.clone());
+                            defs.entry(st.clone()).or_default().explicit_hidden = Some(flag);
                         }
                     }
                     _ => {}
                 }
             }
-            Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == "text-properties"
-                    && let Some(ref st) = current_style
-                    && is_odt_text_props_hidden(e)
-                {
-                    hidden_styles.insert(st.clone());
+            Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+                "style" => {
+                    if let Some(st) = attr_val_by_local(e, "name")
+                        && let Some(parent) = attr_val_by_local(e, "parent-style-name")
+                    {
+                        defs.entry(st).or_default().parent = Some(parent);
+                    }
                 }
-            }
+                "text-properties" => {
+                    if let Some(ref st) = current_style
+                        && let Some(flag) = odt_text_props_hidden_state(e)
+                    {
+                        defs.entry(st.clone()).or_default().explicit_hidden = Some(flag);
+                    }
+                }
+                _ => {}
+            },
             Ok(Event::End(ref e)) => {
                 depth = depth.saturating_sub(1);
                 if e.local_name().as_ref() == "style" {
@@ -801,19 +1336,31 @@ fn collect_odt_hidden_styles(
     Ok(())
 }
 
-fn is_odt_text_props_hidden(e: &BytesStart<'_>) -> bool {
-    if let Some(disp) = attr_val_by_local(e, "display")
-        && disp.eq_ignore_ascii_case("none")
-    {
-        return true;
+fn odt_text_props_hidden_state(e: &BytesStart<'_>) -> Option<bool> {
+    if let Some(disp) = attr_val_by_local(e, "display") {
+        if disp.eq_ignore_ascii_case("none") {
+            return Some(true);
+        }
+        if disp.eq_ignore_ascii_case("true") {
+            return Some(false);
+        }
     }
     if let Some(sz) = attr_val_by_local(e, "font-size") {
         let trimmed = sz.trim().to_ascii_lowercase();
-        if trimmed == "0" || trimmed == "0pt" || trimmed == "0px" || trimmed == "0.0pt" {
-            return true;
+        let num_str = trimmed.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+        if let Ok(val) = num_str.trim().parse::<f32>() {
+            let unit = trimmed[num_str.len()..].trim();
+            let hidden = match unit {
+                "" | "pt" | "px" => val <= 0.5,
+                "cm" | "mm" | "in" | "em" | "rem" | "%" => val <= 0.01,
+                _ => val <= 0.0,
+            };
+            if hidden {
+                return Some(true);
+            }
         }
     }
-    false
+    None
 }
 
 fn parse_odt_content_xml(
@@ -831,13 +1378,11 @@ fn parse_odt_content_xml(
     let mut events_seen = 0usize;
 
     let mut in_body = false;
-    let mut in_block = false;
-    let mut block_heading_level: Option<u8> = None;
+    let mut annotation_depth = 0usize;
+    let mut block_stack: Vec<OdtBlockState> = Vec::new();
     let mut list_item_depth = 0usize;
     let mut hidden_depth_stack: Vec<bool> = Vec::new();
     let mut hidden_depth = 0usize;
-    let mut block_text = String::new();
-    let mut block_links: Vec<u32> = Vec::new();
     let mut block_idx = 0usize;
 
     let mut tbl_depth = 0usize;
@@ -887,7 +1432,13 @@ fn parse_odt_content_xml(
                 if !in_body {
                     continue;
                 }
-
+                if local.as_ref() == "annotation" {
+                    annotation_depth += 1;
+                    continue;
+                }
+                if annotation_depth > 0 {
+                    continue;
+                }
                 match local.as_ref() {
                     "list-item" => list_item_depth += 1,
                     "table" => {
@@ -914,49 +1465,47 @@ fn parse_odt_content_xml(
                             .clamp(1, budget.max_table_cols);
                     }
                     "h" => {
-                        in_block = true;
-                        block_text.clear();
-                        block_links.clear();
                         let lvl = attr_val_by_local(e, "outline-level")
                             .and_then(|v| v.parse::<u8>().ok())
                             .unwrap_or(1)
                             .clamp(1, 6);
-                        block_heading_level = Some(lvl);
+                        block_stack.push(OdtBlockState {
+                            heading_level: Some(lvl),
+                            ..OdtBlockState::default()
+                        });
                     }
-                    "p" => {
-                        in_block = true;
-                        block_text.clear();
-                        block_links.clear();
-                        block_heading_level = None;
-                    }
-                    "a" if in_block && hidden_depth == 0 => {
-                        if let Some(href) = attr_val_by_local(e, "href")
+                    "p" => block_stack.push(OdtBlockState::default()),
+                    "a" if hidden_depth == 0 => {
+                        if let Some(blk) = block_stack.last_mut()
+                            && let Some(href) = attr_val_by_local(e, "href")
                             && let Some(lid) = builder.register_link(&href)
-                            && !block_links.contains(&lid)
+                            && !blk.links.contains(&lid)
                         {
-                            block_links.push(lid);
+                            blk.links.push(lid);
                         }
                     }
                     _ => {}
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if !in_body || hidden_depth > 0 {
+                if !in_body || hidden_depth > 0 || annotation_depth > 0 {
                     continue;
                 }
-                match e.local_name().as_ref() {
-                    "s" if in_block => {
-                        let count = attr_val_by_local(e, "c")
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(1)
-                            .min(16);
-                        for _ in 0..count {
-                            block_text.push(' ');
+                if let Some(blk) = block_stack.last_mut() {
+                    match e.local_name().as_ref() {
+                        "s" => {
+                            let count = attr_val_by_local(e, "c")
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(1)
+                                .min(16);
+                            for _ in 0..count {
+                                blk.text.push(' ');
+                            }
                         }
+                        "tab" => blk.text.push('\t'),
+                        "line-break" => blk.text.push(' '),
+                        _ => {}
                     }
-                    "tab" if in_block => block_text.push('\t'),
-                    "line-break" if in_block => block_text.push(' '),
-                    _ => {}
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -973,20 +1522,29 @@ fn parse_odt_content_xml(
                 if !in_body {
                     continue;
                 }
+                if local.as_ref() == "annotation" {
+                    annotation_depth = annotation_depth.saturating_sub(1);
+                    continue;
+                }
+                if annotation_depth > 0 {
+                    continue;
+                }
                 match local.as_ref() {
                     "list-item" => list_item_depth = list_item_depth.saturating_sub(1),
                     "h" | "p" => {
-                        in_block = false;
-                        let cleaned = collapse_inline_whitespace(&block_text);
+                        let Some(blk) = block_stack.pop() else {
+                            continue;
+                        };
+                        let cleaned = collapse_inline_whitespace(&blk.text);
                         if !cleaned.is_empty() && !popped_hidden && hidden_depth == 0 {
-                            if tbl_depth >= 1 && in_cell {
+                            if tbl_depth >= 1 && in_cell && block_stack.is_empty() {
                                 if !cur_cell_text.is_empty() {
                                     cur_cell_text.push(' ');
                                 }
                                 cur_cell_text.push_str(&cleaned);
                             } else {
                                 block_idx += 1;
-                                if let Some(lvl) = block_heading_level {
+                                if let Some(lvl) = blk.heading_level {
                                     builder.push_heading(
                                         lvl,
                                         &cleaned,
@@ -996,7 +1554,7 @@ fn parse_odt_content_xml(
                                     builder.push_paragraph_with_links(
                                         ChunkRole::ListItem,
                                         &cleaned,
-                                        std::mem::take(&mut block_links),
+                                        blk.links,
                                         None,
                                         &format!("odt/li[{block_idx}]"),
                                     );
@@ -1004,14 +1562,13 @@ fn parse_odt_content_xml(
                                     builder.push_paragraph_with_links(
                                         ChunkRole::Paragraph,
                                         &cleaned,
-                                        std::mem::take(&mut block_links),
+                                        blk.links,
                                         None,
                                         &format!("odt/p[{block_idx}]"),
                                     );
                                 }
                             }
                         }
-                        block_text.clear();
                     }
                     "table-cell" if tbl_depth == 1 => {
                         in_cell = false;
@@ -1056,19 +1613,31 @@ fn parse_odt_content_xml(
                 }
             }
             Ok(Event::Text(ref t)) => {
-                if in_body && in_block && hidden_depth == 0 {
-                    block_text.push_str(&t.xml10_content());
+                if in_body
+                    && hidden_depth == 0
+                    && annotation_depth == 0
+                    && let Some(blk) = block_stack.last_mut()
+                {
+                    blk.text.push_str(&t.xml10_content());
                 }
             }
             Ok(Event::CData(ref c)) => {
-                if in_body && in_block && hidden_depth == 0 {
-                    block_text.push_str(&c.xml10_content());
+                if in_body
+                    && hidden_depth == 0
+                    && annotation_depth == 0
+                    && let Some(blk) = block_stack.last_mut()
+                {
+                    blk.text.push_str(&c.xml10_content());
                 }
             }
             Ok(Event::GeneralRef(ref r)) => {
                 let resolved = resolve_safe_xml_ref(r)?;
-                if in_body && in_block && hidden_depth == 0 {
-                    block_text.push_str(&resolved);
+                if in_body
+                    && hidden_depth == 0
+                    && annotation_depth == 0
+                    && let Some(blk) = block_stack.last_mut()
+                {
+                    blk.text.push_str(&resolved);
                 }
             }
             Err(e) => {
@@ -1080,7 +1649,6 @@ fn parse_odt_content_xml(
             _ => {}
         }
     }
-
     Ok(())
 }
 
@@ -1215,12 +1783,6 @@ fn is_ooxml_bool_enabled(e: &BytesStart<'_>) -> bool {
         None => true,
         Some(v) => !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")),
     }
-}
-
-fn is_ooxml_zero_size(e: &BytesStart<'_>) -> bool {
-    attr_val_by_local(e, "val")
-        .and_then(|v| v.parse::<u32>().ok())
-        .is_some_and(|half_pt| half_pt < 2)
 }
 
 fn heading_level_from_word_style(style: &str) -> Option<u8> {

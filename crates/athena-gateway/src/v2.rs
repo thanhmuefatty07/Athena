@@ -303,7 +303,10 @@ pub async fn execute_extract(
             .as_deref()
             .or(req.url.as_deref())
             .unwrap_or("https://example.invalid/");
-        let payload = if req.content_type.is_some() || req.filename.is_some() {
+        let payload = if req.content_type.is_some()
+            || req.filename.is_some()
+            || !athena_docs::sniff_is_html_fast(html.as_bytes(), None, None)
+        {
             engine
                 .extract_bytes(
                     html.into_bytes(),
@@ -397,6 +400,23 @@ pub async fn execute_extract(
         } else {
             None
         };
+        let mut item_meta = json!({
+            "statusCode": page.status_code,
+            "rightsState": page.rights_state,
+            "contentBlake3": payload.content_blake3,
+            "parserBackend": payload.parser_backend
+        });
+        if let Some(obj) = item_meta.as_object_mut() {
+            if let Some(ref df) = payload.document_format {
+                obj.insert("documentFormat".to_owned(), json!(df));
+            }
+            if let Some(ocr) = payload.needs_ocr {
+                obj.insert("needsOcr".to_owned(), json!(ocr));
+            }
+            if let Some(pc) = payload.page_count {
+                obj.insert("pageCount".to_owned(), json!(pc));
+            }
+        }
         items.push(json!({
             "url": payload.url,
             "title": payload.title,
@@ -413,15 +433,7 @@ pub async fn execute_extract(
             "links": payload.links,
             "chunks": payload.document.chunks,
             "tables": payload.document.tables,
-            "metadata": {
-                "statusCode": page.status_code,
-                "rightsState": page.rights_state,
-                "contentBlake3": payload.content_blake3,
-                "parserBackend": payload.parser_backend,
-                "documentFormat": payload.document_format,
-                "needsOcr": payload.needs_ocr,
-                "pageCount": payload.page_count
-            }
+            "metadata": item_meta
         }));
     }
 

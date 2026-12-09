@@ -889,7 +889,10 @@ async fn write_uds_extract_raw_async(
             }
             Err(err) => Err(err),
         }
-    } else if content_type.is_some() || filename.is_some() {
+    } else if content_type.is_some()
+        || filename.is_some()
+        || !athena_docs::sniff_is_html_fast(html.as_bytes(), None, None)
+    {
         engine
             .extract_bytes(
                 html.as_bytes().to_vec(),

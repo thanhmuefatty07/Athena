@@ -212,6 +212,9 @@ pub fn parse_markdown(bytes: &[u8], budget: &DocsBudget) -> DocsResult<TextParse
             let mut code = String::new();
             i += 1;
             while i < lines.len() {
+                if i & 511 == 0 {
+                    deadline.check("markdown")?;
+                }
                 let l = lines[i];
                 let lt = l.trim();
                 if lt.len() >= fence_len && lt.bytes().all(|b| b == fence_char) {
@@ -265,27 +268,39 @@ pub fn parse_markdown(bytes: &[u8], budget: &DocsBudget) -> DocsResult<TextParse
                 });
             }
             i += 2;
-            while i < lines.len() && rows.len() < budget.max_table_rows {
+            let mut tbl_clipped = false;
+            while i < lines.len() {
+                if i & 511 == 0 {
+                    deadline.check("markdown")?;
+                }
                 let rl = lines[i].trim();
                 if rl.is_empty() || !rl.contains('|') {
                     break;
                 }
-                let cells = split_gfm_row(rl)
-                    .into_iter()
-                    .map(|c| Cell {
-                        text: c,
-                        rowspan: 1,
-                        colspan: 1,
-                        is_header: false,
-                    })
-                    .collect::<Vec<_>>();
-                if !cells.is_empty() {
-                    rows.push(Row { group: 1, cells });
+                if rows.len() < budget.max_table_rows {
+                    let cells = split_gfm_row(rl)
+                        .into_iter()
+                        .take(budget.max_table_cols)
+                        .map(|c| Cell {
+                            text: c,
+                            rowspan: 1,
+                            colspan: 1,
+                            is_header: false,
+                        })
+                        .collect::<Vec<_>>();
+                    if !cells.is_empty() {
+                        rows.push(Row { group: 1, cells });
+                    }
+                } else {
+                    tbl_clipped = true;
                 }
                 i += 1;
             }
             block_idx += 1;
             builder.push_table(None, rows, &format!("md/table[{block_idx}]"));
+            if tbl_clipped {
+                builder.mark_truncated();
+            }
             continue;
         }
 

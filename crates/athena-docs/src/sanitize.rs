@@ -182,6 +182,11 @@ impl DocumentBuilder {
         self.truncated
     }
 
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
+        self.record_warning();
+    }
+
     #[must_use]
     pub fn remaining_output_bytes(&self) -> usize {
         self.budget
@@ -209,7 +214,12 @@ impl DocumentBuilder {
     }
 
     pub fn register_link(&mut self, href: &str) -> Option<u32> {
-        let trimmed = href.trim();
+        let (sanitized, blocked) = sanitize_doc_text(href);
+        if blocked > 0 {
+            self.record_ipi_blocked(blocked);
+            return None;
+        }
+        let trimmed = sanitized.trim();
         if !is_safe_http_href(trimmed) || self.links.len() >= 4_096 {
             return None;
         }
@@ -321,7 +331,21 @@ impl DocumentBuilder {
                 }
                 let (s, blocked) = sanitize_doc_text(&cell.text);
                 self.record_ipi_blocked(blocked);
-                let txt = collapse_inline_whitespace(&s);
+                let mut txt = collapse_inline_whitespace(&s);
+                let cell_budget = md_cap
+                    .saturating_sub(approx_md_bytes)
+                    .saturating_sub(row_md_bytes);
+                if txt.len() + 4 > cell_budget {
+                    if cell_budget > 12 {
+                        txt = truncate_utf8(&txt, cell_budget - 4).to_owned();
+                    } else {
+                        self.truncated = true;
+                        self.record_warning();
+                        break;
+                    }
+                    self.truncated = true;
+                    self.record_warning();
+                }
                 row_md_bytes = row_md_bytes.saturating_add(txt.len() + 4);
                 clean_cells.push(Cell {
                     text: txt,
@@ -362,7 +386,11 @@ impl DocumentBuilder {
         };
 
         let table_id = u32::try_from(self.tables.len()).unwrap_or(u32::MAX);
-        let grounded_budget = self.remaining_output_bytes().clamp(1024, 512 * 1024);
+        let grounded_budget = self.remaining_output_bytes().min(512 * 1024);
+        if grounded_budget < 64 {
+            self.mark_truncated();
+            return false;
+        }
         let (compact, stats) =
             ground_grid_cells_compact(table_id, clean_caption, &grid, grounded_budget, 4);
         if stats.truncated_by_budget {
@@ -409,13 +437,16 @@ impl DocumentBuilder {
 
         if !emitted_any {
             let node_id = self.alloc_node_id();
+            let fallback_text = compact
+                .caption
+                .clone()
+                .unwrap_or_else(|| "Table".to_owned());
+            let exact_hash64 = fnv1a_exact_hash64(&fallback_text);
+            let simhash64 = simhash64_tokens(&fallback_text);
             self.chunks.push(ProjectedChunk {
                 node_id,
                 role: ChunkRole::TableHeader,
-                text: compact
-                    .caption
-                    .clone()
-                    .unwrap_or_else(|| "Table".to_owned()),
+                text: fallback_text,
                 links: Vec::new(),
                 heading_level: None,
                 heading_stack: self.heading_stack.clone(),
@@ -423,8 +454,8 @@ impl DocumentBuilder {
                 table_index: Some(table_id),
                 dom_path_slug: format!("{slug}/header"),
                 lead_in_text: None,
-                exact_hash64: fnv1a_exact_hash64("Table"),
-                simhash64: simhash64_tokens("Table"),
+                exact_hash64,
+                simhash64,
             });
         }
 

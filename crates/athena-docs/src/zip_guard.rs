@@ -2,6 +2,7 @@
 
 use crate::budget::{DocsBudget, ParseDeadline};
 use crate::error::{DocsError, DocsResult};
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 const RATIO_CHECK_MIN_UNCOMPRESSED_BYTES: usize = 64 * 1024;
@@ -39,9 +40,16 @@ pub fn validate_zip_entry_name(name: &str) -> DocsResult<()> {
     Ok(())
 }
 
+#[inline]
+#[must_use]
+pub fn is_xml_entry_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("rels"))
+}
+
 /// Validates EVERY entry in a ZIP archive against entry-count, zip-slip, streaming decompression
 /// bombs (`Read::take(limit + 1)`), expansion ratio (`<= max_zip_expansion_ratio`), and optional
-/// XML DTD/XXE declarations.
+/// XML DTD/XXE declarations (ASCII/UTF-8, UTF-16LE, and UTF-16BE).
 pub fn validate_zip_archive_safe(
     bytes: &[u8],
     budget: &DocsBudget,
@@ -49,6 +57,24 @@ pub fn validate_zip_archive_safe(
     format: &'static str,
     check_xml_xxe: bool,
 ) -> DocsResult<()> {
+    let _ =
+        validate_and_optionally_cache_zip(bytes, budget, deadline, format, check_xml_xxe, false)?;
+    Ok(())
+}
+
+struct ValidatedZipState {
+    entry_names: Vec<String>,
+    xml_cache: HashMap<String, Vec<u8>>,
+}
+
+fn validate_and_optionally_cache_zip(
+    bytes: &[u8],
+    budget: &DocsBudget,
+    deadline: ParseDeadline,
+    format: &'static str,
+    check_xml_xxe: bool,
+    cache_xml_entries: bool,
+) -> DocsResult<ValidatedZipState> {
     budget.check_input_len(bytes.len())?;
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| DocsError::MalformedDocument {
@@ -69,6 +95,8 @@ pub fn validate_zip_archive_safe(
     let mut total_uncompressed = 0usize;
     let mut scratch = [0u8; 16 * 1024];
     let archive_compressed_floor = bytes.len().max(1);
+    let mut entry_names = Vec::with_capacity(entry_count);
+    let mut xml_cache: HashMap<String, Vec<u8>> = HashMap::new();
 
     for idx in 0..entry_count {
         deadline.check(format)?;
@@ -97,23 +125,28 @@ pub fn validate_zip_archive_safe(
                 ),
             });
         }
+        // Clamp declared compressed_size to actual input length so forged headers cannot bypass ratio checks.
         let compressed_size = usize::try_from(entry.compressed_size())
-            .unwrap_or(usize::MAX)
+            .unwrap_or(archive_compressed_floor)
+            .min(archive_compressed_floor)
             .max(1);
 
         let rem_total = budget
             .max_zip_total_bytes
             .saturating_sub(total_uncompressed);
         let entry_limit = budget.max_zip_entry_bytes.min(rem_total);
-        let is_xml = check_xml_xxe
-            && (name.ends_with(".xml")
-                || name.ends_with(".rels")
-                || name.ends_with(".XML")
-                || name.ends_with(".RELS"));
+        let is_xml = is_xml_entry_name(&name);
+        let scan_xxe = check_xml_xxe && is_xml;
+        let retain_buf = cache_xml_entries && is_xml;
 
         let mut reader = entry.take(entry_limit as u64 + 1);
         let mut entry_bytes = 0usize;
         let mut xxe_tail = Vec::<u8>::new();
+        let mut retained = if retain_buf {
+            Vec::with_capacity(usize::try_from(declared_size).unwrap_or(0).min(64 * 1024))
+        } else {
+            Vec::new()
+        };
 
         loop {
             deadline.check(format)?;
@@ -169,16 +202,35 @@ pub fn validate_zip_archive_safe(
                 });
             }
 
-            if is_xml {
+            if scan_xxe {
                 check_xxe_chunk(&mut xxe_tail, &scratch[..n], &name)?;
             }
+            if retain_buf {
+                retained.extend_from_slice(&scratch[..n]);
+            }
         }
+
+        if retain_buf {
+            let key = normalize_zip_lookup_key(&name);
+            xml_cache.insert(key, retained);
+        }
+        entry_names.push(name);
     }
 
-    Ok(())
+    Ok(ValidatedZipState {
+        entry_names,
+        xml_cache,
+    })
 }
 
-/// Validated ZIP archive extracting requested entries via streaming `Read::take(limit + 1)`.
+fn normalize_zip_lookup_key(name: &str) -> String {
+    name.trim_start_matches(['/', '\\'])
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+/// Single-pass validated ZIP archive caching `.xml`/`.rels` payloads in memory (strictly bounded
+/// by `max_zip_total_bytes <= 16 MiB`) while streaming/discarding binary media with O(1) RAM.
 pub struct SafeZipArchive<'a> {
     archive: zip::ZipArchive<Cursor<&'a [u8]>>,
     budget: DocsBudget,
@@ -186,6 +238,8 @@ pub struct SafeZipArchive<'a> {
     format: &'static str,
     total_uncompressed: usize,
     archive_compressed_floor: usize,
+    entry_names: Vec<String>,
+    xml_cache: HashMap<String, Vec<u8>>,
 }
 
 impl<'a> SafeZipArchive<'a> {
@@ -195,7 +249,8 @@ impl<'a> SafeZipArchive<'a> {
         deadline: ParseDeadline,
         format: &'static str,
     ) -> DocsResult<Self> {
-        validate_zip_archive_safe(bytes, &budget, deadline, format, true)?;
+        let validated =
+            validate_and_optionally_cache_zip(bytes, &budget, deadline, format, true, true)?;
         let archive =
             zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| DocsError::MalformedDocument {
                 format,
@@ -208,24 +263,43 @@ impl<'a> SafeZipArchive<'a> {
             format,
             total_uncompressed: 0,
             archive_compressed_floor: bytes.len().max(1),
+            entry_names: validated.entry_names,
+            xml_cache: validated.xml_cache,
         })
     }
 
-    pub fn entry_names(&mut self) -> Vec<String> {
-        let mut names = Vec::with_capacity(self.archive.len());
-        for idx in 0..self.archive.len() {
-            if let Ok(entry) = self.archive.by_index_raw(idx)
-                && let Ok(name) = entry.name()
-            {
-                names.push(name.into_owned());
-            }
+    #[must_use]
+    pub fn entry_names(&self) -> Vec<String> {
+        self.entry_names.clone()
+    }
+
+    /// Reads an entry using ASCII case-insensitive path matching, serving validated `.xml`/`.rels`
+    /// directly from cache with zero redundant decompression.
+    pub fn read_entry_optional_ci(&mut self, name: &str) -> DocsResult<Option<Vec<u8>>> {
+        self.deadline.check(self.format)?;
+        validate_zip_entry_name(name)?;
+        let key = normalize_zip_lookup_key(name);
+        if let Some(cached) = self.xml_cache.get(&key) {
+            return Ok(Some(cached.clone()));
         }
-        names
+        let exact_name = self
+            .entry_names
+            .iter()
+            .find(|n| normalize_zip_lookup_key(n) == key)
+            .cloned();
+        match exact_name {
+            Some(actual) => self.read_entry_optional(&actual),
+            None => Ok(None),
+        }
     }
 
     pub fn read_entry_optional(&mut self, name: &str) -> DocsResult<Option<Vec<u8>>> {
         self.deadline.check(self.format)?;
         validate_zip_entry_name(name)?;
+        let key = normalize_zip_lookup_key(name);
+        if let Some(cached) = self.xml_cache.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
         let entry = match self.archive.by_name(name) {
             Ok(e) => e,
             Err(zip::result::ZipError::FileNotFound) => return Ok(None),
@@ -238,7 +312,8 @@ impl<'a> SafeZipArchive<'a> {
         };
 
         let compressed_size = usize::try_from(entry.compressed_size())
-            .unwrap_or(usize::MAX)
+            .unwrap_or(self.archive_compressed_floor)
+            .min(self.archive_compressed_floor)
             .max(1);
         let rem_total = self
             .budget
@@ -313,13 +388,17 @@ fn check_xxe_chunk(tail: &mut Vec<u8>, chunk: &[u8], entry_name: &str) -> DocsRe
     combined.extend_from_slice(tail);
     combined.extend_from_slice(chunk);
 
-    if contains_ascii_ci(&combined, b"<!doctype") || contains_ascii_ci(&combined, b"<!entity") {
+    if contains_ascii_ci(&combined, b"<!doctype")
+        || contains_ascii_ci(&combined, b"<!entity")
+        || contains_utf16_ascii_ci(&combined, b"<!doctype")
+        || contains_utf16_ascii_ci(&combined, b"<!entity")
+    {
         return Err(DocsError::XxeRejected {
             detail: format!("DTD/ENTITY declaration forbidden in `{entry_name}`"),
         });
     }
 
-    let keep = combined.len().min(16);
+    let keep = combined.len().min(32);
     tail.clear();
     tail.extend_from_slice(&combined[combined.len() - keep..]);
     Ok(())
@@ -331,6 +410,37 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack
             .windows(needle.len())
             .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn contains_utf16_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    let span = needle.len() * 2;
+    if haystack.len() < span || !haystack.contains(&0u8) {
+        return false;
+    }
+    for start in 0..=(haystack.len() - span) {
+        let win = &haystack[start..start + span];
+        let mut match_le = true;
+        for (i, &nb) in needle.iter().enumerate() {
+            if !win[i * 2].eq_ignore_ascii_case(&nb) || win[i * 2 + 1] != 0 {
+                match_le = false;
+                break;
+            }
+        }
+        if match_le {
+            return true;
+        }
+        let mut match_be = true;
+        for (i, &nb) in needle.iter().enumerate() {
+            if win[i * 2] != 0 || !win[i * 2 + 1].eq_ignore_ascii_case(&nb) {
+                match_be = false;
+                break;
+            }
+        }
+        if match_be {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolves an XML `Event::GeneralRef` safely: permits ONLY the 5 predefined XML entities

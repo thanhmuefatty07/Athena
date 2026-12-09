@@ -1228,7 +1228,7 @@ fn run_extract(
             let socket_path = socket.unwrap_or_else(default_socket_path);
             let fname_for_uds = (input != "-").then_some(input);
             let ct_for_uds = content_type.or_else(|| Some(detected_fmt.mime_type()));
-            if let Some(rendered) = try_extract_bytes_via_daemon(
+            match try_extract_bytes_via_daemon(
                 &socket_path,
                 &raw_bytes,
                 ct_for_uds,
@@ -1237,10 +1237,16 @@ fn run_extract(
                 format,
                 query,
             ) {
-                let mut stdout = io::stdout().lock();
-                writeln!(stdout, "{rendered}")
-                    .map_err(|e| CliError::Io(format!("failed writing stdout: {e}")))?;
-                return Ok(());
+                DaemonBytesExtract::Ok(rendered) => {
+                    let mut stdout = io::stdout().lock();
+                    writeln!(stdout, "{rendered}")
+                        .map_err(|e| CliError::Io(format!("failed writing stdout: {e}")))?;
+                    return Ok(());
+                }
+                DaemonBytesExtract::Rejected(msg) => {
+                    return Err(CliError::InvalidArgument(msg));
+                }
+                DaemonBytesExtract::Unavailable => {}
             }
         }
 
@@ -1324,6 +1330,12 @@ fn run_extract(
     Ok(())
 }
 
+enum DaemonBytesExtract {
+    Ok(String),
+    Rejected(String),
+    Unavailable,
+}
+
 fn try_extract_bytes_via_daemon(
     socket_path: &Path,
     raw_bytes: &[u8],
@@ -1332,18 +1344,22 @@ fn try_extract_bytes_via_daemon(
     base_url: &str,
     format: CliOutputFormat,
     query: Option<&str>,
-) -> Option<String> {
+) -> DaemonBytesExtract {
     if verify_socket_security(socket_path).is_err() {
-        return None;
+        return DaemonBytesExtract::Unavailable;
     }
     let b64 = base64_encode_std(raw_bytes);
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .ok()?;
+    else {
+        return DaemonBytesExtract::Unavailable;
+    };
     rt.block_on(async move {
-        let mut client = UdsClient::connect(socket_path).await.ok()?;
-        let resp = client
+        let Ok(mut client) = UdsClient::connect(socket_path).await else {
+            return DaemonBytesExtract::Unavailable;
+        };
+        let Ok(resp) = client
             .call(
                 "extract",
                 json!({
@@ -1356,17 +1372,29 @@ fn try_extract_bytes_via_daemon(
                 }),
             )
             .await
-            .ok()?;
+        else {
+            return DaemonBytesExtract::Unavailable;
+        };
         if !resp.ok {
-            return None;
+            let msg = resp
+                .error
+                .as_ref()
+                .map(|e| format!("{}: {}", e.code, e.message))
+                .unwrap_or_else(|| "daemon rejected document".to_owned());
+            return DaemonBytesExtract::Rejected(msg);
         }
-        let result = resp.result?;
+        let Some(result) = resp.result else {
+            return DaemonBytesExtract::Unavailable;
+        };
         let key = match format {
             CliOutputFormat::Markdown => "markdown",
             CliOutputFormat::Toon => "toon",
             CliOutputFormat::AaeJsonl => "aae_jsonl",
         };
-        result.get(key).and_then(Value::as_str).map(str::to_owned)
+        match result.get(key).and_then(Value::as_str) {
+            Some(rendered) => DaemonBytesExtract::Ok(rendered.to_owned()),
+            None => DaemonBytesExtract::Unavailable,
+        }
     })
 }
 

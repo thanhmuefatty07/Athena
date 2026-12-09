@@ -563,6 +563,46 @@ fn compute_extract_cache_key(
     *hasher.finalize().as_bytes()
 }
 
+#[derive(Debug, Clone)]
+enum DocsFlightError {
+    PayloadTooLarge(String),
+    Timeout(String),
+    Unprocessable(String),
+    Internal(String),
+}
+
+impl DocsFlightError {
+    fn from_gateway(err: GatewayError) -> Self {
+        match err {
+            GatewayError::PayloadTooLarge(m) => Self::PayloadTooLarge(m),
+            GatewayError::Timeout(m) => Self::Timeout(m),
+            GatewayError::Docs(
+                athena_docs::DocsError::PayloadTooLarge { .. }
+                | athena_docs::DocsError::BudgetExceeded { .. },
+            ) => Self::PayloadTooLarge(err.to_string()),
+            GatewayError::Docs(athena_docs::DocsError::DeadlineExceeded { .. }) => {
+                Self::Timeout(err.to_string())
+            }
+            GatewayError::Docs(e) => Self::Unprocessable(e.to_string()),
+            other => Self::Internal(other.to_string()),
+        }
+    }
+
+    fn into_gateway(self) -> GatewayError {
+        match self {
+            Self::PayloadTooLarge(m) => GatewayError::PayloadTooLarge(m),
+            Self::Timeout(m) => GatewayError::Timeout(m),
+            Self::Unprocessable(detail) => {
+                GatewayError::Docs(athena_docs::DocsError::MalformedDocument {
+                    format: "document",
+                    detail,
+                })
+            }
+            Self::Internal(m) => GatewayError::Internal(m),
+        }
+    }
+}
+
 /// Core shared gateway engine powering UDS RPCs, Dual MCP, UTCP, `/v2` REST, AG-UI, and A2UI.
 pub struct GatewayEngine {
     fetcher: Arc<dyn PageFetcher>,
@@ -574,6 +614,8 @@ pub struct GatewayEngine {
     request_timeout_ms: u64,
     blocking_sem: Arc<Semaphore>,
     projection_flights: Arc<DetachedSingleFlight<String, ProjectedDocument, CoreError>>,
+    docs_flights:
+        Arc<DetachedSingleFlight<[u8; 32], Arc<ExtractionResultPayload>, DocsFlightError>>,
     extract_cache: BoundedExtractCache,
     sandbox_runtime: tokio::sync::OnceCell<Arc<athena_sandbox::ToonFilterRuntime>>,
     pre_projected_reuses: AtomicU64,
@@ -593,6 +635,7 @@ impl GatewayEngine {
             request_timeout_ms: 10_000,
             blocking_sem: Arc::new(Semaphore::new(16)),
             projection_flights: Arc::new(DetachedSingleFlight::new()),
+            docs_flights: Arc::new(DetachedSingleFlight::new()),
             extract_cache: BoundedExtractCache::new(
                 DEFAULT_EXTRACT_CACHE_MAX,
                 DEFAULT_EXTRACT_CACHE_MAX_BYTES,
@@ -1102,45 +1145,59 @@ impl GatewayEngine {
             .unwrap_or_else(|| fmt.mime_type().to_owned());
         let watchdog = Duration::from_millis(docs_budget.parse_deadline_ms.saturating_add(500));
 
-        let permit = Arc::clone(&self.blocking_sem)
-            .acquire_owned()
+        // Coalesce concurrent identical non-HTML parses inside DetachedSingleFlight and acquire
+        // blocking_sem INSIDE the flight so followers never starve unrelated requests.
+        let sem_for_flight = Arc::clone(&self.blocking_sem);
+        let payload = self
+            .docs_flights
+            .call(cache_key, move || async move {
+                let permit = sem_for_flight.acquire_owned().await.map_err(|_| {
+                    DocsFlightError::Internal("blocking semaphore closed".to_owned())
+                })?;
+                let task = tokio::task::spawn_blocking(
+                    move || -> GatewayResult<ExtractionResultPayload> {
+                        let _permit = permit;
+                        let parsed = parse_document_as(&bytes, fmt, &docs_budget)?;
+                        let meta = RenderDocMeta {
+                            parser_backend: parsed.parser_backend,
+                            document_format: Some(parsed.format.as_str().to_owned()),
+                            needs_ocr: Some(parsed.needs_ocr),
+                            page_count: parsed.page_count,
+                            content_type: ct_owned,
+                        };
+                        render_formats_payload_with_meta(
+                            parsed.document,
+                            &[],
+                            hash,
+                            &url_owned,
+                            &formats_owned,
+                            query_owned.as_deref(),
+                            Some(raw_len),
+                            max_out,
+                            Some(meta),
+                        )
+                    },
+                );
+                let out = tokio::time::timeout(watchdog, task)
+                    .await
+                    .map_err(|_| {
+                        DocsFlightError::Timeout(format!(
+                            "{} document extraction exceeded {} ms watchdog",
+                            fmt.as_str(),
+                            docs_budget.parse_deadline_ms
+                        ))
+                    })?
+                    .map_err(|e| {
+                        DocsFlightError::Internal(format!("document extract join error: {e}"))
+                    })?
+                    .map_err(DocsFlightError::from_gateway)?;
+                Ok(Arc::new(out))
+            })
             .await
-            .map_err(|_| GatewayError::Internal("blocking semaphore closed".to_owned()))?;
-        let task =
-            tokio::task::spawn_blocking(move || -> GatewayResult<ExtractionResultPayload> {
-                let _permit = permit;
-                let parsed = parse_document_as(&bytes, fmt, &docs_budget)?;
-                let meta = RenderDocMeta {
-                    parser_backend: parsed.parser_backend,
-                    document_format: Some(parsed.format.as_str().to_owned()),
-                    needs_ocr: Some(parsed.needs_ocr),
-                    page_count: parsed.page_count,
-                    content_type: ct_owned,
-                };
-                render_formats_payload_with_meta(
-                    parsed.document,
-                    &[],
-                    hash,
-                    &url_owned,
-                    &formats_owned,
-                    query_owned.as_deref(),
-                    Some(raw_len),
-                    max_out,
-                    Some(meta),
-                )
-            });
-        let payload = tokio::time::timeout(watchdog, task)
-            .await
-            .map_err(|_| {
-                GatewayError::Timeout(format!(
-                    "{} document extraction exceeded {} ms watchdog",
-                    fmt.as_str(),
-                    docs_budget.parse_deadline_ms
-                ))
-            })?
-            .map_err(|e| GatewayError::Internal(format!("document extract join error: {e}")))??;
-
-        let payload = Arc::new(payload);
+            .map_err(|e| match e {
+                athena_net::singleflight::FlightError::Upstream(inner) => inner.into_gateway(),
+                other => GatewayError::Internal(format!("docs singleflight error: {other:?}")),
+            })?;
         if !bypass_cache {
             self.extract_cache.insert(cache_key, Arc::clone(&payload));
         }
@@ -1433,24 +1490,32 @@ fn compute_docs_cache_key(
     only_main_content: bool,
     max_output_bytes: usize,
 ) -> [u8; 32] {
+    let mut sorted_formats: Vec<&str> = normalized_formats.iter().map(String::as_str).collect();
+    sorted_formats.sort_unstable();
     let mut h = blake3::Hasher::new();
-    h.update(b"athena-docs-cache-v1 ");
+    h.update(b"athena-docs-cache-v2\0");
+    h.update(&(format_name.len() as u64).to_le_bytes());
     h.update(format_name.as_bytes());
-    h.update(b" ");
+    h.update(&(canonical_url.len() as u64).to_le_bytes());
     h.update(canonical_url.as_bytes());
-    h.update(b" ");
-    for f in normalized_formats {
+    h.update(&(sorted_formats.len() as u64).to_le_bytes());
+    for f in sorted_formats {
+        h.update(&(f.len() as u64).to_le_bytes());
         h.update(f.as_bytes());
-        h.update(b",");
     }
-    h.update(b" ");
-    if let Some(q) = query {
-        h.update(q.as_bytes());
+    match query.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => {
+            h.update(&[1u8]);
+            h.update(&(q.len() as u64).to_le_bytes());
+            h.update(q.as_bytes());
+        }
+        None => {
+            h.update(&[0u8]);
+        }
     }
-    h.update(b" ");
     h.update(&[u8::from(only_main_content)]);
-    h.update(&max_output_bytes.to_le_bytes());
-    h.update(b" ");
+    h.update(&(max_output_bytes as u64).to_le_bytes());
+    h.update(&(raw_bytes.len() as u64).to_le_bytes());
     h.update(raw_bytes);
     *h.finalize().as_bytes()
 }

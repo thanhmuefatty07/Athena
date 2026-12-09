@@ -171,7 +171,10 @@ impl McpToolExecutor for GatewayMcpToolExecutor {
                             }
                             Err(err) => Err(err),
                         }
-                    } else if content_type.is_some() || filename.is_some() {
+                    } else if content_type.is_some()
+                        || filename.is_some()
+                        || !athena_docs::sniff_is_html_fast(html.as_bytes(), None, None)
+                    {
                         self.engine
                             .extract_bytes_with_cache_control(
                                 html.into_bytes(),

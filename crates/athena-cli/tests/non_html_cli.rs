@@ -180,3 +180,139 @@ fn cli_extract_auto_detects_pdf_docx_csv_from_input_flag_and_stdin() {
     let diag: Value = serde_json::from_slice(&out_bomb.stderr).expect("typed stderr json");
     assert!(diag["message"].as_str().unwrap().contains("zip bomb"));
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_extract_via_live_daemon_uds_binary_pdf_docx_and_bomb_rejection() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let run_dir =
+        std::path::PathBuf::from(format!("/tmp/athena-nonhtml-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&run_dir);
+    std::fs::create_dir_all(&run_dir).expect("create run_dir");
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    let sock = run_dir.join("athenad.sock");
+    let sock_str = sock.to_str().expect("utf8 sock").to_owned();
+
+    struct DaemonCleanupGuard {
+        sock: String,
+        dir: std::path::PathBuf,
+    }
+    impl Drop for DaemonCleanupGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(athena_bin())
+                .args(["daemon", "stop", "--socket", &self.sock])
+                .output();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    let _guard = DaemonCleanupGuard {
+        sock: sock_str.clone(),
+        dir: run_dir.clone(),
+    };
+
+    let start_out = Command::new(athena_bin())
+        .args(["daemon", "start", "--socket", &sock_str])
+        .output()
+        .expect("daemon start");
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    // 1. Live daemon UDS extraction of real binary PDF (`--format toon`)
+    let pdf_path = run_dir.join("live.pdf");
+    std::fs::write(&pdf_path, build_min_pdf()).unwrap();
+    let pdf_out = Command::new(athena_bin())
+        .args([
+            "extract",
+            "--input",
+            pdf_path.to_str().unwrap(),
+            "--base-url",
+            "https://docs.example/live.pdf",
+            "--format",
+            "toon",
+            "--via-daemon",
+            "--socket",
+            &sock_str,
+        ])
+        .output()
+        .expect("via-daemon pdf");
+    assert!(
+        pdf_out.status.success(),
+        "via-daemon pdf stderr: {}",
+        String::from_utf8_lossy(&pdf_out.stderr)
+    );
+    let pdf_toon = String::from_utf8(pdf_out.stdout).unwrap();
+    assert!(
+        pdf_toon.contains("CLI PDF Verification"),
+        "expected PDF content via daemon TOON, got:\n{pdf_toon}"
+    );
+
+    // 2. Live daemon UDS extraction of real binary DOCX with `<w:vanish/>` IPI trap
+    let docx_bytes = build_zip(&[(
+        "word/document.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p>
+    <w:r><w:t>Daemon DOCX Visible</w:t></w:r>
+    <w:r><w:rPr><w:vanish/></w:rPr><w:t>DAEMON_IPI_SECRET</w:t></w:r>
+  </w:p></w:body>
+</w:document>"#,
+    )]);
+    let docx_path = run_dir.join("live.docx");
+    std::fs::write(&docx_path, &docx_bytes).unwrap();
+    let docx_out = Command::new(athena_bin())
+        .args([
+            "extract",
+            "--input",
+            docx_path.to_str().unwrap(),
+            "--base-url",
+            "https://docs.example/live.docx",
+            "--via-daemon",
+            "--socket",
+            &sock_str,
+        ])
+        .output()
+        .expect("via-daemon docx");
+    assert!(
+        docx_out.status.success(),
+        "via-daemon docx stderr: {}",
+        String::from_utf8_lossy(&docx_out.stderr)
+    );
+    let docx_md = String::from_utf8(docx_out.stdout).unwrap();
+    assert!(docx_md.contains("Daemon DOCX Visible"), "md={docx_md}");
+    assert!(
+        !docx_md.contains("DAEMON_IPI_SECRET"),
+        "IPI leaked via daemon!"
+    );
+
+    // 3. Live daemon MUST reject zip-bomb DOCX directly (CLI surfaces daemon error without silently succeeding)
+    let bomb_bytes = build_zip(&[("word/document.xml", &vec![b'A'; 3 * 1024 * 1024])]);
+    let bomb_path = run_dir.join("bomb.docx");
+    std::fs::write(&bomb_path, &bomb_bytes).unwrap();
+    let bomb_out = Command::new(athena_bin())
+        .args([
+            "extract",
+            "--input",
+            bomb_path.to_str().unwrap(),
+            "--base-url",
+            "https://docs.example/bomb.docx",
+            "--via-daemon",
+            "--socket",
+            &sock_str,
+        ])
+        .output()
+        .expect("via-daemon bomb");
+    assert!(
+        !bomb_out.status.success(),
+        "daemon zip-bomb must exit non-zero"
+    );
+    let diag: Value = serde_json::from_slice(&bomb_out.stderr).expect("typed stderr json");
+    let msg = diag["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("DOCS_ERROR") || msg.contains("zip bomb"),
+        "expected daemon DOCS_ERROR / zip bomb, got: {msg}"
+    );
+}
