@@ -8,22 +8,27 @@
 //! Powered by bounded per-domain `Exp3Fixed` + `CusumDriftDetector` + `SoftBlockDetector`
 //! (`athena-net::bandit`) with deterministic integer `cost_usd_micro` accounting.
 
-use crate::engine::{FetchedPage, PageFetcher, now_unix_ms};
+use crate::engine::{
+    FetchPageOptions, FetchedPage, PageFetcher, PreProjectedHtml, format_probe_url, now_unix_ms,
+    project_html_with_backend,
+};
 use crate::error::{GatewayError, GatewayResult};
 use athena_core::{
-    BoxFuture, BrowserFallback, BrowserRenderRequest, BrowserRenderTrigger, ProjectionOptions,
-    project_bytes,
+    BoxFuture, BrowserFallback, BrowserRenderRequest, BrowserRenderTrigger, DEFAULT_MAX_AAE_BYTES,
+    ParseBudget, decode_html_whatwg,
 };
 use athena_legal::{
     AcquisitionResult, AcquisitionStatus, FetchOptions, PreferenceSignals, Purpose, RightsState,
-    ZeroBypassAcquirer, classify_rights_state, evaluate_ai_preferences,
+    ZeroBypassAcquirer, classify_rights_state, evaluate_ai_preferences, is_likely_html_content,
+    merge_html_meta_signals_for_tokens,
 };
 use athena_net::bandit::{CusumDriftDetector, Exp3Fixed, FetchOutcomeKind, SoftBlockDetector};
 use athena_net::cache::{
     CacheConfig, CacheMetrics, CachedSource, LookupResult, SourceKey, TrackedSourceCache,
 };
 use athena_net::ip_policy::{
-    SsrfPolicy, resolve_and_pin_target_with_deadline, validate_and_canonicalize_url,
+    BoundedDnsCache, SsrfPolicy, ValidatedTarget, resolve_and_pin_target_with_deadline,
+    validate_and_canonicalize_url,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -39,6 +44,7 @@ const DEFAULT_BANDIT_GAMMA: f64 = 0.10;
 const DEFAULT_BANDIT_ALPHA_MIX: f64 = 0.02;
 const INTERNAL_FINAL_URL_HEADER: &str = "x-athena-internal-final-url";
 const INTERNAL_RECEIPT_SIGNED_HEADER: &str = "x-athena-internal-receipt-signed";
+const INTERNAL_PROVIDER_ID_HEADER: &str = "x-athena-internal-provider-id";
 
 /// Acquisition tier selected by [`TieredAcquisitionRouter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -247,6 +253,8 @@ pub struct RoutedAcquisitionRequest {
     pub bypass_cache: bool,
     pub timeout_ms: u64,
     pub max_body_bytes: usize,
+    pub only_main_content: bool,
+    pub max_output_bytes: usize,
     /// Optional per-request cost override (`<= router.cost_policy.max_request_cost_usd_micro`).
     pub max_cost_usd_micro: Option<u64>,
     /// Optional deterministic uniform variate `u01 in [0, 1)` for reproducible bandit tie-breaks.
@@ -265,6 +273,8 @@ impl RoutedAcquisitionRequest {
             bypass_cache: false,
             timeout_ms: 10_000,
             max_body_bytes: 4 * 1024 * 1024,
+            only_main_content: true,
+            max_output_bytes: DEFAULT_MAX_AAE_BYTES,
             max_cost_usd_micro: None,
             bandit_u01: None,
         }
@@ -488,12 +498,14 @@ fn build_cached_headers(
     headers: &HashMap<String, String>,
     final_url: &str,
     receipt_signed: bool,
+    provider_id: &str,
 ) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = headers
         .iter()
         .filter(|(k, _)| {
             !k.eq_ignore_ascii_case(INTERNAL_FINAL_URL_HEADER)
                 && !k.eq_ignore_ascii_case(INTERNAL_RECEIPT_SIGNED_HEADER)
+                && !k.eq_ignore_ascii_case(INTERNAL_PROVIDER_ID_HEADER)
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
@@ -501,6 +513,10 @@ fn build_cached_headers(
     out.push((
         INTERNAL_RECEIPT_SIGNED_HEADER.to_owned(),
         if receipt_signed { "1" } else { "0" }.to_owned(),
+    ));
+    out.push((
+        INTERNAL_PROVIDER_ID_HEADER.to_owned(),
+        provider_id.to_owned(),
     ));
     out
 }
@@ -533,6 +549,7 @@ pub struct TieredAcquisitionRouter {
     tier3: Option<Arc<dyn Tier3ExternalProvider>>,
     bandits: Mutex<BoundedDomainBandits>,
     counters: AtomicCostCounters,
+    dns_cache: BoundedDnsCache,
     dns_timeout: Duration,
 }
 
@@ -553,8 +570,29 @@ impl TieredAcquisitionRouter {
             tier3: None,
             bandits: Mutex::new(BoundedDomainBandits::new(MAX_DOMAIN_BANDIT_ENTRIES)),
             counters: AtomicCostCounters::default(),
+            dns_cache: BoundedDnsCache::default(),
             dns_timeout: Duration::from_secs(5),
         }
+    }
+
+    #[must_use]
+    pub fn dns_cache(&self) -> &BoundedDnsCache {
+        &self.dns_cache
+    }
+
+    #[must_use]
+    pub fn acquirer(&self) -> &Arc<ZeroBypassAcquirer> {
+        &self.acquirer
+    }
+
+    #[must_use]
+    pub fn has_tier2(&self) -> bool {
+        self.tier2.is_some()
+    }
+
+    #[must_use]
+    pub fn has_tier3(&self) -> bool {
+        self.tier3.is_some()
     }
 
     #[must_use]
@@ -709,60 +747,205 @@ impl TieredAcquisitionRouter {
         }
     }
 
-    fn classify_body_outcome(
+    #[allow(clippy::too_many_arguments)]
+    async fn classify_body_outcome_async(
         &self,
         url: &Url,
         status_code: u16,
         content_type: &str,
         headers: &HashMap<String, String>,
         body: &[u8],
-    ) -> FetchOutcomeKind {
+        max_html_bytes: usize,
+        only_main_content: bool,
+        max_output_bytes: usize,
+    ) -> (FetchOutcomeKind, Option<PreProjectedHtml>) {
+        // Sniff binary magic bytes (`%PDF-`, `PK\x03\x04`, PNG/JPEG/GIF/RIFF/GZIP/ELF/XZ/BZip2/NUL)
+        // BEFORE HTML soft-block classification so non-HTML payloads never falsely trigger paid Tier-2/3.
+        let likely_html = is_likely_html_content(Some(content_type), body);
+        let (projected_chunks, pre_projected) = if (200..300).contains(&status_code)
+            && !body.is_empty()
+        {
+            if likely_html {
+                let body_owned = body.to_vec();
+                let ct_owned = content_type.to_owned();
+                let url_owned = url.clone();
+                let budget = ParseBudget {
+                    max_html_bytes: max_html_bytes.max(1024),
+                    ..ParseBudget::default()
+                };
+                let res = tokio::task::spawn_blocking(move || {
+                    let decoded = decode_html_whatwg(&body_owned, Some(ct_owned.as_str()), None);
+                    let mut eff_budget = budget;
+                    eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(decoded.text.len());
+                    let mut doc = project_html_with_backend(
+                        &decoded.text,
+                        &url_owned,
+                        &eff_budget,
+                        only_main_content,
+                        max_output_bytes,
+                    )
+                    .ok()?;
+                    doc.detected_charset = Some(decoded.resolved_charset);
+                    let chunks = doc.chunks.len();
+                    Some((
+                        chunks,
+                        PreProjectedHtml {
+                            document: doc,
+                            only_main_content,
+                            max_html_bytes: budget.max_html_bytes,
+                            max_output_bytes,
+                        },
+                    ))
+                })
+                .await
+                .ok()
+                .flatten();
+                match res {
+                    Some((chunks, pre)) => (chunks, Some(pre)),
+                    None => (0, None),
+                }
+            } else {
+                // Valid non-HTML/binary response (e.g. PDF, ZIP/DOCX, image, JSON, plain text).
+                (1, None)
+            }
+        } else {
+            (0, None)
+        };
+
         let header_pairs: Vec<(&str, &str)> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let ct_lower = content_type.to_ascii_lowercase();
-        let is_html =
-            ct_lower.is_empty() || ct_lower.contains("html") || ct_lower.contains("xhtml");
-        let projected_chunks = if (200..300).contains(&status_code) && !body.is_empty() {
-            if is_html {
-                let opts = ProjectionOptions::default();
-                project_bytes(body, Some(content_type), None, url, &opts)
-                    .map(|doc| doc.chunks.len())
-                    .unwrap_or(0)
-            } else {
-                1
-            }
+        let outcome = if likely_html || !(200..300).contains(&status_code) {
+            SoftBlockDetector::classify_response(status_code, &header_pairs, body, projected_chunks)
         } else {
-            0
+            // Non-HTML 2xx response with bytes: never scan binary payloads for HTML challenge strings.
+            if body.is_empty() {
+                FetchOutcomeKind::SoftBlockChallenge
+            } else {
+                FetchOutcomeKind::Success
+            }
         };
-        let outcome = SoftBlockDetector::classify_response(
-            status_code,
-            &header_pairs,
-            body,
-            projected_chunks,
-        );
-        if outcome == FetchOutcomeKind::Success
+        let final_outcome = if outcome == FetchOutcomeKind::Success
             && projected_chunks < self.cost_policy.min_projected_chunks_for_success
         {
             FetchOutcomeKind::SoftBlockChallenge
         } else {
             outcome
+        };
+        if final_outcome == FetchOutcomeKind::Success {
+            (final_outcome, pre_projected)
+        } else {
+            (final_outcome, None)
         }
     }
 
-    fn check_rendered_rights(
+    async fn verify_rendered_target_zero_bypass(
+        &self,
+        canonical: &ValidatedTarget,
+        final_url: &Url,
+        purpose: Purpose,
+        tenant: &str,
+        timeout_ms: u64,
+    ) -> GatewayResult<Option<String>> {
+        let final_target = validate_and_canonicalize_url(final_url.as_str(), &self.ssrf_policy)
+            .map_err(|_| {
+                self.counters
+                    .legal_denials_no_escalation
+                    .fetch_add(1, Ordering::AcqRel);
+                GatewayError::Forbidden(format!(
+                    "ZERO_BYPASS_RENDERED_SSRF_BLOCKED: final_url={final_url}"
+                ))
+            })?;
+
+        if self.acquirer.is_gated_host(&final_target.host) {
+            self.counters
+                .legal_denials_no_escalation
+                .fetch_add(1, Ordering::AcqRel);
+            return Err(GatewayError::Forbidden(format!(
+                "ZERO_BYPASS_RENDERED_DENIED: gated host final_url={}",
+                final_target.url
+            )));
+        }
+
+        if final_target.url != canonical.url {
+            let deadline = tokio::time::Instant::now() + self.dns_timeout;
+            resolve_and_pin_target_with_deadline(
+                &final_target,
+                &self.ssrf_policy,
+                deadline,
+                Some(&self.dns_cache),
+            )
+            .await
+            .map_err(|_| {
+                self.counters
+                    .legal_denials_no_escalation
+                    .fetch_add(1, Ordering::AcqRel);
+                GatewayError::Forbidden(format!(
+                    "ZERO_BYPASS_RENDERED_SSRF_BLOCKED: dns pin failed final_url={}",
+                    final_target.url
+                ))
+            })?;
+
+            let robots_cs = self
+                .acquirer
+                .check_robots_and_gated(&final_target.url, purpose, tenant, timeout_ms)
+                .await
+                .map_err(|status| {
+                    self.counters
+                        .legal_denials_no_escalation
+                        .fetch_add(1, Ordering::AcqRel);
+                    GatewayError::Forbidden(format!(
+                        "ZERO_BYPASS_RENDERED_DENIED: post-redirect status={status:?} final_url={}",
+                        final_target.url
+                    ))
+                })?;
+            return Ok(robots_cs);
+        }
+
+        Ok(None)
+    }
+
+    async fn check_rendered_rights_async(
         &self,
         headers: &HashMap<String, String>,
+        content_type: &str,
         body: &[u8],
         purpose: Purpose,
+        robots_content_signal: Option<String>,
     ) -> GatewayResult<RightsState> {
         let mut lc_headers: HashMap<String, String> = HashMap::with_capacity(headers.len());
         for (k, v) in headers {
             lc_headers.insert(k.to_ascii_lowercase(), v.clone());
         }
-        let html = String::from_utf8_lossy(body);
-        let sigs = PreferenceSignals::from_headers_and_html(true, &lc_headers, Some(&html));
+        let mut sigs =
+            PreferenceSignals::from_headers_and_html_for_tokens(true, &lc_headers, None, &[]);
+        if is_likely_html_content(Some(content_type), body) {
+            let body_owned = body.to_vec();
+            let ct_owned = content_type.to_owned();
+            let bot_tokens: Vec<String> = self.acquirer.meta_bot_tokens().to_vec();
+            sigs = tokio::task::spawn_blocking(move || {
+                let decoded = decode_html_whatwg(&body_owned, Some(ct_owned.as_str()), None);
+                let refs: Vec<&str> = bot_tokens.iter().map(String::as_str).collect();
+                merge_html_meta_signals_for_tokens(&mut sigs, &decoded.text, &refs);
+                sigs
+            })
+            .await
+            .map_err(|e| GatewayError::Internal(format!("meta scan join error: {e}")))?;
+        }
+        if let Some(robots_cs) = robots_content_signal
+            && !robots_cs.trim().is_empty()
+        {
+            match &mut sigs.content_signal_header {
+                Some(existing) if !existing.trim().is_empty() => {
+                    existing.push_str(", ");
+                    existing.push_str(robots_cs.trim());
+                }
+                slot => {
+                    *slot = Some(robots_cs.trim().to_owned());
+                }
+            }
+        }
         let (allowed, denials) = evaluate_ai_preferences(&sigs, purpose);
         let rights = classify_rights_state(&sigs);
         if !allowed || rights == RightsState::R0DeniedOrProhibited {
@@ -801,6 +984,9 @@ impl TieredAcquisitionRouter {
         // 1. Tier-0 Cache lookup (skipped whenever `bypass_cache == true`).
         if !req.bypass_cache
             && let LookupResult::FreshHit(cached) = self.cache.lookup(&source_key, now_ms)
+            && let Some(rights_tag) = cached
+                .rights_tag
+                .filter(|t| !t.is_empty() && t != "R0DeniedOrProhibited" && t != "R0")
         {
             let cost = self.cost_policy.tier0_cache_cost_usd_micro;
             self.counters
@@ -808,15 +994,21 @@ impl TieredAcquisitionRouter {
             let mut headers = HashMap::with_capacity(cached.response_headers.len());
             let mut cached_final_url: Option<String> = cached.final_url.clone();
             let mut cached_receipt_signed: Option<bool> = None;
+            let mut cached_provider_id: Option<String> = None;
             for (k, v) in cached.response_headers {
                 if k.eq_ignore_ascii_case(INTERNAL_FINAL_URL_HEADER) {
                     cached_final_url = Some(v);
                 } else if k.eq_ignore_ascii_case(INTERNAL_RECEIPT_SIGNED_HEADER) {
                     cached_receipt_signed = Some(v == "1");
+                } else if k.eq_ignore_ascii_case(INTERNAL_PROVIDER_ID_HEADER) {
+                    cached_provider_id = Some(v);
                 } else {
                     headers.insert(k, v);
                 }
             }
+            let provider_id = cached_provider_id
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "tracked-source-cache".to_owned());
             let (probs, alarms) = self.domain_bandit_snapshot(&domain);
             return Ok(RoutedAcquisitionResult {
                 page: FetchedPage {
@@ -828,12 +1020,13 @@ impl TieredAcquisitionRouter {
                         .unwrap_or_else(|| "text/html; charset=utf-8".to_owned()),
                     body: cached.body.to_vec(),
                     headers,
-                    rights_state: cached
-                        .rights_tag
-                        .unwrap_or_else(|| "R2AiInputRagOnly".to_owned()),
+                    rights_state: rights_tag,
                     from_cache: true,
                     cost_micro_usd: cost,
                     receipt_signed: cached_receipt_signed.unwrap_or(false),
+                    selected_tier: Some(AcquisitionTier::Tier0Cache.as_str().to_owned()),
+                    provider_id: Some(provider_id),
+                    pre_projected: None,
                 },
                 selected_tier: AcquisitionTier::Tier0Cache,
                 cost_usd_micro: cost,
@@ -913,21 +1106,28 @@ impl TieredAcquisitionRouter {
             )));
         }
 
-        let t1_outcome = if matches!(
+        let (t1_outcome, t1_pre_projected) = if matches!(
             acq.status,
             AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
         ) {
-            self.classify_body_outcome(
+            self.classify_body_outcome_async(
                 &acq.final_url,
                 acq.http_status,
                 &acq.content_type,
                 &acq.headers,
                 &acq.body,
+                req.max_body_bytes,
+                req.only_main_content,
+                req.max_output_bytes,
             )
+            .await
         } else if acq.status == AcquisitionStatus::ChallengeWall {
-            FetchOutcomeKind::SoftBlockChallenge
+            (FetchOutcomeKind::SoftBlockChallenge, None)
         } else {
-            FetchOutcomeKind::TransientServerError(acq.http_status)
+            (
+                FetchOutcomeKind::TransientServerError(acq.http_status),
+                None,
+            )
         };
 
         attempts.push(TierAttemptRecord {
@@ -949,8 +1149,12 @@ impl TieredAcquisitionRouter {
             let rights_tag = format!("{:?}", acq.rights_state);
             self.observe_bandit(&domain, AcquisitionTier::Tier1Http, true, t1_cost);
             if !req.bypass_cache && is_cacheable_headers(&acq.headers) {
-                let resp_headers =
-                    build_cached_headers(&acq.headers, &final_url_str, acq.receipt.is_some());
+                let resp_headers = build_cached_headers(
+                    &acq.headers,
+                    &final_url_str,
+                    acq.receipt.is_some(),
+                    "zero-bypass-acquirer",
+                );
                 let etag = acq
                     .headers
                     .iter()
@@ -981,6 +1185,9 @@ impl TieredAcquisitionRouter {
                     from_cache: acq.from_cache,
                     cost_micro_usd: request_spent,
                     receipt_signed: acq.receipt.is_some(),
+                    selected_tier: Some(AcquisitionTier::Tier1Http.as_str().to_owned()),
+                    provider_id: Some("zero-bypass-acquirer".to_owned()),
+                    pre_projected: t1_pre_projected,
                 },
                 selected_tier: AcquisitionTier::Tier1Http,
                 cost_usd_micro: request_spent,
@@ -1042,20 +1249,15 @@ impl TieredAcquisitionRouter {
                             request_spent = request_spent.saturating_add(actual_cost);
                             self.counters
                                 .record_tier_spend(AcquisitionTier::Tier2Browser, actual_cost);
-                            if validate_and_canonicalize_url(
-                                resp.final_url.as_str(),
-                                &self.ssrf_policy,
-                            )
-                            .is_err()
-                            {
-                                self.counters
-                                    .legal_denials_no_escalation
-                                    .fetch_add(1, Ordering::AcqRel);
-                                return Err(GatewayError::Forbidden(format!(
-                                    "ZERO_BYPASS_RENDERED_SSRF_BLOCKED: final_url={}",
-                                    resp.final_url
-                                )));
-                            }
+                            let redirect_robots_cs = self
+                                .verify_rendered_target_zero_bypass(
+                                    &canonical,
+                                    &resp.final_url,
+                                    req.purpose,
+                                    &req.tenant,
+                                    req.timeout_ms,
+                                )
+                                .await?;
                             if resp.body.len() > req.max_body_bytes {
                                 return Err(GatewayError::PayloadTooLarge(format!(
                                     "tier2 body {} bytes exceeds {} byte budget",
@@ -1063,13 +1265,18 @@ impl TieredAcquisitionRouter {
                                     req.max_body_bytes
                                 )));
                             }
-                            let outcome = self.classify_body_outcome(
-                                &resp.final_url,
-                                resp.status_code,
-                                &resp.content_type,
-                                &resp.headers,
-                                &resp.body,
-                            );
+                            let (outcome, t2_pre_projected) = self
+                                .classify_body_outcome_async(
+                                    &resp.final_url,
+                                    resp.status_code,
+                                    &resp.content_type,
+                                    &resp.headers,
+                                    &resp.body,
+                                    req.max_body_bytes,
+                                    req.only_main_content,
+                                    req.max_output_bytes,
+                                )
+                                .await;
                             attempts.push(TierAttemptRecord {
                                 tier: AcquisitionTier::Tier2Browser,
                                 provider_id: resp.provider_id.clone(),
@@ -1079,11 +1286,15 @@ impl TieredAcquisitionRouter {
                                 elapsed_ms: elapsed,
                             });
                             if outcome == FetchOutcomeKind::Success {
-                                let rendered_rights = self.check_rendered_rights(
-                                    &resp.headers,
-                                    &resp.body,
-                                    req.purpose,
-                                )?;
+                                let rendered_rights = self
+                                    .check_rendered_rights_async(
+                                        &resp.headers,
+                                        &resp.content_type,
+                                        &resp.body,
+                                        req.purpose,
+                                        redirect_robots_cs,
+                                    )
+                                    .await?;
                                 let effective_rights = if matches!(
                                     acq.status,
                                     AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
@@ -1107,6 +1318,7 @@ impl TieredAcquisitionRouter {
                                         &resp.headers,
                                         &final_url_str,
                                         acq.receipt.is_some(),
+                                        &resp.provider_id,
                                     );
                                     let cached = CachedSource::from_http_response(
                                         resp.status_code,
@@ -1133,6 +1345,11 @@ impl TieredAcquisitionRouter {
                                         from_cache: false,
                                         cost_micro_usd: request_spent,
                                         receipt_signed: acq.receipt.is_some(),
+                                        selected_tier: Some(
+                                            AcquisitionTier::Tier2Browser.as_str().to_owned(),
+                                        ),
+                                        provider_id: Some(resp.provider_id),
+                                        pre_projected: t2_pre_projected,
                                     },
                                     selected_tier: AcquisitionTier::Tier2Browser,
                                     cost_usd_micro: request_spent,
@@ -1212,20 +1429,15 @@ impl TieredAcquisitionRouter {
                             request_spent = request_spent.saturating_add(actual_cost);
                             self.counters
                                 .record_tier_spend(AcquisitionTier::Tier3External, actual_cost);
-                            if validate_and_canonicalize_url(
-                                resp.final_url.as_str(),
-                                &self.ssrf_policy,
-                            )
-                            .is_err()
-                            {
-                                self.counters
-                                    .legal_denials_no_escalation
-                                    .fetch_add(1, Ordering::AcqRel);
-                                return Err(GatewayError::Forbidden(format!(
-                                    "ZERO_BYPASS_RENDERED_SSRF_BLOCKED: final_url={}",
-                                    resp.final_url
-                                )));
-                            }
+                            let redirect_robots_cs = self
+                                .verify_rendered_target_zero_bypass(
+                                    &canonical,
+                                    &resp.final_url,
+                                    req.purpose,
+                                    &req.tenant,
+                                    req.timeout_ms,
+                                )
+                                .await?;
                             if resp.body.len() > req.max_body_bytes {
                                 return Err(GatewayError::PayloadTooLarge(format!(
                                     "tier3 body {} bytes exceeds {} byte budget",
@@ -1233,13 +1445,18 @@ impl TieredAcquisitionRouter {
                                     req.max_body_bytes
                                 )));
                             }
-                            let outcome = self.classify_body_outcome(
-                                &resp.final_url,
-                                resp.status_code,
-                                &resp.content_type,
-                                &resp.headers,
-                                &resp.body,
-                            );
+                            let (outcome, t3_pre_projected) = self
+                                .classify_body_outcome_async(
+                                    &resp.final_url,
+                                    resp.status_code,
+                                    &resp.content_type,
+                                    &resp.headers,
+                                    &resp.body,
+                                    req.max_body_bytes,
+                                    req.only_main_content,
+                                    req.max_output_bytes,
+                                )
+                                .await;
                             attempts.push(TierAttemptRecord {
                                 tier: AcquisitionTier::Tier3External,
                                 provider_id: resp.provider_id.clone(),
@@ -1249,11 +1466,15 @@ impl TieredAcquisitionRouter {
                                 elapsed_ms: elapsed,
                             });
                             if outcome == FetchOutcomeKind::Success {
-                                let rendered_rights = self.check_rendered_rights(
-                                    &resp.headers,
-                                    &resp.body,
-                                    req.purpose,
-                                )?;
+                                let rendered_rights = self
+                                    .check_rendered_rights_async(
+                                        &resp.headers,
+                                        &resp.content_type,
+                                        &resp.body,
+                                        req.purpose,
+                                        redirect_robots_cs,
+                                    )
+                                    .await?;
                                 let effective_rights = if matches!(
                                     acq.status,
                                     AcquisitionStatus::Ok | AcquisitionStatus::Revalidated304
@@ -1277,6 +1498,7 @@ impl TieredAcquisitionRouter {
                                         &resp.headers,
                                         &final_url_str,
                                         acq.receipt.is_some(),
+                                        &resp.provider_id,
                                     );
                                     let cached = CachedSource::from_http_response(
                                         resp.status_code,
@@ -1303,6 +1525,11 @@ impl TieredAcquisitionRouter {
                                         from_cache: false,
                                         cost_micro_usd: request_spent,
                                         receipt_signed: acq.receipt.is_some(),
+                                        selected_tier: Some(
+                                            AcquisitionTier::Tier3External.as_str().to_owned(),
+                                        ),
+                                        provider_id: Some(resp.provider_id),
+                                        pre_projected: t3_pre_projected,
                                     },
                                     selected_tier: AcquisitionTier::Tier3External,
                                     cost_usd_micro: request_spent,
@@ -1360,12 +1587,16 @@ impl PageFetcher for TieredAcquisitionRouter {
         port: u16,
     ) -> BoxFuture<'a, GatewayResult<Vec<SocketAddr>>> {
         Box::pin(async move {
-            let probe_url = format!("https://{host}:{port}/");
+            let probe_url = format_probe_url(host, port);
             let target = validate_and_canonicalize_url(&probe_url, &self.ssrf_policy)?;
             let deadline = tokio::time::Instant::now() + self.dns_timeout;
-            let pool_key =
-                resolve_and_pin_target_with_deadline(&target, &self.ssrf_policy, deadline, None)
-                    .await?;
+            let pool_key = resolve_and_pin_target_with_deadline(
+                &target,
+                &self.ssrf_policy,
+                deadline,
+                Some(&self.dns_cache),
+            )
+            .await?;
             Ok(pool_key.resolved_addrs)
         })
     }
@@ -1376,9 +1607,29 @@ impl PageFetcher for TieredAcquisitionRouter {
         tenant: &'a str,
         bypass_cache: bool,
     ) -> BoxFuture<'a, GatewayResult<FetchedPage>> {
+        self.fetch_page_with_options(
+            url,
+            tenant,
+            FetchPageOptions {
+                bypass_cache,
+                ..FetchPageOptions::default()
+            },
+        )
+    }
+
+    fn fetch_page_with_options<'a>(
+        &'a self,
+        url: &'a str,
+        tenant: &'a str,
+        options: FetchPageOptions,
+    ) -> BoxFuture<'a, GatewayResult<FetchedPage>> {
         Box::pin(async move {
             let mut req = RoutedAcquisitionRequest::new(url, tenant);
-            req.bypass_cache = bypass_cache;
+            req.bypass_cache = options.bypass_cache;
+            req.max_body_bytes = options.max_body_bytes.max(1);
+            req.timeout_ms = options.timeout_ms.max(100);
+            req.only_main_content = options.only_main_content;
+            req.max_output_bytes = options.max_output_bytes.max(128);
             let routed = self.acquire(req).await?;
             Ok(routed.page)
         })
@@ -2129,6 +2380,12 @@ mod tests {
             RouterCostPolicy::default(),
         )
         .with_tier2_browser(t2_redir);
+        r_cache.dns_cache().put(
+            "hard.example.org",
+            443,
+            vec![SocketAddr::from(([93, 184, 216, 34], 443))],
+            Instant::now(),
+        );
         let first = r_cache
             .acquire(RoutedAcquisitionRequest::new(
                 "https://hard.example.org/app",

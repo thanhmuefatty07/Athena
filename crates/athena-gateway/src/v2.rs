@@ -6,6 +6,7 @@ use crate::http::GatewayHttpState;
 use athena_core::SearchRequest;
 use athena_legal::{MAX_ROBOTS_BYTES, RobotsTxtPolicy};
 use athena_mcp::AuthenticatedTenant;
+use athena_net::compression::{ContentEncoding, DecompressionBudget, decompress_body};
 use axum::Json;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
@@ -22,6 +23,8 @@ pub const MAX_MAP_LINKS: usize = 500;
 pub const MAX_SITEMAP_XML_BYTES: usize = 512 * 1024;
 pub const MAX_SITEMAP_HOPS: usize = 2;
 pub const MAX_SITEMAP_FETCHES: usize = 8;
+pub const SITEMAP_MAX_EXPANSION_RATIO: usize = 50;
+pub const SITEMAP_MAX_GZIP_MEMBERS: usize = 4;
 const MAX_SITEMAP_PARSED_URLS: usize = 2_048;
 const MAX_ROBOTS_SITEMAP_DIRECTIVES: usize = 16;
 
@@ -136,10 +139,21 @@ pub struct ScrapeMetadata {
     pub parser_backend: String,
     pub chunks_count: usize,
     pub tables_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd_micro: Option<u64>,
 }
 
 #[must_use]
 pub fn to_scrape_data(page: &FetchedPage, payload: &ExtractionResultPayload) -> ScrapeDocumentData {
+    let cost_usd_micro = if page.selected_tier.is_some() || page.cost_micro_usd > 0 {
+        Some(page.cost_micro_usd)
+    } else {
+        None
+    };
     ScrapeDocumentData {
         markdown: payload.markdown.clone(),
         toon: payload.toon.clone(),
@@ -157,6 +171,9 @@ pub fn to_scrape_data(page: &FetchedPage, payload: &ExtractionResultPayload) -> 
             parser_backend: payload.parser_backend.clone(),
             chunks_count: payload.chunks_count,
             tables_count: payload.tables_count,
+            selected_tier: page.selected_tier.clone(),
+            provider_id: page.provider_id.clone(),
+            cost_usd_micro,
         },
     }
 }
@@ -643,6 +660,58 @@ pub struct ParsedSitemapXml {
 
 /// Strictly iterative, zero-XXE XML `<loc>` extractor for `<urlset>` and `<sitemapindex>`.
 /// Rejects payloads larger than [`MAX_SITEMAP_XML_BYTES`].
+/// Sniffs gzip magic `[0x1F, 0x8B]` / `.gz` path / `application/*gzip` content type and
+/// decompresses `.xml.gz` sitemaps through `athena-net`'s bomb-proof cumulative decoder
+/// (`max_output_bytes <= MAX_SITEMAP_XML_BYTES`, `max_expansion_ratio = 50`, `max_gzip_members = 4`).
+/// Returns `None` fail-closed on gzip bombs, corrupt streams, or oversized payloads.
+#[must_use]
+pub fn decode_sitemap_bytes_bounded(
+    body: &[u8],
+    content_type: &str,
+    url_path: &str,
+) -> Option<Vec<u8>> {
+    if body.is_empty() || body.len() > MAX_SITEMAP_XML_BYTES {
+        return None;
+    }
+    let has_gzip_magic = body.starts_with(&[0x1F, 0x8B]);
+    let has_gz_path = url_path.to_ascii_lowercase().ends_with(".gz");
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let has_gzip_ct =
+        mime == "application/gzip" || mime == "application/x-gzip" || mime.ends_with("+gzip");
+
+    if has_gzip_magic {
+        let effective_max_out = body
+            .len()
+            .max(64)
+            .saturating_mul(SITEMAP_MAX_EXPANSION_RATIO)
+            .min(MAX_SITEMAP_XML_BYTES);
+        let budget = DecompressionBudget {
+            max_output_bytes: effective_max_out,
+            max_expansion_ratio: SITEMAP_MAX_EXPANSION_RATIO,
+            max_gzip_members: SITEMAP_MAX_GZIP_MEMBERS,
+            ..DecompressionBudget::default()
+        };
+        return decompress_body(body, ContentEncoding::Gzip, budget).ok();
+    }
+
+    if has_gz_path || has_gzip_ct {
+        // Transport layer may have already transparently decoded `Content-Encoding: gzip`.
+        let trimmed = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+        let first_non_ws = trimmed.iter().copied().find(|b| !b.is_ascii_whitespace());
+        if first_non_ws == Some(b'<') {
+            return Some(body.to_vec());
+        }
+        return None;
+    }
+
+    Some(body.to_vec())
+}
+
 pub fn parse_sitemap_xml_bounded(raw: &[u8], max_urls: usize) -> Option<ParsedSitemapXml> {
     if raw.len() > MAX_SITEMAP_XML_BYTES {
         return None;
@@ -880,6 +949,8 @@ pub async fn handle_v2_map(
             }
         }
         let default_sitemap = format!("{origin}/sitemap.xml");
+        let fallback_index_sitemap = format!("{origin}/sitemap_index.xml");
+        let fallback_gz_sitemap = format!("{origin}/sitemap.xml.gz");
         let mut fallback_sitemap_pending = !visited_sitemaps.contains(&default_sitemap);
         if sm_queue.is_empty() && fallback_sitemap_pending {
             fallback_sitemap_pending = false;
@@ -911,12 +982,33 @@ pub async fn handle_v2_map(
                 continue;
             }
             sitemaps_attempted += 1;
-            let Ok(page) = state
+            let fetched = state
                 .engine
                 .fetch_page_raw(parsed_sm.as_str(), tenant.as_str(), false)
-                .await
-            else {
-                continue;
+                .await;
+            let page = match fetched {
+                Ok(p) if p.status_code == 404 => {
+                    if sm_url == default_sitemap {
+                        for alt in [&fallback_index_sitemap, &fallback_gz_sitemap] {
+                            if visited_sitemaps.insert(alt.clone()) {
+                                sm_queue.push_back((alt.clone(), 0));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Ok(p) => p,
+                Err(GatewayError::NotFound(_)) => {
+                    if sm_url == default_sitemap {
+                        for alt in [&fallback_index_sitemap, &fallback_gz_sitemap] {
+                            if visited_sitemaps.insert(alt.clone()) {
+                                sm_queue.push_back((alt.clone(), 0));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
             if !(200..300).contains(&page.status_code) || page.body.len() > MAX_SITEMAP_XML_BYTES {
                 continue;
@@ -929,8 +1021,17 @@ pub async fn handle_v2_map(
             {
                 continue;
             }
-            let Some(parsed_xml) = parse_sitemap_xml_bounded(&page.body, MAX_SITEMAP_PARSED_URLS)
-            else {
+            let sm_body = page.body;
+            let sm_ct = page.content_type;
+            let sm_path = final_sm_url.path().to_owned();
+            let parsed_xml = tokio::task::spawn_blocking(move || {
+                let xml_bytes = decode_sitemap_bytes_bounded(&sm_body, &sm_ct, &sm_path)?;
+                parse_sitemap_xml_bounded(&xml_bytes, MAX_SITEMAP_PARSED_URLS)
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(parsed_xml) = parsed_xml else {
                 continue;
             };
             sitemaps_fetched += 1;

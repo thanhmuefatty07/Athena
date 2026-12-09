@@ -4,14 +4,31 @@
 //! Used by both the standalone `athenad` binary (`crates/athena-gateway/src/bin/athenad.rs`)
 //! and `athena gateway` / `athena daemon serve` in `athena-cli` to eliminate startup duplication.
 
-use crate::engine::{AcquirerPageFetcher, GatewayEngine, active_parser_backend};
+use crate::engine::{GatewayEngine, active_parser_backend};
 use crate::error::{GatewayError, GatewayResult};
 use crate::http::{GatewayHttpConfig, GatewayHttpHandle};
+use crate::router::{
+    RouterCostPolicy, Tier2BrowserProvider, Tier3ExternalProvider, TieredAcquisitionRouter,
+};
+use crate::tier2_cdp::{
+    DEFAULT_TIER2_MAX_BROWSERS, MAX_TIER2_BROWSERS, Tier2CdpConfig, Tier2CdpProvider,
+};
+use crate::tier3_providers::{
+    BrightDataScraperConfig, BrightDataScraperProvider, BrightDataUnlockerConfig,
+    BrightDataUnlockerProvider, DEFAULT_BRIGHTDATA_API_BASE, DEFAULT_BRIGHTDATA_UNLOCKER_ENDPOINT,
+    DEFAULT_HTTP_PROXY_COST_USD_MICRO, HttpProxyExternalConfig, HttpProxyExternalProvider,
+    RedactedSecret, Tier3ProviderKind,
+};
 use crate::uds::{UdsConfig, UdsServerHandle, default_socket_path};
-use athena_core::ParseBudget;
+use athena_core::{EgressTransport, ParseBudget};
+use athena_legal::{LegalPolicyConfig, ZeroBypassAcquirer};
 use athena_mcp::{
     AuthConfig, CancellationToken, HostAllowlistPolicy, MIN_AUTH_SECRET_BYTES, TimeoutPolicy,
 };
+use athena_net::NetConfig;
+use athena_net::cache::CacheConfig;
+use athena_net::http::HardenedHttpTransport;
+use athena_net::ip_policy::SsrfPolicy;
 use clap::Parser;
 use rand::RngCore;
 use serde_json::json;
@@ -107,6 +124,116 @@ pub struct AthenadCli {
     /// Maximum HTTP request body size in bytes.
     #[arg(long, default_value_t = DEFAULT_GATEWAY_MAX_BODY_BYTES)]
     pub max_body_bytes: usize,
+
+    /// Optional explicit path to local Chrome/Chromium binary for Tier-2 CDP fallback.
+    #[arg(long = "tier2-chrome-bin")]
+    pub tier2_chrome_bin: Option<PathBuf>,
+
+    /// Optional remote CDP WebSocket URL (`ws://` or `wss://`) for Tier-2 headless rendering.
+    #[arg(long = "tier2-cdp-ws")]
+    pub tier2_cdp_ws: Option<String>,
+
+    /// Maximum concurrent Tier-2 headless Chromium sessions (default `2`, max `16`).
+    #[arg(long = "tier2-max-browsers", default_value_t = DEFAULT_TIER2_MAX_BROWSERS)]
+    pub tier2_max_browsers: usize,
+
+    /// Optional Tier-3 external provider (`brightdata-unlocker` | `brightdata-scraper` | `http-proxy`).
+    #[arg(long = "tier3-provider")]
+    pub tier3_provider: Option<String>,
+
+    /// Environment variable name holding the Tier-3 provider Bearer API key.
+    #[arg(long = "tier3-api-key-env")]
+    pub tier3_api_key_env: Option<String>,
+
+    /// Bright Data zone / dataset ID (or optional zone tag for `http-proxy`).
+    #[arg(long = "tier3-zone")]
+    pub tier3_zone: Option<String>,
+
+    /// Optional explicit Tier-3 endpoint URL (required for `http-proxy`; optional override for Bright Data).
+    #[arg(long = "tier3-endpoint")]
+    pub tier3_endpoint: Option<String>,
+
+    /// Maximum per-request acquisition spend in micro-USD (`1 USD = 1_000_000` micro-USD).
+    #[arg(long = "max-request-cost-micro-usd", default_value_t = 10_000)]
+    pub max_request_cost_micro_usd: u64,
+
+    /// Optional cumulative session acquisition budget cap in micro-USD.
+    #[arg(long = "max-session-budget-micro-usd")]
+    pub max_session_budget_micro_usd: Option<u64>,
+}
+
+/// Runtime Tier-0/1/2/3 acquisition configuration wired into `athenad`'s `TieredAcquisitionRouter`.
+#[derive(Debug, Clone)]
+pub struct AcquisitionRuntimeConfig {
+    pub tier2_chrome_bin: Option<PathBuf>,
+    pub tier2_cdp_ws: Option<String>,
+    pub tier2_max_browsers: usize,
+    pub tier3_provider: Option<String>,
+    pub tier3_api_key_env: Option<String>,
+    pub tier3_zone: Option<String>,
+    pub tier3_endpoint: Option<String>,
+    pub max_request_cost_micro_usd: u64,
+    pub max_session_budget_micro_usd: Option<u64>,
+}
+
+impl Default for AcquisitionRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            tier2_chrome_bin: None,
+            tier2_cdp_ws: None,
+            tier2_max_browsers: DEFAULT_TIER2_MAX_BROWSERS,
+            tier3_provider: None,
+            tier3_api_key_env: None,
+            tier3_zone: None,
+            tier3_endpoint: None,
+            max_request_cost_micro_usd: RouterCostPolicy::default().max_request_cost_usd_micro,
+            max_session_budget_micro_usd: None,
+        }
+    }
+}
+
+impl AcquisitionRuntimeConfig {
+    /// Applies environment variable defaults for unset CLI flags without echoing secrets.
+    #[must_use]
+    pub fn with_env_fallbacks(mut self) -> Self {
+        if self.tier2_cdp_ws.is_none()
+            && let Ok(v) = env::var("ATHENA_TIER2_CDP_WS")
+            && !v.trim().is_empty()
+        {
+            self.tier2_cdp_ws = Some(v.trim().to_owned());
+        }
+        if self.tier3_provider.is_none()
+            && let Ok(v) = env::var("ATHENA_TIER3_PROVIDER")
+            && !v.trim().is_empty()
+        {
+            self.tier3_provider = Some(v.trim().to_owned());
+        }
+        if self.tier3_api_key_env.is_none()
+            && let Ok(v) = env::var("ATHENA_TIER3_API_KEY_ENV")
+            && !v.trim().is_empty()
+        {
+            self.tier3_api_key_env = Some(v.trim().to_owned());
+        }
+        if self.tier3_zone.is_none()
+            && let Ok(v) = env::var("ATHENA_TIER3_ZONE")
+            && !v.trim().is_empty()
+        {
+            self.tier3_zone = Some(v.trim().to_owned());
+        }
+        if self.tier3_endpoint.is_none()
+            && let Ok(v) = env::var("ATHENA_TIER3_ENDPOINT")
+            && !v.trim().is_empty()
+        {
+            self.tier3_endpoint = Some(v.trim().to_owned());
+        }
+        if self.max_session_budget_micro_usd.is_none()
+            && let Ok(v) = env::var("ATHENA_MAX_SESSION_BUDGET_MICRO_USD")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            self.max_session_budget_micro_usd = Some(parsed);
+        }
+        self
+    }
 }
 
 /// Shared configuration for launching the HTTP + optional UDS gateway server.
@@ -128,6 +255,7 @@ pub struct GatewayDaemonConfig {
     pub keep_alive_timeout_ms: u64,
     pub backend_timeout_ms: u64,
     pub max_body_bytes: usize,
+    pub acquisition: AcquisitionRuntimeConfig,
     pub allocator_label: Option<&'static str>,
 }
 
@@ -150,6 +278,17 @@ impl From<AthenadCli> for GatewayDaemonConfig {
             keep_alive_timeout_ms: cli.keep_alive_timeout_ms,
             backend_timeout_ms: cli.backend_timeout_ms,
             max_body_bytes: cli.max_body_bytes,
+            acquisition: AcquisitionRuntimeConfig {
+                tier2_chrome_bin: cli.tier2_chrome_bin,
+                tier2_cdp_ws: cli.tier2_cdp_ws,
+                tier2_max_browsers: cli.tier2_max_browsers,
+                tier3_provider: cli.tier3_provider,
+                tier3_api_key_env: cli.tier3_api_key_env,
+                tier3_zone: cli.tier3_zone,
+                tier3_endpoint: cli.tier3_endpoint,
+                max_request_cost_micro_usd: cli.max_request_cost_micro_usd,
+                max_session_budget_micro_usd: cli.max_session_budget_micro_usd,
+            },
             allocator_label: None,
         }
     }
@@ -201,6 +340,174 @@ pub fn derive_ed25519_seed_from_secret(secret: &[u8]) -> [u8; 32] {
     blake3::derive_key("athena-vnext-ed25519-receipt-seed-v1", secret)
 }
 
+/// Builds the live production [`TieredAcquisitionRouter`] wired with:
+/// - Tier-0: `TrackedSourceCache` (authoritative single cache; acquirer internal body cache disabled)
+/// - Tier-1: `ZeroBypassAcquirer` over `HardenedHttpTransport` (`SsrfPolicy::strict()`)
+/// - Tier-2: `Tier2CdpProvider` (remote `ws(s)://`, explicit `--tier2-chrome-bin`, or auto-discovered local Chrome)
+/// - Tier-3: optional `BrightDataUnlockerProvider` / `BrightDataScraperProvider` / `HttpProxyExternalProvider`
+pub fn build_tiered_router_from_config(
+    seed: [u8; 32],
+    max_body_bytes: usize,
+    backend_timeout_ms: u64,
+    acquisition: &AcquisitionRuntimeConfig,
+) -> GatewayResult<Arc<TieredAcquisitionRouter>> {
+    let eff_acq = acquisition.clone().with_env_fallbacks();
+    let ssrf_policy = SsrfPolicy::strict();
+    let timeout = Duration::from_millis(backend_timeout_ms.max(100));
+    let capped_bytes = max_body_bytes.clamp(1024, HARD_GATEWAY_MAX_BODY_BYTES);
+    let transport: Arc<dyn EgressTransport> = Arc::new(HardenedHttpTransport::new(
+        NetConfig {
+            max_body_bytes: capped_bytes,
+            request_timeout: timeout,
+            ..NetConfig::default()
+        },
+        ssrf_policy.clone(),
+    ));
+    // Deduplicate RAM caching: TieredAcquisitionRouter owns the authoritative Tier-0 cache.
+    let acquirer = Arc::new(
+        ZeroBypassAcquirer::from_ed25519_seed(transport, LegalPolicyConfig::default(), seed, None)
+            .without_internal_cache(),
+    );
+    let cost_policy = RouterCostPolicy {
+        max_request_cost_usd_micro: eff_acq.max_request_cost_micro_usd,
+        max_session_budget_usd_micro: eff_acq.max_session_budget_micro_usd,
+        ..RouterCostPolicy::default()
+    };
+    let mut router = TieredAcquisitionRouter::new(
+        Arc::clone(&acquirer),
+        ssrf_policy,
+        CacheConfig::default(),
+        cost_policy,
+    );
+
+    let max_browsers = eff_acq.tier2_max_browsers.clamp(1, MAX_TIER2_BROWSERS);
+    if let Some(ref ws_raw) = eff_acq.tier2_cdp_ws {
+        let ws_url = url::Url::parse(ws_raw).map_err(|e| {
+            GatewayError::InvalidRequest(format!("invalid --tier2-cdp-ws URL: {e}"))
+        })?;
+        let mut cfg = Tier2CdpConfig::remote(ws_url);
+        cfg.max_concurrent_browsers = max_browsers;
+        cfg.gated_hosts = Some(Arc::clone(&acquirer));
+        let provider: Arc<dyn Tier2BrowserProvider> = Arc::new(Tier2CdpProvider::new(cfg)?);
+        router = router.with_tier2_browser(provider);
+    } else if let Some(ref bin) = eff_acq.tier2_chrome_bin {
+        let mut cfg = Tier2CdpConfig::local(bin.clone());
+        cfg.max_concurrent_browsers = max_browsers;
+        cfg.gated_hosts = Some(Arc::clone(&acquirer));
+        let provider: Arc<dyn Tier2BrowserProvider> = Arc::new(Tier2CdpProvider::new(cfg)?);
+        router = router.with_tier2_browser(provider);
+    } else if let Some(provider) =
+        Tier2CdpProvider::local_auto(max_browsers, Some(Arc::clone(&acquirer)))
+    {
+        router = router.with_tier2_browser(Arc::new(provider));
+    }
+
+    if let Some(ref raw_provider) = eff_acq.tier3_provider {
+        let kind = Tier3ProviderKind::parse(raw_provider)?;
+        let provider: Arc<dyn Tier3ExternalProvider> = match kind {
+            Tier3ProviderKind::BrightDataUnlocker => {
+                let key_env = eff_acq.tier3_api_key_env.as_deref().ok_or_else(|| {
+                    GatewayError::InvalidRequest(
+                        "--tier3-provider brightdata-unlocker requires --tier3-api-key-env"
+                            .to_owned(),
+                    )
+                })?;
+                let zone = eff_acq.tier3_zone.as_deref().ok_or_else(|| {
+                    GatewayError::InvalidRequest(
+                        "--tier3-provider brightdata-unlocker requires --tier3-zone".to_owned(),
+                    )
+                })?;
+                let mut cfg = BrightDataUnlockerConfig::from_env(key_env, zone)?;
+                cfg.max_body_bytes = capped_bytes;
+                cfg.timeout = timeout.max(Duration::from_secs(10));
+                if let Some(ref ep) = eff_acq.tier3_endpoint {
+                    cfg.endpoint_url = url::Url::parse(ep).map_err(|e| {
+                        GatewayError::InvalidRequest(format!("invalid --tier3-endpoint: {e}"))
+                    })?;
+                } else {
+                    cfg.endpoint_url = url::Url::parse(DEFAULT_BRIGHTDATA_UNLOCKER_ENDPOINT)
+                        .map_err(|e| GatewayError::Internal(e.to_string()))?;
+                }
+                Arc::new(BrightDataUnlockerProvider::new(cfg)?)
+            }
+            Tier3ProviderKind::BrightDataScraper => {
+                let key_env = eff_acq.tier3_api_key_env.as_deref().ok_or_else(|| {
+                    GatewayError::InvalidRequest(
+                        "--tier3-provider brightdata-scraper requires --tier3-api-key-env"
+                            .to_owned(),
+                    )
+                })?;
+                let dataset_id = eff_acq.tier3_zone.as_deref().ok_or_else(|| {
+                    GatewayError::InvalidRequest(
+                        "--tier3-provider brightdata-scraper requires --tier3-zone (dataset_id)"
+                            .to_owned(),
+                    )
+                })?;
+                let mut cfg = BrightDataScraperConfig::from_env(key_env, dataset_id)?;
+                cfg.max_body_bytes = capped_bytes;
+                cfg.timeout = timeout.max(Duration::from_secs(15));
+                if let Some(ref ep) = eff_acq.tier3_endpoint {
+                    cfg.api_base_url = url::Url::parse(ep).map_err(|e| {
+                        GatewayError::InvalidRequest(format!("invalid --tier3-endpoint: {e}"))
+                    })?;
+                } else {
+                    cfg.api_base_url = url::Url::parse(DEFAULT_BRIGHTDATA_API_BASE)
+                        .map_err(|e| GatewayError::Internal(e.to_string()))?;
+                }
+                Arc::new(BrightDataScraperProvider::new(cfg)?)
+            }
+            Tier3ProviderKind::HttpProxy => {
+                let ep_raw = eff_acq.tier3_endpoint.as_deref().ok_or_else(|| {
+                    GatewayError::InvalidRequest(
+                        "--tier3-provider http-proxy requires --tier3-endpoint".to_owned(),
+                    )
+                })?;
+                let endpoint_url = url::Url::parse(ep_raw).map_err(|e| {
+                    GatewayError::InvalidRequest(format!("invalid --tier3-endpoint: {e}"))
+                })?;
+                let api_key = match eff_acq.tier3_api_key_env.as_deref() {
+                    Some(var) => Some(RedactedSecret::from_env(var)?),
+                    None => None,
+                };
+                Arc::new(HttpProxyExternalProvider::new(HttpProxyExternalConfig {
+                    endpoint_url,
+                    api_key,
+                    zone: eff_acq.tier3_zone.clone(),
+                    cost_usd_micro: DEFAULT_HTTP_PROXY_COST_USD_MICRO,
+                    max_body_bytes: capped_bytes,
+                    timeout: timeout.max(Duration::from_secs(10)),
+                    ssrf_policy: None,
+                })?)
+            }
+        };
+        router = router.with_tier3_external(provider);
+    }
+
+    Ok(Arc::new(router))
+}
+
+/// Builds a live [`GatewayEngine`] backed by [`TieredAcquisitionRouter`] with explicit acquisition flags.
+pub fn build_gateway_engine_with_acquisition(
+    seed: [u8; 32],
+    max_body_bytes: usize,
+    backend_timeout_ms: u64,
+    allow_raw_html: bool,
+    acquisition: &AcquisitionRuntimeConfig,
+) -> GatewayResult<Arc<GatewayEngine>> {
+    let router =
+        build_tiered_router_from_config(seed, max_body_bytes, backend_timeout_ms, acquisition)?;
+    let budget = ParseBudget {
+        max_html_bytes: max_body_bytes.clamp(1024, HARD_GATEWAY_MAX_BODY_BYTES),
+        ..ParseBudget::default()
+    };
+    Ok(Arc::new(
+        GatewayEngine::new(router)
+            .with_budget(budget)
+            .with_raw_html(allow_raw_html)
+            .with_request_timeout_ms(backend_timeout_ms),
+    ))
+}
+
 #[must_use]
 pub fn build_default_gateway_engine(
     seed: [u8; 32],
@@ -208,20 +515,54 @@ pub fn build_default_gateway_engine(
     backend_timeout_ms: u64,
     allow_raw_html: bool,
 ) -> Arc<GatewayEngine> {
-    let fetcher = Arc::new(AcquirerPageFetcher::default_production(
+    let acq = AcquisitionRuntimeConfig::default();
+    match build_gateway_engine_with_acquisition(
         seed,
         max_body_bytes,
-        Duration::from_millis(backend_timeout_ms),
-    ));
-    let budget = ParseBudget {
-        max_html_bytes: max_body_bytes.min(HARD_GATEWAY_MAX_BODY_BYTES),
-        ..ParseBudget::default()
-    };
-    Arc::new(
-        GatewayEngine::new(fetcher)
-            .with_budget(budget)
-            .with_raw_html(allow_raw_html),
-    )
+        backend_timeout_ms,
+        allow_raw_html,
+        &acq,
+    ) {
+        Ok(engine) => engine,
+        Err(_) => {
+            // Fallback with default Tier-0/Tier-1 router if env overrides are invalid.
+            let ssrf_policy = SsrfPolicy::strict();
+            let capped = max_body_bytes.clamp(1024, HARD_GATEWAY_MAX_BODY_BYTES);
+            let transport: Arc<dyn EgressTransport> = Arc::new(HardenedHttpTransport::new(
+                NetConfig {
+                    max_body_bytes: capped,
+                    request_timeout: Duration::from_millis(backend_timeout_ms.max(100)),
+                    ..NetConfig::default()
+                },
+                ssrf_policy.clone(),
+            ));
+            let acquirer = Arc::new(
+                ZeroBypassAcquirer::from_ed25519_seed(
+                    transport,
+                    LegalPolicyConfig::default(),
+                    seed,
+                    None,
+                )
+                .without_internal_cache(),
+            );
+            let router = Arc::new(TieredAcquisitionRouter::new(
+                acquirer,
+                ssrf_policy,
+                CacheConfig::default(),
+                RouterCostPolicy::default(),
+            ));
+            let budget = ParseBudget {
+                max_html_bytes: capped,
+                ..ParseBudget::default()
+            };
+            Arc::new(
+                GatewayEngine::new(router)
+                    .with_budget(budget)
+                    .with_raw_html(allow_raw_html)
+                    .with_request_timeout_ms(backend_timeout_ms),
+            )
+        }
+    }
 }
 
 /// Waits cleanly for `SIGINT` or Unix `SIGTERM`.
@@ -268,9 +609,11 @@ pub fn run_uds_daemon_server(
         DEFAULT_GATEWAY_MAX_BODY_BYTES,
         10_000,
         false,
+        &AcquisitionRuntimeConfig::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_uds_daemon_server_with_options(
     socket: Option<PathBuf>,
     pid_file: Option<PathBuf>,
@@ -279,6 +622,7 @@ fn run_uds_daemon_server_with_options(
     max_body_bytes: usize,
     backend_timeout_ms: u64,
     allow_raw_html: bool,
+    acquisition: &AcquisitionRuntimeConfig,
 ) -> GatewayResult<()> {
     let socket_path = socket.unwrap_or_else(default_socket_path);
     let mut cfg = UdsConfig::new(socket_path);
@@ -296,12 +640,13 @@ fn run_uds_daemon_server_with_options(
 
     let mut ephemeral_seed = [0u8; 32];
     rand::rng().fill_bytes(&mut ephemeral_seed);
-    let engine = build_default_gateway_engine(
+    let engine = build_gateway_engine_with_acquisition(
         ephemeral_seed,
         max_body_bytes.clamp(1024, HARD_GATEWAY_MAX_BODY_BYTES),
         backend_timeout_ms.max(1),
         allow_raw_html,
-    );
+        acquisition,
+    )?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -373,12 +718,13 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
 
     init_stderr_tracing();
 
-    let engine = build_default_gateway_engine(
+    let engine = build_gateway_engine_with_acquisition(
         ed25519_seed,
         cfg.max_body_bytes,
         cfg.backend_timeout_ms,
         cfg.allow_raw_html,
-    );
+        &cfg.acquisition,
+    )?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -476,6 +822,17 @@ pub fn run_athenad_cli() -> ExitCode {
     };
 
     let res = if cli.uds_only {
+        let acq = AcquisitionRuntimeConfig {
+            tier2_chrome_bin: cli.tier2_chrome_bin,
+            tier2_cdp_ws: cli.tier2_cdp_ws,
+            tier2_max_browsers: cli.tier2_max_browsers,
+            tier3_provider: cli.tier3_provider,
+            tier3_api_key_env: cli.tier3_api_key_env,
+            tier3_zone: cli.tier3_zone,
+            tier3_endpoint: cli.tier3_endpoint,
+            max_request_cost_micro_usd: cli.max_request_cost_micro_usd,
+            max_session_budget_micro_usd: cli.max_session_budget_micro_usd,
+        };
         run_uds_daemon_server_with_options(
             cli.socket,
             cli.pid_file,
@@ -484,6 +841,7 @@ pub fn run_athenad_cli() -> ExitCode {
             cli.max_body_bytes,
             cli.backend_timeout_ms,
             cli.allow_raw_html,
+            &acq,
         )
     } else {
         run_gateway_server(GatewayDaemonConfig::from(cli))

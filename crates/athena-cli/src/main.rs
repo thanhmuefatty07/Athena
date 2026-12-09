@@ -28,10 +28,11 @@ use athena_core::{
 use athena_design_audit::audit_html;
 use athena_design_kb::DesignKb;
 use athena_gateway::{
-    DEFAULT_UDS_MAX_CONNECTIONS, GatewayDaemonConfig, QaRunMode, QaRunRequest,
-    SkillVerificationReport, UdsClient, default_lock_path, default_pid_path, default_socket_path,
-    discover_skills_root, execute_qa_run_with_ledger, read_qa_ledger_file, run_gateway_server,
-    run_uds_daemon_server, verify_skills_tree, verify_socket_security, wait_for_shutdown_signal,
+    AcquisitionRuntimeConfig, DEFAULT_UDS_MAX_CONNECTIONS, GatewayDaemonConfig, QaRunMode,
+    QaRunRequest, SkillVerificationReport, UdsClient, default_lock_path, default_pid_path,
+    default_socket_path, discover_skills_root, execute_qa_run_with_ledger, read_qa_ledger_file,
+    run_gateway_server, run_uds_daemon_server, verify_skills_tree, verify_socket_security,
+    wait_for_shutdown_signal,
 };
 use athena_legal::crypto::{base64_encode_std, blake3_hex};
 use athena_legal::{
@@ -1731,6 +1732,7 @@ fn run_gateway(
         keep_alive_timeout_ms,
         backend_timeout_ms,
         max_body_bytes,
+        acquisition: AcquisitionRuntimeConfig::default(),
         allocator_label: Some(active_allocator()),
     };
     run_gateway_server(cfg).map_err(|e| match e {

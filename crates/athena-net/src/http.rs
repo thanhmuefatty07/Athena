@@ -119,6 +119,29 @@ pub fn active_rustls_provider() -> Arc<quinn::rustls::crypto::CryptoProvider> {
     }
 }
 
+/// Builds a `rustls::ClientConfig` backed by the compiled TLS crypto provider and
+/// workspace `webpki-roots` (+ optional custom DER root CA certificates).
+pub fn build_rustls_client_config(
+    custom_root_certs_der: &[Vec<u8>],
+) -> Result<Arc<quinn::rustls::ClientConfig>, TransportError> {
+    initialize_tls_provider()?;
+    let mut roots = quinn::rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert_der in custom_root_certs_der {
+        roots
+            .add(quinn::rustls::pki_types::CertificateDer::from(
+                cert_der.clone(),
+            ))
+            .map_err(|e| TransportError::TlsInit(format!("add root CA: {e}")))?;
+    }
+    let tls_cfg = quinn::rustls::ClientConfig::builder_with_provider(active_rustls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::TlsInit(format!("tls versions: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(tls_cfg))
+}
+
 /// Pool key for `reqwest::Client` instances (`ATH-18`: excludes `request_timeout` so varying
 /// per-request deadlines never churn connection pools).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -319,6 +342,20 @@ impl HardenedHttpTransport {
             .await
     }
 
+    /// Executes an HTTP/1.1 or HTTP/2 request with an optional request payload body under
+    /// strict SSRF validation, async pre-dial DNS pinning, single total deadline, and bounded
+    /// response streaming/decompression.
+    pub async fn fetch_http_with_body(
+        &self,
+        req: EgressRequest,
+        body: Option<Bytes>,
+    ) -> Result<EgressResponse, TransportError> {
+        let timeout = self.effective_timeout(&req);
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.fetch_http_once_with_deadline_and_body(req, body, timeout, deadline)
+            .await
+    }
+
     /// Executes an HTTP/1.1 or HTTP/2 request following up to `max_redirects` SSRF-validated
     /// redirects under a single shared deadline.
     pub async fn fetch_http_with_redirects(
@@ -365,6 +402,17 @@ impl HardenedHttpTransport {
         timeout: Duration,
         deadline: tokio::time::Instant,
     ) -> Result<EgressResponse, TransportError> {
+        self.fetch_http_once_with_deadline_and_body(req, None, timeout, deadline)
+            .await
+    }
+
+    async fn fetch_http_once_with_deadline_and_body(
+        &self,
+        req: EgressRequest,
+        req_body: Option<Bytes>,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<EgressResponse, TransportError> {
         let started = Instant::now();
         initialize_tls_provider()?;
 
@@ -394,9 +442,12 @@ impl HardenedHttpTransport {
             .map_err(|_| TransportError::InvalidMethod(req.method.clone()))?;
         let req_headers = build_request_headers(&req, &self.config)?;
 
-        let builder = client
+        let mut builder = client
             .request(method, target.url.clone())
             .headers(req_headers);
+        if let Some(payload) = req_body {
+            builder = builder.body(payload);
+        }
 
         let response = tokio::time::timeout_at(deadline, builder.send())
             .await

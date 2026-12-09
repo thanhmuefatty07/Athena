@@ -1485,6 +1485,9 @@ async fn v2_map_rejects_cross_host_sitemap_redirect_port_pivot_404_fetch_amplifi
             from_cache: false,
             cost_micro_usd: 0,
             receipt_signed: false,
+            selected_tier: None,
+            provider_id: None,
+            pre_projected: None,
         },
     );
     pages.insert(
@@ -1499,6 +1502,9 @@ async fn v2_map_rejects_cross_host_sitemap_redirect_port_pivot_404_fetch_amplifi
             from_cache: false,
             cost_micro_usd: 0,
             receipt_signed: false,
+                    selected_tier: None,
+                    provider_id: None,
+                    pre_projected: None,
         },
     );
     let f1 = Arc::new(AdversarialMapFetcher {
@@ -1541,6 +1547,9 @@ async fn v2_map_rejects_cross_host_sitemap_redirect_port_pivot_404_fetch_amplifi
             from_cache: false,
             cost_micro_usd: 0,
             receipt_signed: false,
+            selected_tier: None,
+            provider_id: None,
+            pre_projected: None,
         },
     );
     let mut robots = String::from("User-agent: *\nAllow: /\n");
@@ -1559,6 +1568,9 @@ async fn v2_map_rejects_cross_host_sitemap_redirect_port_pivot_404_fetch_amplifi
             from_cache: false,
             cost_micro_usd: 0,
             receipt_signed: false,
+            selected_tier: None,
+            provider_id: None,
+            pre_projected: None,
         },
     );
     let f2 = Arc::new(AdversarialMapFetcher {

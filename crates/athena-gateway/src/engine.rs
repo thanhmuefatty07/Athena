@@ -27,12 +27,57 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
 const DEFAULT_QUERY_TOP_K: usize = 5;
 const DEFAULT_EXTRACT_CACHE_MAX: usize = 256;
+
+/// Single-pass pre-projected DOM handoff passed from `TieredAcquisitionRouter` into
+/// `GatewayEngine::scrape_url` so HTML is decoded and parsed ONCE instead of twice.
+#[derive(Debug, Clone)]
+pub struct PreProjectedHtml {
+    pub document: ProjectedDocument,
+    pub only_main_content: bool,
+    pub max_html_bytes: usize,
+    pub max_output_bytes: usize,
+}
+
+/// Per-request acquisition options forwarded from [`GatewayEngine`] into [`PageFetcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchPageOptions {
+    pub bypass_cache: bool,
+    pub max_body_bytes: usize,
+    pub timeout_ms: u64,
+    pub only_main_content: bool,
+    pub max_output_bytes: usize,
+}
+
+impl Default for FetchPageOptions {
+    fn default() -> Self {
+        Self {
+            bypass_cache: false,
+            max_body_bytes: 4 * 1024 * 1024,
+            timeout_ms: 10_000,
+            only_main_content: true,
+            max_output_bytes: DEFAULT_MAX_AAE_BYTES,
+        }
+    }
+}
+
+/// Formats an HTTPS probe URL for `host:port`, bracketing IPv6 literals properly (`[::1]`).
+#[must_use]
+pub(crate) fn format_probe_url(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    let authority_host = if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_owned()
+    };
+    format!("https://{authority_host}:{port}/")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchedPage {
@@ -45,6 +90,12 @@ pub struct FetchedPage {
     pub from_cache: bool,
     pub cost_micro_usd: u64,
     pub receipt_signed: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub selected_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub provider_id: Option<String>,
+    #[serde(skip)]
+    pub pre_projected: Option<PreProjectedHtml>,
 }
 
 /// Pluggable page acquisition and DNS resolution boundary for `/v2` REST, UTCP, AG-UI, and MCP.
@@ -61,6 +112,15 @@ pub trait PageFetcher: Send + Sync {
         tenant: &'a str,
         bypass_cache: bool,
     ) -> BoxFuture<'a, GatewayResult<FetchedPage>>;
+
+    fn fetch_page_with_options<'a>(
+        &'a self,
+        url: &'a str,
+        tenant: &'a str,
+        options: FetchPageOptions,
+    ) -> BoxFuture<'a, GatewayResult<FetchedPage>> {
+        self.fetch_page(url, tenant, options.bypass_cache)
+    }
 }
 
 /// Production fetcher backed by `athena-legal::ZeroBypassAcquirer` + `athena-net::HardenedHttpTransport`.
@@ -117,7 +177,7 @@ impl PageFetcher for AcquirerPageFetcher {
         port: u16,
     ) -> BoxFuture<'a, GatewayResult<Vec<SocketAddr>>> {
         Box::pin(async move {
-            let probe_url = format!("https://{host}:{port}/");
+            let probe_url = format_probe_url(host, port);
             let target = validate_and_canonicalize_url(&probe_url, &self.ssrf_policy)?;
             let deadline = tokio::time::Instant::now() + self.dns_timeout;
             let pool_key =
@@ -133,10 +193,28 @@ impl PageFetcher for AcquirerPageFetcher {
         tenant: &'a str,
         bypass_cache: bool,
     ) -> BoxFuture<'a, GatewayResult<FetchedPage>> {
+        self.fetch_page_with_options(
+            url,
+            tenant,
+            FetchPageOptions {
+                bypass_cache,
+                ..FetchPageOptions::default()
+            },
+        )
+    }
+
+    fn fetch_page_with_options<'a>(
+        &'a self,
+        url: &'a str,
+        tenant: &'a str,
+        options: FetchPageOptions,
+    ) -> BoxFuture<'a, GatewayResult<FetchedPage>> {
         Box::pin(async move {
             let mut opts = FetchOptions::new(Purpose::AiInput, format!("gw-{tenant}"));
             opts.tenant_partition = tenant.to_owned();
-            opts.bypass_cache = bypass_cache;
+            opts.bypass_cache = options.bypass_cache;
+            opts.max_body_bytes = options.max_body_bytes.max(1);
+            opts.timeout_ms = options.timeout_ms.max(100);
             let res: AcquisitionResult = self.acquirer.fetch(url, opts).await;
             let ok = matches!(
                 res.status,
@@ -158,6 +236,9 @@ impl PageFetcher for AcquirerPageFetcher {
                 from_cache: res.from_cache,
                 cost_micro_usd: res.cost_micro_usd,
                 receipt_signed: res.receipt.is_some(),
+                selected_tier: Some("tier1_http".to_owned()),
+                provider_id: Some("zero-bypass-acquirer".to_owned()),
+                pre_projected: None,
             })
         })
     }
@@ -214,6 +295,9 @@ impl FixturePageFetcher {
                     from_cache: false,
                     cost_micro_usd: 0,
                     receipt_signed: true,
+                    selected_tier: None,
+                    provider_id: None,
+                    pre_projected: None,
                 },
             );
     }
@@ -472,10 +556,12 @@ pub struct GatewayEngine {
     budget: ParseBudget,
     allow_raw_html: bool,
     max_output_bytes: usize,
+    request_timeout_ms: u64,
     blocking_sem: Arc<Semaphore>,
     projection_flights: Arc<DetachedSingleFlight<String, ProjectedDocument, CoreError>>,
     extract_cache: BoundedExtractCache,
     sandbox_runtime: tokio::sync::OnceCell<Arc<athena_sandbox::ToonFilterRuntime>>,
+    pre_projected_reuses: AtomicU64,
     started_at_ms: u64,
 }
 
@@ -489,6 +575,7 @@ impl GatewayEngine {
             budget: ParseBudget::default(),
             allow_raw_html: false,
             max_output_bytes: DEFAULT_MAX_AAE_BYTES,
+            request_timeout_ms: 10_000,
             blocking_sem: Arc::new(Semaphore::new(16)),
             projection_flights: Arc::new(DetachedSingleFlight::new()),
             extract_cache: BoundedExtractCache::new(
@@ -496,6 +583,7 @@ impl GatewayEngine {
                 DEFAULT_EXTRACT_CACHE_MAX_BYTES,
             ),
             sandbox_runtime: tokio::sync::OnceCell::new(),
+            pre_projected_reuses: AtomicU64::new(0),
             started_at_ms: now_unix_ms(),
         }
     }
@@ -534,6 +622,22 @@ impl GatewayEngine {
     pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
         self.max_output_bytes = max_output_bytes.max(128);
         self
+    }
+
+    #[must_use]
+    pub fn with_request_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.request_timeout_ms = timeout_ms.max(100);
+        self
+    }
+
+    #[must_use]
+    pub fn request_timeout_ms(&self) -> u64 {
+        self.request_timeout_ms
+    }
+
+    #[must_use]
+    pub fn pre_projected_reuse_count(&self) -> u64 {
+        self.pre_projected_reuses.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -729,7 +833,17 @@ impl GatewayEngine {
         let canonical_url = self.validate_url_ssrf(raw_url).await?;
         let page = self
             .fetcher
-            .fetch_page(canonical_url.as_str(), tenant, bypass_cache)
+            .fetch_page_with_options(
+                canonical_url.as_str(),
+                tenant,
+                FetchPageOptions {
+                    bypass_cache,
+                    max_body_bytes: self.budget.max_html_bytes,
+                    timeout_ms: self.request_timeout_ms,
+                    only_main_content: true,
+                    max_output_bytes: self.max_output_bytes,
+                },
+            )
             .await?;
         if page.body.len() > self.budget.max_html_bytes {
             return Err(GatewayError::PayloadTooLarge(format!(
@@ -879,9 +993,19 @@ impl GatewayEngine {
     ) -> GatewayResult<(FetchedPage, ExtractionResultPayload)> {
         let canonical_url = self.validate_url_ssrf(raw_url).await?;
         let normalized_formats = normalize_formats(formats, self.allow_raw_html)?;
-        let page = self
+        let mut page = self
             .fetcher
-            .fetch_page(canonical_url.as_str(), tenant, bypass_cache)
+            .fetch_page_with_options(
+                canonical_url.as_str(),
+                tenant,
+                FetchPageOptions {
+                    bypass_cache,
+                    max_body_bytes: self.budget.max_html_bytes,
+                    timeout_ms: self.request_timeout_ms,
+                    only_main_content,
+                    max_output_bytes: self.max_output_bytes,
+                },
+            )
             .await?;
 
         if page.body.len() > self.budget.max_html_bytes {
@@ -896,7 +1020,20 @@ impl GatewayEngine {
         let raw_len = page.body.len();
         let hash = blake3_hex(&page.body);
         let ct = page.content_type.clone();
-        let raw_body = page.body.clone();
+        let wants_raw_html = normalized_formats.iter().any(|f| f == "raw_html");
+        let reusable_pre_projected = page.pre_projected.take().filter(|pre| {
+            pre.only_main_content == only_main_content
+                && pre.max_html_bytes == self.budget.max_html_bytes
+                && pre.max_output_bytes == self.max_output_bytes
+        });
+        if reusable_pre_projected.is_some() {
+            self.pre_projected_reuses.fetch_add(1, Ordering::AcqRel);
+        }
+        let raw_body = if reusable_pre_projected.is_some() && !wants_raw_html {
+            Vec::new()
+        } else {
+            page.body.clone()
+        };
         let budget = self.budget;
         let max_out = self.max_output_bytes;
         let final_url_clone = final_url.clone();
@@ -913,20 +1050,30 @@ impl GatewayEngine {
         let payload =
             tokio::task::spawn_blocking(move || -> GatewayResult<ExtractionResultPayload> {
                 let _permit = permit;
-                let decoded = decode_html_whatwg(&raw_body, Some(ct.as_str()), None);
-                let mut eff_budget = budget;
-                eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(decoded.text.len());
-                let mut doc = project_html_with_backend(
-                    &decoded.text,
-                    &final_url_clone,
-                    &eff_budget,
-                    only_main_content,
-                    max_out,
-                )?;
-                doc.detected_charset = Some(decoded.resolved_charset);
+                let (doc, raw_text_owned) = if let Some(pre) = reusable_pre_projected {
+                    let raw_txt = if wants_raw_html {
+                        decode_html_whatwg(&raw_body, Some(ct.as_str()), None).text
+                    } else {
+                        String::new()
+                    };
+                    (pre.document, raw_txt)
+                } else {
+                    let decoded = decode_html_whatwg(&raw_body, Some(ct.as_str()), None);
+                    let mut eff_budget = budget;
+                    eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(decoded.text.len());
+                    let mut doc = project_html_with_backend(
+                        &decoded.text,
+                        &final_url_clone,
+                        &eff_budget,
+                        only_main_content,
+                        max_out,
+                    )?;
+                    doc.detected_charset = Some(decoded.resolved_charset);
+                    (doc, decoded.text)
+                };
                 let mut payload = render_formats_payload(
                     doc,
-                    decoded.text.as_bytes(),
+                    raw_text_owned.as_bytes(),
                     hash,
                     &final_url_clone,
                     &formats_owned,
@@ -958,7 +1105,7 @@ pub fn active_parser_backend() -> &'static str {
     "html5ever"
 }
 
-fn project_html_with_backend(
+pub(crate) fn project_html_with_backend(
     html: &str,
     parsed_url: &url::Url,
     budget: &ParseBudget,

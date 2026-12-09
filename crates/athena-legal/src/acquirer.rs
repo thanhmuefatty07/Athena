@@ -166,6 +166,7 @@ pub struct ZeroBypassAcquirer {
     robots_cache: Mutex<BoundedRobotsCache>,
     rate: Mutex<OriginRateController>,
     rate_notify: Notify,
+    internal_cache_enabled: bool,
     cache: TrackedSourceCache,
     known_vary_headers: Mutex<HashMap<(String, Purpose), Vec<String>>>,
     ledger: Mutex<RightsLedger>,
@@ -206,6 +207,7 @@ impl ZeroBypassAcquirer {
             robots_cache: Mutex::new(BoundedRobotsCache::default()),
             rate: Mutex::new(OriginRateController::default()),
             rate_notify: Notify::new(),
+            internal_cache_enabled: true,
             cache: TrackedSourceCache::new(CacheConfig {
                 policy: CachePolicy::S3Fifo,
                 max_entries: 4_096,
@@ -274,6 +276,63 @@ impl ZeroBypassAcquirer {
     pub fn with_ledger(mut self, ledger: RightsLedger) -> Self {
         self.ledger = Mutex::new(ledger);
         self
+    }
+
+    /// Disables `ZeroBypassAcquirer`'s internal response-body cache (e.g. when wrapped by
+    /// `TieredAcquisitionRouter`, which owns the authoritative Tier-0 `TrackedSourceCache`)
+    /// so response payloads are never cached twice in RAM.
+    #[must_use]
+    pub fn without_internal_cache(mut self) -> Self {
+        self.internal_cache_enabled = false;
+        self.cache = TrackedSourceCache::new(CacheConfig::disabled());
+        self
+    }
+
+    /// Returns the configured HTML `<meta name="...">` bot tokens evaluated alongside `robots`.
+    #[must_use]
+    pub fn meta_bot_tokens(&self) -> &[String] {
+        &self.meta_bot_tokens
+    }
+
+    /// Authoritative zero-bypass compliance gate for redirected Tier-2/Tier-3 final URLs:
+    /// enforces URL validation, `gated_hosts`, RFC 9309 `robots.txt` (with 5-hop SSRF-checked
+    /// redirects and AIMD pacing), and `robots.txt` `Content-Signal` preferences.
+    ///
+    /// Returns `Ok(robots_content_signal)` when permitted, or `Err(AcquisitionStatus)` when denied.
+    pub async fn check_robots_and_gated(
+        &self,
+        url: &Url,
+        purpose: Purpose,
+        tenant: &str,
+        timeout_ms: u64,
+    ) -> Result<Option<String>, AcquisitionStatus> {
+        let (parsed_url, host) = validate_acquisition_url(url.as_str(), &self.url_policy)
+            .map_err(|_| AcquisitionStatus::SsrfBlocked)?;
+        if self.is_gated_host(&host) {
+            return Err(AcquisitionStatus::AbstainedGatedExclusive);
+        }
+        let mut opts = FetchOptions::new(purpose, format!("redirect-check-{tenant}"));
+        opts.tenant_partition = tenant.to_owned();
+        opts.timeout_ms = timeout_ms.max(100);
+        let robots_policy = self.fetch_robots_policy(&parsed_url, &host, &opts).await;
+        let path_with_query = match parsed_url.query() {
+            Some(q) => format!("{}?{q}", parsed_url.path()),
+            None => parsed_url.path().to_owned(),
+        };
+        if !robots_policy.is_allowed(&path_with_query) {
+            return Err(AcquisitionStatus::RobotsDisallowed);
+        }
+        if let Some(robots_cs) = &robots_policy.content_signal {
+            let sigs = PreferenceSignals {
+                robots_allowed: true,
+                content_signal_header: Some(robots_cs.clone()),
+                ..PreferenceSignals::allow_default()
+            };
+            if !evaluate_ai_preferences(&sigs, purpose).0 {
+                return Err(AcquisitionStatus::PolicyDenied);
+            }
+        }
+        Ok(robots_policy.content_signal)
     }
 
     /// Registers a gated / paywalled / hard-denied host so ZERO packets are ever emitted to it.
@@ -915,7 +974,7 @@ impl ZeroBypassAcquirer {
 
         // 4. ATH-33 + F-LEGAL-02: Shared cache insertion via athena-net::TrackedSourceCache
         //    ONLY when unauthenticated, unpaid, non-R0, and RFC 9111 storeable.
-        if !has_private_creds && !is_paid && !opts.bypass_cache {
+        if self.internal_cache_enabled && !has_private_creds && !is_paid && !opts.bypass_cache {
             let resp_hdr_vec: Vec<(String, String)> = resp_headers
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -1092,7 +1151,7 @@ impl ZeroBypassAcquirer {
         let mut conditional_etag: Option<String> = None;
         let mut conditional_last_modified: Option<String> = None;
         let mut stale_candidate: Option<CachedSource> = None;
-        if !has_private_creds && !opts.bypass_cache {
+        if self.internal_cache_enabled && !has_private_creds && !opts.bypass_cache {
             let now_ms = self.now_ms();
             match self
                 .cache

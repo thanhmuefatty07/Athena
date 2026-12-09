@@ -18,6 +18,8 @@ pub mod http;
 pub mod qa_loop;
 pub mod router;
 pub mod skills_verify;
+pub mod tier2_cdp;
+pub mod tier3_providers;
 pub mod uds;
 pub mod utcp;
 pub mod v2;
@@ -28,9 +30,11 @@ pub use a2ui::{
 };
 pub use ag_ui::{AgUiEvent, AgUiStreamRequest};
 pub use daemon::{
-    AthenadCli, DEFAULT_GATEWAY_MAX_BODY_BYTES, GatewayDaemonConfig, HARD_GATEWAY_MAX_BODY_BYTES,
-    build_default_gateway_engine, derive_ed25519_seed_from_secret, load_auth_secret,
-    run_athenad_cli, run_gateway_server, run_uds_daemon_server, wait_for_shutdown_signal,
+    AcquisitionRuntimeConfig, AthenadCli, DEFAULT_GATEWAY_MAX_BODY_BYTES, GatewayDaemonConfig,
+    HARD_GATEWAY_MAX_BODY_BYTES, build_default_gateway_engine,
+    build_gateway_engine_with_acquisition, build_tiered_router_from_config,
+    derive_ed25519_seed_from_secret, load_auth_secret, run_athenad_cli, run_gateway_server,
+    run_uds_daemon_server, wait_for_shutdown_signal,
 };
 pub use design::{
     DesignAuditRequest, DesignAuditResponse, DesignCompareRequest, DesignCompareResponse,
@@ -39,8 +43,8 @@ pub use design::{
     run_design_audit_sync, run_design_diff_sync, run_design_kb_sync,
 };
 pub use engine::{
-    AcquirerPageFetcher, ExtractionResultPayload, FetchedPage, FixturePageFetcher, GatewayEngine,
-    PageFetcher, active_parser_backend,
+    AcquirerPageFetcher, ExtractionResultPayload, FetchPageOptions, FetchedPage,
+    FixturePageFetcher, GatewayEngine, PageFetcher, PreProjectedHtml, active_parser_backend,
 };
 pub use error::{GatewayError, GatewayResult};
 pub use http::{
@@ -60,6 +64,18 @@ pub use router::{
     Tier3ExternalResponse, TierAttemptRecord, TieredAcquisitionRouter,
 };
 pub use skills_verify::{SkillVerificationReport, discover_skills_root, verify_skills_tree};
+pub use tier2_cdp::{
+    DEFAULT_TIER2_COST_USD_MICRO, DEFAULT_TIER2_MAX_BROWSERS, MAX_TIER2_BROWSERS,
+    PROXY_BLOCKED_HEADER, Tier2CdpConfig, Tier2CdpProvider, Tier2CdpTarget, Tier2ProxyTelemetry,
+    discover_local_chrome_binary,
+};
+pub use tier3_providers::{
+    BrightDataScraperConfig, BrightDataScraperProvider, BrightDataUnlockerConfig,
+    BrightDataUnlockerProvider, DEFAULT_BRIGHTDATA_API_BASE,
+    DEFAULT_BRIGHTDATA_SCRAPER_COST_USD_MICRO, DEFAULT_BRIGHTDATA_UNLOCKER_COST_USD_MICRO,
+    DEFAULT_BRIGHTDATA_UNLOCKER_ENDPOINT, HttpProxyExternalConfig, HttpProxyExternalProvider,
+    RedactedSecret, Tier3ProviderKind,
+};
 pub use uds::{
     DEFAULT_UDS_MAX_CONNECTIONS, MAX_UDS_FRAME_BYTES, UdsClient, UdsConfig, UdsRpcError,
     UdsRpcResponse, UdsServerHandle, current_effective_uid, default_lock_path, default_pid_path,
@@ -68,6 +84,7 @@ pub use uds::{
 pub use utcp::{UtcpCallRequest, build_utcp_manual};
 pub use v2::{
     CrawlRequest, ExtractV2Request, MAX_MAP_LINKS, MAX_SITEMAP_FETCHES, MAX_SITEMAP_HOPS,
-    MAX_SITEMAP_XML_BYTES, MapRequest, ParsedSitemapXml, ScrapeDocumentData, ScrapeMetadata,
-    ScrapeRequest, SearchV2Request, extract_robots_sitemaps, parse_sitemap_xml_bounded,
+    MAX_SITEMAP_XML_BYTES, MapRequest, ParsedSitemapXml, SITEMAP_MAX_EXPANSION_RATIO,
+    SITEMAP_MAX_GZIP_MEMBERS, ScrapeDocumentData, ScrapeMetadata, ScrapeRequest, SearchV2Request,
+    decode_sitemap_bytes_bounded, extract_robots_sitemaps, parse_sitemap_xml_bounded,
 };

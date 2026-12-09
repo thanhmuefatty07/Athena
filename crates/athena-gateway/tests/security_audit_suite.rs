@@ -1542,6 +1542,9 @@ async fn phase1_a2ui_technical_docs_preserved_xss_blocked_and_ag_ui_incremental_
                     from_cache: false,
                     cost_micro_usd: 0,
                     receipt_signed: true,
+                    selected_tier: None,
+                    provider_id: None,
+                    pre_projected: None,
                 })
             })
         }
@@ -2321,6 +2324,9 @@ async fn phase1_review_ag_ui_client_disconnect_cancels_inflight_scrape() {
                     from_cache: false,
                     cost_micro_usd: 0,
                     receipt_signed: false,
+                    selected_tier: None,
+                    provider_id: None,
+                    pre_projected: None,
                 })
             })
         }
