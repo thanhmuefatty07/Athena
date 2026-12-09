@@ -81,7 +81,7 @@ export function ArchitecturalGridStage({
         aria-hidden="true"
         className="pointer-events-none absolute bottom-3.5 right-4 hidden lg:flex items-center gap-2"
       >
-        <ScrambleTelemetryTag label={parserTag} delayMs={250} backed className="w-[16ch]" />
+        <ScrambleTelemetryTag label={parserTag} delayMs={250} backed className="w-[18ch]" />
       </div>
 
       <div

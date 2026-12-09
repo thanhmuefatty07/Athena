@@ -68,10 +68,14 @@ export async function runScrape(payload: {
   onlyMainContent: boolean;
   sandbox: boolean;
 }): Promise<{ mode: GatewayMode; data: ScrapeResponse }> {
-  const res = await safeJsonFetch<ScrapeResponse>('/v2/scrape', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  const res = await safeJsonFetch<ScrapeResponse>(
+    '/v2/scrape',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    12000,
+  );
   if (res.mode === 'live' && res.data) {
     return { mode: 'live', data: res.data };
   }

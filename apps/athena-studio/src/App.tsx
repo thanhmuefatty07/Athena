@@ -135,12 +135,15 @@ export function App() {
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="text-[15px] sm:text-base font-semibold tracking-[-0.02em] text-[var(--stage-ink)] leading-tight truncate">
+                <span className="block h-[19px] sm:h-[20px] leading-[19px] sm:leading-[20px] text-[15px] sm:text-base font-semibold tracking-[-0.02em] text-[var(--stage-ink)] truncate">
                   Athena Blueprint Studio
                 </span>
               </div>
-              <p className="font-mono text-[11px] text-[var(--stage-mono)] m-0 truncate">
-                {health.parser_backend || 'lexbor-simd'} · {health.tls_backend || 'rustls'}
+              <p
+                data-testid="header-backend-telemetry"
+                className="font-mono text-[11px] leading-[17px] h-[17px] min-w-[22ch] text-[var(--stage-mono)] m-0 truncate"
+              >
+                {`${health.parser_backend || 'lexbor-simd'} · ${health.tls_backend || 'rustls'}`}
               </p>
             </div>
           </div>
@@ -151,9 +154,14 @@ export function App() {
               data-testid="gateway-health-pill"
               className="w-[144px] justify-center"
             >
-              {gatewayMode === 'live'
-                ? `LIVE · ${health.tls_backend || 'rustls'}`
-                : 'DEMO / OFFLINE'}
+              <span
+                key={`${gatewayMode}-${health.tls_backend || 'rustls'}`}
+                className="block w-full text-center truncate"
+              >
+                {gatewayMode === 'live'
+                  ? `LIVE · ${health.tls_backend || 'rustls'}`
+                  : 'DEMO / OFFLINE'}
+              </span>
             </BlueprintBadge>
 
             <button
@@ -233,21 +241,6 @@ export function App() {
       </header>
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-4 py-5 min-w-0">
-        {healthChecked && gatewayMode === 'demo' && (
-          <div
-            role="status"
-            className="stage-surface mb-4 rounded-[4px] border border-[var(--stage-border)] bg-[var(--stage-surface)] px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2"
-          >
-            <span className="text-[var(--stage-ink-muted)]">
-              Gateway <code className="font-mono text-[var(--stage-ink)]">/v2/health</code>{' '}
-              not detected on proxy upstream — displaying verified clean-room demo telemetry.
-            </span>
-            <span className="font-mono text-[11px] uppercase tracking-[0.04em] text-[var(--stage-accent)]">
-              ZERO-ERROR OFFLINE FALLBACK
-            </span>
-          </div>
-        )}
-
         <div key={activeTab} className="tab-panel-enter min-w-0">
           {activeTab === 'workbench' && (
             <WorkbenchView
@@ -282,6 +275,21 @@ export function App() {
             </Suspense>
           )}
         </div>
+
+        {healthChecked && gatewayMode === 'demo' && (
+          <div
+            role="status"
+            className="stage-surface mt-4 rounded-[4px] border border-[var(--stage-border)] bg-[var(--stage-surface)] px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2"
+          >
+            <span className="text-[var(--stage-ink-muted)]">
+              Gateway <code className="font-mono text-[var(--stage-ink)]">/v2/health</code>{' '}
+              not detected on proxy upstream — displaying verified clean-room demo telemetry.
+            </span>
+            <span className="font-mono text-[11px] uppercase tracking-[0.04em] text-[var(--stage-accent)]">
+              ZERO-ERROR OFFLINE FALLBACK
+            </span>
+          </div>
+        )}
       </main>
     </div>
   );

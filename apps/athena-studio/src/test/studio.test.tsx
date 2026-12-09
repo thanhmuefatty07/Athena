@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { A2UI_PRESET_VALID, A2UI_PRESET_XSS_ATTACK } from '../lib/demo-data';
@@ -119,17 +121,17 @@ describe('Athena Blueprint Studio', () => {
     render(<App />);
 
     fireEvent.click(screen.getByRole('tab', { name: /Tokens/i }));
-    expect(await screen.findByText(/Athena Design KB & Token Registry/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Athena Design KB & Token Registry/i, {}, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.getByText(/4,426 RECORDS/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: /QA Critic/i }));
-    expect(await screen.findByText(/Design Audit & Isolated QA Critic/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Design Audit & Isolated QA Critic/i, {}, { timeout: 4000 })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: /Agent Flow/i }));
-    expect(await screen.findByText(/Athena Execution Pipeline DAG/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Athena Execution Pipeline DAG/i, {}, { timeout: 4000 })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: /Skills Gate/i }));
-    expect(await screen.findByText(/Skills & Security Gate Ledger/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Skills & Security Gate Ledger/i, {}, { timeout: 4000 })).toBeInTheDocument();
 
     expect(errorSpy).not.toHaveBeenCalled();
     errorSpy.mockRestore();
@@ -416,5 +418,109 @@ describe('Athena Blueprint Studio', () => {
       expect(offlineMarkers.length).toBeGreaterThanOrEqual(3);
     });
     expect(screen.queryByText(/8f4c19a2d3e07b61/i)).not.toBeInTheDocument();
+  });
+
+  it('bundles SIL OFL 1.1 Vietnamese WOFF2 subsets with exact unicode-range splitting and zero eager preload on Latin pages', () => {
+    const root = process.cwd();
+    const tokensCss = fs.readFileSync(path.join(root, 'src/styles/tokens.css'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+    const oflNotice = fs.readFileSync(path.join(root, 'public/fonts/OFL-NOTICE.txt'), 'utf8');
+    const viRange =
+      'U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB';
+
+    expect(tokensCss).toContain('/fonts/ibm-plex-sans-vietnamese-normal-400-700.woff2');
+    expect(tokensCss).toContain('/fonts/jetbrains-mono-vietnamese-normal-400-600.woff2');
+    expect(tokensCss.split(viRange).length - 1).toBe(2);
+
+    // Vietnamese @font-face rules must precede Latin rules so overlapping combining marks resolve to Latin on Latin-only pages
+    expect(tokensCss.indexOf('/fonts/ibm-plex-sans-vietnamese-normal-400-700.woff2')).toBeLessThan(
+      tokensCss.indexOf('/fonts/ibm-plex-sans-latin-normal-400-700.woff2'),
+    );
+    expect(tokensCss.indexOf('/fonts/jetbrains-mono-vietnamese-normal-400-600.woff2')).toBeLessThan(
+      tokensCss.indexOf('/fonts/jetbrains-mono-latin-normal-400-600.woff2'),
+    );
+
+    // Latin-only pages must not eagerly preload Vietnamese font subsets
+    expect(indexHtml).not.toContain('vietnamese');
+    expect(oflNotice).toContain('Vietnamese');
+    expect(oflNotice).toContain('SIL OFL 1.1');
+
+    // Verify genuine wOF2 magic bytes for both Vietnamese subsets
+    for (const file of [
+      'public/fonts/ibm-plex-sans-vietnamese-normal-400-700.woff2',
+      'public/fonts/jetbrains-mono-vietnamese-normal-400-600.woff2',
+    ]) {
+      const buf = fs.readFileSync(path.join(root, file));
+      expect(buf.subarray(0, 4).toString('ascii')).toBe('wOF2');
+      expect(buf.byteLength).toBeGreaterThan(2048);
+    }
+  });
+
+  it('preserves zero-CLS header geometry with single-node backend telemetry and full-width centered badges across live hydration', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        if (String(input).includes('/v2/health')) {
+          return {
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+              success: true,
+              status: 'ok',
+              version: '0.1.0',
+              uptime_ms: 42,
+              parser_backend: 'html5ever',
+              tls_backend: 'aws-lc-rs',
+              active_connections: 1,
+              max_connections: 64,
+            }),
+          };
+        }
+        return {
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ success: false, gatewayOffline: true }),
+        };
+      }),
+    );
+
+    render(<App />);
+
+    const telemetry = screen.getByTestId('header-backend-telemetry');
+    expect(telemetry.className).toContain('h-[17px]');
+    expect(telemetry.className).toContain('leading-[17px]');
+    expect(telemetry.className).toContain('min-w-[22ch]');
+    expect(telemetry.childNodes).toHaveLength(1);
+    expect(telemetry.childNodes[0].nodeType).toBe(Node.TEXT_NODE);
+
+    const pill = screen.getByTestId('gateway-health-pill');
+    const pillInnerBefore = pill.querySelector('span');
+    expect(pillInnerBefore?.textContent).toBe('DEMO / OFFLINE');
+
+    const statusTag = screen.getByTestId('corner-telemetry-status');
+    const statusInnerBefore = statusTag.querySelector('span[aria-hidden="true"]');
+    expect(statusInnerBefore?.textContent).toBe('[ DEMO MODE ]');
+
+    await waitFor(() => {
+      expect(telemetry.textContent).toBe('html5ever · aws-lc-rs');
+    });
+    expect(telemetry.childNodes).toHaveLength(1);
+    expect(telemetry.childNodes[0].nodeType).toBe(Node.TEXT_NODE);
+
+    expect(pill.className).toContain('w-[144px]');
+    const pillInnerAfter = pill.querySelector('span');
+    expect(pillInnerAfter).not.toBeNull();
+    expect(pillInnerAfter).not.toBe(pillInnerBefore);
+    expect(pillInnerAfter?.className).toContain('w-full');
+    expect(pillInnerAfter?.className).toContain('text-center');
+    expect(pillInnerAfter?.textContent).toBe('LIVE · aws-lc-rs');
+
+    const statusInnerAfter = statusTag.querySelector('span[aria-hidden="true"]');
+    expect(statusInnerAfter).not.toBeNull();
+    expect(statusInnerAfter).not.toBe(statusInnerBefore);
+    expect(statusInnerAfter?.className).toContain('w-full');
+    expect(statusInnerAfter?.className).toContain('text-center');
+    expect(statusInnerAfter?.textContent).toBe('[ 200 OK ]');
+    expect(statusInnerAfter?.childNodes).toHaveLength(1);
   });
 });

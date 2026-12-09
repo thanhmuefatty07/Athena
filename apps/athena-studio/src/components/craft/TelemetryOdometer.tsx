@@ -61,7 +61,10 @@ export function TelemetryOdometer({
 
   if (displayed === null) {
     return (
-      <span className={cn('font-mono tabular-nums text-[var(--text-muted-mono)]', className)}>
+      <span
+        key="offline"
+        className={cn('font-mono tabular-nums text-[var(--text-muted-mono)]', className)}
+      >
         {offlineLabel}
       </span>
     );
@@ -73,9 +76,8 @@ export function TelemetryOdometer({
       : Math.round(displayed).toLocaleString();
 
   return (
-    <span className={cn('font-mono tabular-nums', className)}>
-      {formatted}
-      {suffix}
+    <span key="live" className={cn('font-mono tabular-nums', className)}>
+      {`${formatted}${suffix}`}
     </span>
   );
 }

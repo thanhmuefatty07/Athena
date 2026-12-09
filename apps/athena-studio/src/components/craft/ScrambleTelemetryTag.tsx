@@ -57,11 +57,14 @@ export function ScrambleTelemetryTag({
     return acc;
   }, [label]);
 
-  const [display, setDisplay] = useState<string>(label);
+  const [displayState, setDisplayState] = useState<{ forLabel: string; text: string }>(() => ({
+    forLabel: label,
+    text: label,
+  }));
 
   useEffect(() => {
     if (skipAnimation) {
-      setDisplay(label);
+      setDisplayState({ forLabel: label, text: label });
       return;
     }
 
@@ -86,12 +89,12 @@ export function ScrambleTelemetryTag({
             next += deterministicGlyph(seed, step, i);
           }
         }
-        setDisplay(next);
+        setDisplayState({ forLabel: label, text: next });
 
         if (rawT < 1) {
           rafId = window.requestAnimationFrame(tick);
         } else {
-          setDisplay(label);
+          setDisplayState({ forLabel: label, text: label });
         }
       };
 
@@ -104,6 +107,7 @@ export function ScrambleTelemetryTag({
     };
   }, [delayMs, label, seed, skipAnimation]);
 
+  const display = displayState.forLabel === label ? displayState.text : label;
   const reservedChars = label.length + 4;
 
   return (
@@ -120,7 +124,9 @@ export function ScrambleTelemetryTag({
         className,
       )}
     >
-      <span aria-hidden="true">[ {display} ]</span>
+      <span key={label} aria-hidden="true" className="block w-full text-center">
+        {`[ ${display} ]`}
+      </span>
       <span className="sr-only">{label}</span>
     </span>
   );
