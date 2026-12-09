@@ -40,6 +40,9 @@ pub enum GatewayError {
     #[error("core error: {0}")]
     Core(#[from] CoreError),
 
+    #[error("document parse error: {0}")]
+    Docs(#[from] athena_docs::DocsError),
+
     #[error("mcp error: {0}")]
     Mcp(#[from] McpError),
 
@@ -79,6 +82,14 @@ impl GatewayError {
             Self::Core(CoreError::BudgetExceeded { .. }) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Core(CoreError::InvalidUrl(_)) => StatusCode::BAD_REQUEST,
             Self::Core(CoreError::PolicyDenied(_)) => StatusCode::FORBIDDEN,
+            Self::Docs(
+                athena_docs::DocsError::PayloadTooLarge { .. }
+                | athena_docs::DocsError::BudgetExceeded { .. },
+            ) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Docs(athena_docs::DocsError::DeadlineExceeded { .. }) => {
+                StatusCode::REQUEST_TIMEOUT
+            }
+            Self::Docs(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Sandbox(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::DesignKb(_) | Self::VisualDiff(_) => StatusCode::BAD_REQUEST,
             Self::DesignAudit(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -101,6 +112,12 @@ impl GatewayError {
             Self::Timeout(_) => "TIMEOUT",
             Self::NotImplemented(_) => "NOT_IMPLEMENTED",
             Self::Core(_) => "CORE_ERROR",
+            Self::Docs(
+                athena_docs::DocsError::PayloadTooLarge { .. }
+                | athena_docs::DocsError::BudgetExceeded { .. },
+            ) => "PAYLOAD_TOO_LARGE",
+            Self::Docs(athena_docs::DocsError::DeadlineExceeded { .. }) => "TIMEOUT",
+            Self::Docs(_) => "DOCS_ERROR",
             Self::Mcp(_) => "MCP_ERROR",
             Self::Sandbox(_) => "SANDBOX_ERROR",
             Self::DesignKb(_) => "DESIGN_KB_ERROR",

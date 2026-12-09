@@ -1310,20 +1310,33 @@ async fn athenad_standalone_binary_http_auth_mcp_4tools_and_clean_sigterm_shutdo
     let addr: SocketAddr = bind.parse().expect("socket addr");
 
     let secret = "athenad-bin-test-hmac-secret-32b!!";
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_athenad"))
-        .args([
-            "--bind",
-            &bind,
-            "--allowed-host",
-            &bind,
-            "--auth-secret-env",
-            "ATHENAD_TEST_SECRET",
-        ])
-        .env("ATHENAD_TEST_SECRET", secret)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn athenad binary");
+    struct ChildKillGuard(std::process::Child);
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let mut child_guard = ChildKillGuard(
+        std::process::Command::new(env!("CARGO_BIN_EXE_athenad"))
+            .args([
+                "--bind",
+                &bind,
+                "--allowed-host",
+                &bind,
+                "--auth-secret-env",
+                "ATHENAD_TEST_SECRET",
+            ])
+            .env("ATHENAD_TEST_SECRET", secret)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn athenad binary"),
+    );
+    let child = &mut child_guard.0;
 
     // Wait for loopback listener readiness
     let deadline = Instant::now() + Duration::from_secs(10);

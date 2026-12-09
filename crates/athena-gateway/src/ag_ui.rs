@@ -211,6 +211,9 @@ async fn start_ag_ui_stream(
                     ExtractV2Request {
                         urls: Vec::new(),
                         url: None,
+                        content_base64: None,
+                        content_type: None,
+                        filename: None,
                         html: Some(html),
                         base_url: Some(base),
                         prompt: req.prompt,

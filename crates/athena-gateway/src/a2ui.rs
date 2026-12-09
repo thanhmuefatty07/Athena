@@ -703,6 +703,9 @@ pub async fn handle_a2ui_surface(
             ExtractV2Request {
                 urls: Vec::new(),
                 url: None,
+                content_base64: None,
+                content_type: None,
+                filename: None,
                 html: Some(html),
                 base_url: Some(base.clone()),
                 prompt: None,

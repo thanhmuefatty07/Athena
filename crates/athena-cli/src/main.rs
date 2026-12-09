@@ -27,6 +27,7 @@ use athena_core::{
 };
 use athena_design_audit::audit_html;
 use athena_design_kb::DesignKb;
+use athena_docs::{DocsBudget, DocumentFormat, parse_document_as, sniff_format};
 use athena_gateway::{
     AcquisitionRuntimeConfig, DEFAULT_UDS_MAX_CONNECTIONS, GatewayDaemonConfig, QaRunMode,
     QaRunRequest, SkillVerificationReport, UdsClient, default_lock_path, default_pid_path,
@@ -173,16 +174,25 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Extract structured Markdown or AAE JSONL from an HTML file or stdin (`-`).
+    /// Extract structured Markdown, TOON, or AAE JSONL from HTML/PDF/Office/CSV/XML/MD/TXT or stdin (`-`).
     Extract {
-        /// Path to an HTML file, or `-` to read from standard input.
-        input: String,
+        /// Path to a document file, or `-` to read from standard input (optional if `--input` is supplied).
+        #[arg(value_name = "INPUT")]
+        input: Option<String>,
+
+        /// Path to a document file, or `-` to read from standard input.
+        #[arg(long = "input", value_name = "PATH", conflicts_with = "input")]
+        input_flag: Option<String>,
 
         /// Canonical `http://` or `https://` base URL for provenance and link resolution.
         #[arg(long)]
         base_url: String,
 
-        /// Wire output format (`markdown` or `aae-jsonl`).
+        /// Optional MIME Content-Type hint (useful for stdin CSV/TSV/XML/Markdown/PlainText).
+        #[arg(long)]
+        content_type: Option<String>,
+
+        /// Wire output format (`markdown`, `toon`, or `aae-jsonl`).
         #[arg(long, value_enum, default_value_t = CliOutputFormat::Markdown)]
         format: CliOutputFormat,
 
@@ -194,11 +204,11 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_MAX_INPUT_BYTES)]
         max_bytes: usize,
 
-        /// Reject non-UTF-8 inputs with exit code 5 instead of WHATWG encoding_rs decoding.
+        /// Reject non-UTF-8 text/HTML inputs with exit code 5 instead of WHATWG encoding_rs decoding.
         #[arg(long, default_value_t = false)]
         strict_utf8: bool,
 
-        /// Route extraction through a running `athenad` Unix domain socket (falling back cleanly to local `athena-core`).
+        /// Route extraction through a running `athenad` Unix domain socket (falling back cleanly to local extraction).
         #[arg(long, default_value_t = false)]
         via_daemon: bool,
 
@@ -1176,6 +1186,7 @@ fn derive_ed25519_seed_from_secret(secret: &[u8]) -> [u8; 32] {
 fn run_extract(
     input: &str,
     base_url: &str,
+    content_type: Option<&str>,
     format: CliOutputFormat,
     query: Option<&str>,
     max_bytes: usize,
@@ -1201,12 +1212,81 @@ fn run_extract(
         read_bytes_bounded(file, max_bytes)?
     };
 
+    let filename_hint = if input == "-" {
+        Some(parsed_url.as_str())
+    } else {
+        Some(input)
+    };
+    let detected_fmt = sniff_format(&raw_bytes, content_type, filename_hint);
+
+    if detected_fmt != DocumentFormat::Html {
+        if strict_utf8 && !detected_fmt.is_binary_container() {
+            std::str::from_utf8(&raw_bytes).map_err(|e| CliError::InvalidUtf8(e.to_string()))?;
+        }
+
+        if via_daemon {
+            let socket_path = socket.unwrap_or_else(default_socket_path);
+            let fname_for_uds = (input != "-").then_some(input);
+            let ct_for_uds = content_type.or_else(|| Some(detected_fmt.mime_type()));
+            if let Some(rendered) = try_extract_bytes_via_daemon(
+                &socket_path,
+                &raw_bytes,
+                ct_for_uds,
+                fname_for_uds,
+                parsed_url.as_str(),
+                format,
+                query,
+            ) {
+                let mut stdout = io::stdout().lock();
+                writeln!(stdout, "{rendered}")
+                    .map_err(|e| CliError::Io(format!("failed writing stdout: {e}")))?;
+                return Ok(());
+            }
+        }
+
+        let docs_budget = DocsBudget {
+            max_input_bytes: max_bytes.min(athena_docs::DEFAULT_MAX_INPUT_BYTES),
+            ..DocsBudget::default()
+        };
+        let parsed =
+            parse_document_as(&raw_bytes, detected_fmt, &docs_budget).map_err(|e| match e {
+                athena_docs::DocsError::PayloadTooLarge {
+                    resource,
+                    limit,
+                    observed,
+                }
+                | athena_docs::DocsError::BudgetExceeded {
+                    resource,
+                    limit,
+                    observed,
+                } => CliError::BudgetOverrun {
+                    resource,
+                    limit,
+                    observed,
+                },
+                other => CliError::InvalidArgument(other.to_string()),
+            })?;
+        let doc = render_projected_output(
+            parsed.document,
+            raw_bytes.len(),
+            blake3_hex(&raw_bytes),
+            parsed_url.as_str(),
+            format,
+            query,
+        )
+        .map_err(map_core_error)?;
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{}", doc.rendered)
+            .map_err(|e| CliError::Io(format!("failed writing stdout: {e}")))?;
+        return Ok(());
+    }
+
     let (html, resolved_charset) = if strict_utf8 {
         let text =
             String::from_utf8(raw_bytes).map_err(|e| CliError::InvalidUtf8(e.to_string()))?;
         (text, "UTF-8".to_owned())
     } else {
-        let decoded = decode_html_whatwg(&raw_bytes, None, None);
+        let decoded = decode_html_whatwg(&raw_bytes, content_type, None);
         (decoded.text, decoded.resolved_charset)
     };
 
@@ -1242,6 +1322,52 @@ fn run_extract(
     writeln!(stdout, "{}", doc.rendered)
         .map_err(|e| CliError::Io(format!("failed writing stdout: {e}")))?;
     Ok(())
+}
+
+fn try_extract_bytes_via_daemon(
+    socket_path: &Path,
+    raw_bytes: &[u8],
+    content_type: Option<&str>,
+    filename: Option<&str>,
+    base_url: &str,
+    format: CliOutputFormat,
+    query: Option<&str>,
+) -> Option<String> {
+    if verify_socket_security(socket_path).is_err() {
+        return None;
+    }
+    let b64 = base64_encode_std(raw_bytes);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(async move {
+        let mut client = UdsClient::connect(socket_path).await.ok()?;
+        let resp = client
+            .call(
+                "extract",
+                json!({
+                    "content_base64": b64,
+                    "content_type": content_type,
+                    "filename": filename,
+                    "base_url": base_url,
+                    "format": format.as_str(),
+                    "query": query
+                }),
+            )
+            .await
+            .ok()?;
+        if !resp.ok {
+            return None;
+        }
+        let result = resp.result?;
+        let key = match format {
+            CliOutputFormat::Markdown => "markdown",
+            CliOutputFormat::Toon => "toon",
+            CliOutputFormat::AaeJsonl => "aae_jsonl",
+        };
+        result.get(key).and_then(Value::as_str).map(str::to_owned)
+    })
 }
 
 fn try_extract_via_daemon(
@@ -1823,23 +1949,34 @@ fn run() -> Result<(), CliError> {
         },
         Commands::Extract {
             input,
+            input_flag,
             base_url,
+            content_type,
             format,
             query,
             max_bytes,
             strict_utf8,
             via_daemon,
             socket,
-        } => run_extract(
-            &input,
-            &base_url,
-            format,
-            query.as_deref(),
-            max_bytes,
-            strict_utf8,
-            via_daemon,
-            socket,
-        ),
+        } => {
+            let Some(resolved_input) = input.or(input_flag) else {
+                return Err(CliError::InvalidArgument(
+                    "provide an input path (positional or `--input <PATH>`) or `-` for stdin"
+                        .to_owned(),
+                ));
+            };
+            run_extract(
+                &resolved_input,
+                &base_url,
+                content_type.as_deref(),
+                format,
+                query.as_deref(),
+                max_bytes,
+                strict_utf8,
+                via_daemon,
+                socket,
+            )
+        }
         Commands::Daemon { action } => match action {
             DaemonCommands::Serve {
                 socket,

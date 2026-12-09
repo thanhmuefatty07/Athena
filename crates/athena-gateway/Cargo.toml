@@ -12,6 +12,7 @@ path = "src/bin/athenad.rs"
 
 [dependencies]
 athena-core = { workspace = true }
+athena-docs = { workspace = true }
 athena-rank = { workspace = true }
 athena-net = { workspace = true }
 athena-legal = { workspace = true }
@@ -40,6 +41,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+zip = { workspace = true }
 tempfile = { workspace = true }
 
 [features]

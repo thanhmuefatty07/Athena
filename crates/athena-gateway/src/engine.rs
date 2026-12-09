@@ -7,7 +7,8 @@ use athena_core::{
     ProjectedDocument, ProjectionOptions, QueryMode, SearchProvider, decode_html_whatwg,
     export_jsonl_with_highlights, render_projected_markdown_with_limit,
 };
-use athena_legal::crypto::blake3_hex;
+use athena_docs::{DocsBudget, parse_document_as, sniff_format};
+use athena_legal::crypto::{base64_decode_std, blake3_hex};
 use athena_legal::{
     AcquisitionResult, AcquisitionStatus, FetchOptions, LegalPolicyConfig, Purpose, RightsState,
     ZeroBypassAcquirer, parse_base_url,
@@ -397,6 +398,12 @@ pub struct ExtractionResultPayload {
     pub raw_bytes: usize,
     pub content_blake3: String,
     pub parser_backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_ocr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_count: Option<usize>,
     pub document: DocumentOutput,
     #[serde(skip)]
     pub uds_result_json: Arc<str>,
@@ -988,6 +995,158 @@ impl GatewayEngine {
         Ok(payload)
     }
 
+    /// Builds the strict anti-bomb [`DocsBudget`] for non-HTML parsing bounded by engine budgets.
+    #[must_use]
+    pub fn docs_budget(&self) -> DocsBudget {
+        DocsBudget {
+            max_input_bytes: self
+                .budget
+                .max_html_bytes
+                .min(athena_docs::DEFAULT_MAX_INPUT_BYTES),
+            max_output_bytes: self
+                .max_output_bytes
+                .min(athena_docs::DEFAULT_MAX_OUTPUT_BYTES),
+            parse_deadline_ms: self.request_timeout_ms.max(100),
+            ..DocsBudget::default()
+        }
+    }
+
+    /// Sniffs format (`< 5 ns` HTML fast-path) and extracts structured Markdown/TOON/AAE-JSONL
+    /// from arbitrary HTML or binary non-HTML bytes (PDF, DOCX, PPTX, ODT, XLSX/XLS/XLSB/ODS,
+    /// CSV/TSV, XML, Markdown, PlainText).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn extract_bytes(
+        &self,
+        bytes: Vec<u8>,
+        base_url: &str,
+        content_type: Option<&str>,
+        filename: Option<&str>,
+        formats: &[String],
+        query: Option<&str>,
+        only_main_content: bool,
+    ) -> GatewayResult<Arc<ExtractionResultPayload>> {
+        self.extract_bytes_with_cache_control(
+            bytes,
+            base_url,
+            content_type,
+            filename,
+            formats,
+            query,
+            only_main_content,
+            false,
+        )
+        .await
+    }
+
+    /// Async byte extraction with explicit `bypass_cache` control and strict bomb + timeout caps.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn extract_bytes_with_cache_control(
+        &self,
+        bytes: Vec<u8>,
+        base_url: &str,
+        content_type: Option<&str>,
+        filename: Option<&str>,
+        formats: &[String],
+        query: Option<&str>,
+        only_main_content: bool,
+        bypass_cache: bool,
+    ) -> GatewayResult<Arc<ExtractionResultPayload>> {
+        if bytes.len() > self.budget.max_html_bytes {
+            return Err(GatewayError::PayloadTooLarge(format!(
+                "document input {} bytes exceeds {} byte budget",
+                bytes.len(),
+                self.budget.max_html_bytes
+            )));
+        }
+        let hint = filename.or(Some(base_url));
+        let fmt = sniff_format(&bytes, content_type, hint);
+        if fmt.is_html() {
+            let decoded = decode_html_whatwg(&bytes, content_type, None);
+            return self
+                .extract_html_with_cache_control(
+                    decoded.text,
+                    base_url,
+                    formats,
+                    query,
+                    only_main_content,
+                    bypass_cache,
+                )
+                .await;
+        }
+
+        let parsed_url =
+            parse_base_url(base_url).map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
+        let normalized_formats = normalize_formats(formats, self.allow_raw_html)?;
+        let cache_key = compute_docs_cache_key(
+            parsed_url.as_str(),
+            fmt.as_str(),
+            &bytes,
+            &normalized_formats,
+            query,
+            only_main_content,
+            self.max_output_bytes,
+        );
+        if !bypass_cache && let Some(hit) = self.extract_cache.get(cache_key) {
+            return Ok(hit);
+        }
+
+        let raw_len = bytes.len();
+        let hash = blake3_hex(&bytes);
+        let docs_budget = self.docs_budget();
+        let max_out = self.max_output_bytes;
+        let query_owned = query.map(str::to_owned);
+        let url_owned = parsed_url.clone();
+        let formats_owned = normalized_formats.clone();
+        let ct_owned = content_type
+            .map(str::to_owned)
+            .unwrap_or_else(|| fmt.mime_type().to_owned());
+        let watchdog = Duration::from_millis(docs_budget.parse_deadline_ms.saturating_add(500));
+
+        let permit = Arc::clone(&self.blocking_sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| GatewayError::Internal("blocking semaphore closed".to_owned()))?;
+        let task =
+            tokio::task::spawn_blocking(move || -> GatewayResult<ExtractionResultPayload> {
+                let _permit = permit;
+                let parsed = parse_document_as(&bytes, fmt, &docs_budget)?;
+                let meta = RenderDocMeta {
+                    parser_backend: parsed.parser_backend,
+                    document_format: Some(parsed.format.as_str().to_owned()),
+                    needs_ocr: Some(parsed.needs_ocr),
+                    page_count: parsed.page_count,
+                    content_type: ct_owned,
+                };
+                render_formats_payload_with_meta(
+                    parsed.document,
+                    &[],
+                    hash,
+                    &url_owned,
+                    &formats_owned,
+                    query_owned.as_deref(),
+                    Some(raw_len),
+                    max_out,
+                    Some(meta),
+                )
+            });
+        let payload = tokio::time::timeout(watchdog, task)
+            .await
+            .map_err(|_| {
+                GatewayError::Timeout(format!(
+                    "{} document extraction exceeded {} ms watchdog",
+                    fmt.as_str(),
+                    docs_budget.parse_deadline_ms
+                ))
+            })?
+            .map_err(|e| GatewayError::Internal(format!("document extract join error: {e}")))??;
+
+        let payload = Arc::new(payload);
+        if !bypass_cache {
+            self.extract_cache.insert(cache_key, Arc::clone(&payload));
+        }
+        Ok(payload)
+    }
+
     /// Validates URL via `validate_target_with_dns`, fetches via `PageFetcher`, and extracts formats
     /// using `page.final_url` as the DOM base URL for relative link resolution.
     pub async fn scrape_url(
@@ -1028,12 +1187,22 @@ impl GatewayEngine {
         let raw_len = page.body.len();
         let hash = blake3_hex(&page.body);
         let ct = page.content_type.clone();
+        let detected_fmt = sniff_format(
+            &page.body,
+            (!ct.is_empty()).then_some(ct.as_str()),
+            Some(final_url.as_str()),
+        );
         let wants_raw_html = normalized_formats.iter().any(|f| f == "raw_html");
-        let reusable_pre_projected = page.pre_projected.take().filter(|pre| {
-            pre.only_main_content == only_main_content
-                && pre.max_html_bytes == self.budget.max_html_bytes
-                && pre.max_output_bytes == self.max_output_bytes
-        });
+        let reusable_pre_projected = if detected_fmt.is_html() {
+            page.pre_projected.take().filter(|pre| {
+                pre.only_main_content == only_main_content
+                    && pre.max_html_bytes == self.budget.max_html_bytes
+                    && pre.max_output_bytes == self.max_output_bytes
+            })
+        } else {
+            let _ = page.pre_projected.take();
+            None
+        };
         if reusable_pre_projected.is_some() {
             self.pre_projected_reuses.fetch_add(1, Ordering::AcqRel);
         }
@@ -1043,6 +1212,7 @@ impl GatewayEngine {
             page.body.clone()
         };
         let budget = self.budget;
+        let docs_budget = self.docs_budget();
         let max_out = self.max_output_bytes;
         let final_url_clone = final_url.clone();
         let canonical_url_str = canonical_url.as_str().to_owned();
@@ -1050,21 +1220,36 @@ impl GatewayEngine {
         let page_ct = page.content_type.clone();
         let query_owned = query.map(str::to_owned);
         let formats_owned = normalized_formats;
+        let watchdog = Duration::from_millis(docs_budget.parse_deadline_ms.saturating_add(500));
 
         let permit = Arc::clone(&self.blocking_sem)
             .acquire_owned()
             .await
             .map_err(|_| GatewayError::Internal("blocking semaphore closed".to_owned()))?;
-        let payload =
+        let task =
             tokio::task::spawn_blocking(move || -> GatewayResult<ExtractionResultPayload> {
                 let _permit = permit;
-                let (doc, raw_text_owned) = if let Some(pre) = reusable_pre_projected {
+                let (doc, raw_text_owned, doc_meta) = if !detected_fmt.is_html() {
+                    let parsed = parse_document_as(&raw_body, detected_fmt, &docs_budget)?;
+                    let meta = RenderDocMeta {
+                        parser_backend: parsed.parser_backend,
+                        document_format: Some(parsed.format.as_str().to_owned()),
+                        needs_ocr: Some(parsed.needs_ocr),
+                        page_count: parsed.page_count,
+                        content_type: if page_ct.is_empty() {
+                            parsed.format.mime_type().to_owned()
+                        } else {
+                            page_ct.clone()
+                        },
+                    };
+                    (parsed.document, String::new(), Some(meta))
+                } else if let Some(pre) = reusable_pre_projected {
                     let raw_txt = if wants_raw_html {
                         decode_html_whatwg(&raw_body, Some(ct.as_str()), None).text
                     } else {
                         String::new()
                     };
-                    (pre.document, raw_txt)
+                    (pre.document, raw_txt, None)
                 } else {
                     let decoded = decode_html_whatwg(&raw_body, Some(ct.as_str()), None);
                     let mut eff_budget = budget;
@@ -1077,9 +1262,9 @@ impl GatewayEngine {
                         max_out,
                     )?;
                     doc.detected_charset = Some(decoded.resolved_charset);
-                    (doc, decoded.text)
+                    (doc, decoded.text, None)
                 };
-                let mut payload = render_formats_payload(
+                let mut payload = render_formats_payload_with_meta(
                     doc,
                     raw_text_owned.as_bytes(),
                     hash,
@@ -1088,15 +1273,31 @@ impl GatewayEngine {
                     query_owned.as_deref(),
                     Some(raw_len),
                     max_out,
+                    doc_meta,
                 )?;
                 payload.document.provenance.source_url = canonical_url_str;
                 payload.document.provenance.final_url = Some(final_url_clone.as_str().to_owned());
                 payload.document.provenance.http_status = Some(status_code);
-                payload.document.provenance.content_type = Some(page_ct);
+                if !page_ct.is_empty() {
+                    payload.document.provenance.content_type = Some(page_ct);
+                }
                 Ok(payload)
-            })
-            .await
-            .map_err(|e| GatewayError::Internal(format!("scrape join error: {e}")))??;
+            });
+        let payload = if detected_fmt.is_html() {
+            task.await
+                .map_err(|e| GatewayError::Internal(format!("scrape join error: {e}")))??
+        } else {
+            tokio::time::timeout(watchdog, task)
+                .await
+                .map_err(|_| {
+                    GatewayError::Timeout(format!(
+                        "{} document scrape exceeded {} ms watchdog",
+                        detected_fmt.as_str(),
+                        docs_budget.parse_deadline_ms
+                    ))
+                })?
+                .map_err(|e| GatewayError::Internal(format!("scrape join error: {e}")))??
+        };
 
         Ok((page, payload))
     }
@@ -1177,6 +1378,91 @@ fn normalize_formats(formats: &[String], allow_raw_html: bool) -> GatewayResult<
     Ok(out)
 }
 
+/// Decodes standard Base64 with strict pre-decode & post-decode byte caps (`<= max_decoded_bytes`).
+pub fn decode_base64_bounded(b64: &str, max_decoded_bytes: usize) -> GatewayResult<Vec<u8>> {
+    let raw_trimmed = b64.trim();
+    // Generous upper bound for whitespace-wrapped base64 before stripping whitespace.
+    let max_raw_encoded = (max_decoded_bytes / 3)
+        .saturating_add(4)
+        .saturating_mul(4)
+        .saturating_add(max_decoded_bytes / 32)
+        .saturating_add(128);
+    if raw_trimmed.len() > max_raw_encoded {
+        return Err(GatewayError::PayloadTooLarge(format!(
+            "base64 payload {} bytes exceeds {} byte decoded budget",
+            raw_trimmed.len(),
+            max_decoded_bytes
+        )));
+    }
+    let clean: std::borrow::Cow<'_, str> = if raw_trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(
+            raw_trimmed
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .map(char::from)
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(raw_trimmed)
+    };
+    let est_decoded = (clean.len() / 4).saturating_mul(3);
+    if est_decoded > max_decoded_bytes.saturating_add(2) {
+        return Err(GatewayError::PayloadTooLarge(format!(
+            "base64 decoded estimate ~{est_decoded} bytes exceeds {max_decoded_bytes} byte budget"
+        )));
+    }
+    let decoded = base64_decode_std(&clean).ok_or_else(|| {
+        GatewayError::InvalidRequest("invalid base64 in `content_base64`".to_owned())
+    })?;
+    if decoded.len() > max_decoded_bytes {
+        return Err(GatewayError::PayloadTooLarge(format!(
+            "decoded content {} bytes exceeds {} byte budget",
+            decoded.len(),
+            max_decoded_bytes
+        )));
+    }
+    Ok(decoded)
+}
+
+fn compute_docs_cache_key(
+    canonical_url: &str,
+    format_name: &str,
+    raw_bytes: &[u8],
+    normalized_formats: &[String],
+    query: Option<&str>,
+    only_main_content: bool,
+    max_output_bytes: usize,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"athena-docs-cache-v1 ");
+    h.update(format_name.as_bytes());
+    h.update(b" ");
+    h.update(canonical_url.as_bytes());
+    h.update(b" ");
+    for f in normalized_formats {
+        h.update(f.as_bytes());
+        h.update(b",");
+    }
+    h.update(b" ");
+    if let Some(q) = query {
+        h.update(q.as_bytes());
+    }
+    h.update(b" ");
+    h.update(&[u8::from(only_main_content)]);
+    h.update(&max_output_bytes.to_le_bytes());
+    h.update(b" ");
+    h.update(raw_bytes);
+    *h.finalize().as_bytes()
+}
+
+struct RenderDocMeta {
+    parser_backend: &'static str,
+    document_format: Option<String>,
+    needs_ocr: Option<bool>,
+    page_count: Option<usize>,
+    content_type: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_formats_payload(
     projected: ProjectedDocument,
@@ -1187,6 +1473,31 @@ fn render_formats_payload(
     query: Option<&str>,
     raw_byte_len_override: Option<usize>,
     max_output_bytes: usize,
+) -> GatewayResult<ExtractionResultPayload> {
+    render_formats_payload_with_meta(
+        projected,
+        raw_text_bytes,
+        raw_blake3,
+        parsed_url,
+        formats,
+        query,
+        raw_byte_len_override,
+        max_output_bytes,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_formats_payload_with_meta(
+    projected: ProjectedDocument,
+    raw_text_bytes: &[u8],
+    raw_blake3: String,
+    parsed_url: &url::Url,
+    formats: &[String],
+    query: Option<&str>,
+    raw_byte_len_override: Option<usize>,
+    max_output_bytes: usize,
+    doc_meta: Option<RenderDocMeta>,
 ) -> GatewayResult<ExtractionResultPayload> {
     let now_ms = now_unix_ms();
     let raw_bytes = raw_byte_len_override.unwrap_or(raw_text_bytes.len());
@@ -1320,6 +1631,23 @@ fn render_formats_payload(
     let tables_count = projected.tables.len();
     let chunks_count = selected_chunks.len();
 
+    let (parser_backend_str, document_format, needs_ocr, page_count, resolved_ct) = match doc_meta {
+        Some(m) => (
+            m.parser_backend.to_owned(),
+            m.document_format,
+            m.needs_ocr,
+            m.page_count,
+            m.content_type,
+        ),
+        None => (
+            active_parser_backend().to_owned(),
+            None,
+            None,
+            None,
+            "text/html; charset=utf-8".to_owned(),
+        ),
+    };
+
     let document = DocumentOutput {
         url: parsed_url.as_str().to_owned(),
         title: projected.title.clone(),
@@ -1338,35 +1666,45 @@ fn render_formats_payload(
             final_url: Some(parsed_url.as_str().to_owned()),
             fetched_at_unix_ms: now_ms,
             content_blake3: raw_blake3.clone(),
-            parser_backend: active_parser_backend().to_owned(),
+            parser_backend: parser_backend_str.clone(),
             detected_charset: projected
                 .detected_charset
                 .clone()
                 .or_else(|| Some("UTF-8".to_owned())),
             http_status: None,
             etag: None,
-            content_type: Some("text/html; charset=utf-8".to_owned()),
+            content_type: Some(resolved_ct),
             raw_bytes,
             parse_warnings: projected.parse_warnings,
         },
     };
 
-    let uds_result_json: Arc<str> = Arc::from(
-        serde_json::to_string(&json!({
-            "url": parsed_url.as_str(),
-            "title": projected.title,
-            "markdown": markdown,
-            "toon": toon,
-            "aae_jsonl": aae_jsonl,
-            "links": links,
-            "chunks_count": chunks_count,
-            "tables_count": tables_count,
-            "raw_bytes": raw_bytes,
-            "content_blake3": raw_blake3,
-            "parser_backend": active_parser_backend()
-        }))
-        .unwrap_or_else(|_| "{}".to_owned()),
-    );
+    let mut uds_obj = json!({
+        "url": parsed_url.as_str(),
+        "title": projected.title,
+        "markdown": markdown,
+        "toon": toon,
+        "aae_jsonl": aae_jsonl,
+        "links": links,
+        "chunks_count": chunks_count,
+        "tables_count": tables_count,
+        "raw_bytes": raw_bytes,
+        "content_blake3": raw_blake3,
+        "parser_backend": parser_backend_str
+    });
+    if let Some(obj) = uds_obj.as_object_mut() {
+        if let Some(ref df) = document_format {
+            obj.insert("document_format".to_owned(), json!(df));
+        }
+        if let Some(ocr) = needs_ocr {
+            obj.insert("needs_ocr".to_owned(), json!(ocr));
+        }
+        if let Some(pc) = page_count {
+            obj.insert("page_count".to_owned(), json!(pc));
+        }
+    }
+    let uds_result_json: Arc<str> =
+        Arc::from(serde_json::to_string(&uds_obj).unwrap_or_else(|_| "{}".to_owned()));
 
     Ok(ExtractionResultPayload {
         url: parsed_url.as_str().to_owned(),
@@ -1380,7 +1718,10 @@ fn render_formats_payload(
         tables_count,
         raw_bytes,
         content_blake3: raw_blake3,
-        parser_backend: active_parser_backend().to_owned(),
+        parser_backend: parser_backend_str,
+        document_format,
+        needs_ocr,
+        page_count,
         document,
         uds_result_json,
     })

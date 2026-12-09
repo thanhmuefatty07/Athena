@@ -6,7 +6,7 @@ use crate::design::{
     handle_design_audit, handle_design_compare, handle_design_diff, handle_design_extract,
     handle_design_kb, handle_design_tokens, handle_design_tokens_post,
 };
-use crate::engine::GatewayEngine;
+use crate::engine::{GatewayEngine, decode_base64_bounded};
 use crate::error::{GatewayError, GatewayResult};
 use crate::qa_loop::{QaCoverageLedger, handle_qa_ledger, handle_qa_run};
 use crate::skills_verify::{handle_skills_list, handle_skills_verify};
@@ -124,6 +124,15 @@ impl McpToolExecutor for GatewayMcpToolExecutor {
             }
             match tool_name {
                 "athena_extract" => {
+                    let content_base64 = arguments
+                        .get("content_base64")
+                        .or_else(|| arguments.get("contentBase64"))
+                        .and_then(Value::as_str);
+                    let content_type = arguments
+                        .get("content_type")
+                        .or_else(|| arguments.get("contentType"))
+                        .and_then(Value::as_str);
+                    let filename = arguments.get("filename").and_then(Value::as_str);
                     let html = arguments
                         .get("html")
                         .and_then(Value::as_str)
@@ -144,18 +153,50 @@ impl McpToolExecutor for GatewayMcpToolExecutor {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let formats = vec![fmt_str.to_owned()];
-                    match self
-                        .engine
-                        .extract_html_with_cache_control(
-                            html,
-                            &base_url,
-                            &formats,
-                            query,
-                            true,
-                            bypass_cache,
-                        )
-                        .await
-                    {
+                    let extract_res = if let Some(b64) = content_base64 {
+                        match decode_base64_bounded(b64, self.engine.budget().max_html_bytes) {
+                            Ok(decoded) => {
+                                self.engine
+                                    .extract_bytes_with_cache_control(
+                                        decoded,
+                                        &base_url,
+                                        content_type,
+                                        filename,
+                                        &formats,
+                                        query,
+                                        true,
+                                        bypass_cache,
+                                    )
+                                    .await
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else if content_type.is_some() || filename.is_some() {
+                        self.engine
+                            .extract_bytes_with_cache_control(
+                                html.into_bytes(),
+                                &base_url,
+                                content_type,
+                                filename,
+                                &formats,
+                                query,
+                                true,
+                                bypass_cache,
+                            )
+                            .await
+                    } else {
+                        self.engine
+                            .extract_html_with_cache_control(
+                                html,
+                                &base_url,
+                                &formats,
+                                query,
+                                true,
+                                bypass_cache,
+                            )
+                            .await
+                    };
+                    match extract_res {
                         Ok(payload) => {
                             let rendered = payload
                                 .markdown
@@ -173,19 +214,31 @@ impl McpToolExecutor for GatewayMcpToolExecutor {
                                     query.unwrap_or("")
                                 ))
                             };
+                            let mut meta = json!({
+                                "tenant": tenant.as_str(),
+                                "base_url": payload.url,
+                                "raw_bytes": payload.raw_bytes,
+                                "chunks": payload.chunks_count,
+                                "tables": payload.tables_count,
+                                "parser_backend": payload.parser_backend
+                            });
+                            if let Some(obj) = meta.as_object_mut() {
+                                if let Some(ref df) = payload.document_format {
+                                    obj.insert("document_format".to_owned(), json!(df));
+                                }
+                                if let Some(ocr) = payload.needs_ocr {
+                                    obj.insert("needs_ocr".to_owned(), json!(ocr));
+                                }
+                                if let Some(pc) = payload.page_count {
+                                    obj.insert("page_count".to_owned(), json!(pc));
+                                }
+                            }
                             Ok(ToolExecutionOutput {
                                 status_code: 200,
                                 payload: json!({
                                     "content": [{ "type": "text", "text": rendered }],
                                     "isError": false,
-                                    "meta": {
-                                        "tenant": tenant.as_str(),
-                                        "base_url": payload.url,
-                                        "raw_bytes": payload.raw_bytes,
-                                        "chunks": payload.chunks_count,
-                                        "tables": payload.tables_count,
-                                        "parser_backend": payload.parser_backend
-                                    }
+                                    "meta": meta
                                 }),
                                 cache_key,
                             })

@@ -1,0 +1,27 @@
+[package]
+name = "athena-docs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bomb-safe, pure-Rust non-HTML document parsing (PDF, DOCX, PPTX, ODT, XLSX/XLS/XLSB/ODS, CSV/TSV, XML, Markdown, PlainText) with IPI sanitization for Athena vNext"
+
+[dependencies]
+athena-core = { workspace = true }
+lopdf = { workspace = true }
+zip = { workspace = true }
+quick-xml = { workspace = true }
+calamine = { workspace = true }
+csv = { workspace = true }
+encoding_rs = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+flate2 = { workspace = true }
+athena-rank = { workspace = true }
+url = { workspace = true }
+
+[lints]
+workspace = true

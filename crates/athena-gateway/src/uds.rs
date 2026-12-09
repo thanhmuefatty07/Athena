@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::engine::{GatewayEngine, now_unix_ms};
+use crate::engine::{GatewayEngine, decode_base64_bounded, now_unix_ms};
 use crate::error::{GatewayError, GatewayResult};
 use athena_mcp::CancellationToken;
 use serde::{Deserialize, Serialize};
@@ -828,6 +828,15 @@ async fn write_uds_extract_raw_async(
     params: &Value,
     write_buf: &mut Vec<u8>,
 ) -> bool {
+    let content_base64 = params
+        .get("content_base64")
+        .or_else(|| params.get("contentBase64"))
+        .and_then(Value::as_str);
+    let content_type = params
+        .get("content_type")
+        .or_else(|| params.get("contentType"))
+        .and_then(Value::as_str);
+    let filename = params.get("filename").and_then(Value::as_str);
     let html = params
         .get("html")
         .and_then(Value::as_str)
@@ -862,8 +871,37 @@ async fn write_uds_extract_raw_async(
         &[]
     };
 
-    // Keep sub-32 KiB cache hits inline; offload cache misses and larger documents via spawn_blocking + blocking_sem.
-    let res = if html.len() < UDS_INLINE_CACHE_HIT_MAX_BYTES
+    // Keep sub-32 KiB HTML cache hits inline; offload cache misses, large HTML, and non-HTML docs.
+    let res = if let Some(b64) = content_base64 {
+        match decode_base64_bounded(b64, engine.budget().max_html_bytes) {
+            Ok(decoded) => {
+                engine
+                    .extract_bytes(
+                        decoded,
+                        base_url,
+                        content_type,
+                        filename,
+                        fmt_slice,
+                        query,
+                        only_main,
+                    )
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    } else if content_type.is_some() || filename.is_some() {
+        engine
+            .extract_bytes(
+                html.as_bytes().to_vec(),
+                base_url,
+                content_type,
+                filename,
+                fmt_slice,
+                query,
+                only_main,
+            )
+            .await
+    } else if html.len() < UDS_INLINE_CACHE_HIT_MAX_BYTES
         && let Some(hit) = engine.lookup_extract_cache(html, base_url, fmt_slice, query, only_main)
     {
         Ok(hit)
@@ -948,7 +986,11 @@ async fn handle_uds_scrape(engine: &GatewayEngine, req_id: Value, params: Value)
                 "links": payload.links,
                 "chunks_count": payload.chunks_count,
                 "tables_count": payload.tables_count,
-                "content_blake3": payload.content_blake3
+                "content_blake3": payload.content_blake3,
+                "parser_backend": payload.parser_backend,
+                "document_format": payload.document_format,
+                "needs_ocr": payload.needs_ocr,
+                "page_count": payload.page_count
             }
         }),
         Err(err) => json!({

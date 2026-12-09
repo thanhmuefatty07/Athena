@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 athena-core = { workspace = true }
+athena-docs = { workspace = true }
 athena-rank = { workspace = true }
 athena-net = { workspace = true }
 athena-legal = { workspace = true }
@@ -33,6 +34,10 @@ mimalloc = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 tikv-jemallocator = { workspace = true, optional = true }
+
+[dev-dependencies]
+zip = { workspace = true }
+tempfile = { workspace = true }
 
 [features]
 default = ["alloc-jemalloc"]

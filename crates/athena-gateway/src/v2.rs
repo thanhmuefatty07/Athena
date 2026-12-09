@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use crate::engine::{ExtractionResultPayload, FetchedPage, GatewayEngine, active_parser_backend};
+use crate::engine::{
+    ExtractionResultPayload, FetchedPage, GatewayEngine, active_parser_backend,
+    decode_base64_bounded,
+};
 use crate::error::{GatewayError, GatewayResult};
 use crate::http::GatewayHttpState;
 use athena_core::SearchRequest;
@@ -92,6 +95,12 @@ pub struct ExtractV2Request {
     pub url: Option<String>,
     #[serde(default)]
     pub html: Option<String>,
+    #[serde(default, alias = "contentBase64")]
+    pub content_base64: Option<String>,
+    #[serde(default, alias = "contentType")]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
     #[serde(default, alias = "baseUrl")]
     pub base_url: Option<String>,
     #[serde(default)]
@@ -145,6 +154,12 @@ pub struct ScrapeMetadata {
     pub provider_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd_micro: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_ocr: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_count: Option<usize>,
 }
 
 #[must_use]
@@ -174,6 +189,9 @@ pub fn to_scrape_data(page: &FetchedPage, payload: &ExtractionResultPayload) -> 
             selected_tier: page.selected_tier.clone(),
             provider_id: page.provider_id.clone(),
             cost_usd_micro,
+            document_format: payload.document_format.clone(),
+            needs_ocr: payload.needs_ocr,
+            page_count: payload.page_count,
         },
     }
 }
@@ -219,20 +237,45 @@ pub async fn execute_extract(
     let only_main = req.only_main_content.unwrap_or(true);
 
     let use_sandbox = wants_sandbox_toon(req.sandbox, &req.formats);
-    if let Some(html) = req.html {
+    if let Some(b64) = req.content_base64 {
+        let decoded = decode_base64_bounded(&b64, engine.budget().max_html_bytes)?;
         let base = req
             .base_url
             .as_deref()
             .or(req.url.as_deref())
             .unwrap_or("https://example.invalid/");
         let payload = engine
-            .extract_html(html, base, &req.formats, query_or_prompt, only_main)
+            .extract_bytes(
+                decoded,
+                base,
+                req.content_type.as_deref(),
+                req.filename.as_deref(),
+                &req.formats,
+                query_or_prompt,
+                only_main,
+            )
             .await?;
         let sandbox_out = if use_sandbox {
             Some(engine.sandbox_filter_payload(&payload).await?)
         } else {
             None
         };
+        let mut meta = json!({
+            "contentBlake3": payload.content_blake3,
+            "parserBackend": payload.parser_backend,
+            "rawBytes": payload.raw_bytes
+        });
+        if let Some(obj) = meta.as_object_mut() {
+            if let Some(ref df) = payload.document_format {
+                obj.insert("documentFormat".to_owned(), json!(df));
+            }
+            if let Some(ocr) = payload.needs_ocr {
+                obj.insert("needsOcr".to_owned(), json!(ocr));
+            }
+            if let Some(pc) = payload.page_count {
+                obj.insert("pageCount".to_owned(), json!(pc));
+            }
+        }
         return Ok(json!({
             "url": payload.url,
             "title": payload.title,
@@ -250,11 +293,72 @@ pub async fn execute_extract(
             "chunks": payload.document.chunks,
             "tables": payload.document.tables,
             "schema": req.schema,
-            "metadata": {
-                "contentBlake3": payload.content_blake3,
-                "parserBackend": payload.parser_backend,
-                "rawBytes": payload.raw_bytes
+            "metadata": meta
+        }));
+    }
+
+    if let Some(html) = req.html {
+        let base = req
+            .base_url
+            .as_deref()
+            .or(req.url.as_deref())
+            .unwrap_or("https://example.invalid/");
+        let payload = if req.content_type.is_some() || req.filename.is_some() {
+            engine
+                .extract_bytes(
+                    html.into_bytes(),
+                    base,
+                    req.content_type.as_deref(),
+                    req.filename.as_deref(),
+                    &req.formats,
+                    query_or_prompt,
+                    only_main,
+                )
+                .await?
+        } else {
+            engine
+                .extract_html(html, base, &req.formats, query_or_prompt, only_main)
+                .await?
+        };
+        let sandbox_out = if use_sandbox {
+            Some(engine.sandbox_filter_payload(&payload).await?)
+        } else {
+            None
+        };
+        let mut meta = json!({
+            "contentBlake3": payload.content_blake3,
+            "parserBackend": payload.parser_backend,
+            "rawBytes": payload.raw_bytes
+        });
+        if let Some(obj) = meta.as_object_mut() {
+            if let Some(ref df) = payload.document_format {
+                obj.insert("documentFormat".to_owned(), json!(df));
             }
+            if let Some(ocr) = payload.needs_ocr {
+                obj.insert("needsOcr".to_owned(), json!(ocr));
+            }
+            if let Some(pc) = payload.page_count {
+                obj.insert("pageCount".to_owned(), json!(pc));
+            }
+        }
+        return Ok(json!({
+            "url": payload.url,
+            "title": payload.title,
+            "markdown": payload.markdown,
+            "toon": payload.toon,
+            "sandboxToon": sandbox_out.as_ref().map(|o| &o.toon),
+            "sandboxMetrics": sandbox_out.as_ref().map(|o| json!({
+                "fuelConsumed": o.fuel_consumed,
+                "tokenReductionPct": o.token_reduction_pct_4char,
+                "inputTokensEst": o.estimated_raw_tokens_4char,
+                "outputTokensEst": o.estimated_toon_tokens_4char
+            })),
+            "aaeJsonl": payload.aae_jsonl,
+            "links": payload.links,
+            "chunks": payload.document.chunks,
+            "tables": payload.document.tables,
+            "schema": req.schema,
+            "metadata": meta
         }));
     }
 
@@ -266,7 +370,7 @@ pub async fn execute_extract(
     }
     if targets.is_empty() {
         return Err(GatewayError::InvalidRequest(
-            "provide `urls`, `url`, or `html` to `/v2/extract`".to_owned(),
+            "provide `urls`, `url`, `html`, or `content_base64` to `/v2/extract`".to_owned(),
         ));
     }
     if targets.len() > MAX_EXTRACT_URLS {
@@ -313,7 +417,10 @@ pub async fn execute_extract(
                 "statusCode": page.status_code,
                 "rightsState": page.rights_state,
                 "contentBlake3": payload.content_blake3,
-                "parserBackend": payload.parser_backend
+                "parserBackend": payload.parser_backend,
+                "documentFormat": payload.document_format,
+                "needsOcr": payload.needs_ocr,
+                "pageCount": payload.page_count
             }
         }));
     }

@@ -176,6 +176,20 @@ pub async fn handle_utcp_call(
                 tenant.as_str(),
                 ExtractV2Request {
                     urls: Vec::new(),
+                    content_base64: args
+                        .get("content_base64")
+                        .or_else(|| args.get("contentBase64"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    content_type: args
+                        .get("content_type")
+                        .or_else(|| args.get("contentType"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    filename: args
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     url,
                     html,
                     base_url,
