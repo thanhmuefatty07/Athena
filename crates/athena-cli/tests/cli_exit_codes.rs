@@ -267,22 +267,34 @@ fn ath_09_11_serve_mcp_loads_secret_from_file_and_drains_cleanly_on_sigterm() {
 ",
     )
     .expect("write secret");
-    let mut child = Command::new(athena_bin())
-        .args([
-            "serve-mcp",
-            "--bind",
-            "127.0.0.1:0",
-            "--allowed-host",
-            "127.0.0.1:8080",
-            "--auth-secret-file",
-            tmp_sec.to_str().expect("path"),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn serve-mcp");
+    struct ChildKillGuard(std::process::Child);
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
 
-    let stderr = child.stderr.take().expect("stderr");
+    let mut child_guard = ChildKillGuard(
+        Command::new(athena_bin())
+            .args([
+                "serve-mcp",
+                "--bind",
+                "127.0.0.1:0",
+                "--allowed-host",
+                "127.0.0.1:8080",
+                "--auth-secret-file",
+                tmp_sec.to_str().expect("path"),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve-mcp"),
+    );
+
+    let stderr = child_guard.0.stderr.take().expect("stderr");
     let mut reader = BufReader::new(stderr);
     let mut line = String::new();
     let _ = reader.read_line(&mut line).expect("read ready line");
@@ -290,7 +302,7 @@ fn ath_09_11_serve_mcp_loads_secret_from_file_and_drains_cleanly_on_sigterm() {
     let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
     assert_eq!(ready["event"].as_str(), Some("mcp_server_ready"));
 
-    let pid = child.id().to_string();
+    let pid = child_guard.0.id().to_string();
     let kill_status = Command::new("kill")
         .args(["-TERM", &pid])
         .status()
@@ -299,12 +311,12 @@ fn ath_09_11_serve_mcp_loads_secret_from_file_and_drains_cleanly_on_sigterm() {
 
     let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let status = loop {
-        if let Some(st) = child.try_wait().expect("try_wait child") {
+        if let Some(st) = child_guard.0.try_wait().expect("try_wait child") {
             break st;
         }
         if std::time::Instant::now() >= wait_deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child_guard.0.kill();
+            let _ = child_guard.0.wait();
             panic!("serve-mcp hung on SIGTERM after 5s");
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -331,7 +343,27 @@ fn cli_daemon_start_status_extract_via_daemon_and_stop_zero_orphans() {
     std::fs::create_dir_all(&run_dir).expect("create run_dir");
     std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
     let sock = run_dir.join("athenad.sock");
-    let sock_str = sock.to_str().expect("utf8 sock");
+    let sock_str = sock.to_str().expect("utf8 sock").to_owned();
+
+    struct DaemonCleanupGuard {
+        sock: String,
+        dir: std::path::PathBuf,
+    }
+    impl Drop for DaemonCleanupGuard {
+        fn drop(&mut self) {
+            if std::path::Path::new(&self.sock).exists() {
+                let _ = Command::new(athena_bin())
+                    .args(["daemon", "stop", "--socket", &self.sock])
+                    .output();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    let _daemon_guard = DaemonCleanupGuard {
+        sock: sock_str.clone(),
+        dir: run_dir.clone(),
+    };
+    let sock_str = sock_str.as_str();
 
     // 1. `extract --via-daemon` when daemon is NOT running falls back cleanly to local `athena-core`
     let html = b"<html><head><title>Daemon Fallback</title></head><body><main><p>Clean local fallback works.</p></main></body></html>";

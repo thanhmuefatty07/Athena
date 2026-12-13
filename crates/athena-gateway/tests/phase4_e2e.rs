@@ -1224,7 +1224,10 @@ async fn search_providers_exa_brave_searxng_tavily_hydration_and_unconfigured_50
 
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if TcpStream::connect(bin_addr).await.is_ok() {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(bin_addr)).await,
+            Ok(Ok(_))
+        ) {
             break;
         }
         assert!(

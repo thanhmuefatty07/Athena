@@ -2011,6 +2011,7 @@ impl LocalChromeProcess {
         cmd.arg("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1");
         if std::env::var("ATHENA_CHROME_NO_SANDBOX").is_ok_and(|v| v == "1") {
             cmd.arg("--no-sandbox");
+            cmd.arg("--disable-setuid-sandbox");
         }
         cmd.arg("about:blank");
         cmd.stdin(Stdio::null())
@@ -2038,14 +2039,24 @@ impl LocalChromeProcess {
         let startup_deadline =
             (tokio::time::Instant::now() + Duration::from_secs(10)).min(deadline);
         let mut ws_url: Option<Url> = None;
+        let mut stderr_tail: std::collections::VecDeque<String> =
+            std::collections::VecDeque::with_capacity(8);
 
-        for _ in 0..256 {
+        for _ in 0..4096 {
             line.clear();
             let read_res =
                 tokio::time::timeout_at(startup_deadline, reader.read_line(&mut line)).await;
             match read_res {
                 Ok(Ok(0)) => break,
                 Ok(Ok(_)) => {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if stderr_tail.len() == 8 {
+                            stderr_tail.pop_front();
+                        }
+                        let snippet: String = trimmed.chars().take(160).collect();
+                        stderr_tail.push_back(snippet);
+                    }
                     if let Some(idx) = line.find("DevTools listening on ") {
                         let raw = line[idx + "DevTools listening on ".len()..].trim();
                         if let Ok(parsed) = Url::parse(raw) {
@@ -2058,10 +2069,10 @@ impl LocalChromeProcess {
                 Err(_) => {
                     terminate_chrome_process_group(&mut child, &mut pg_guard).await;
                     profile_dir.cleanup_async().await;
-                    return Err(GatewayError::Timeout(
-                        "tier2 chrome did not publish DevTools WebSocket URL before timeout"
-                            .to_owned(),
-                    ));
+                    let tail_msg = stderr_tail.make_contiguous().join(" | ");
+                    return Err(GatewayError::Timeout(format!(
+                        "tier2 chrome did not publish DevTools WebSocket URL before timeout (stderr_tail={tail_msg})"
+                    )));
                 }
             }
         }
@@ -2069,9 +2080,10 @@ impl LocalChromeProcess {
         let Some(ws_url) = ws_url else {
             terminate_chrome_process_group(&mut child, &mut pg_guard).await;
             profile_dir.cleanup_async().await;
-            return Err(GatewayError::Internal(
-                "tier2 chrome exited before publishing DevTools WebSocket URL".to_owned(),
-            ));
+            let tail_msg = stderr_tail.make_contiguous().join(" | ");
+            return Err(GatewayError::Internal(format!(
+                "tier2 chrome exited before publishing DevTools WebSocket URL (stderr_tail={tail_msg})"
+            )));
         };
 
         let stderr_drain = tokio::spawn(async move {

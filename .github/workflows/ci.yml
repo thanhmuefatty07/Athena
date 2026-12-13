@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -368,7 +369,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: linux-x86_64-${{ matrix.toolchain }}
+          key: linux-x86_64-dbg0-${{ matrix.toolchain }}
           workspaces: |
             .
             crates
@@ -376,13 +377,16 @@ jobs:
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest@0.9.152
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
       - name: Print active x86_64 toolchain versions
         shell: bash
         run: |
           set -euo pipefail
           rustc -Vv
           cargo nextest --version
-          node --version || true
+          node --version
       - name: Build pinned x86_64 Lexbor static library for workspace tests
         shell: bash
         run: |
@@ -418,10 +422,6 @@ jobs:
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-cli --no-default-features --features alloc-mimalloc
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-net --no-default-features --features tls-ring
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        if: matrix.toolchain == '1.100.1'
-        with:
-          node-version: '22'
       - name: Run live sdk/python and sdk/typescript E2E suites against compiled athenad
         if: matrix.toolchain == '1.100.1'
         shell: bash
@@ -488,7 +488,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: linux-arm64-1.100.1
+          key: linux-arm64-dbg0-1.100.1
           workspaces: |
             .
             crates
@@ -496,6 +496,9 @@ jobs:
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest@0.9.152
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
       - name: Print native ARM64 toolchain versions
         shell: bash
         run: |
@@ -503,7 +506,7 @@ jobs:
           uname -m
           rustc -Vv
           cargo nextest --version
-          node --version || true
+          node --version
       - name: Build pinned ARM64 Lexbor static library for workspace tests
         shell: bash
         run: |

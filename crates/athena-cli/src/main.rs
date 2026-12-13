@@ -1782,6 +1782,9 @@ fn proc_stat_indicates_terminated(stat_contents: &str) -> bool {
 }
 
 fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -2635,5 +2638,6 @@ mod tests {
             "19329 (athena) R 1 19329 19329 0 -1"
         ));
         assert!(!proc_stat_indicates_terminated("malformed-no-parens"));
+        assert!(!is_pid_alive(0));
     }
 }

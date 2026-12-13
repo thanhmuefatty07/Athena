@@ -1343,7 +1343,10 @@ async fn athenad_standalone_binary_http_auth_mcp_4tools_and_clean_sigterm_shutdo
     // Wait for loopback listener readiness
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if TcpStream::connect(addr).await.is_ok() {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
+            Ok(Ok(_))
+        ) {
             break;
         }
         assert!(

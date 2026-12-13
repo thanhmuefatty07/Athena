@@ -1811,12 +1811,23 @@ async fn phase1_v2_crawl_map_and_sandbox_wasmtime_version() {
     handle.shutdown().await;
 }
 
+static QA_BROWSER_TEMPDIR_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn phase1_review_qa_loop_future_cancel_kills_grandchild_group_and_cleans_tempdir() {
     use athena_gateway::qa_loop::{QaRunMode, QaRunRequest, execute_qa_run_with_ledger};
+    let _browser_qa_guard = QA_BROWSER_TEMPDIR_TEST_LOCK.lock().await;
 
     let dir = std::env::temp_dir().join(format!("athena-qa-cancel-test-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    struct DirCleanup(std::path::PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _dir_cleanup = DirCleanup(dir.clone());
     let pid_file = dir.join("grandchild.pid");
     let pid_tmp = dir.join("grandchild.pid.tmp");
     let script = dir.join("hang_driver.mjs");
@@ -1862,8 +1873,6 @@ async fn phase1_review_qa_loop_future_cancel_kills_grandchild_group_and_cleans_t
         cancelled_after_spawn,
         "grandchild pid file was not written within 10s"
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
     #[cfg(unix)]
     {
         let gpid: u32 = std::fs::read_to_string(&pid_file)
@@ -1871,34 +1880,43 @@ async fn phase1_review_qa_loop_future_cancel_kills_grandchild_group_and_cleans_t
             .trim()
             .parse()
             .expect("valid pid");
-        let terminated_in_procfs = {
-            #[cfg(target_os = "linux")]
-            {
-                match std::fs::read_to_string(format!("/proc/{gpid}/stat")) {
-                    Ok(stat) => stat
-                        .rfind(')')
-                        .and_then(|idx| stat.get(idx + 1..))
-                        .and_then(|rest| rest.trim_start().as_bytes().first().copied())
-                        .is_some_and(|st| matches!(st, b'Z' | b'X' | b'x')),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                    Err(_) => false,
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let terminated_in_procfs = {
+                #[cfg(target_os = "linux")]
+                {
+                    match std::fs::read_to_string(format!("/proc/{gpid}/stat")) {
+                        Ok(stat) => stat
+                            .rfind(')')
+                            .and_then(|idx| stat.get(idx + 1..))
+                            .and_then(|rest| rest.trim_start().as_bytes().first().copied())
+                            .is_some_and(|st| matches!(st, b'Z' | b'X' | b'x')),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    }
                 }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+            };
+            let alive = !terminated_in_procfs
+                && std::process::Command::new("/bin/kill")
+                    .args(["-0", &gpid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+            if !alive {
+                break;
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                false
-            }
-        };
-        let alive = !terminated_in_procfs
-            && std::process::Command::new("/bin/kill")
-                .args(["-0", &gpid.to_string()])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-        assert!(
-            !alive,
-            "grandchild PID {gpid} must be terminated when QA future is cancelled"
-        );
+            assert!(
+                tokio::time::Instant::now() < kill_deadline,
+                "grandchild PID {gpid} must be terminated when QA future is cancelled"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     let prefix = format!("athena-qa-run-{}-", std::process::id());
@@ -2421,4 +2439,113 @@ async fn phase1_review_ag_ui_client_disconnect_cancels_inflight_scrape() {
         "AG-UI in-flight scrape must be cancelled immediately when SSE client disconnects"
     );
     handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn qa_loop_exited_driver_with_inherited_stdio_grandchild_does_not_hang_and_kills_grandchild()
+{
+    use athena_gateway::qa_loop::{QaRunMode, QaRunRequest, execute_qa_run_with_ledger};
+    let _browser_qa_guard = QA_BROWSER_TEMPDIR_TEST_LOCK.lock().await;
+
+    let dir = std::env::temp_dir().join(format!(
+        "athena-qa-inherited-stdio-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let pid_file = dir.join("grandchild.pid");
+    let script = dir.join("inherited_stdio_driver.mjs");
+
+    struct TestCleanup {
+        dir: std::path::PathBuf,
+        pid_file: std::path::PathBuf,
+    }
+    impl Drop for TestCleanup {
+        fn drop(&mut self) {
+            if let Ok(raw) = std::fs::read_to_string(&self.pid_file)
+                && let Ok(gpid) = raw.trim().parse::<u32>()
+            {
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-KILL", &gpid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    let _cleanup = TestCleanup {
+        dir: dir.clone(),
+        pid_file: pid_file.clone(),
+    };
+
+    // Driver spawns a long-lived grandchild inheriting stdout/stderr, writes valid JSON, and exits 0.
+    let js = format!(
+        "import {{ spawn }} from 'node:child_process';\nimport {{ writeFileSync }} from 'node:fs';\nconst g = spawn('sleep', ['45'], {{ stdio: 'inherit' }});\nwriteFileSync({}, String(g.pid));\nprocess.stdout.write(JSON.stringify({{ screenshots: [], a11y: {{ violations: [] }}, console_errors: [], page_errors: [] }}));\nprocess.exit(0);\n",
+        serde_json::to_string(pid_file.to_str().expect("utf8 path")).expect("json str"),
+    );
+    std::fs::write(&script, js).expect("write script");
+
+    let req = QaRunRequest {
+        mode: QaRunMode::Browser,
+        url: Some("https://example.com".to_owned()),
+        driver_script: Some(script.to_string_lossy().into_owned()),
+        max_iterations: Some(1),
+        ..QaRunRequest::default()
+    };
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(4),
+        execute_qa_run_with_ledger(None, req),
+    )
+    .await
+    .expect("execute_qa_run_with_ledger hung waiting on grandchild-held stdout/stderr pipe!");
+    assert!(
+        res.is_ok(),
+        "expected browser QA run to succeed cleanly once grandchild is reaped: {res:?}"
+    );
+
+    let gpid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("grandchild pid file must exist")
+        .trim()
+        .parse()
+        .expect("valid pid");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let terminated_in_procfs = {
+            #[cfg(target_os = "linux")]
+            {
+                match std::fs::read_to_string(format!("/proc/{gpid}/stat")) {
+                    Ok(stat) => stat
+                        .rfind(')')
+                        .and_then(|idx| stat.get(idx + 1..))
+                        .and_then(|rest| rest.trim_start().as_bytes().first().copied())
+                        .is_some_and(|st| matches!(st, b'Z' | b'X' | b'x')),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
+        let alive = !terminated_in_procfs
+            && std::process::Command::new("/bin/kill")
+                .args(["-0", &gpid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if !alive {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "grandchild PID {gpid} leaked after QA driver exited"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

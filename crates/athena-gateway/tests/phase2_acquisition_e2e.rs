@@ -517,7 +517,12 @@ async fn real_loopback_chromium_tier2_spa_softblock_ssrf_and_zero_orphans() {
     };
     let timeout_res = t2.fetch_rendered(slow_req).await;
     assert!(timeout_res.is_err(), "stalling route must time out");
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let orphan_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < orphan_deadline
+        && (count_athena_tier2_chrome_pids() > 0 || count_athena_tier2_temp_dirs_for_self() > 0)
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(
         count_athena_tier2_chrome_pids(),
         0,

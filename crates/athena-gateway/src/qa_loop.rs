@@ -419,22 +419,33 @@ fn process_group_kill_args<'a>(signal_flag: &'a str, target: &'a str) -> Vec<&'a
 }
 
 #[cfg(unix)]
-fn signal_process_group_sync(pgid: u32, signal_flag: &str) {
+fn signal_process_group_sync(pgid: u32, signal_flag: &str) -> bool {
     let target = format!("-{pgid}");
     let args = process_group_kill_args(signal_flag, &target);
-    let primary = std::process::Command::new("/bin/kill")
+    let status = std::process::Command::new("/bin/kill")
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    if primary.is_err() {
-        let _ = std::process::Command::new("kill")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        .status()
+        .or_else(|_| {
+            std::process::Command::new("kill")
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        });
+    status.is_ok_and(|st| st.success())
+}
+
+#[cfg(unix)]
+fn wait_process_group_gone_sync(pgid: u32) {
+    for _ in 0..20 {
+        if !signal_process_group_sync(pgid, "-0") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -487,7 +498,19 @@ impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid.take() {
-            signal_process_group_sync(pgid, "-KILL");
+            let _ = signal_process_group_sync(pgid, "-KILL");
+            wait_process_group_gone_sync(pgid);
+        }
+    }
+}
+
+fn remove_dir_all_with_retry(dir: &Path) {
+    for attempt in 0..12 {
+        if !dir.exists() || fs::remove_dir_all(dir).is_ok() {
+            return;
+        }
+        if attempt < 11 {
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 }
@@ -503,7 +526,7 @@ impl EphemeralDirGuard {
 
     async fn cleanup_async(mut self) {
         if let Some(dir) = self.0.take() {
-            let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir)).await;
+            let _ = tokio::task::spawn_blocking(move || remove_dir_all_with_retry(&dir)).await;
         }
     }
 }
@@ -511,7 +534,7 @@ impl EphemeralDirGuard {
 impl Drop for EphemeralDirGuard {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
-            let _ = fs::remove_dir_all(&dir);
+            remove_dir_all_with_retry(&dir);
         }
     }
 }
@@ -521,13 +544,20 @@ async fn terminate_process_group_and_child(
     pg_guard: &mut ProcessGroupGuard,
 ) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    let saved_pgid = pg_guard.pgid.or_else(|| child.id());
+
+    #[cfg(unix)]
+    if let Some(pid) = saved_pgid {
         signal_process_group_async(pid, "-TERM").await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         signal_process_group_async(pid, "-KILL").await;
     }
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    #[cfg(unix)]
+    if let Some(pid) = saved_pgid {
+        let _ = tokio::task::spawn_blocking(move || wait_process_group_gone_sync(pid)).await;
+    }
     pg_guard.disarm();
 }
 
@@ -575,7 +605,7 @@ async fn run_browser_driver_async(
         .take()
         .ok_or_else(|| GatewayError::QaDriver("qa-driver stderr pipe unavailable".to_owned()))?;
 
-    let stdout_task = tokio::spawn(async move {
+    let mut stdout_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         let _ = (&mut stdout_pipe)
             .take(MAX_DRIVER_OUTPUT_BYTES)
@@ -583,7 +613,7 @@ async fn run_browser_driver_async(
             .await;
         buf
     });
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         let _ = (&mut stderr_pipe)
             .take(MAX_DRIVER_OUTPUT_BYTES)
@@ -592,11 +622,11 @@ async fn run_browser_driver_async(
         buf
     });
 
+    #[cfg(unix)]
+    let saved_pgid = pg_guard.pgid.or_else(|| child.id());
+
     let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(st)) => {
-            pg_guard.disarm();
-            st
-        }
+        Ok(Ok(st)) => st,
         Ok(Err(e)) => {
             terminate_process_group_and_child(&mut child, &mut pg_guard).await;
             stdout_task.abort();
@@ -613,8 +643,44 @@ async fn run_browser_driver_async(
         }
     };
 
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    // Allow buffered stdout/stderr to finish draining after the leader exits, then
+    // forcefully reap any surviving process-group grandchildren so inherited stdio
+    // descriptors can never hang `read_to_end` or leak orphan subprocesses.
+    let mut stdout_done: Option<Vec<u8>> = None;
+    let mut stderr_done: Option<Vec<u8>> = None;
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    if let Ok(res) = tokio::time::timeout_at(drain_deadline, &mut stdout_task).await {
+        stdout_done = Some(res.unwrap_or_default());
+    }
+    if let Ok(res) = tokio::time::timeout_at(drain_deadline, &mut stderr_task).await {
+        stderr_done = Some(res.unwrap_or_default());
+    }
+    #[cfg(unix)]
+    if let Some(pgid) = saved_pgid {
+        signal_process_group_async(pgid, "-KILL").await;
+    }
+    let final_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let stdout_bytes = match stdout_done {
+        Some(bytes) => bytes,
+        None => match tokio::time::timeout_at(final_deadline, &mut stdout_task).await {
+            Ok(res) => res.unwrap_or_default(),
+            Err(_) => {
+                stdout_task.abort();
+                Vec::new()
+            }
+        },
+    };
+    let stderr_bytes = match stderr_done {
+        Some(bytes) => bytes,
+        None => match tokio::time::timeout_at(final_deadline, &mut stderr_task).await {
+            Ok(res) => res.unwrap_or_default(),
+            Err(_) => {
+                stderr_task.abort();
+                Vec::new()
+            }
+        },
+    };
+    pg_guard.disarm();
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
