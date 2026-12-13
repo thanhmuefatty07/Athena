@@ -13,6 +13,7 @@ pub mod ag_ui;
 pub mod crawl_jobs;
 pub mod daemon;
 pub mod design;
+pub mod discovery;
 pub mod engine;
 pub mod error;
 pub mod extract_schema;
@@ -54,6 +55,11 @@ pub use design::{
     DesignKbRequest, DesignKbResponse, DesignTokenBundle, DesignTokensRequest,
     run_design_audit_sync, run_design_diff_sync, run_design_kb_sync,
 };
+pub use discovery::{
+    DEFAULT_CANONICAL_SERVER_URL, OPENAPI_SPEC_VERSION, PUBLIC_DISCOVERY_PATHS, build_openapi_spec,
+    is_public_discovery_path, render_auth_md, render_canonical_openapi_json, render_llms_txt,
+    resolve_public_base_url, resolve_public_scheme, validate_public_scheme,
+};
 pub use engine::{
     AcquirerPageFetcher, ExtractionResultPayload, FetchPageOptions, FetchedPage,
     FixturePageFetcher, GatewayEngine, PageFetcher, PreProjectedHtml, active_parser_backend,
@@ -67,7 +73,8 @@ pub use extract_schema::{
 };
 pub use http::{
     GatewayHttpConfig, GatewayHttpHandle, GatewayHttpState, GatewayMcpToolExecutor,
-    build_gateway_router, gateway_mcp_tool_descriptors,
+    McpToolsProfile, build_gateway_router, gateway_mcp_tool_descriptors,
+    gateway_mcp_tool_descriptors_for_profile,
 };
 pub use qa_loop::{
     DEFAULT_QA_CLS_TARGET, MAX_LEDGER_ENTRIES, MAX_QA_ITERATIONS, MIN_UID_REDUCTION_PCT,

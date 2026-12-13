@@ -1,10 +1,18 @@
 #!/usr/bin/env node
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { JSDOM } from 'jsdom';
+import { capturePage, discoverChromeBinary } from '../../qa-driver/capture.mjs';
 import { evaluateCritic } from '../../qa-driver/critic.mjs';
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const MAX_ITERATIONS = 3;
@@ -412,27 +420,163 @@ export function inspectRenderedDom(html, brief, iteration) {
 }
 
 function defectKeyForFix(fix) {
-  switch (fix.id) {
+  const id = String(fix?.id || '');
+  const msg = `${id} ${fix?.message || ''} ${fix?.target || ''}`.toLowerCase();
+  switch (id) {
     case 'AXE-color-contrast':
     case 'DA-CONT-001':
+    case 'DA-CONT-002':
       return 'low_contrast';
     case 'AXE-button-name':
+    case 'DA-A11Y-002':
       return 'unnamed_button';
     case 'LAYOUT-OVERFLOW-375':
     case 'DA-LAY-004':
       return 'overflow_375';
     case 'DA-PERF-001':
+    case 'DA-MOT-001':
       return 'transition_all';
     case 'DA-SLOP-001':
       return 'purple_gradient';
     case 'AXE-heading-order':
     case 'DA-TYPO-001':
+    case 'DA-A11Y-004':
       return 'heading_skip';
     case 'CLS-001':
+    case 'DA-PERF-002':
+    case 'DA-LAY-005':
       return 'high_cls_media';
     default:
+      if (msg.includes('contrast')) return 'low_contrast';
+      if (msg.includes('button') && msg.includes('name')) return 'unnamed_button';
+      if (msg.includes('overflow')) return 'overflow_375';
+      if (msg.includes('transition') && msg.includes('all')) return 'transition_all';
+      if (msg.includes('purple') || msg.includes('gradient')) return 'purple_gradient';
+      if (msg.includes('heading')) return 'heading_skip';
+      if (msg.includes('cls') || msg.includes('aspect-ratio') || msg.includes('dimensions')) return 'high_cls_media';
       return null;
   }
+}
+
+export function discoverAthenaBinary(override = '') {
+  const explicit = override || process.env.ATHENA_BIN || '';
+  if (explicit && fs.existsSync(explicit)) return explicit;
+  const candidates = [
+    path.join(REPO_ROOT, 'crates/target/release/athena'),
+    path.join(REPO_ROOT, 'crates/target/debug/athena'),
+  ].filter((p) => fs.existsSync(p));
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+  return candidates[0];
+}
+
+async function runAthenaDesignAudit(athenaBin, htmlPath) {
+  const { stdout } = await execFileAsync(athenaBin, ['design', 'audit', htmlPath], {
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: 30000,
+  });
+  return JSON.parse(stdout);
+}
+
+async function runAthenaVisualDiff(athenaBin, expectedPng, actualPng) {
+  const { stdout } = await execFileAsync(
+    athenaBin,
+    ['design', 'diff', expectedPng, actualPng],
+    {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 30000,
+    },
+  );
+  return JSON.parse(stdout);
+}
+
+async function inspectRenderedRealBrowser({
+  html,
+  brief,
+  iteration,
+  workDir,
+  serverUrl,
+  setServedHtml,
+  athenaBin,
+  chromeBin,
+  baselineCaptures,
+}) {
+  const iterDir = path.join(workDir, brief.archetype_id, `iter-${iteration}`);
+  fs.mkdirSync(iterDir, { recursive: true });
+  const htmlPath = path.join(iterDir, 'index.html');
+  fs.writeFileSync(htmlPath, html, 'utf8');
+  setServedHtml(html);
+
+  const [capture, auditReport] = await Promise.all([
+    capturePage({ url: serverUrl, outDir: iterDir, chromeBin, timeoutMs: 30000 }),
+    runAthenaDesignAudit(athenaBin, htmlPath),
+  ]);
+
+  const viewportCaptures = [];
+  for (const key of [
+    { viewport: '375x812', theme: 'light', width: 375, height: 812 },
+    { viewport: '1440x900', theme: 'dark', width: 1440, height: 900 },
+  ]) {
+    const shot = capture.screenshots.find(
+      (s) => s.viewport === key.viewport && s.theme === key.theme,
+    );
+    const baseShot = baselineCaptures.find(
+      (s) => s.viewport === key.viewport && s.theme === key.theme,
+    );
+    if (!shot || !baseShot) continue;
+    const diff = await runAthenaVisualDiff(athenaBin, baseShot.path, shot.path);
+    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(shot.path)).digest('hex').slice(0, 16);
+    viewportCaptures.push({
+      width: key.width,
+      height: key.height,
+      theme: key.theme,
+      png_path: shot.path,
+      sha256,
+      visual_diff: {
+        ssim: Number(diff.ssim ?? 1.0),
+        mismatch_ratio: Number(diff.mismatch_ratio ?? 0),
+        mismatch_percent: Number(diff.mismatch_percent ?? 0),
+        diff_pixels: Number(diff.diff_pixels ?? 0),
+        total_pixels: Number(diff.total_pixels ?? key.width * key.height),
+        bounding_boxes: Array.isArray(diff.bounding_boxes) ? diff.bounding_boxes : [],
+      },
+    });
+  }
+
+  const diagnostics = Array.isArray(auditReport.diagnostics) ? auditReport.diagnostics : [];
+  const summary = auditReport.summary || {};
+  const antiSlopErrors = diagnostics.filter(
+    (d) => (d.category === 'ai_slop' || d.category === 'ai-slop' || String(d.rule_id || '').startsWith('DA-SLOP-')) && d.severity !== 'note',
+  ).length;
+  const axeViolations = (capture.a11y?.violations || []).map((v) => ({
+    id: v.id,
+    impact: v.impact || 'serious',
+    targets: (v.nodes || []).flatMap((n) => n.target || []),
+  }));
+  const clsScore = Number(capture.shifts?.cls ?? 0);
+  const overflowPx = Number(capture.shifts?.overflow_375px?.overflowPx ?? 0);
+
+  return {
+    capture,
+    criticInput: {
+      artifact_uri: htmlPath,
+      viewport_captures: viewportCaptures,
+      design_audit: {
+        composite_score: Number(auditReport.scorecard?.composite ?? auditReport.scorecard?.composite_score ?? 100),
+        error_count: Number(summary.error_count ?? 0),
+        warning_count: Number(summary.warning_count ?? 0),
+        note_count: Number(summary.note_count ?? 0),
+        anti_slop_errors: antiSlopErrors,
+        diagnostics,
+      },
+      axe_violations: axeViolations,
+      cls_score: clsScore,
+      horizontal_overflow_px: overflowPx,
+      design_md: `# ${brief.title}\nDomain: ${brief.domain}\nPrimary metric: ${brief.primary_metric}`,
+    },
+  };
 }
 
 /**
@@ -459,22 +603,93 @@ export async function runDesign20Eval({
   briefsPath = path.join(__dirname, 'briefs.json'),
   ledgerPath = path.join(__dirname, 'coverage-ledger.json'),
   writeLedger = true,
+  realBrowser = false,
+  limit = null,
+  athenaBin: athenaOverride = '',
+  chromeBin: chromeOverride = '',
 } = {}) {
-  const briefs = JSON.parse(fs.readFileSync(briefsPath, 'utf8'));
+  const allBriefs = JSON.parse(fs.readFileSync(briefsPath, 'utf8'));
+  const briefs =
+    Number.isInteger(limit) && limit > 0 ? allBriefs.slice(0, limit) : allBriefs;
+  const mode = realBrowser ? 'real-browser' : 'jsdom-unit';
+
+  let athenaBin = null;
+  let chromeBin = null;
+  let workDir = null;
+  let server = null;
+  let serverUrl = '';
+  let servedHtml = '<!doctype html><html lang="en"><body></body></html>';
+  let totalLingeringPids = 0;
+
+  if (realBrowser) {
+    athenaBin = discoverAthenaBinary(athenaOverride);
+    if (!athenaBin) {
+      throw new Error(
+        'real-browser mode requires compiled `athena` binary (build crates/athena-cli or set ATHENA_BIN)',
+      );
+    }
+    chromeBin = discoverChromeBinary(chromeOverride);
+    if (!chromeBin) {
+      throw new Error(
+        'real-browser mode requires a local Chrome/Chromium binary (set ATHENA_CHROME_BIN)',
+      );
+    }
+    workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'athena-design20-real-'));
+    server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
+      res.end(servedHtml);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    serverUrl = `http://127.0.0.1:${server.address().port}/`;
+  }
+
   const entries = [];
+  try {
+    for (const brief of briefs) {
+      let baselineCaptures = null;
+      if (realBrowser) {
+        const baseDir = path.join(workDir, brief.archetype_id, 'baseline');
+        servedHtml = renderArchetypeHtml(brief, new Set());
+        const baseCap = await capturePage({
+          url: serverUrl,
+          outDir: baseDir,
+          chromeBin,
+          timeoutMs: 30000,
+        });
+        totalLingeringPids += Number(baseCap.teardown?.lingering_count ?? 0);
+        baselineCaptures = baseCap.screenshots;
+      }
 
-  for (const brief of briefs) {
-    let activeDefects = new Set(brief.injected_defects);
-    let finalVerdict = null;
-    let finalIter = 0;
-    const history = [];
-    const artifacts = [];
+      let activeDefects = new Set(brief.injected_defects);
+      let finalVerdict = null;
+      let finalIter = 0;
+      const history = [];
+      const artifacts = [];
 
-    for (let iter = 1; iter <= MAX_ITERATIONS; iter += 1) {
-      finalIter = iter;
-      const html = renderArchetypeHtml(brief, activeDefects);
-      const criticInput = inspectRenderedDom(html, brief, iter);
-      const verdict = await evaluateCritic(criticInput, { strict: true, mode: 'local' });
+      for (let iter = 1; iter <= MAX_ITERATIONS; iter += 1) {
+        finalIter = iter;
+        const html = renderArchetypeHtml(brief, activeDefects);
+        let criticInput;
+        if (realBrowser) {
+          const realOut = await inspectRenderedRealBrowser({
+            html,
+            brief,
+            iteration: iter,
+            workDir,
+            serverUrl,
+            setServedHtml: (nextHtml) => {
+              servedHtml = nextHtml;
+            },
+            athenaBin,
+            chromeBin,
+            baselineCaptures,
+          });
+          totalLingeringPids += Number(realOut.capture.teardown?.lingering_count ?? 0);
+          criticInput = realOut.criticInput;
+        } else {
+          criticInput = inspectRenderedDom(html, brief, iter);
+        }
+        const verdict = await evaluateCritic(criticInput, { strict: true, mode: 'local' });
       finalVerdict = verdict;
       artifacts.push(criticInput.artifact_uri);
 
@@ -525,6 +740,16 @@ export async function runDesign20Eval({
     });
   }
 
+  } finally {
+    if (server) {
+      server.closeAllConnections?.();
+      server.close();
+    }
+    if (workDir) {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+
   const totalArchetypes = entries.length;
   const passedCount = entries.filter((e) => e.passed).length;
   const failedCount = totalArchetypes - passedCount;
@@ -538,6 +763,8 @@ export async function runDesign20Eval({
 
   const ledger = {
     schema_version: '1.0.0',
+    mode,
+    ...(realBrowser ? { chrome_bin: chromeBin, athena_bin: athenaBin, lingering_pids: totalLingeringPids } : {}),
     max_iterations: MAX_ITERATIONS,
     generated_at: new Date().toISOString(),
     summary: {
@@ -563,11 +790,33 @@ export async function runDesign20Eval({
   return ledger;
 }
 
+function parseCliFlags(argv) {
+  const opts = { realBrowser: false, limit: null, writeLedger: true, athenaBin: '', chromeBin: '' };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--real-browser') {
+      opts.realBrowser = true;
+      opts.writeLedger = false;
+    } else if (arg === '--write-ledger') {
+      opts.writeLedger = true;
+    } else if (arg === '--limit' && i + 1 < argv.length) {
+      opts.limit = Number.parseInt(argv[++i], 10);
+    } else if (arg === '--athena-bin' && i + 1 < argv.length) {
+      opts.athenaBin = argv[++i];
+    } else if (arg === '--chrome-bin' && i + 1 < argv.length) {
+      opts.chromeBin = argv[++i];
+    }
+  }
+  return opts;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  runDesign20Eval()
+  const cliOpts = parseCliFlags(process.argv.slice(2));
+  runDesign20Eval(cliOpts)
     .then((ledger) => {
-      console.log(JSON.stringify(ledger.summary, null, 2));
-      if (ledger.summary.passed_count !== 20 || ledger.summary.failed_count !== 0) {
+      console.log(JSON.stringify({ mode: ledger.mode, ...ledger.summary }, null, 2));
+      const expected = ledger.summary.total_archetypes;
+      if (ledger.summary.passed_count !== expected || ledger.summary.failed_count !== 0) {
         process.exit(1);
       }
     })

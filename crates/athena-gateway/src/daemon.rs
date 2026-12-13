@@ -4,10 +4,11 @@
 //! Used by both the standalone `athenad` binary (`crates/athena-gateway/src/bin/athenad.rs`)
 //! and `athena gateway` / `athena daemon serve` in `athena-cli` to eliminate startup duplication.
 
+use crate::discovery::validate_public_scheme;
 use crate::engine::{GatewayEngine, active_parser_backend};
 use crate::error::{GatewayError, GatewayResult};
 use crate::extract_schema::{LlmExtractorConfig, LlmStructuredExtractor};
-use crate::http::{GatewayHttpConfig, GatewayHttpHandle};
+use crate::http::{GatewayHttpConfig, GatewayHttpHandle, McpToolsProfile};
 use crate::router::{
     RouterCostPolicy, Tier2BrowserProvider, Tier3ExternalProvider, TieredAcquisitionRouter,
 };
@@ -197,6 +198,23 @@ pub struct AthenadCli {
     /// Optional persistent atomic snapshot directory (`0700`/`0600`) for async `/v2/crawl` jobs.
     #[arg(long = "jobs-dir")]
     pub jobs_dir: Option<PathBuf>,
+
+    /// Opt-in: allow unauthenticated GET to `/openapi.json`, `/llms.txt`, `/auth.md`,
+    /// `/.well-known/utcp.json`, and `/.well-known/agent-skills/index.json` (Host/Origin still enforced).
+    #[arg(long = "public-discovery", default_value_t = false)]
+    pub public_discovery: bool,
+
+    /// Explicit public URL scheme (`http` or `https`) reported by `/openapi.json` and UTCP manuals.
+    #[arg(long = "public-scheme")]
+    pub public_scheme: Option<String>,
+
+    /// Opt-in: trust `X-Forwarded-Proto` when `--public-scheme` is not set (use only behind trusted proxies).
+    #[arg(long = "trust-forwarded-proto", default_value_t = false)]
+    pub trust_forwarded_proto: bool,
+
+    /// MCP tool surface profile (`core` = 4 tools <=650 o200k tok default; `full` adds map/crawl/search).
+    #[arg(long = "mcp-tools", value_enum, default_value_t = McpToolsProfile::Core)]
+    pub mcp_tools: McpToolsProfile,
 }
 
 /// Runtime Tier-0/1/2/3 acquisition configuration wired into `athenad`'s `TieredAcquisitionRouter`.
@@ -369,6 +387,10 @@ pub struct GatewayDaemonConfig {
     pub max_body_bytes: usize,
     pub acquisition: AcquisitionRuntimeConfig,
     pub allocator_label: Option<&'static str>,
+    pub public_discovery: bool,
+    pub public_scheme: Option<String>,
+    pub trust_forwarded_proto: bool,
+    pub mcp_tools: McpToolsProfile,
 }
 
 impl From<AthenadCli> for GatewayDaemonConfig {
@@ -410,6 +432,10 @@ impl From<AthenadCli> for GatewayDaemonConfig {
                 extract_llm_key_env: cli.extract_llm_key_env,
             },
             allocator_label: None,
+            public_discovery: cli.public_discovery,
+            public_scheme: cli.public_scheme,
+            trust_forwarded_proto: cli.trust_forwarded_proto,
+            mcp_tools: cli.mcp_tools,
         }
     }
 }
@@ -1008,6 +1034,34 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         });
+        let env_bool = |name: &str| -> bool {
+            env::var(name)
+                .ok()
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false)
+        };
+        gw_cfg.public_discovery = cfg.public_discovery || env_bool("ATHENA_PUBLIC_DISCOVERY");
+        let raw_public_scheme = cfg.public_scheme.or_else(|| {
+            env::var("ATHENA_PUBLIC_SCHEME")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        });
+        gw_cfg.public_scheme = raw_public_scheme
+            .as_deref()
+            .map(validate_public_scheme)
+            .transpose()?;
+        gw_cfg.trust_forwarded_proto =
+            cfg.trust_forwarded_proto || env_bool("ATHENA_TRUST_FORWARDED_PROTO");
+        gw_cfg.mcp_tools_profile = if cfg.mcp_tools != McpToolsProfile::Core {
+            cfg.mcp_tools
+        } else if let Ok(raw_profile) = env::var("ATHENA_MCP_TOOLS")
+            && !raw_profile.trim().is_empty()
+        {
+            McpToolsProfile::parse(&raw_profile)?
+        } else {
+            McpToolsProfile::Core
+        };
 
         let http_handle = GatewayHttpHandle::start_with_listener_and_shutdown(
             listener,

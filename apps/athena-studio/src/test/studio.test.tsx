@@ -21,6 +21,13 @@ import {
   DotIconTokens,
 } from '../components/art/DotMatrixIcons';
 import { App } from '../App';
+import { VisualQaView } from '../components/views/VisualQaView';
+import {
+  createProbeDiffPair,
+  fetchGatewayHealth,
+  isTauriDesktopRuntime,
+  runDesignDiff,
+} from '../lib/gateway';
 
 describe('Athena Blueprint Studio', () => {
   beforeEach(() => {
@@ -666,5 +673,85 @@ describe('Athena Blueprint Studio', () => {
     ]);
     expect(boundUnsafeAction.valid).toBe(false);
     expect(boundUnsafeAction.rejections.some((r) => r.code === 'A2UI_XSS_PAYLOAD_REJECTED')).toBe(true);
+  });
+
+  it('wires VisualQaView Run Visual Diff to real POST /v2/design/diff and updates SSIM/bboxes', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url === '/v2/design/diff') {
+        return {
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            success: true,
+            width: 32,
+            height: 32,
+            totalPixels: 1024,
+            diffPixels: 64,
+            aaPixels: 0,
+            mismatchRatio: 0.0625,
+            mismatchPercent: 6.25,
+            ssim: 0.9123,
+            boundingBoxes: [{ x: 4, y: 6, width: 8, height: 8, changed_pixels: 64 }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({ success: false, gatewayOffline: true }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const direct = await runDesignDiff(createProbeDiffPair());
+    expect(direct.mode).toBe('live');
+    expect(direct.data.ssim).toBeCloseTo(0.9123, 4);
+    expect(direct.data.boundingBoxes).toHaveLength(1);
+
+    render(<VisualQaView theme="light" />);
+    const btn = screen.getByTestId('run-visual-diff-button');
+    fireEvent.click(btn);
+    expect(await screen.findByText(/SSIM 0\.9123/i)).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/v2/design/diff',
+      expect.objectContaining({ method: 'POST' }),
+    );
+  });
+
+  it('auto-detects Tauri v2 IPC (__TAURI_INTERNALS__.invoke) and bypasses browser fetch', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const invokeSpy = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        status: 'ok',
+        version: '0.1.0',
+        uptime_ms: 42,
+        parser_backend: 'html5ever',
+        tls_backend: 'rustls-aws-lc',
+      }),
+    });
+    (window as unknown as { __TAURI_INTERNALS__?: { invoke: typeof invokeSpy } }).__TAURI_INTERNALS__ = {
+      invoke: invokeSpy,
+    };
+
+    try {
+      expect(isTauriDesktopRuntime()).toBe(true);
+      const res = await fetchGatewayHealth();
+      expect(res.mode).toBe('live');
+      expect(res.data.status).toBe('ok');
+      expect(invokeSpy).toHaveBeenCalledWith(
+        'athena_gateway_request',
+        expect.objectContaining({
+          request: expect.objectContaining({ method: 'GET', path: '/v2/health' }),
+        }),
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
   });
 });

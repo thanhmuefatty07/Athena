@@ -93,6 +93,7 @@ describe('Design-20 bounded evaluation & isolated critic contract', () => {
   it('converges 20/20 briefs in <= 3 iterations with zero blocking defects and valid ledger', async () => {
     const ledger = await runDesign20Eval({ writeLedger: true });
 
+    expect(ledger.mode).toBe('jsdom-unit');
     expect(ledger.max_iterations).toBe(3);
     expect(ledger.summary.total_archetypes).toBe(20);
     expect(ledger.summary.passed_count).toBe(20);

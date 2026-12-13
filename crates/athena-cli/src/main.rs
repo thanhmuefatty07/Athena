@@ -336,6 +336,22 @@ enum Commands {
         /// Maximum HTTP request body size in bytes.
         #[arg(long, default_value_t = DEFAULT_MAX_INPUT_BYTES)]
         max_body_bytes: usize,
+
+        /// Opt-in: allow unauthenticated GET to discovery routes (Host/Origin still enforced).
+        #[arg(long = "public-discovery", default_value_t = false)]
+        public_discovery: bool,
+
+        /// Explicit public URL scheme (`http` or `https`) reported in OpenAPI/UTCP manuals.
+        #[arg(long = "public-scheme")]
+        public_scheme: Option<String>,
+
+        /// Opt-in: trust `X-Forwarded-Proto` behind a trusted reverse proxy.
+        #[arg(long = "trust-forwarded-proto", default_value_t = false)]
+        trust_forwarded_proto: bool,
+
+        /// MCP tool surface profile (`core` default <=650 tok; `full` adds map/crawl/search).
+        #[arg(long = "mcp-tools", value_enum, default_value_t = athena_gateway::McpToolsProfile::Core)]
+        mcp_tools: athena_gateway::McpToolsProfile,
     },
 
     /// Phase-2 design intelligence commands (`kb`, `diff`, `audit`).
@@ -1868,6 +1884,10 @@ fn run_gateway(
     keep_alive_timeout_ms: u64,
     backend_timeout_ms: u64,
     max_body_bytes: usize,
+    public_discovery: bool,
+    public_scheme: Option<String>,
+    trust_forwarded_proto: bool,
+    mcp_tools: athena_gateway::McpToolsProfile,
 ) -> Result<(), CliError> {
     let cfg = GatewayDaemonConfig {
         bind,
@@ -1889,6 +1909,10 @@ fn run_gateway(
         max_body_bytes,
         acquisition: AcquisitionRuntimeConfig::default(),
         allocator_label: Some(active_allocator()),
+        public_discovery,
+        public_scheme,
+        trust_forwarded_proto,
+        mcp_tools,
     };
     run_gateway_server(cfg).map_err(|e| match e {
         athena_gateway::GatewayError::InvalidRequest(msg) => CliError::InvalidArgument(msg),
@@ -2048,6 +2072,10 @@ fn run() -> Result<(), CliError> {
             keep_alive_timeout_ms,
             backend_timeout_ms,
             max_body_bytes,
+            public_discovery,
+            public_scheme,
+            trust_forwarded_proto,
+            mcp_tools,
         } => run_gateway(
             bind,
             allowed_hosts,
@@ -2063,6 +2091,10 @@ fn run() -> Result<(), CliError> {
             keep_alive_timeout_ms,
             backend_timeout_ms,
             max_body_bytes,
+            public_discovery,
+            public_scheme,
+            trust_forwarded_proto,
+            mcp_tools,
         ),
         Commands::ServeMcp {
             bind,

@@ -1,0 +1,27 @@
+{
+  "name": "athena-js",
+  "version": "0.1.0",
+  "description": "Official thin zero-dependency TypeScript/Node 20+ client SDK for the Athena Omega web acquisition & extraction gateway.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test ./test/live_sdk.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {}
+}

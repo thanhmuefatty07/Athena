@@ -281,7 +281,7 @@ pub fn verify_skills_tree(repo_root: &Path) -> GatewayResult<SkillVerificationRe
     })
 }
 
-fn resolve_server_skills_root(state: &GatewayHttpState) -> GatewayResult<PathBuf> {
+pub(crate) fn resolve_server_skills_root(state: &GatewayHttpState) -> GatewayResult<PathBuf> {
     state
         .skills_root
         .clone()

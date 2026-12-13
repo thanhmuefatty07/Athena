@@ -11,6 +11,9 @@ function createGatewayProxyConfig(): Record<string, ProxyOptions> {
     changeOrigin: true,
     configure(proxy) {
       proxy.on('proxyReq', (proxyReq) => {
+        // Strip browser Origin on dev-proxied requests so athenad's fail-closed
+        // Host/Origin allowlist does not reject http://127.0.0.1:5173 with 403.
+        proxyReq.removeHeader('origin');
         if (apiToken) {
           proxyReq.setHeader('Authorization', `Bearer ${apiToken}`);
         }
@@ -38,6 +41,10 @@ function createGatewayProxyConfig(): Record<string, ProxyOptions> {
     '/v2': { ...shared },
     '/.well-known': { ...shared },
     '/utcp': { ...shared },
+    '/mcp': { ...shared },
+    '/openapi.json': { ...shared },
+    '/llms.txt': { ...shared },
+    '/auth.md': { ...shared },
   };
 }
 

@@ -1,0 +1,34 @@
+# Athena Omega Gateway (`athenad` v0.1.0)
+
+> Zero-bypass legal web acquisition, SSRF-hardened scraping, bomb-safe non-HTML document parsing (PDF/DOCX/PPTX/XLSX/ODS/ODT/CSV/XML), Dual MCP (`2026-07-28` + `2025-11-25`), UTCP v1.0, AG-UI SSE, Google A2UI v0.8, and deterministic visual QA.
+
+## Machine-Readable Discovery
+- [OpenAPI 3.1.0 Specification](/openapi.json): Complete schema for every live HTTP route (checked-in mirror: `docs/openapi-3.1.json`).
+- [Authentication & Webhook Signing](/auth.md): Fail-closed Host/Origin allowlist, HMAC-SHA256 Bearer tokens, static Bearer tokens, `X-Athena-Tenant` headers, and crawl webhook HMAC verification (checked-in mirror: `docs/auth.md`).
+- [UTCP v1.0 Tool Manual](/.well-known/utcp.json): HTTP, CLI, and `AF_UNIX` UDS provider definitions exposing `athena_extract`, `athena_scrape`, `athena_map`, `athena_crawl`, `athena_search`, and `athena_health`.
+- [Agent Skills RFC Index](/.well-known/agent-skills/index.json): SHA-256 verified, hook-free Agent Skills catalog.
+
+## Core HTTP Endpoints
+- `GET /v2/health`: Liveness, active parser backend, TLS backend, uptime, and connection counts.
+- `POST /v2/scrape`: Single-URL acquisition through Tier-0 cache, Tier-1 hardened HTTP/2+HTTP/3, Tier-2 zero-TOCTOU headless Chromium CDP, and optional Tier-3 external providers.
+- `POST /v2/crawl`: Same-origin crawl (`200` synchronous for `limit<=50`; `202` async job for `async: true`, `webhook`, or `limit>50` up to `1000`, `maxDepth<=8`).
+- `GET /v2/crawl/{id}`: Tenant-isolated cursor-paginated async crawl status and scraped documents.
+- `DELETE /v2/crawl/{id}`: Immediate cancellation of a tenant-owned async crawl job.
+- `POST /v2/map`: Same-origin link discovery combining page links, `robots.txt` `Sitemap:` directives, and XML / `.xml.gz` sitemap indexes.
+- `POST /v2/search`: Pluggable web search (`exa`, `brave`, `searxng`, `tavily`) with optional parallel `scrapeOptions` hydration.
+- `POST /v2/extract`: Clean Markdown/TOON/AAE-JSONL or Draft 2020-12 JSON Schema extraction from HTML, batch URLs (`<=16`), or base64 binary documents (`content_base64`).
+- `GET|POST /v2/ag-ui/stream`: Real-time incremental AG-UI Server-Sent Events stream.
+- `POST /v2/a2ui/surface`: Strict-allowlist Google A2UI v0.8 surface generator and validator.
+- `POST /v2/design/{kb,extract,tokens,audit,diff,compare}`: Deterministic design KB, CSS token extractor, 34-rule audit, and OKLab HyAB+SSIM visual diff.
+- `POST /v2/qa/run` & `GET /v2/qa/ledger`: Bounded (`<=3` iterations) visual QA convergence loop and tenant-isolated ledger.
+- `GET /v2/skills` & `POST /v2/skills/verify`: SHA-256 and zero-hook skills verification.
+- `POST /mcp`, `GET /mcp/diagnostics`, `GET /healthz`: Dual MCP Streamable HTTP (`--mcp-tools=core` default `<=650` `o200k` tokens; `--mcp-tools=full` adds `athena_map`, `athena_crawl`, `athena_search`).
+
+## Official Zero-Dependency Client SDKs
+- Python (`sdk/python/`, `athena-py`, stdlib only): `AthenaClient` + `verify_webhook_signature`.
+- TypeScript / Node (`sdk/typescript/`, `athena-js`, native `fetch` + `node:crypto`): `AthenaClient` + `streamAgUi` + `verifyWebhookSignature`.
+
+## Security Defaults
+- Loopback-first bind (`127.0.0.1:8787`), strict exact `Host`/`Origin` allowlist (`--allowed-host`), and fail-closed authentication on ALL routes including discovery unless `--public-discovery` is explicitly passed.
+- Strict DNS-pinned SSRF protection on HTTP, redirects, Tier-2 CDP proxy, and crawl webhooks (`SsrfPolicy::strict()`).
+- `#![forbid(unsafe_code)]` across all non-lexbor Rust crates.

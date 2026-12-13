@@ -7,12 +7,60 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_CHROME_BIN =
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-export const DEFAULT_AGENT_BROWSER =
-  '/tmp/athena_gap_bench/browser_e2e/target/release/agent-browser';
-export const DEFAULT_CDM_MCP =
-  '/tmp/athena_gap_bench/browser_e2e/cdm/node_modules/.bin/chrome-devtools-mcp';
+export const CHROME_CANDIDATE_NAMES = [
+  'google-chrome',
+  'google-chrome-stable',
+  'chromium',
+  'chromium-browser',
+];
+
+export const CHROME_PLATFORM_CANDIDATES = [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+  '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/usr/local/bin/chromium',
+  '/snap/bin/chromium',
+];
+
+function isExecutableFile(filePath) {
+  if (!filePath || typeof filePath !== 'string') return false;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function discoverChromeBinary(override = '') {
+  const explicit = override || process.env.ATHENA_CHROME_BIN || '';
+  if (explicit && isExecutableFile(explicit)) {
+    return explicit;
+  }
+  for (const cand of CHROME_PLATFORM_CANDIDATES) {
+    if (isExecutableFile(cand)) return cand;
+  }
+  const pathEnv = process.env.PATH || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of CHROME_CANDIDATE_NAMES) {
+      const full = path.join(dir, name);
+      if (isExecutableFile(full)) return full;
+    }
+  }
+  return null;
+}
+
+export const DEFAULT_CHROME_BIN = discoverChromeBinary() || '';
+export const DEFAULT_AGENT_BROWSER = '';
+export const DEFAULT_CDM_MCP = '';
 
 export const VIEWPORTS = [
   { name: '375x812', cssWidth: 375, cssHeight: 812, dpr: 1, pixelWidth: 375, pixelHeight: 812 },
@@ -24,11 +72,14 @@ export const VIEWPORTS = [
 export const THEMES = ['light', 'dark'];
 
 export function resolveBinaries(overrides = {}) {
+  const chromeBin = discoverChromeBinary(overrides.chromeBin || '');
+  const agentBrowserRaw =
+    overrides.agentBrowser || process.env.ATHENA_AGENT_BROWSER || DEFAULT_AGENT_BROWSER;
+  const cdmMcpRaw = overrides.cdmMcp || process.env.ATHENA_CDM_MCP || DEFAULT_CDM_MCP;
   return {
-    chromeBin: overrides.chromeBin || process.env.ATHENA_CHROME_BIN || DEFAULT_CHROME_BIN,
-    agentBrowser:
-      overrides.agentBrowser || process.env.ATHENA_AGENT_BROWSER || DEFAULT_AGENT_BROWSER,
-    cdmMcp: overrides.cdmMcp || process.env.ATHENA_CDM_MCP || DEFAULT_CDM_MCP,
+    chromeBin: chromeBin || '',
+    agentBrowser: isExecutableFile(agentBrowserRaw) ? agentBrowserRaw : '',
+    cdmMcp: isExecutableFile(cdmMcpRaw) ? cdmMcpRaw : '',
   };
 }
 
@@ -36,7 +87,6 @@ function parseSnapshotLine(line) {
   const trimmed = line.trim().replace(/^-\s*/, '');
   if (!trimmed) return null;
 
-  // Match optional [attr1, attr2=val, ref=e1] suffix.
   let body = trimmed;
   let attrsRaw = '';
   const bracketIdx = trimmed.lastIndexOf('[');
@@ -48,7 +98,6 @@ function parseSnapshotLine(line) {
   let uid = '';
   const stateTokens = [];
   if (attrsRaw) {
-    // Split on comma outside quotes
     const parts = attrsRaw.match(/(?:[^,"]|"[^"]*")+/g) || [];
     for (const part of parts) {
       const tok = part.trim();
@@ -63,7 +112,6 @@ function parseSnapshotLine(line) {
 
   if (!uid) return null;
 
-  // Extract role and optional quoted name: e.g. button "Click Me" or heading "Hello"
   const quoteMatch = body.match(/^([^\s":]+)\s+"((?:\\.|[^"])*)"(.*)$/);
   let role = '';
   let name = '';
@@ -95,7 +143,7 @@ function parseSnapshotLine(line) {
 }
 
 /**
- * Computes a compact `{uid, role, name, state}` JSON table from raw `agent-browser snapshot`
+ * Computes a compact `{uid, role, name, state}` JSON table from raw snapshot
  * output (either `--json` envelope or raw snapshot tree text) and measures character reduction %.
  */
 export function projectCompactUid(rawSnapshotInput, rawBaselineOverride = null) {
@@ -197,7 +245,6 @@ export function findSpawnedProcessIds(beforeMap, afterMap, trackedRootPids, mark
     }
   }
 
-  // Expand descendants of trackedRootPids or already-identified spawned PIDs (only if !beforeMap.has(pid))
   let changed = true;
   while (changed) {
     changed = false;
@@ -279,6 +326,9 @@ export async function runMilestoneLighthouse({
   userDataDir,
   timeoutMs = 45000,
 }) {
+  if (!cdmMcp) {
+    throw new Error('milestoneLighthouse requested, but ATHENA_CDM_MCP executable is not configured');
+  }
   const lhDir = path.join(outDir, 'lighthouse');
   fs.mkdirSync(lhDir, { recursive: true });
 
@@ -292,17 +342,13 @@ export async function runMilestoneLighthouse({
     '--workspace',
     lhDir,
   ];
-  const child = spawn(
-    cdmMcp,
-    cdmArgs,
-    {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: '1',
-      },
+  const child = spawn(cdmMcp, cdmArgs, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: '1',
     },
-  );
+  });
 
   let stdoutBuf = '';
   let stderrBuf = '';
@@ -423,8 +469,549 @@ export async function runMilestoneLighthouse({
         child.kill('SIGKILL');
       }
     }
-    if (stderrBuf.length === -1) {
-      // keep stderrBuf referenced without noise
+  }
+}
+
+const IN_PAGE_WCAG_A11Y_SCRIPT = `(() => {
+  const violations = [];
+  const byId = new Map();
+  function addViolation(id, impact, description, target) {
+    let entry = byId.get(id);
+    if (!entry) {
+      entry = { id, impact, description, nodes: [] };
+      byId.set(id, entry);
+      violations.push(entry);
+    }
+    entry.nodes.push({ target: [target] });
+  }
+  function selectorFor(el) {
+    if (!el || !el.tagName) return 'unknown';
+    let s = el.tagName.toLowerCase();
+    if (el.id) s += '#' + el.id;
+    const cls = typeof el.className === 'string' ? el.className.trim() : '';
+    if (cls) s += '.' + cls.split(/\\s+/).slice(0, 2).join('.');
+    return s;
+  }
+  function parseRgba(str) {
+    if (!str) return null;
+    const m = str.match(/rgba?\\(\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)(?:\\s*,\\s*(\\d+(?:\\.\\d+)?))?\\s*\\)/i);
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+  }
+  function composite(fg, bg) {
+    const a = fg[3];
+    return [
+      fg[0] * a + bg[0] * (1 - a),
+      fg[1] * a + bg[1] * (1 - a),
+      fg[2] * a + bg[2] * (1 - a),
+      1,
+    ];
+  }
+  function effectiveBg(el) {
+    const layers = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const c = parseRgba(window.getComputedStyle(cur).backgroundColor);
+      if (c && c[3] > 0) layers.push(c);
+      cur = cur.parentElement;
+    }
+    let bg = [255, 255, 255, 1];
+    for (let i = layers.length - 1; i >= 0; i -= 1) {
+      bg = composite(layers[i], bg);
+    }
+    return bg;
+  }
+  function relLum(rgb) {
+    const lin = (v) => {
+      const s = v / 255;
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+  }
+  function contrastRatio(fg, bg) {
+    const l1 = relLum(fg);
+    const l2 = relLum(bg);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+  function accessibleName(el) {
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (aria) return aria;
+    const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+    if (labelledBy) {
+      const txt = labelledBy.split(/\\s+/).map((id) => document.getElementById(id)?.textContent || '').join(' ').trim();
+      if (txt) return txt;
+    }
+    const title = (el.getAttribute('title') || '').trim();
+    if (title) return title;
+    const text = (el.textContent || '').trim();
+    if (text) return text;
+    if (el.id) {
+      const lbl = document.querySelector('label[for="' + el.id.replace(/"/g, '') + '"]');
+      if (lbl && lbl.textContent && lbl.textContent.trim()) return lbl.textContent.trim();
+    }
+    if (el.closest && el.closest('label')) {
+      const lblText = (el.closest('label').textContent || '').trim();
+      if (lblText) return lblText;
+    }
+    return '';
+  }
+
+  if (!(document.documentElement.getAttribute('lang') || '').trim()) {
+    addViolation('html-has-lang', 'serious', 'Document html element is missing a lang attribute', 'html');
+  }
+  if (!(document.title || '').trim()) {
+    addViolation('document-title', 'serious', 'Document is missing a non-empty <title>', 'head');
+  }
+  for (const btn of document.querySelectorAll('button')) {
+    if (!accessibleName(btn)) {
+      addViolation('button-name', 'critical', 'Button lacks an accessible name', selectorFor(btn));
+    }
+  }
+  for (const a of document.querySelectorAll('a[href]')) {
+    if (!accessibleName(a)) {
+      addViolation('link-name', 'serious', 'Link lacks an accessible name', selectorFor(a));
+    }
+  }
+  for (const img of document.querySelectorAll('img')) {
+    if (!img.hasAttribute('alt')) {
+      addViolation('image-alt', 'critical', 'Image element is missing alt attribute', selectorFor(img));
+    }
+  }
+  for (const inp of document.querySelectorAll('input:not([type="hidden"]), select, textarea')) {
+    if (!accessibleName(inp)) {
+      addViolation('label', 'critical', 'Form control lacks an accessible label', selectorFor(inp));
+    }
+  }
+  const headings = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6')).map((h) => ({
+    el: h,
+    level: Number(h.tagName.slice(1)),
+  }));
+  for (let i = 1; i < headings.length; i += 1) {
+    if (headings[i].level - headings[i - 1].level > 1) {
+      addViolation('heading-order', 'serious', 'Heading level skipped', selectorFor(headings[i].el));
+    }
+  }
+  for (const el of document.querySelectorAll('*')) {
+    if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'META', 'LINK', 'HEAD', 'TITLE'].includes(el.tagName)) continue;
+    let hasDirectText = false;
+    for (const node of el.childNodes) {
+      if (node.nodeType === 3 && (node.textContent || '').trim().length > 0) {
+        hasDirectText = true;
+        break;
+      }
+    }
+    if (!hasDirectText) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const fgRaw = parseRgba(style.color);
+    if (!fgRaw) continue;
+    const bg = effectiveBg(el);
+    const fg = fgRaw[3] < 1 ? composite(fgRaw, bg) : fgRaw;
+    const fontSize = parseFloat(style.fontSize) || 16;
+    const fontWeight = parseInt(style.fontWeight, 10) || 400;
+    const isLarge = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
+    const minRatio = isLarge ? 3.0 : 4.5;
+    const ratio = contrastRatio(fg, bg);
+    if (ratio < minRatio) {
+      addViolation(
+        'color-contrast',
+        'serious',
+        'Text contrast ' + ratio.toFixed(2) + ':1 below WCAG AA ' + minRatio.toFixed(1) + ':1',
+        selectorFor(el),
+      );
+    }
+  }
+  return {
+    axeVersion: 'native-cdp-wcag21',
+    counts: { violations: violations.length },
+    violations,
+  };
+})()`;
+
+const INTERACTIVE_AX_ROLES = new Set([
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'checkbox',
+  'radio',
+  'combobox',
+  'listbox',
+  'menuitem',
+  'option',
+  'tab',
+  'switch',
+  'slider',
+  'spinbutton',
+  'heading',
+  'navigation',
+  'main',
+]);
+
+async function createCdpClient(wsUrl, timeoutMs) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`CDP WebSocket connect timeout: ${wsUrl}`)), timeoutMs);
+    ws.addEventListener('open', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    ws.addEventListener('error', (err) => {
+      clearTimeout(timer);
+      reject(new Error(`CDP WebSocket error: ${err?.message || 'connection failed'}`));
+    });
+  });
+
+  let nextId = 1;
+  const pending = new Map();
+  const listeners = new Map();
+
+  ws.addEventListener('message', (evt) => {
+    let msg;
+    try {
+      msg = JSON.parse(String(evt.data));
+    } catch {
+      return;
+    }
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) {
+        entry.reject(new Error(`CDP ${entry.method} error ${msg.error.code}: ${msg.error.message}`));
+      } else {
+        entry.resolve(msg.result || {});
+      }
+      return;
+    }
+    if (msg.method && listeners.has(msg.method)) {
+      for (const fn of listeners.get(msg.method)) {
+        try {
+          fn(msg.params || {});
+        } catch {
+          // ignore listener errors
+        }
+      }
+    }
+  });
+
+  ws.addEventListener('close', () => {
+    for (const entry of pending.values()) {
+      entry.reject(new Error('CDP WebSocket closed unexpectedly'));
+    }
+    pending.clear();
+  });
+
+  const send = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP timeout waiting for ${method}`));
+      }, timeoutMs);
+      pending.set(id, {
+        method,
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+
+  const on = (method, fn) => {
+    if (!listeners.has(method)) listeners.set(method, []);
+    listeners.get(method).push(fn);
+  };
+
+  const once = (method, waitMs) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`CDP timeout waiting for event ${method}`)), waitMs);
+      const handler = (params) => {
+        clearTimeout(timer);
+        const list = listeners.get(method);
+        if (list) {
+          const idx = list.indexOf(handler);
+          if (idx !== -1) list.splice(idx, 1);
+        }
+        resolve(params);
+      };
+      on(method, handler);
+    });
+
+  const close = () => {
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+  };
+
+  return { send, on, once, close };
+}
+
+async function launchChromeForCdp(chromeBin, profileDir, timeoutMs) {
+  const args = [
+    '--headless=new',
+    '--remote-debugging-port=0',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--metrics-recording-only',
+    '--mute-audio',
+    '--hide-scrollbars',
+    `--user-data-dir=${profileDir}`,
+    ...(process.platform === 'linux' ? ['--no-sandbox'] : []),
+    'about:blank',
+  ];
+
+  const child = spawn(chromeBin, args, {
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+
+  let stderrBuf = '';
+  const browserWsUrl = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for Chrome DevTools endpoint: ${stderrBuf.trim()}`));
+    }, timeoutMs);
+
+    const onData = (chunk) => {
+      stderrBuf += chunk.toString('utf8');
+      const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) {
+        clearTimeout(timer);
+        child.stderr.off('data', onData);
+        resolve(m[1]);
+      }
+    };
+    child.stderr.on('data', onData);
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome exited before DevTools ready (code=${code}, signal=${signal}): ${stderrBuf.trim()}`));
+    });
+  });
+
+  const wsParsed = new URL(browserWsUrl);
+  const httpBase = `http://${wsParsed.host}`;
+  let pageWsUrl = '';
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const resp = await fetch(`${httpBase}/json/list`);
+    if (resp.ok) {
+      const targets = await resp.json();
+      const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+      if (pageTarget) {
+        pageWsUrl = pageTarget.webSocketDebuggerUrl;
+        break;
+      }
+    }
+    await sleep(50);
+  }
+  if (!pageWsUrl) {
+    const created = await fetch(`${httpBase}/json/new?about:blank`, { method: 'PUT' });
+    const target = await created.json();
+    pageWsUrl = target.webSocketDebuggerUrl;
+  }
+  if (!pageWsUrl) {
+    throw new Error('Failed to locate CDP page target WebSocket URL');
+  }
+
+  return { child, browserWsUrl, pageWsUrl };
+}
+
+function buildAxProjection(axNodes) {
+  const refs = {};
+  const lines = [];
+  let seq = 1;
+  for (const node of axNodes || []) {
+    if (node.ignored) continue;
+    const role = String(node.role?.value || '').toLowerCase();
+    if (!INTERACTIVE_AX_ROLES.has(role)) continue;
+    const name = String(node.name?.value || '').trim();
+    const uid = `e${seq++}`;
+    const stateTokens = [];
+    for (const prop of node.properties || []) {
+      if (prop.value?.value === true && prop.name) {
+        stateTokens.push(String(prop.name));
+      }
+    }
+    refs[uid] = { role, name, state: stateTokens.join(',') };
+    const safeName = name.replace(/"/g, '\\"');
+    const attrs = [...stateTokens, `ref=${uid}`].join(', ');
+    lines.push(`- ${role} "${safeName}" [${attrs}]`);
+  }
+  const interactiveEnvelope = JSON.stringify({
+    data: { snapshot: lines.join('\n'), refs },
+  });
+  const rawFullAx = JSON.stringify({ nodes: axNodes || [] });
+  const proj = projectCompactUid(interactiveEnvelope, rawFullAx);
+  const interProj = projectCompactUid(interactiveEnvelope, interactiveEnvelope);
+  proj.raw_interactive_json_chars = interProj.raw_chars;
+  proj.reduction_vs_interactive_pct = interProj.reduction_pct;
+  return proj;
+}
+
+async function captureViaNativeCdp({
+  url,
+  resolvedOutDir,
+  chromeBin,
+  profileDir,
+  shiftsSource,
+  timeoutMs,
+  trackedChildPids,
+}) {
+  const { child, pageWsUrl } = await launchChromeForCdp(chromeBin, profileDir, timeoutMs);
+  if (child.pid) trackedChildPids.push(child.pid);
+
+  const cdp = await createCdpClient(pageWsUrl, timeoutMs);
+  const consoleMessages = [];
+  const pageErrors = [];
+  const screenshots = [];
+
+  cdp.on('Runtime.consoleAPICalled', (params) => {
+    if (params.type === 'error') {
+      const text = (params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+      consoleMessages.push({ type: 'error', text });
+    }
+  });
+  cdp.on('Runtime.exceptionThrown', (params) => {
+    const desc =
+      params.exceptionDetails?.exception?.description ||
+      params.exceptionDetails?.text ||
+      'Uncaught exception';
+    pageErrors.push({ message: desc });
+  });
+
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Accessibility.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    const loadPromise = cdp.once('Page.loadEventFired', timeoutMs);
+    await cdp.send('Page.navigate', { url });
+    await loadPromise;
+    await sleep(150);
+
+    const axRes = await cdp.send('Accessibility.getFullAXTree');
+    const uidProjection = buildAxProjection(axRes.nodes || []);
+
+    const a11yEval = await cdp.send('Runtime.evaluate', {
+      expression: IN_PAGE_WCAG_A11Y_SCRIPT,
+      returnByValue: true,
+    });
+    const a11yData = a11yEval?.result?.value || {};
+    const violations = Array.isArray(a11yData.violations) ? a11yData.violations : [];
+    const criticalSeriousCount = violations.filter(
+      (v) => v.impact === 'critical' || v.impact === 'serious',
+    ).length;
+    const a11y = {
+      axe_version: a11yData.axeVersion || 'native-cdp-wcag21',
+      counts: a11yData.counts || { violations: violations.length },
+      critical_serious_count: criticalSeriousCount,
+      violations,
+    };
+
+    const shiftsDesktopEval = await cdp.send('Runtime.evaluate', {
+      expression: shiftsSource,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    const shiftsDesktop = shiftsDesktopEval?.result?.value || null;
+    let shifts375 = null;
+
+    for (const vp of VIEWPORTS) {
+      for (const theme of THEMES) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.cssWidth,
+          height: vp.cssHeight,
+          deviceScaleFactor: vp.dpr,
+          mobile: vp.cssWidth <= 768,
+        });
+        await cdp.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-color-scheme', value: theme }],
+        });
+        await sleep(80);
+
+        const shotRes = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        const pngBuf = Buffer.from(shotRes.data || '', 'base64');
+        const fileName = `${vp.name}-${theme}.png`;
+        const filePath = path.join(resolvedOutDir, fileName);
+        fs.writeFileSync(filePath, pngBuf);
+
+        let pngWidth = vp.pixelWidth;
+        let pngHeight = vp.pixelHeight;
+        if (pngBuf.length >= 24) {
+          pngWidth = pngBuf.readUInt32BE(16);
+          pngHeight = pngBuf.readUInt32BE(20);
+        }
+
+        screenshots.push({
+          viewport: vp.name,
+          theme,
+          css_width: vp.cssWidth,
+          css_height: vp.cssHeight,
+          dpr: vp.dpr,
+          pixel_width: pngWidth,
+          pixel_height: pngHeight,
+          bytes: pngBuf.length,
+          path: filePath,
+        });
+
+        if (vp.name === '375x812' && theme === 'light') {
+          const s375Eval = await cdp.send('Runtime.evaluate', {
+            expression: shiftsSource,
+            awaitPromise: true,
+            returnByValue: true,
+          });
+          shifts375 = s375Eval?.result?.value || null;
+        }
+      }
+    }
+
+    try {
+      await cdp.send('Browser.close');
+    } catch {
+      // Browser.close may terminate socket immediately
+    }
+    return {
+      backend: 'native-cdp',
+      screenshots,
+      a11y,
+      shiftsDesktop,
+      shifts375,
+      consoleMessages,
+      pageErrors,
+      uidProjection,
+    };
+  } finally {
+    cdp.close();
+    if (child.pid && isPidAlive(child.pid)) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      await sleep(200);
+      if (isPidAlive(child.pid)) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 }
@@ -454,9 +1041,15 @@ export async function capturePage(options) {
     cdmMcp: cdmOverride,
   });
 
+  if (!bins.chromeBin) {
+    throw new Error(
+      'No Chrome/Chromium binary found (set ATHENA_CHROME_BIN or install Chrome/Chromium)',
+    );
+  }
+
   const shiftsSource = fs.readFileSync(new URL('./shifts.cjs', import.meta.url), 'utf8');
   const sessionId = `athena_qa_${process.pid}_${Date.now()}`;
-  const abProfileDir = path.join(os.tmpdir(), `athena-qa-ab-prof-${sessionId}`);
+  const abProfileDir = path.join(os.tmpdir(), `athena-qa-prof-${sessionId}`);
   const cdmProfileDir = path.join(os.tmpdir(), `athena-qa-cdm-prof-${sessionId}`);
   fs.mkdirSync(abProfileDir, { recursive: true });
 
@@ -464,6 +1057,7 @@ export async function capturePage(options) {
   const trackedChildPids = [];
   const startMs = Date.now();
 
+  const useAgentBrowser = Boolean(bins.agentBrowser);
   const runAb = async (args) => {
     const { stdout } = await execFileAsync(
       bins.agentBrowser,
@@ -476,7 +1070,8 @@ export async function capturePage(options) {
     return stdout;
   };
 
-  let abClosed = false;
+  let abClosed = !useAgentBrowser;
+  let backend = useAgentBrowser ? 'agent-browser' : 'native-cdp';
   let screenshots = [];
   let a11y = null;
   let shiftsDesktop = null;
@@ -488,99 +1083,115 @@ export async function capturePage(options) {
   let captureError = null;
 
   try {
-    await runAb([
-      '--executable-path',
-      bins.chromeBin,
-      '--profile',
-      abProfileDir,
-      'open',
-      url,
-    ]);
-    await runAb(['wait', '150']);
+    if (useAgentBrowser) {
+      await runAb([
+        '--executable-path',
+        bins.chromeBin,
+        '--profile',
+        abProfileDir,
+        'open',
+        url,
+      ]);
+      await runAb(['wait', '150']);
 
-    // Collect full & interactive accessibility snapshots first
-    const rawFullSnapshot = (await runAb(['snapshot', '--json'])).trim();
-    const rawInteractiveSnapshot = (await runAb(['snapshot', '-i', '--json'])).trim();
-    uidProjection = projectCompactUid(rawInteractiveSnapshot, rawFullSnapshot);
-    const interactiveProjection = projectCompactUid(
-      rawInteractiveSnapshot,
-      rawInteractiveSnapshot,
-    );
-    uidProjection.raw_interactive_json_chars = interactiveProjection.raw_chars;
-    uidProjection.reduction_vs_interactive_pct = interactiveProjection.reduction_pct;
+      const rawFullSnapshot = (await runAb(['snapshot', '--json'])).trim();
+      const rawInteractiveSnapshot = (await runAb(['snapshot', '-i', '--json'])).trim();
+      uidProjection = projectCompactUid(rawInteractiveSnapshot, rawFullSnapshot);
+      const interactiveProjection = projectCompactUid(
+        rawInteractiveSnapshot,
+        rawInteractiveSnapshot,
+      );
+      uidProjection.raw_interactive_json_chars = interactiveProjection.raw_chars;
+      uidProjection.reduction_vs_interactive_pct = interactiveProjection.reduction_pct;
 
-    // Collect embedded axe-core a11y audit
-    const a11yRaw = (await runAb(['a11y', '--json'])).trim();
-    const a11yJson = JSON.parse(a11yRaw);
-    const a11yData = a11yJson?.data || {};
-    const violations = Array.isArray(a11yData.violations) ? a11yData.violations : [];
-    const criticalSeriousCount = violations.filter(
-      (v) => v.impact === 'critical' || v.impact === 'serious',
-    ).length;
-    a11y = {
-      axe_version: a11yData.axeVersion || 'unknown',
-      counts: a11yData.counts || { violations: violations.length },
-      critical_serious_count: criticalSeriousCount,
-      violations,
-    };
+      const a11yRaw = (await runAb(['a11y', '--json'])).trim();
+      const a11yJson = JSON.parse(a11yRaw);
+      const a11yData = a11yJson?.data || {};
+      const violations = Array.isArray(a11yData.violations) ? a11yData.violations : [];
+      const criticalSeriousCount = violations.filter(
+        (v) => v.impact === 'critical' || v.impact === 'serious',
+      ).length;
+      a11y = {
+        axe_version: a11yData.axeVersion || 'unknown',
+        counts: a11yData.counts || { violations: violations.length },
+        critical_serious_count: criticalSeriousCount,
+        violations,
+      };
 
-    // Collect baseline desktop CLS/overflow via shifts.cjs
-    const shiftsDesktopRaw = (await runAb(['eval', '--json', shiftsSource])).trim();
-    shiftsDesktop = JSON.parse(shiftsDesktopRaw)?.data?.result || null;
+      const shiftsDesktopRaw = (await runAb(['eval', '--json', shiftsSource])).trim();
+      shiftsDesktop = JSON.parse(shiftsDesktopRaw)?.data?.result || null;
 
-    // Capture 4 viewports x Light & Dark = 8 PNGs
-    for (const vp of VIEWPORTS) {
-      for (const theme of THEMES) {
-        await runAb([
-          'set',
-          'viewport',
-          String(vp.cssWidth),
-          String(vp.cssHeight),
-          String(vp.dpr),
-        ]);
-        await runAb(['set', 'media', theme]);
-        await runAb(['wait', '80']);
+      for (const vp of VIEWPORTS) {
+        for (const theme of THEMES) {
+          await runAb([
+            'set',
+            'viewport',
+            String(vp.cssWidth),
+            String(vp.cssHeight),
+            String(vp.dpr),
+          ]);
+          await runAb(['set', 'media', theme]);
+          await runAb(['wait', '80']);
 
-        const fileName = `${vp.name}-${theme}.png`;
-        const filePath = path.join(resolvedOutDir, fileName);
-        await runAb(['screenshot', filePath]);
+          const fileName = `${vp.name}-${theme}.png`;
+          const filePath = path.join(resolvedOutDir, fileName);
+          await runAb(['screenshot', filePath]);
 
-        const stat = fs.statSync(filePath);
-        let pngWidth = vp.pixelWidth;
-        let pngHeight = vp.pixelHeight;
-        if (stat.size >= 24) {
-          const hdr = fs.readFileSync(filePath).subarray(0, 24);
-          pngWidth = hdr.readUInt32BE(16);
-          pngHeight = hdr.readUInt32BE(20);
-        }
+          const stat = fs.statSync(filePath);
+          let pngWidth = vp.pixelWidth;
+          let pngHeight = vp.pixelHeight;
+          if (stat.size >= 24) {
+            const hdr = fs.readFileSync(filePath).subarray(0, 24);
+            pngWidth = hdr.readUInt32BE(16);
+            pngHeight = hdr.readUInt32BE(20);
+          }
 
-        screenshots.push({
-          viewport: vp.name,
-          theme,
-          css_width: vp.cssWidth,
-          css_height: vp.cssHeight,
-          dpr: vp.dpr,
-          pixel_width: pngWidth,
-          pixel_height: pngHeight,
-          bytes: stat.size,
-          path: filePath,
-        });
+          screenshots.push({
+            viewport: vp.name,
+            theme,
+            css_width: vp.cssWidth,
+            css_height: vp.cssHeight,
+            dpr: vp.dpr,
+            pixel_width: pngWidth,
+            pixel_height: pngHeight,
+            bytes: stat.size,
+            path: filePath,
+          });
 
-        if (vp.name === '375x812' && theme === 'light') {
-          const shifts375Raw = (await runAb(['eval', '--json', shiftsSource])).trim();
-          shifts375 = JSON.parse(shifts375Raw)?.data?.result || null;
+          if (vp.name === '375x812' && theme === 'light') {
+            const shifts375Raw = (await runAb(['eval', '--json', shiftsSource])).trim();
+            shifts375 = JSON.parse(shifts375Raw)?.data?.result || null;
+          }
         }
       }
+
+      const errorsRaw = (await runAb(['errors', '--json'])).trim();
+      pageErrors = JSON.parse(errorsRaw)?.data?.errors || [];
+
+      const consoleRaw = (await runAb(['console', '--json'])).trim();
+      const allConsole = JSON.parse(consoleRaw)?.data?.messages || [];
+      consoleMessages = allConsole.filter(
+        (m) => m && (m.type === 'error' || m.level === 'error'),
+      );
+    } else {
+      const cdpOut = await captureViaNativeCdp({
+        url,
+        resolvedOutDir,
+        chromeBin: bins.chromeBin,
+        profileDir: abProfileDir,
+        shiftsSource,
+        timeoutMs,
+        trackedChildPids,
+      });
+      backend = cdpOut.backend;
+      screenshots = cdpOut.screenshots;
+      a11y = cdpOut.a11y;
+      shiftsDesktop = cdpOut.shiftsDesktop;
+      shifts375 = cdpOut.shifts375;
+      consoleMessages = cdpOut.consoleMessages;
+      pageErrors = cdpOut.pageErrors;
+      uidProjection = cdpOut.uidProjection;
     }
-
-    const errorsRaw = (await runAb(['errors', '--json'])).trim();
-    pageErrors = JSON.parse(errorsRaw)?.data?.errors || [];
-
-    const consoleRaw = (await runAb(['console', '--json'])).trim();
-    const allConsole = JSON.parse(consoleRaw)?.data?.messages || [];
-    consoleMessages = allConsole.filter(
-      (m) => m && (m.type === 'error' || m.level === 'error'),
-    );
 
     if (milestoneLighthouse) {
       fs.mkdirSync(cdmProfileDir, { recursive: true });
@@ -599,11 +1210,13 @@ export async function capturePage(options) {
   } catch (err) {
     captureError = err;
   } finally {
-    try {
-      await runAb(['close']);
-      abClosed = true;
-    } catch {
-      abClosed = false;
+    if (useAgentBrowser) {
+      try {
+        await runAb(['close']);
+        abClosed = true;
+      } catch {
+        abClosed = false;
+      }
     }
     await sleep(250);
 
@@ -639,6 +1252,8 @@ export async function capturePage(options) {
       );
       const report = {
         success: true,
+        backend,
+        chrome_bin: bins.chromeBin,
         url,
         out_dir: resolvedOutDir,
         elapsed_ms: elapsedMs,

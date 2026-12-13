@@ -23,11 +23,59 @@ import type {
   SkillsReportResponse,
 } from './types';
 
+interface TauriGatewayIpcResponse {
+  status: number;
+  ok: boolean;
+  contentType: string;
+  body: string;
+}
+
+interface TauriInternals {
+  invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+function getTauriInvoke(): TauriInternals['invoke'] | null {
+  if (typeof window === 'undefined') return null;
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  return typeof internals?.invoke === 'function' ? internals.invoke.bind(internals) : null;
+}
+
+export function isTauriDesktopRuntime(): boolean {
+  return getTauriInvoke() !== null;
+}
+
 async function safeJsonFetch<T extends { gatewayOffline?: boolean }>(
   url: string,
   init?: RequestInit,
   timeoutMs = 4500,
 ): Promise<{ mode: GatewayMode; data: T | null }> {
+  const tauriInvoke = getTauriInvoke();
+  if (tauriInvoke) {
+    try {
+      const method = (init?.method || 'GET').toUpperCase();
+      const body = typeof init?.body === 'string' ? init.body : undefined;
+      const resp = await tauriInvoke<TauriGatewayIpcResponse>('athena_gateway_request', {
+        request: {
+          method,
+          path: url,
+          body,
+          accept: 'application/json',
+        },
+      });
+      if (!resp || !resp.ok) {
+        return { mode: 'demo', data: null };
+      }
+      const json = JSON.parse(resp.body) as T;
+      if (json && json.gatewayOffline) {
+        return { mode: 'demo', data: null };
+      }
+      return { mode: 'live', data: json };
+    } catch {
+      return { mode: 'demo', data: null };
+    }
+  }
+
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -100,10 +148,63 @@ export async function runExtract(payload: {
   return { mode: 'demo', data: DEMO_EXTRACT };
 }
 
+function parseSseFrames(rawSse: string, onEvent: (event: AgUiEventRecord) => void): number {
+  let seq = 0;
+  for (const block of rawSse.split(/\r?\n\r?\n/)) {
+    let eventName = 'EVENT';
+    const dataLines: string[] = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) continue;
+    try {
+      const rec = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      seq += 1;
+      onEvent({
+        id: `agui-${seq}`,
+        type: String(rec.type || eventName),
+        timestamp: new Date().toISOString().slice(11, 23),
+        payload: rec,
+      });
+    } catch {
+      // ignore non-JSON SSE keepalive/comment frames
+    }
+  }
+  return seq;
+}
+
 export async function runAgUiStream(
   payload: { url?: string; html?: string; query?: string; prompt?: string },
   onEvent: (event: AgUiEventRecord) => void,
 ): Promise<GatewayMode> {
+  const tauriInvoke = getTauriInvoke();
+  if (tauriInvoke) {
+    try {
+      const resp = await tauriInvoke<TauriGatewayIpcResponse>('athena_gateway_request', {
+        request: {
+          method: 'POST',
+          path: '/v2/ag-ui/stream',
+          body: JSON.stringify(payload),
+          accept: 'text/event-stream',
+        },
+      });
+      if (resp && resp.ok && resp.contentType.includes('text/event-stream')) {
+        const count = parseSseFrames(resp.body, onEvent);
+        if (count > 0) return 'live';
+      }
+    } catch {
+      // fall through to demo events when daemon is offline
+    }
+    for (const evt of DEMO_AG_UI_EVENTS) {
+      onEvent(evt);
+    }
+    return 'demo';
+  }
+
   const endpoints = ['/v2/ag-ui/stream', '/v2/ag-ui/run'];
   for (const endpoint of endpoints) {
     try {
@@ -293,8 +394,78 @@ export async function runDesignAudit(html: string): Promise<{ mode: GatewayMode;
   return { mode: 'demo', data: DEMO_AUDIT };
 }
 
-export async function runDesignDiffDemo(): Promise<{ mode: GatewayMode; data: DesignDiffResponse }> {
+export interface DesignDiffPayload {
+  expectedPngBase64?: string;
+  actualPngBase64?: string;
+  expectedRgbaBase64?: string;
+  actualRgbaBase64?: string;
+  width?: number;
+  height?: number;
+  threshold?: number;
+  includeAa?: boolean;
+  emitDiffPng?: boolean;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+/** Deterministic 32x32 baseline vs candidate RGBA pair with an 8x8 delta block for live /v2/design/diff probing. */
+export function createProbeDiffPair(): DesignDiffPayload {
+  const width = 32;
+  const height = 32;
+  const expected = new Uint8Array(width * height * 4);
+  const actual = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 4;
+      // Neutral blueprint paper (#F8F8F7)
+      expected[idx] = 248;
+      expected[idx + 1] = 248;
+      expected[idx + 2] = 247;
+      expected[idx + 3] = 255;
+
+      const inDelta = x >= 4 && x < 12 && y >= 6 && y < 14;
+      actual[idx] = inDelta ? 194 : 248;
+      actual[idx + 1] = inDelta ? 65 : 248;
+      actual[idx + 2] = inDelta ? 12 : 247;
+      actual[idx + 3] = 255;
+    }
+  }
+  return {
+    expectedRgbaBase64: bytesToBase64(expected),
+    actualRgbaBase64: bytesToBase64(actual),
+    width,
+    height,
+    threshold: 0.1,
+    includeAa: false,
+    emitDiffPng: true,
+  };
+}
+
+export async function runDesignDiff(
+  payload: DesignDiffPayload,
+): Promise<{ mode: GatewayMode; data: DesignDiffResponse }> {
+  const res = await safeJsonFetch<DesignDiffResponse>(
+    '/v2/design/diff',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    10000,
+  );
+  if (res.mode === 'live' && res.data && res.data.success) {
+    return { mode: 'live', data: res.data };
+  }
   return { mode: 'demo', data: DEMO_DIFF };
+}
+
+export async function runDesignDiffDemo(): Promise<{ mode: GatewayMode; data: DesignDiffResponse }> {
+  return runDesignDiff(createProbeDiffPair());
 }
 
 export async function fetchQaLedger(): Promise<{ mode: GatewayMode; data: QaLedgerResponse }> {

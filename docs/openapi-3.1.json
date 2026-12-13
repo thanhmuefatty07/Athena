@@ -1,0 +1,3206 @@
+{
+  "components": {
+    "schemas": {
+      "A2uiSurfaceRequest": {
+        "properties": {
+          "html": {
+            "type": "string"
+          },
+          "messages": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "query": {
+            "type": "string"
+          },
+          "surfaceId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "A2uiSurfaceResponse": {
+        "properties": {
+          "messages": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "specVersion": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "surfaceId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "success",
+          "specVersion",
+          "messages"
+        ],
+        "type": "object"
+      },
+      "AgUiStreamRequest": {
+        "properties": {
+          "baseUrl": {
+            "format": "uri",
+            "type": "string"
+          },
+          "formats": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "html": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AgentSkillsIndex": {
+        "properties": {
+          "skills": {
+            "items": {
+              "properties": {
+                "description": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "triggers": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "version",
+                "description",
+                "path",
+                "sha256"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "skills"
+        ],
+        "type": "object"
+      },
+      "CrawlAsyncAcceptedResponse": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "const": "queued",
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "success",
+          "id",
+          "status",
+          "url"
+        ],
+        "type": "object"
+      },
+      "CrawlJobCancelResponse": {
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success",
+          "id",
+          "status",
+          "cancelled"
+        ],
+        "type": "object"
+      },
+      "CrawlJobStatusResponse": {
+        "properties": {
+          "completed": {
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ScrapeDocumentData"
+            },
+            "type": "array"
+          },
+          "failed": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "webhook": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "id",
+          "status",
+          "total",
+          "completed",
+          "data"
+        ],
+        "type": "object"
+      },
+      "CrawlRequest": {
+        "properties": {
+          "async": {
+            "default": false,
+            "type": "boolean"
+          },
+          "concurrency": {
+            "default": 4,
+            "maximum": 8,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "excludePaths": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "formats": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "includePaths": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "limit": {
+            "default": 10,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxDepth": {
+            "default": 2,
+            "maximum": 8,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "onlyMainContent": {
+            "default": true,
+            "type": "boolean"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          },
+          "webhook": {
+            "$ref": "#/components/schemas/CrawlWebhookRequest"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "CrawlSyncResponse": {
+        "properties": {
+          "completed": {
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ScrapeDocumentData"
+            },
+            "type": "array"
+          },
+          "status": {
+            "const": "completed",
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "total",
+          "completed",
+          "data"
+        ],
+        "type": "object"
+      },
+      "CrawlWebhookRequest": {
+        "properties": {
+          "events": {
+            "items": {
+              "enum": [
+                "crawl.started",
+                "crawl.page",
+                "crawl.completed",
+                "crawl.failed",
+                "crawl.cancelled"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "secret": {
+            "minLength": 16,
+            "type": "string"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "DesignAuditRequest": {
+        "properties": {
+          "html": {
+            "type": "string"
+          },
+          "includeSarif": {
+            "default": false,
+            "type": "boolean"
+          },
+          "maxDepth": {
+            "default": 512,
+            "type": "integer"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "DesignAuditResponse": {
+        "properties": {
+          "artifactUri": {
+            "type": "string"
+          },
+          "diagnostics": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "sarif": {
+            "type": "object"
+          },
+          "scorecard": {
+            "type": "object"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "summary": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "success",
+          "scorecard",
+          "summary",
+          "diagnostics"
+        ],
+        "type": "object"
+      },
+      "DesignCompareRequest": {
+        "properties": {
+          "baselineHtml": {
+            "type": "string"
+          },
+          "baselineUrl": {
+            "format": "uri",
+            "type": "string"
+          },
+          "candidateHtml": {
+            "type": "string"
+          },
+          "candidateUrl": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "DesignCompareResponse": {
+        "properties": {
+          "baselineScore": {
+            "type": "number"
+          },
+          "candidateScore": {
+            "type": "number"
+          },
+          "scoreDelta": {
+            "type": "number"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success",
+          "baselineScore",
+          "candidateScore",
+          "scoreDelta"
+        ],
+        "type": "object"
+      },
+      "DesignDiffRequest": {
+        "properties": {
+          "actualPngBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "actualRgbaBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "emitDiffPng": {
+            "default": false,
+            "type": "boolean"
+          },
+          "expectedPngBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "expectedRgbaBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "height": {
+            "maximum": 8192,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "includeAa": {
+            "default": false,
+            "type": "boolean"
+          },
+          "threshold": {
+            "default": 0.1,
+            "type": "number"
+          },
+          "width": {
+            "maximum": 8192,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "DesignDiffResponse": {
+        "properties": {
+          "aaPixels": {
+            "type": "integer"
+          },
+          "boundingBoxes": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "diffPixels": {
+            "type": "integer"
+          },
+          "diffPngBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "mismatchPercent": {
+            "type": "number"
+          },
+          "mismatchRatio": {
+            "type": "number"
+          },
+          "ssim": {
+            "type": "number"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "totalPixels": {
+            "type": "integer"
+          },
+          "width": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "success",
+          "width",
+          "height",
+          "ssim",
+          "mismatchPercent"
+        ],
+        "type": "object"
+      },
+      "DesignExtractRequest": {
+        "properties": {
+          "html": {
+            "type": "string"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "DesignExtractResponse": {
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "tokens": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "success",
+          "tokens"
+        ],
+        "type": "object"
+      },
+      "DesignKbRequest": {
+        "properties": {
+          "projectName": {
+            "default": "Athena Studio",
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "topK": {
+            "default": 5,
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "DesignKbResponse": {
+        "properties": {
+          "bundle": {
+            "type": "object"
+          },
+          "counts": {
+            "type": "object"
+          },
+          "hits": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success"
+        ],
+        "type": "object"
+      },
+      "DesignTokensRequest": {
+        "properties": {
+          "projectName": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ErrorResponse": {
+        "properties": {
+          "error": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "success": {
+            "const": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success",
+          "error"
+        ],
+        "type": "object"
+      },
+      "ExtractRequest": {
+        "properties": {
+          "baseUrl": {
+            "format": "uri",
+            "type": "string"
+          },
+          "content_base64": {
+            "contentEncoding": "base64",
+            "description": "Base64-encoded binary document (PDF, DOCX, PPTX, XLSX, XLS, ODS, ODT, CSV, TSV, XML); alias contentBase64.",
+            "type": "string"
+          },
+          "content_type": {
+            "description": "Optional MIME type hint; alias contentType.",
+            "type": "string"
+          },
+          "extractionMode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "deterministic",
+              "llm"
+            ],
+            "type": "string"
+          },
+          "filename": {
+            "description": "Optional filename extension hint.",
+            "type": "string"
+          },
+          "formats": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "html": {
+            "type": "string"
+          },
+          "onlyMainContent": {
+            "default": true,
+            "type": "boolean"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "sandbox": {
+            "default": false,
+            "type": "boolean"
+          },
+          "schema": {
+            "description": "Clean-room Draft 2020-12 JSON Schema subset (max depth 16, max 256 nodes, linear-time regex, zero external $ref).",
+            "type": "object"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          },
+          "urls": {
+            "items": {
+              "format": "uri",
+              "type": "string"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ExtractResponse": {
+        "properties": {
+          "data": {
+            "properties": {
+              "aaeJsonl": {
+                "type": "string"
+              },
+              "extracted": {},
+              "extraction_mode": {
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "metadata": {
+                "properties": {
+                  "contentBlake3": {
+                    "type": "string"
+                  },
+                  "documentFormat": {
+                    "type": "string"
+                  },
+                  "needsOcr": {
+                    "type": "boolean"
+                  },
+                  "pageCount": {
+                    "type": "integer"
+                  },
+                  "parserBackend": {
+                    "type": "string"
+                  },
+                  "rawBytes": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "results": {
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "sandboxToon": {
+                "type": "string"
+              },
+              "schema_valid": {
+                "type": "boolean"
+              },
+              "toon": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              },
+              "validation_errors": {
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success",
+          "data"
+        ],
+        "type": "object"
+      },
+      "HealthResponse": {
+        "properties": {
+          "active_connections": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_connections": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parser_backend": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "draining"
+            ],
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "tls_backend": {
+            "type": "string"
+          },
+          "uptime_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "version",
+          "uptime_ms",
+          "parser_backend",
+          "tls_backend"
+        ],
+        "type": "object"
+      },
+      "JsonRpcRequest": {
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ]
+          },
+          "jsonrpc": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "jsonrpc",
+          "method"
+        ],
+        "type": "object"
+      },
+      "JsonRpcResponse": {
+        "properties": {
+          "error": {
+            "type": "object"
+          },
+          "id": {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ]
+          },
+          "jsonrpc": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "result": {}
+        },
+        "required": [
+          "jsonrpc"
+        ],
+        "type": "object"
+      },
+      "MapRequest": {
+        "properties": {
+          "includeSitemap": {
+            "default": true,
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "search": {
+            "type": "string"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "MapResponse": {
+        "properties": {
+          "links": {
+            "items": {
+              "format": "uri",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "properties": {
+              "pageLinks": {
+                "type": "integer"
+              },
+              "sitemapLinks": {
+                "type": "integer"
+              },
+              "sitemapsFetched": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pageLinks",
+              "sitemapLinks",
+              "sitemapsFetched"
+            ],
+            "type": "object"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success",
+          "links",
+          "sources"
+        ],
+        "type": "object"
+      },
+      "QaLedgerResponse": {
+        "properties": {
+          "entries": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "failedCount": {
+            "type": "integer"
+          },
+          "maxIterationsBound": {
+            "type": "integer"
+          },
+          "passedCount": {
+            "type": "integer"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "totalEntries": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "success",
+          "totalEntries",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "QaRunRequest": {
+        "properties": {
+          "actualPngBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "archetypeId": {
+            "type": "string"
+          },
+          "autoRemediateStatic": {
+            "default": false,
+            "type": "boolean"
+          },
+          "expectedPngBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "html": {
+            "type": "string"
+          },
+          "includeSarif": {
+            "default": false,
+            "type": "boolean"
+          },
+          "maxIterations": {
+            "default": 3,
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mode": {
+            "default": "static",
+            "enum": [
+              "static",
+              "browser"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "QaRunResponse": {
+        "properties": {
+          "blockingReasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "iterations": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "iterationsRun": {
+            "type": "integer"
+          },
+          "ledgerEntry": {
+            "type": "object"
+          },
+          "maxIterations": {
+            "type": "integer"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success",
+          "passed",
+          "iterationsRun"
+        ],
+        "type": "object"
+      },
+      "ScrapeDocumentData": {
+        "properties": {
+          "aaeJsonl": {
+            "type": "string"
+          },
+          "links": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "markdown": {
+            "type": "string"
+          },
+          "metadata": {
+            "properties": {
+              "chunksCount": {
+                "type": "integer"
+              },
+              "contentBlake3": {
+                "type": "string"
+              },
+              "contentType": {
+                "type": "string"
+              },
+              "costUsdMicro": {
+                "type": "integer"
+              },
+              "documentFormat": {
+                "type": "string"
+              },
+              "needsOcr": {
+                "type": "boolean"
+              },
+              "pageCount": {
+                "type": "integer"
+              },
+              "parserBackend": {
+                "type": "string"
+              },
+              "providerId": {
+                "type": "string"
+              },
+              "rightsState": {
+                "type": "string"
+              },
+              "selectedTier": {
+                "type": "string"
+              },
+              "sourceURL": {
+                "type": "string"
+              },
+              "statusCode": {
+                "type": "integer"
+              },
+              "tablesCount": {
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "sourceURL",
+              "statusCode",
+              "contentType",
+              "rightsState",
+              "contentBlake3",
+              "parserBackend"
+            ],
+            "type": "object"
+          },
+          "rawHtml": {
+            "type": "string"
+          },
+          "sandboxToon": {
+            "type": "string"
+          },
+          "toon": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "links",
+          "metadata"
+        ],
+        "type": "object"
+      },
+      "ScrapeRequest": {
+        "properties": {
+          "bypassCache": {
+            "default": false,
+            "type": "boolean"
+          },
+          "formats": {
+            "items": {
+              "enum": [
+                "markdown",
+                "toon",
+                "aae-jsonl",
+                "links",
+                "rawHtml",
+                "toon-sandbox"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "onlyMainContent": {
+            "default": true,
+            "type": "boolean"
+          },
+          "query": {
+            "type": "string"
+          },
+          "sandbox": {
+            "default": false,
+            "type": "boolean"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "ScrapeResponse": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ScrapeDocumentData"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success",
+          "data"
+        ],
+        "type": "object"
+      },
+      "SearchRequest": {
+        "properties": {
+          "allowedDomains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "excludedDomains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "default": 10,
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "locale": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "scrapeOptions": {
+            "$ref": "#/components/schemas/SearchScrapeOptions"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "SearchResponse": {
+        "properties": {
+          "costUsdMicro": {
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "hydratedCount": {
+            "type": "integer"
+          },
+          "hydrationErrors": {
+            "type": "integer"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "totalEstimated": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "data",
+          "provider"
+        ],
+        "type": "object"
+      },
+      "SearchScrapeOptions": {
+        "properties": {
+          "bypassCache": {
+            "default": false,
+            "type": "boolean"
+          },
+          "formats": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "maxResults": {
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "onlyMainContent": {
+            "default": true,
+            "type": "boolean"
+          },
+          "sandbox": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "SkillVerificationReport": {
+        "properties": {
+          "checkedFiles": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "digestsChecked": {
+            "type": "integer"
+          },
+          "hookFree": {
+            "type": "boolean"
+          },
+          "index": {
+            "$ref": "#/components/schemas/AgentSkillsIndex"
+          },
+          "skillsCount": {
+            "type": "integer"
+          },
+          "verified": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "verified",
+          "hookFree",
+          "skillsCount",
+          "digestsChecked",
+          "index"
+        ],
+        "type": "object"
+      },
+      "SkillsVerifyRequest": {
+        "properties": {
+          "root": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UtcpCallRequest": {
+        "properties": {
+          "arguments": {
+            "type": "object"
+          },
+          "tool_name": {
+            "enum": [
+              "athena_extract",
+              "athena_scrape",
+              "athena_map",
+              "athena_crawl",
+              "athena_search",
+              "athena_health"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_name"
+        ],
+        "type": "object"
+      },
+      "UtcpCallResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "result": {},
+          "tool_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "tool_name",
+          "result"
+        ],
+        "type": "object"
+      },
+      "UtcpManual": {
+        "properties": {
+          "info": {
+            "type": "object"
+          },
+          "manual_version": {
+            "type": "string"
+          },
+          "providers": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tools": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "utcp_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "utcp_version",
+          "providers",
+          "tools"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "HmacBearerAuth": {
+        "bearerFormat": "<tenant_id>.<unix_s>.<hmac_sha256_hex>",
+        "description": "Timestamped HMAC-SHA256 bearer token signed over `<tenant_id>.<unix_s>`.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "StaticBearerAuth": {
+        "bearerFormat": "opaque>=16-bytes",
+        "description": "Optional static bearer token configured via --bearer-token-env (constant-time SHA-256 verified).",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "TenantHeaderAuth": {
+        "description": "Tenant identifier paired with X-Athena-Signature.",
+        "in": "header",
+        "name": "X-Athena-Tenant",
+        "type": "apiKey"
+      },
+      "TenantSignatureAuth": {
+        "description": "Hex-encoded HMAC-SHA256 over `x-athena-tenant:<tenant_id>`.",
+        "in": "header",
+        "name": "X-Athena-Signature",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "Production loopback & HTTP gateway exposing Firecrawl-compatible /v2 REST endpoints, async crawl jobs with signed webhooks, schema-constrained /v2/extract (including binary PDF/Office/CSV via content_base64), .xml.gz sitemap /v2/map, pluggable /v2/search, Dual MCP (2026-07-28 + 2025-11-25), UTCP v1.0, AG-UI SSE, Google A2UI v0.8, deterministic design intelligence, and SHA-256 verified Agent Skills.",
+    "license": {
+      "identifier": "MIT OR Apache-2.0",
+      "name": "MIT OR Apache-2.0"
+    },
+    "summary": "Zero-bypass legal acquisition, SSRF-hardened scraping, non-HTML parsing, Dual MCP, UTCP, AG-UI, A2UI, and visual QA gateway.",
+    "title": "Athena Omega Multi-Protocol Web Acquisition & Extraction Gateway",
+    "version": "0.1.0"
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "openapi": "3.1.0",
+  "paths": {
+    "/.well-known/agent-skills/index.json": {
+      "get": {
+        "operationId": "getWellKnownAgentSkillsIndex",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSkillsIndex"
+                }
+              }
+            },
+            "description": "Verified Agent Skills RFC index"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized (unless --public-discovery is enabled)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin rejected or skills verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Skills root not found"
+          }
+        },
+        "summary": "Retrieve SHA-256 verified Agent Skills RFC index",
+        "tags": [
+          "Discovery",
+          "QA & Skills"
+        ]
+      }
+    },
+    "/.well-known/utcp.json": {
+      "get": {
+        "operationId": "getUtcpManual",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UtcpManual"
+                }
+              }
+            },
+            "description": "UTCP v1.0 manual JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized (unless --public-discovery is enabled)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host or Origin rejected by allowlist"
+          }
+        },
+        "summary": "Retrieve UTCP v1.0 tool discovery manual",
+        "tags": [
+          "Discovery",
+          "MCP & UTCP"
+        ]
+      }
+    },
+    "/auth.md": {
+      "get": {
+        "operationId": "getAuthMd",
+        "responses": {
+          "200": {
+            "content": {
+              "text/markdown": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Markdown authentication specification"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized (unless --public-discovery is enabled)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host or Origin rejected by allowlist"
+          }
+        },
+        "summary": "Retrieve authentication, Host/Origin, and webhook signature specification",
+        "tags": [
+          "Discovery"
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "getHealthz",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Liveness status"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Gateway draining"
+          }
+        },
+        "summary": "Lightweight MCP/gateway liveness probe",
+        "tags": [
+          "MCP & UTCP"
+        ]
+      }
+    },
+    "/llms.txt": {
+      "get": {
+        "operationId": "getLlmsTxt",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Plain-text llms.txt index"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized (unless --public-discovery is enabled)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host or Origin rejected by allowlist"
+          }
+        },
+        "summary": "Retrieve machine-readable /llms.txt gateway guide",
+        "tags": [
+          "Discovery"
+        ]
+      }
+    },
+    "/mcp": {
+      "post": {
+        "description": "Default --mcp-tools=core exposes 4 compact tools (<=650 o200k tokens); --mcp-tools=full adds athena_map, athena_crawl, and athena_search.",
+        "operationId": "postMcpRpc",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "MCP-Protocol-Version",
+            "required": false,
+            "schema": {
+              "enum": [
+                "2026-07-28",
+                "2025-11-25"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Mcp-Session-Id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Mcp-Method",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonRpcRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonRpcResponse"
+                }
+              }
+            },
+            "description": "JSON-RPC 2.0 response envelope"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid JSON-RPC payload or missing 2025-11-25 Mcp-Session-Id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin rejected"
+          }
+        },
+        "summary": "Dual MCP (2026-07-28 + 2025-11-25) Streamable HTTP JSON-RPC endpoint",
+        "tags": [
+          "MCP & UTCP"
+        ]
+      }
+    },
+    "/mcp/diagnostics": {
+      "get": {
+        "operationId": "getMcpDiagnostics",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "MCP runtime telemetry"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Retrieve MCP runtime diagnostics (connections, cache hits, drain status)",
+        "tags": [
+          "MCP & UTCP"
+        ]
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "description": "Protected by Host/Origin and Auth middleware by default; readable without auth only when --public-discovery is enabled.",
+        "operationId": "getOpenApiSpec",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OpenAPI 3.1.0 JSON document"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized (unless --public-discovery is enabled)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host or Origin rejected by allowlist"
+          }
+        },
+        "summary": "Retrieve the live OpenAPI 3.1.0 specification",
+        "tags": [
+          "Discovery"
+        ]
+      }
+    },
+    "/utcp/call": {
+      "post": {
+        "operationId": "callUtcpTool",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UtcpCallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UtcpCallResponse"
+                }
+              }
+            },
+            "description": "Tool execution output"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid tool arguments"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden (Host/Origin or SSRF/policy denial)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unknown UTCP tool"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Provider not configured"
+          }
+        },
+        "summary": "Execute a UTCP v1.0 tool (athena_extract, athena_scrape, athena_map, athena_crawl, athena_search, athena_health)",
+        "tags": [
+          "MCP & UTCP"
+        ]
+      }
+    },
+    "/v2/a2ui/surface": {
+      "post": {
+        "operationId": "postV2A2uiSurface",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2uiSurfaceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiSurfaceResponse"
+                }
+              }
+            },
+            "description": "Validated A2UI v0.8 messages"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid A2UI request or allowlist violation"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Generate and validate a strict-allowlist Google A2UI v0.8 surface",
+        "tags": [
+          "Streaming & UI"
+        ]
+      }
+    },
+    "/v2/ag-ui/stream": {
+      "get": {
+        "operationId": "getV2AgUiStream",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "url",
+            "schema": {
+              "format": "uri",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "threadId",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "runId",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Server-Sent Events stream of AG-UI events"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "SSRF or Host/Origin denial"
+          }
+        },
+        "summary": "Stream real-time AG-UI lifecycle and extraction events over SSE (query parameters)",
+        "tags": [
+          "Streaming & UI"
+        ]
+      },
+      "post": {
+        "operationId": "postV2AgUiStream",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgUiStreamRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Server-Sent Events stream of AG-UI events"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "SSRF or Host/Origin denial"
+          }
+        },
+        "summary": "Stream real-time AG-UI lifecycle and extraction events over SSE (JSON body)",
+        "tags": [
+          "Streaming & UI"
+        ]
+      }
+    },
+    "/v2/crawl": {
+      "post": {
+        "description": "Synchronous mode handles limit<=50 and maxDepth<=4. Setting async=true, webhook, or limit>50 (up to 1000, maxDepth<=8) enqueues a tenant-isolated async job and returns 202 Accepted.",
+        "operationId": "postV2Crawl",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CrawlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrawlSyncResponse"
+                }
+              }
+            },
+            "description": "Completed synchronous crawl result"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrawlAsyncAcceptedResponse"
+                }
+              }
+            },
+            "description": "Async crawl job queued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid crawl filters, URL, or webhook configuration"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "SSRF, off-origin redirect, or webhook target policy denial"
+          }
+        },
+        "summary": "Crawl a site synchronously (200) or asynchronously with signed webhooks (202)",
+        "tags": [
+          "Acquisition"
+        ]
+      }
+    },
+    "/v2/crawl/{id}": {
+      "delete": {
+        "operationId": "deleteV2CrawlJob",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrawlJobCancelResponse"
+                }
+              }
+            },
+            "description": "Cancellation acknowledgement"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Crawl job not found or owned by another tenant"
+          }
+        },
+        "summary": "Cancel a tenant-owned async crawl job immediately",
+        "tags": [
+          "Acquisition"
+        ]
+      },
+      "get": {
+        "operationId": "getV2CrawlJob",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrawlJobStatusResponse"
+                }
+              }
+            },
+            "description": "Paginated crawl job status and documents"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid pagination cursor"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Crawl job not found or owned by another tenant"
+          }
+        },
+        "summary": "Poll a tenant-owned async crawl job with cursor pagination",
+        "tags": [
+          "Acquisition"
+        ]
+      }
+    },
+    "/v2/design/audit": {
+      "post": {
+        "operationId": "postV2DesignAudit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesignAuditRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesignAuditResponse"
+                }
+              }
+            },
+            "description": "Scorecard, diagnostics, and optional SARIF 2.1.0 report"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing html/url"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "HTML payload exceeds max_html_bytes"
+          }
+        },
+        "summary": "Run 34-rule deterministic HTML/CSS design, WCAG/APCA contrast, a11y, and anti-slop audit",
+        "tags": [
+          "Design Intelligence"
+        ]
+      }
+    },
+    "/v2/design/compare": {
+      "post": {
+        "operationId": "postV2DesignCompare",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesignCompareRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesignCompareResponse"
+                }
+              }
+            },
+            "description": "Score deltas and category regressions/improvements"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing baseline or candidate inputs"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Compare baseline and candidate HTML/URL design audit scorecards",
+        "tags": [
+          "Design Intelligence"
+        ]
+      }
+    },
+    "/v2/design/diff": {
+      "post": {
+        "operationId": "postV2DesignDiff",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesignDiffRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesignDiffResponse"
+                }
+              }
+            },
+            "description": "Perceptual diff metrics and DSU bounding boxes"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid PNG/RGBA inputs or dimension cap exceeded"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Compute OKLab HyAB+AA perceptual pixel diff, 8x8 SSIM, and DSU bounding boxes",
+        "tags": [
+          "Design Intelligence"
+        ]
+      }
+    },
+    "/v2/design/extract": {
+      "post": {
+        "operationId": "postV2DesignExtract",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesignExtractRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesignExtractResponse"
+                }
+              }
+            },
+            "description": "Extracted CSS design token bundle"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing html/url"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Extract CSS custom properties, colors, fonts, spacing, and radii from HTML or a URL",
+        "tags": [
+          "Design Intelligence"
+        ]
+      }
+    },
+    "/v2/design/kb": {
+      "post": {
+        "operationId": "postV2DesignKb",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesignKbRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesignKbResponse"
+                }
+              }
+            },
+            "description": "BM25 search hits and synthesized design bundle"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Query the MIT BM25 Design KB and synthesize DTCG tokens, Tailwind v4 @theme, and DESIGN.md",
+        "tags": [
+          "Design Intelligence"
+        ]
+      }
+    },
+    "/v2/design/tokens": {
+      "get": {
+        "operationId": "getV2DesignTokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesignKbResponse"
+                }
+              }
+            },
+            "description": "Default design token bundle"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Retrieve default Blueprint design tokens and DTCG bundle",
+        "tags": [
+          "Design Intelligence"
+        ]
+      },
+      "post": {
+        "operationId": "postV2DesignTokens",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesignTokensRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesignKbResponse"
+                }
+              }
+            },
+            "description": "Synthesized design token bundle"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Synthesize design tokens for a custom query and project name",
+        "tags": [
+          "Design Intelligence"
+        ]
+      }
+    },
+    "/v2/extract": {
+      "post": {
+        "description": "Supports inline html, url, batch urls (<=16), binary documents via content_base64 (PDF/DOCX/PPTX/XLSX/ODS/ODT/CSV/TSV/XML), and Draft 2020-12 JSON Schema (`schema`) validation.",
+        "operationId": "postV2Extract",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtractRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtractResponse"
+                }
+              }
+            },
+            "description": "Extracted Markdown/TOON/AAE-JSONL and/or schema-validated JSON"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid payload, base64, or unsupported schema construct"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "SSRF or policy denial"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Payload exceeded max_body_bytes"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "extractionMode=llm requested without --extract-llm-url configured"
+          }
+        },
+        "summary": "Extract clean content or schema-validated JSON from HTML, batch URLs, or binary documents (content_base64)",
+        "tags": [
+          "Acquisition"
+        ]
+      }
+    },
+    "/v2/health": {
+      "get": {
+        "operationId": "getV2Health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Healthy gateway telemetry"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Gateway draining for shutdown"
+          }
+        },
+        "summary": "Gateway health, parser backend, TLS backend, and active connection counts",
+        "tags": [
+          "Acquisition"
+        ]
+      }
+    },
+    "/v2/map": {
+      "post": {
+        "description": "Supports bomb-safe gzip-compressed .xml.gz sitemaps (max 512 KiB, 50x expansion ratio, 4 gzip members) and /sitemap_index.xml + /sitemap.xml.gz fallback probes.",
+        "operationId": "postV2Map",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MapRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MapResponse"
+                }
+              }
+            },
+            "description": "Discovered deduplicated links and source breakdown"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid map request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "SSRF or robots/rights denial"
+          }
+        },
+        "summary": "Discover same-origin links using page links, robots.txt Sitemap directives, and XML / .xml.gz sitemaps",
+        "tags": [
+          "Acquisition"
+        ]
+      }
+    },
+    "/v2/qa/ledger": {
+      "get": {
+        "operationId": "getV2QaLedger",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QaLedgerResponse"
+                }
+              }
+            },
+            "description": "Tenant-scoped QA ledger summary and entries"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Retrieve tenant-isolated QA convergence ledger entries",
+        "tags": [
+          "QA & Skills"
+        ]
+      }
+    },
+    "/v2/qa/run": {
+      "post": {
+        "operationId": "postV2QaRun",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QaRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QaRunResponse"
+                }
+              }
+            },
+            "description": "Convergence report and ledger entry"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid QA run payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden path override or SSRF violation"
+          }
+        },
+        "summary": "Run bounded (<=3 iterations) static or browser visual QA convergence loop",
+        "tags": [
+          "QA & Skills"
+        ]
+      }
+    },
+    "/v2/scrape": {
+      "post": {
+        "operationId": "postV2Scrape",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScrapeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrapeResponse"
+                }
+              }
+            },
+            "description": "Scraped document payload and metadata"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "SSRF, robots.txt, or rights policy denial"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Per-origin rate limit or budget cap exceeded"
+          }
+        },
+        "summary": "Scrape a single URL through the zero-bypass tiered acquisition router",
+        "tags": [
+          "Acquisition"
+        ]
+      }
+    },
+    "/v2/search": {
+      "post": {
+        "operationId": "postV2Search",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResponse"
+                }
+              }
+            },
+            "description": "Search hits (optionally hydrated)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid search request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No SearchProvider configured on this gateway instance"
+          }
+        },
+        "summary": "Execute web search via configured SearchProvider with optional parallel scrape hydration",
+        "tags": [
+          "Acquisition"
+        ]
+      }
+    },
+    "/v2/skills": {
+      "get": {
+        "operationId": "getV2Skills",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillVerificationReport"
+                }
+              }
+            },
+            "description": "Skill verification report confirming 0 hooks"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Skill digest mismatch or forbidden hook detected"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Skills root not found"
+          }
+        },
+        "summary": "Verify and list all Agent Skills and SHA-256 digests",
+        "tags": [
+          "QA & Skills"
+        ]
+      }
+    },
+    "/v2/skills/verify": {
+      "post": {
+        "operationId": "postV2SkillsVerify",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SkillsVerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillVerificationReport"
+                }
+              }
+            },
+            "description": "Skill verification report"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "root override forbidden or digest/hook violation"
+          }
+        },
+        "summary": "Re-verify the server-configured Agent Skills tree (HTTP root override forbidden)",
+        "tags": [
+          "QA & Skills"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "HmacBearerAuth": []
+    },
+    {
+      "StaticBearerAuth": []
+    },
+    {
+      "TenantHeaderAuth": [],
+      "TenantSignatureAuth": []
+    }
+  ],
+  "servers": [
+    {
+      "description": "Athena Omega HTTP gateway endpoint (default loopback; override scheme with --public-scheme or --trust-forwarded-proto)",
+      "url": "http://127.0.0.1:8787"
+    }
+  ],
+  "tags": [
+    {
+      "description": "OpenAPI 3.1.0, llms.txt, auth.md, UTCP v1.0 manual, and Agent Skills RFC index",
+      "name": "Discovery"
+    },
+    {
+      "description": "Firecrawl-compatible /v2 health, scrape, crawl, map, search, and extract endpoints",
+      "name": "Acquisition"
+    },
+    {
+      "description": "Incremental AG-UI SSE and strict-allowlist Google A2UI v0.8 surfaces",
+      "name": "Streaming & UI"
+    },
+    {
+      "description": "BM25 design KB, CSS token extraction, 34-rule audit, OKLab HyAB+SSIM visual diff, and comparison",
+      "name": "Design Intelligence"
+    },
+    {
+      "description": "Bounded <=3-iteration QA convergence loop, tenant-isolated ledger, and SHA-256 Agent Skills verification",
+      "name": "QA & Skills"
+    },
+    {
+      "description": "Dual MCP (2026-07-28 + 2025-11-25) Streamable HTTP and UTCP v1.0 tool execution",
+      "name": "MCP & UTCP"
+    }
+  ]
+}

@@ -1,7 +1,8 @@
 {
   "schema_version": "1.0.0",
+  "mode": "jsdom-unit",
   "max_iterations": 3,
-  "generated_at": "2026-12-07T20:24:57.608Z",
+  "generated_at": "2026-12-13T06:56:30.005Z",
   "summary": {
     "total_archetypes": 20,
     "passed_count": 20,

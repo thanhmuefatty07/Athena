@@ -853,6 +853,44 @@ pub async fn handle_v2_crawl(
             .into_response());
     }
 
+    let body = execute_crawl_sync_validated(&state.engine, tenant.as_str(), root_url, req).await?;
+    Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+/// Executes a bounded synchronous same-origin crawl (shared by `/v2/crawl`, UTCP `athena_crawl`, and `--mcp-tools=full`).
+pub async fn execute_crawl_sync(
+    engine: &GatewayEngine,
+    tenant: &str,
+    req: CrawlRequest,
+) -> GatewayResult<Value> {
+    if req.include_paths.len() > 64 || req.exclude_paths.len() > 64 {
+        return Err(GatewayError::InvalidRequest(
+            "includePaths and excludePaths each allow at most 64 entries".to_owned(),
+        ));
+    }
+    if req
+        .include_paths
+        .iter()
+        .chain(req.exclude_paths.iter())
+        .any(|p| p.len() > 512 || p.bytes().any(|b| b.is_ascii_control()))
+    {
+        return Err(GatewayError::InvalidRequest(
+            "crawl path filter entries must be <= 512 bytes with no control characters".to_owned(),
+        ));
+    }
+    let mut root_url = engine.validate_url_ssrf(&req.url).await?;
+    root_url.set_fragment(None);
+    execute_crawl_sync_validated(engine, tenant, root_url, req).await
+}
+
+async fn execute_crawl_sync_validated(
+    engine: &GatewayEngine,
+    tenant: &str,
+    root_url: Url,
+    req: CrawlRequest,
+) -> GatewayResult<Value> {
+    let requested_limit = req.limit.unwrap_or(10);
+    let only_main = req.only_main_content.unwrap_or(true);
     let limit = requested_limit.clamp(1, MAX_CRAWL_LIMIT);
     let max_depth = req.max_depth.unwrap_or(2).min(MAX_CRAWL_DEPTH);
     let root_host = canonical_host_lc(&root_url);
@@ -878,16 +916,8 @@ pub async fn handle_v2_crawl(
         if docs.len() >= limit {
             break;
         }
-        let (page, payload) = match state
-            .engine
-            .scrape_url(
-                &next_url,
-                tenant.as_str(),
-                &req.formats,
-                None,
-                only_main,
-                false,
-            )
+        let (page, payload) = match engine
+            .scrape_url(&next_url, tenant, &req.formats, None, only_main, false)
             .await
         {
             Ok(res) => res,
@@ -978,17 +1008,13 @@ pub async fn handle_v2_crawl(
     }
 
     let total = docs.len();
-    Ok((
-        StatusCode::OK,
-        Json(json!({
-            "success": true,
-            "status": "completed",
-            "total": total,
-            "completed": total,
-            "data": docs
-        })),
-    )
-        .into_response())
+    Ok(json!({
+        "success": true,
+        "status": "completed",
+        "total": total,
+        "completed": total,
+        "data": docs
+    }))
 }
 
 pub async fn handle_v2_crawl_status(
@@ -1413,22 +1439,22 @@ pub fn parse_sitemap_xml_bounded(raw: &[u8], max_urls: usize) -> Option<ParsedSi
     if saw_sitemap_root { Some(out) } else { None }
 }
 
-pub async fn handle_v2_map(
-    State(state): State<Arc<GatewayHttpState>>,
-    Extension(tenant): Extension<AuthenticatedTenant>,
-    Json(req): Json<MapRequest>,
-) -> GatewayResult<Json<Value>> {
+/// Executes same-origin link & XML/`.xml.gz` sitemap discovery (shared by `/v2/map`, UTCP, and `--mcp-tools=full`).
+pub async fn execute_map(
+    engine: &GatewayEngine,
+    tenant: &str,
+    req: MapRequest,
+) -> GatewayResult<Value> {
     let limit = req.limit.unwrap_or(100).clamp(1, MAX_MAP_LINKS);
     let include_sitemap = req.include_sitemap.unwrap_or(true);
-    let root_url = state.engine.validate_url_ssrf(&req.url).await?;
+    let root_url = engine.validate_url_ssrf(&req.url).await?;
     let root_host = canonical_host_lc(&root_url);
     let origin = origin_base_url(&root_url);
 
-    let (_, payload) = state
-        .engine
+    let (_, payload) = engine
         .scrape_url(
             root_url.as_str(),
-            tenant.as_str(),
+            tenant,
             &["links".to_owned()],
             None,
             false,
@@ -1437,25 +1463,22 @@ pub async fn handle_v2_map(
         .await?;
 
     let robots_url = format!("{origin}/robots.txt");
-    let (robots_policy, robots_sitemaps) = match state
-        .engine
-        .fetch_page_raw(&robots_url, tenant.as_str(), false)
-        .await
-    {
-        Ok(page) => {
-            let policy = RobotsTxtPolicy::from_http_response(page.status_code, &page.body);
-            let sitemaps = if (200..300).contains(&page.status_code) {
-                extract_robots_sitemaps(&page.body)
-            } else {
-                Vec::new()
-            };
-            (policy, sitemaps)
-        }
-        Err(GatewayError::NotFound(_)) => {
-            (RobotsTxtPolicy::from_http_response(404, &[]), Vec::new())
-        }
-        Err(_) => (RobotsTxtPolicy::from_http_response(503, &[]), Vec::new()),
-    };
+    let (robots_policy, robots_sitemaps) =
+        match engine.fetch_page_raw(&robots_url, tenant, false).await {
+            Ok(page) => {
+                let policy = RobotsTxtPolicy::from_http_response(page.status_code, &page.body);
+                let sitemaps = if (200..300).contains(&page.status_code) {
+                    extract_robots_sitemaps(&page.body)
+                } else {
+                    Vec::new()
+                };
+                (policy, sitemaps)
+            }
+            Err(GatewayError::NotFound(_)) => {
+                (RobotsTxtPolicy::from_http_response(404, &[]), Vec::new())
+            }
+            Err(_) => (RobotsTxtPolicy::from_http_response(503, &[]), Vec::new()),
+        };
 
     let search_lc = req.search.as_deref().map(str::to_ascii_lowercase);
     let mut links: Vec<String> = Vec::new();
@@ -1492,7 +1515,7 @@ pub async fn handle_v2_map(
         }
         let ep_key = (canonical_host_lc(&parsed), parsed.port_or_known_default());
         if !validated_endpoints.contains(&ep_key) {
-            if state.engine.validate_url_ssrf(&canonical).await.is_err() {
+            if engine.validate_url_ssrf(&canonical).await.is_err() {
                 continue;
             }
             validated_endpoints.insert(ep_key);
@@ -1550,9 +1573,8 @@ pub async fn handle_v2_map(
                 continue;
             }
             sitemaps_attempted += 1;
-            let fetched = state
-                .engine
-                .fetch_page_raw(parsed_sm.as_str(), tenant.as_str(), false)
+            let fetched = engine
+                .fetch_page_raw(parsed_sm.as_str(), tenant, false)
                 .await;
             let page = match fetched {
                 Ok(p) if p.status_code == 404 => {
@@ -1648,7 +1670,7 @@ pub async fn handle_v2_map(
                     parsed_loc.port_or_known_default(),
                 );
                 if !validated_endpoints.contains(&ep_key) {
-                    if state.engine.validate_url_ssrf(&canonical).await.is_err() {
+                    if engine.validate_url_ssrf(&canonical).await.is_err() {
                         continue;
                     }
                     validated_endpoints.insert(ep_key);
@@ -1660,7 +1682,7 @@ pub async fn handle_v2_map(
         }
     }
 
-    Ok(Json(json!({
+    Ok(json!({
         "success": true,
         "links": links,
         "sources": {
@@ -1668,15 +1690,26 @@ pub async fn handle_v2_map(
             "sitemapLinks": sitemap_links_added,
             "sitemapsFetched": sitemaps_fetched
         }
-    })))
+    }))
 }
 
-pub async fn handle_v2_search(
+pub async fn handle_v2_map(
     State(state): State<Arc<GatewayHttpState>>,
     Extension(tenant): Extension<AuthenticatedTenant>,
-    Json(req): Json<SearchV2Request>,
+    Json(req): Json<MapRequest>,
 ) -> GatewayResult<Json<Value>> {
-    let Some(provider) = state.engine.search_provider() else {
+    Ok(Json(
+        execute_map(&state.engine, tenant.as_str(), req).await?,
+    ))
+}
+
+/// Executes pluggable web search with optional parallel scrape hydration (shared by `/v2/search`, UTCP, and `--mcp-tools=full`).
+pub async fn execute_search(
+    engine: &Arc<GatewayEngine>,
+    tenant: &str,
+    req: SearchV2Request,
+) -> GatewayResult<Value> {
+    let Some(provider) = engine.search_provider() else {
         return Err(GatewayError::NotImplemented(
             "no SearchProvider configured on this Athena gateway instance".to_owned(),
         ));
@@ -1689,19 +1722,19 @@ pub async fn handle_v2_search(
         freshness_window_secs: None,
         allowed_domains: req.allowed_domains,
         excluded_domains: req.excluded_domains,
-        tenant_partition: tenant.as_str().to_owned(),
+        tenant_partition: tenant.to_owned(),
     };
     let resp = provider.search(search_req).await?;
     let cost_usd_micro = resp.provenance.cost_micro_usd;
 
     let Some(scrape_opts) = req.scrape_options else {
-        return Ok(Json(json!({
+        return Ok(json!({
             "success": true,
             "data": resp.hits,
             "totalEstimated": resp.total_estimated,
             "provider": provider.name(),
             "costUsdMicro": cost_usd_micro
-        })));
+        }));
     };
 
     let top_k = scrape_opts
@@ -1717,8 +1750,8 @@ pub async fn handle_v2_search(
     let mut indexed_hydrated: Vec<(usize, Value, bool)> =
         stream::iter(resp.hits.into_iter().enumerate())
             .map(|(idx, hit)| {
-                let engine = Arc::clone(&state.engine);
-                let ten = tenant.as_str().to_owned();
+                let engine = Arc::clone(engine);
+                let ten = tenant.to_owned();
                 let fmts = formats.clone();
                 let q = query_copy.clone();
                 async move {
@@ -1799,7 +1832,7 @@ pub async fn handle_v2_search(
         data_out.push(val);
     }
 
-    Ok(Json(json!({
+    Ok(json!({
         "success": true,
         "data": data_out,
         "totalEstimated": resp.total_estimated,
@@ -1807,5 +1840,15 @@ pub async fn handle_v2_search(
         "costUsdMicro": cost_usd_micro,
         "hydratedCount": hydrated_count,
         "hydrationErrors": hydration_errors
-    })))
+    }))
+}
+
+pub async fn handle_v2_search(
+    State(state): State<Arc<GatewayHttpState>>,
+    Extension(tenant): Extension<AuthenticatedTenant>,
+    Json(req): Json<SearchV2Request>,
+) -> GatewayResult<Json<Value>> {
+    Ok(Json(
+        execute_search(&state.engine, tenant.as_str(), req).await?,
+    ))
 }

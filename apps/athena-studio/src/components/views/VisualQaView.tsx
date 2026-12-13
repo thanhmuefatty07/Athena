@@ -18,8 +18,10 @@ import {
   DEMO_QA_LEDGER,
 } from '../../lib/demo-data';
 import {
+  createProbeDiffPair,
   fetchQaLedger,
   runDesignAudit,
+  runDesignDiff,
   runQaStaticCheck,
 } from '../../lib/gateway';
 import type { StudioTheme } from '../../lib/theme';
@@ -65,7 +67,8 @@ const DEFAULT_AUDIT_HTML = `<!doctype html>
 export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: VisualQaViewProps) {
   const [auditHtml, setAuditHtml] = useState(DEFAULT_AUDIT_HTML);
   const [auditRes, setAuditRes] = useState<DesignAuditResponse>(DEMO_AUDIT);
-  const [diffRes] = useState<DesignDiffResponse>(DEMO_DIFF);
+  const [diffRes, setDiffRes] = useState<DesignDiffResponse>(DEMO_DIFF);
+  const [diffRunning, setDiffRunning] = useState(false);
   const [ledgerEntries, setLedgerEntries] = useState<QaLedgerEntry[]>(
     DEMO_QA_LEDGER.entries || [],
   );
@@ -217,6 +220,17 @@ export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: Vis
     }
   }
 
+  async function handleRunVisualDiff() {
+    setDiffRunning(true);
+    try {
+      const diff = await runDesignDiff(createProbeDiffPair());
+      onModeDetected?.(diff.mode);
+      setDiffRes(diff.data);
+    } finally {
+      setDiffRunning(false);
+    }
+  }
+
   return (
     <div className="space-y-5 min-w-0">
       <div className="stage-surface flex flex-wrap items-end justify-between gap-3 pb-1">
@@ -353,6 +367,18 @@ export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: Vis
           <BlueprintPanel
             title="DSU Bounding-Box Diff Map (D3)"
             subtitle={`SSIM ${(diffRes.ssim ?? 0.9942).toFixed(4)} · Mismatch ${(diffRes.mismatchPercent ?? 0.05).toFixed(2)}%`}
+            actions={
+              <BlueprintButton
+                type="button"
+                variant="secondary"
+                disabled={diffRunning}
+                onClick={handleRunVisualDiff}
+                data-testid="run-visual-diff-button"
+              >
+                <Play className="w-3 h-3" aria-hidden="true" />
+                <span>{diffRunning ? 'Diffing...' : 'Run Visual Diff'}</span>
+              </BlueprintButton>
+            }
           >
             <svg
               viewBox="0 0 420 262"

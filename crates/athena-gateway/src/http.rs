@@ -7,14 +7,20 @@ use crate::design::{
     handle_design_audit, handle_design_compare, handle_design_diff, handle_design_extract,
     handle_design_kb, handle_design_tokens, handle_design_tokens_post,
 };
+use crate::discovery::{
+    handle_auth_md, handle_llms_txt, handle_openapi_json, handle_well_known_agent_skills_index,
+    is_public_discovery_path, validate_public_scheme,
+};
 use crate::engine::{GatewayEngine, decode_base64_bounded};
 use crate::error::{GatewayError, GatewayResult};
 use crate::qa_loop::{QaCoverageLedger, handle_qa_ledger, handle_qa_run};
 use crate::skills_verify::{handle_skills_list, handle_skills_verify};
 use crate::utcp::{handle_utcp_call, handle_utcp_manual};
 use crate::v2::{
-    ScrapeRequest, execute_scrape, handle_v2_crawl, handle_v2_crawl_cancel, handle_v2_crawl_status,
-    handle_v2_extract, handle_v2_health, handle_v2_map, handle_v2_scrape, handle_v2_search,
+    CrawlRequest, MapRequest, ScrapeRequest, SearchScrapeOptions, SearchV2Request,
+    execute_crawl_sync, execute_map, execute_scrape, execute_search, handle_v2_crawl,
+    handle_v2_crawl_cancel, handle_v2_crawl_status, handle_v2_extract, handle_v2_health,
+    handle_v2_map, handle_v2_scrape, handle_v2_search,
 };
 use athena_core::{BoxFuture, CoreError, CoreResult};
 use athena_mcp::{
@@ -38,9 +44,39 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
-/// Full list of MCP tool descriptors exposed through Dual MCP (`athena-mcp` + gateway tools).
+/// Controls which MCP tools are advertised and executable via `POST /mcp`.
+///
+/// Defaults to [`McpToolsProfile::Core`] (`4` compact tools, `<= 650` `o200k` tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum McpToolsProfile {
+    /// Core 4-tool surface (`athena_extract`, `athena_fetch`, `athena_health`, `athena_scrape`).
+    #[default]
+    Core,
+    /// Extended 7-tool surface adding `athena_map`, `athena_crawl`, and `athena_search`.
+    Full,
+}
+
+impl McpToolsProfile {
+    pub fn parse(raw: &str) -> GatewayResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" => Ok(Self::Core),
+            "full" => Ok(Self::Full),
+            other => Err(GatewayError::InvalidRequest(format!(
+                "invalid --mcp-tools `{other}`; expected `core` or `full`"
+            ))),
+        }
+    }
+}
+
+/// Core 4-tool MCP descriptor list exposed by default through Dual MCP (`<= 650` `o200k` tokens).
 #[must_use]
 pub fn gateway_mcp_tool_descriptors() -> Vec<Value> {
+    gateway_mcp_tool_descriptors_for_profile(McpToolsProfile::Core)
+}
+
+/// Returns MCP tool descriptors for the requested [`McpToolsProfile`] in deterministic sorted order.
+#[must_use]
+pub fn gateway_mcp_tool_descriptors_for_profile(profile: McpToolsProfile) -> Vec<Value> {
     let mut entries: Vec<(String, Value)> = default_tool_descriptors()
         .into_iter()
         .map(|d: McpToolDescriptor| {
@@ -92,6 +128,66 @@ pub fn gateway_mcp_tool_descriptors() -> Vec<Value> {
             }
         }),
     ));
+    if profile == McpToolsProfile::Full {
+        entries.push((
+            "athena_map".to_owned(),
+            json!({
+                "name": "athena_map",
+                "description": "Discover same-origin links via page links, robots.txt Sitemap directives, and XML/.xml.gz sitemaps",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "format": "uri" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "search": { "type": "string" },
+                        "include_sitemap": { "type": "boolean", "default": true }
+                    },
+                    "required": ["url"]
+                }
+            }),
+        ));
+        entries.push((
+            "athena_crawl".to_owned(),
+            json!({
+                "name": "athena_crawl",
+                "description": "Crawl a same-origin website with path filters and strict SSRF/robots containment",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "format": "uri" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                        "max_depth": { "type": "integer", "minimum": 0, "maximum": 4, "default": 2 },
+                        "formats": {
+                            "type": "array",
+                            "items": { "type": "string", "enum": ["markdown", "toon", "aae-jsonl", "links"] }
+                        },
+                        "include_paths": { "type": "array", "items": { "type": "string" } },
+                        "exclude_paths": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["url"]
+                }
+            }),
+        ));
+        entries.push((
+            "athena_search".to_owned(),
+            json!({
+                "name": "athena_search",
+                "description": "Search the web via the configured SearchProvider with optional parallel scrape hydration",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                        "locale": { "type": "string" },
+                        "allowed_domains": { "type": "array", "items": { "type": "string" } },
+                        "excluded_domains": { "type": "array", "items": { "type": "string" } },
+                        "scrape_options": { "type": "object" }
+                    },
+                    "required": ["query"]
+                }
+            }),
+        ));
+    }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries.into_iter().map(|(_, v)| v).collect()
 }
@@ -100,14 +196,25 @@ pub fn gateway_mcp_tool_descriptors() -> Vec<Value> {
 pub struct GatewayMcpToolExecutor {
     engine: Arc<GatewayEngine>,
     allow_test_fixtures: bool,
+    mcp_tools_profile: McpToolsProfile,
 }
 
 impl GatewayMcpToolExecutor {
     #[must_use]
     pub fn new(engine: Arc<GatewayEngine>, allow_test_fixtures: bool) -> Self {
+        Self::with_profile(engine, allow_test_fixtures, McpToolsProfile::Core)
+    }
+
+    #[must_use]
+    pub fn with_profile(
+        engine: Arc<GatewayEngine>,
+        allow_test_fixtures: bool,
+        mcp_tools_profile: McpToolsProfile,
+    ) -> Self {
         Self {
             engine,
             allow_test_fixtures,
+            mcp_tools_profile,
         }
     }
 }
@@ -351,6 +458,242 @@ impl McpToolExecutor for GatewayMcpToolExecutor {
                         cache_key: None,
                     })
                 }
+                "athena_map" if self.mcp_tools_profile == McpToolsProfile::Full => {
+                    let url = arguments
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let limit = arguments
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok());
+                    let search = arguments
+                        .get("search")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let include_sitemap = arguments
+                        .get("include_sitemap")
+                        .or_else(|| arguments.get("includeSitemap"))
+                        .and_then(Value::as_bool);
+                    match execute_map(
+                        &self.engine,
+                        tenant.as_str(),
+                        MapRequest {
+                            url,
+                            limit,
+                            search,
+                            include_sitemap,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(val) => {
+                            let text =
+                                serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                            Ok(ToolExecutionOutput {
+                                status_code: 200,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": false,
+                                    "meta": val
+                                }),
+                                cache_key: None,
+                            })
+                        }
+                        Err(err) => Ok(ToolExecutionOutput {
+                            status_code: err.status_code().as_u16(),
+                            payload: json!({
+                                "content": [{ "type": "text", "text": err.to_string() }],
+                                "isError": true
+                            }),
+                            cache_key: None,
+                        }),
+                    }
+                }
+                "athena_crawl" if self.mcp_tools_profile == McpToolsProfile::Full => {
+                    let url = arguments
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let limit = arguments
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok());
+                    let max_depth = arguments
+                        .get("max_depth")
+                        .or_else(|| arguments.get("maxDepth"))
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok());
+                    let formats: Vec<String> = arguments
+                        .get("formats")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec!["markdown".to_owned()]);
+                    let include_paths: Vec<String> = arguments
+                        .get("include_paths")
+                        .or_else(|| arguments.get("includePaths"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let exclude_paths: Vec<String> = arguments
+                        .get("exclude_paths")
+                        .or_else(|| arguments.get("excludePaths"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    match execute_crawl_sync(
+                        &self.engine,
+                        tenant.as_str(),
+                        CrawlRequest {
+                            url,
+                            limit,
+                            max_depth,
+                            formats,
+                            only_main_content: arguments
+                                .get("only_main_content")
+                                .or_else(|| arguments.get("onlyMainContent"))
+                                .and_then(Value::as_bool),
+                            include_paths,
+                            exclude_paths,
+                            is_async: false,
+                            concurrency: None,
+                            webhook: None,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(val) => {
+                            let text =
+                                serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                            Ok(ToolExecutionOutput {
+                                status_code: 200,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": false,
+                                    "meta": val
+                                }),
+                                cache_key: None,
+                            })
+                        }
+                        Err(err) => Ok(ToolExecutionOutput {
+                            status_code: err.status_code().as_u16(),
+                            payload: json!({
+                                "content": [{ "type": "text", "text": err.to_string() }],
+                                "isError": true
+                            }),
+                            cache_key: None,
+                        }),
+                    }
+                }
+                "athena_search" if self.mcp_tools_profile == McpToolsProfile::Full => {
+                    let query = arguments
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let limit = arguments
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok());
+                    let locale = arguments
+                        .get("locale")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let allowed_domains: Vec<String> = arguments
+                        .get("allowed_domains")
+                        .or_else(|| arguments.get("allowedDomains"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let excluded_domains: Vec<String> = arguments
+                        .get("excluded_domains")
+                        .or_else(|| arguments.get("excludedDomains"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let scrape_options: Option<SearchScrapeOptions> = match arguments
+                        .get("scrape_options")
+                        .or_else(|| arguments.get("scrapeOptions"))
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                    {
+                        Ok(opts) => opts,
+                        Err(err) => {
+                            return Ok(ToolExecutionOutput {
+                                status_code: 400,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": format!("invalid scrape_options: {err}") }],
+                                    "isError": true
+                                }),
+                                cache_key: None,
+                            });
+                        }
+                    };
+                    match execute_search(
+                        &self.engine,
+                        tenant.as_str(),
+                        SearchV2Request {
+                            query,
+                            limit,
+                            locale,
+                            allowed_domains,
+                            excluded_domains,
+                            scrape_options,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(val) => {
+                            let text =
+                                serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                            Ok(ToolExecutionOutput {
+                                status_code: 200,
+                                payload: json!({
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": false,
+                                    "meta": val
+                                }),
+                                cache_key: None,
+                            })
+                        }
+                        Err(err) => Ok(ToolExecutionOutput {
+                            status_code: err.status_code().as_u16(),
+                            payload: json!({
+                                "content": [{ "type": "text", "text": err.to_string() }],
+                                "isError": true
+                            }),
+                            cache_key: None,
+                        }),
+                    }
+                }
                 "athena_fixture" if self.allow_test_fixtures => Ok(ToolExecutionOutput {
                     status_code: 200,
                     payload: json!({
@@ -389,6 +732,14 @@ pub struct GatewayHttpConfig {
     pub jobs_dir: Option<PathBuf>,
     /// Optional webhook SSRF policy override (tests only; production defaults to `SsrfPolicy::strict()`).
     pub webhook_ssrf_policy: Option<SsrfPolicy>,
+    /// Explicit opt-in permitting unauthenticated `GET` to discovery routes (Host/Origin still enforced).
+    pub public_discovery: bool,
+    /// Optional explicit public scheme (`http` or `https`) reported in OpenAPI/UTCP manuals.
+    pub public_scheme: Option<String>,
+    /// Explicitly trust `X-Forwarded-Proto` when `--public-scheme` is not set.
+    pub trust_forwarded_proto: bool,
+    /// Controls MCP tool catalog profile (`core` default `<=650` tok vs `full`).
+    pub mcp_tools_profile: McpToolsProfile,
 }
 
 impl GatewayHttpConfig {
@@ -413,6 +764,10 @@ impl GatewayHttpConfig {
             skills_root: None,
             jobs_dir: None,
             webhook_ssrf_policy: None,
+            public_discovery: false,
+            public_scheme: None,
+            trust_forwarded_proto: false,
+            mcp_tools_profile: McpToolsProfile::Core,
         })
     }
 }
@@ -431,6 +786,10 @@ pub struct GatewayHttpState {
     pub qa_driver_script: Option<PathBuf>,
     pub skills_root: Option<PathBuf>,
     pub crawl_jobs: Arc<CrawlJobManager>,
+    pub public_discovery: bool,
+    pub public_scheme: Option<String>,
+    pub trust_forwarded_proto: bool,
+    pub mcp_tools_profile: McpToolsProfile,
 }
 
 /// Builds the full multi-protocol `axum::Router` mounting `athena-mcp` + UTCP + `/v2` + AG-UI + A2UI.
@@ -446,6 +805,13 @@ pub fn build_gateway_router(state: Arc<GatewayHttpState>) -> Router {
     let limit_state = Arc::clone(&state);
 
     let gateway_routes = Router::new()
+        .route("/openapi.json", get(handle_openapi_json))
+        .route("/llms.txt", get(handle_llms_txt))
+        .route("/auth.md", get(handle_auth_md))
+        .route(
+            "/.well-known/agent-skills/index.json",
+            get(handle_well_known_agent_skills_index),
+        )
         .route("/.well-known/utcp.json", get(handle_utcp_manual))
         .route("/utcp/call", post(handle_utcp_call))
         .route("/v2/health", get(handle_v2_health))
@@ -513,6 +879,12 @@ async fn gateway_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    if state.public_discovery
+        && req.method() == axum::http::Method::GET
+        && is_public_discovery_path(req.uri().path())
+    {
+        return next.run(req).await;
+    }
     let now_s = current_unix_secs();
     match verify_transport_credentials(req.headers(), &state.auth, now_s) {
         Ok(tenant) => {
@@ -699,7 +1071,7 @@ async fn augment_mcp_tools_list_middleware(
         return Response::from_parts(resp_parts, Body::from(resp_bytes));
     };
 
-    let all_tools = gateway_mcp_tool_descriptors();
+    let all_tools = gateway_mcp_tool_descriptors_for_profile(state.mcp_tools_profile);
     let offset = requested_offset.unwrap_or(0);
     if offset > all_tools.len() {
         let req_id = resp_json.get("id").cloned().unwrap_or(Value::Null);
@@ -781,9 +1153,15 @@ impl GatewayHttpHandle {
         )?;
         mcp_cfg.max_connections = Some(max_connections);
         mcp_cfg.allow_test_fixtures = cfg.allow_test_fixtures;
-        mcp_cfg.executor = Some(Arc::new(GatewayMcpToolExecutor::new(
+        let public_scheme = cfg
+            .public_scheme
+            .as_deref()
+            .map(validate_public_scheme)
+            .transpose()?;
+        mcp_cfg.executor = Some(Arc::new(GatewayMcpToolExecutor::with_profile(
             Arc::clone(&engine),
             cfg.allow_test_fixtures,
+            cfg.mcp_tools_profile,
         )));
 
         let mcp_state = McpRuntimeState::from_config(mcp_cfg)?;
@@ -813,6 +1191,10 @@ impl GatewayHttpHandle {
             qa_driver_script: cfg.qa_driver_script,
             skills_root: cfg.skills_root,
             crawl_jobs,
+            public_discovery: cfg.public_discovery,
+            public_scheme,
+            trust_forwarded_proto: cfg.trust_forwarded_proto,
+            mcp_tools_profile: cfg.mcp_tools_profile,
         });
 
         let app = build_gateway_router(Arc::clone(&state));

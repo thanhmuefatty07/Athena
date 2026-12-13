@@ -228,7 +228,7 @@ jobs:
           # Frozen Phase-A src/projection.rs:1902 (61a9cad immutable) triggers Rust 1.100's new clippy::needless-bool.
           cargo clippy --locked --all-targets --features research-probes -- -D warnings -A clippy::needless-bool
           cargo clippy --manifest-path crates/Cargo.toml --locked --all-targets -- -D warnings
-          cargo clippy --manifest-path crates/Cargo.toml --locked -p athena-lexbor-ffi -p athena-cli --features parser-lexbor --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/Cargo.toml --locked -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor --all-targets -- -D warnings
           cargo clippy --manifest-path crates/Cargo.toml --locked -p athena-net --no-default-features --features tls-ring --all-targets -- -D warnings
           cargo clippy --manifest-path crates/Cargo.toml --locked -p athena-cli --no-default-features --features alloc-mimalloc --all-targets -- -D warnings
           cargo clippy --manifest-path athena-bench-rs/Cargo.toml --locked --all-targets -- -D warnings
@@ -410,9 +410,22 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-lexbor-ffi -p athena-cli --features parser-lexbor
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-cli --no-default-features --features alloc-mimalloc
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-net --no-default-features --features tls-ring
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: matrix.toolchain == '1.100.1'
+        with:
+          node-version: '22'
+      - name: Run live sdk/python and sdk/typescript E2E suites against compiled athenad
+        if: matrix.toolchain == '1.100.1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path crates/Cargo.toml --locked -p athena-gateway --bin athenad
+          export ATHENAD_BIN="${PWD}/crates/target/debug/athenad"
+          python3 -m unittest discover -s sdk/python/tests -v
+          node --test sdk/typescript/test/live_sdk.test.mjs
       - name: Run fast cargo-nextest on athena-bench-rs workspace (x86_64)
         shell: bash
         run: |
@@ -513,7 +526,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-lexbor-ffi -p athena-cli --features parser-lexbor
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-cli --no-default-features --features alloc-mimalloc
       - name: Run fast cargo-nextest on athena-bench-rs core crates (ARM64)
         shell: bash
@@ -713,13 +726,24 @@ jobs:
           npm ci
           node run_eval.mjs
           npm test
-      - name: Run QA driver non-browser unit tests
+      - name: Run QA driver tests (live native CDP when Chrome/Chromium is available, else unit)
         shell: bash
         run: |
           set -euo pipefail
-          if [ -x "${ATHENA_AGENT_BROWSER:-/tmp/athena_gap_bench/browser_e2e/target/release/agent-browser}" ] && [ -x "${ATHENA_CHROME_BIN:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}" ]; then
-            node --test qa-driver/test/qa_driver.test.mjs
+          CHROME_BIN="${ATHENA_CHROME_BIN:-}"
+          if [ -z "${CHROME_BIN}" ]; then
+            for cand in google-chrome google-chrome-stable chromium chromium-browser; do
+              if command -v "${cand}" >/dev/null 2>&1; then
+                CHROME_BIN="$(command -v "${cand}")"
+                break
+              fi
+            done
+          fi
+          if [ -n "${CHROME_BIN}" ] && [ -x "${CHROME_BIN}" ]; then
+            echo "Running full live qa-driver suite with native CDP on ${CHROME_BIN}"
+            ATHENA_CHROME_BIN="${CHROME_BIN}" node --test qa-driver/test/qa_driver.test.mjs
           else
+            echo "No Chrome/Chromium binary detected; running non-browser unit tests"
             node --test --test-name-pattern='^(projectCompactUid|shifts\.cjs)' qa-driver/test/qa_driver.test.mjs
           fi
 
