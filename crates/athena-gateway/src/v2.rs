@@ -292,7 +292,7 @@ impl ExtractModePreference {
 }
 
 struct SchemaExtractionSpec<'a> {
-    compiled: &'a CompiledSchema,
+    compiled: &'a Arc<CompiledSchema>,
     raw_schema: &'a Value,
     prompt: Option<&'a str>,
     tenant: &'a str,
@@ -302,8 +302,8 @@ struct SchemaExtractionSpec<'a> {
 async fn run_schema_extraction(
     engine: &GatewayEngine,
     spec: SchemaExtractionSpec<'_>,
-    payload: &ExtractionResultPayload,
-    raw_html: Option<&[u8]>,
+    payload: Arc<ExtractionResultPayload>,
+    raw_html: Option<Vec<u8>>,
 ) -> GatewayResult<StructuredExtractionOutcome> {
     let use_llm = match spec.mode_pref {
         ExtractModePreference::Deterministic => false,
@@ -324,14 +324,19 @@ async fn run_schema_extraction(
             .extract_structured(
                 spec.compiled,
                 spec.raw_schema,
-                payload,
+                &payload,
                 spec.prompt,
                 spec.tenant,
             )
             .await;
     }
 
-    Ok(extract_deterministic(spec.compiled, payload, raw_html))
+    let compiled_arc = Arc::clone(spec.compiled);
+    tokio::task::spawn_blocking(move || {
+        extract_deterministic(&compiled_arc, &payload, raw_html.as_deref())
+    })
+    .await
+    .map_err(|e| GatewayError::Internal(format!("schema extraction worker failed: {e}")))
 }
 
 fn attach_schema_outcome(target: &mut Value, outcome: Option<StructuredExtractionOutcome>) {
@@ -412,8 +417,8 @@ pub async fn execute_extract(
                         tenant,
                         mode_pref,
                     },
-                    &payload,
-                    raw_html_for_schema.as_deref(),
+                    Arc::clone(&payload),
+                    raw_html_for_schema,
                 )
                 .await?,
             ),
@@ -459,7 +464,12 @@ pub async fn execute_extract(
     }
 
     if let Some(html) = req.html {
-        let raw_html_for_schema = if compiled_schema.is_some() {
+        let raw_html_for_schema = if compiled_schema.is_some()
+            && athena_docs::sniff_is_html_fast(
+                html.as_bytes(),
+                req.content_type.as_deref(),
+                req.filename.as_deref(),
+            ) {
             Some(html.as_bytes().to_vec())
         } else {
             None
@@ -505,8 +515,8 @@ pub async fn execute_extract(
                         tenant,
                         mode_pref,
                     },
-                    &payload,
-                    raw_html_for_schema.as_deref(),
+                    Arc::clone(&payload),
+                    raw_html_for_schema,
                 )
                 .await?,
             ),
@@ -586,27 +596,39 @@ pub async fn execute_extract(
                         let (page, payload) = engine
                             .scrape_url(&raw_url, tenant, fmts, query_or_prompt, only_main, false)
                             .await?;
+                        let payload = Arc::new(payload);
                         let sandbox_out = if use_sandbox {
                             Some(engine.sandbox_filter_payload(&payload).await?)
                         } else {
                             None
                         };
                         let schema_outcome = match (compiled_ref, raw_schema_ref) {
-                            (Some(compiled), Some(raw_schema)) => Some(
-                                run_schema_extraction(
-                                    engine,
-                                    SchemaExtractionSpec {
-                                        compiled,
-                                        raw_schema,
-                                        prompt: prompt_ref,
-                                        tenant,
-                                        mode_pref,
-                                    },
-                                    &payload,
-                                    Some(&page.body),
+                            (Some(compiled), Some(raw_schema)) => {
+                                let raw_html_for_schema = if athena_docs::sniff_is_html_fast(
+                                    &page.body,
+                                    Some(page.content_type.as_str()),
+                                    None,
+                                ) {
+                                    Some(page.body.clone())
+                                } else {
+                                    None
+                                };
+                                Some(
+                                    run_schema_extraction(
+                                        engine,
+                                        SchemaExtractionSpec {
+                                            compiled,
+                                            raw_schema,
+                                            prompt: prompt_ref,
+                                            tenant,
+                                            mode_pref,
+                                        },
+                                        Arc::clone(&payload),
+                                        raw_html_for_schema,
+                                    )
+                                    .await?,
                                 )
-                                .await?,
-                            ),
+                            }
                             _ => None,
                         };
                         let mut item_meta = json!({
@@ -765,6 +787,22 @@ pub async fn handle_v2_crawl(
     let requested_limit = req.limit.unwrap_or(10);
     let use_async = req.is_async || req.webhook.is_some() || requested_limit > MAX_CRAWL_LIMIT;
     let only_main = req.only_main_content.unwrap_or(true);
+
+    if req.include_paths.len() > 64 || req.exclude_paths.len() > 64 {
+        return Err(GatewayError::InvalidRequest(
+            "includePaths and excludePaths each allow at most 64 entries".to_owned(),
+        ));
+    }
+    if req
+        .include_paths
+        .iter()
+        .chain(req.exclude_paths.iter())
+        .any(|p| p.len() > 512 || p.bytes().any(|b| b.is_ascii_control()))
+    {
+        return Err(GatewayError::InvalidRequest(
+            "crawl path filter entries must be <= 512 bytes with no control characters".to_owned(),
+        ));
+    }
 
     let mut root_url = state.engine.validate_url_ssrf(&req.url).await?;
     root_url.set_fragment(None);
@@ -926,6 +964,7 @@ fn canonical_host_lc(url: &Url) -> String {
 
 fn is_same_host_safe_port(candidate: &Url, root: &Url, root_host: &str) -> bool {
     if !matches!(candidate.scheme(), "http" | "https")
+        || (root.scheme() == "https" && candidate.scheme() != "https")
         || !candidate.username().is_empty()
         || candidate.password().is_some()
         || canonical_host_lc(candidate) != root_host
@@ -1600,7 +1639,7 @@ pub async fn handle_v2_search(
     let top_k = scrape_opts
         .max_results
         .unwrap_or(resp.hits.len())
-        .clamp(1, MAX_SEARCH_HYDRATE_TOP_K)
+        .min(MAX_SEARCH_HYDRATE_TOP_K)
         .min(resp.hits.len());
     let only_main = scrape_opts.only_main_content.unwrap_or(true);
     let use_sandbox = wants_sandbox_toon(scrape_opts.sandbox, &scrape_opts.formats);
@@ -1647,6 +1686,9 @@ pub async fn handle_v2_search(
                                 }
                                 if let Some(ref toon) = scraped.toon {
                                     obj.insert("toon".to_owned(), json!(toon));
+                                }
+                                if let Some(ref stoon) = scraped.sandbox_toon {
+                                    obj.insert("sandboxToon".to_owned(), json!(stoon));
                                 }
                                 obj.insert(
                                     "scraped".to_owned(),

@@ -21,7 +21,9 @@ use bytes::Bytes;
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use serde_json::{Map, Number, Value, json};
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
@@ -32,7 +34,8 @@ pub const MAX_REGEX_SIZE_BYTES: usize = 64 * 1024;
 pub const MAX_PATTERN_CHARS: usize = 512;
 pub const MAX_VALUE_DEPTH: usize = 32;
 pub const MAX_VALIDATION_ERRORS: usize = 64;
-pub const MAX_UNIQUE_ITEMS_CHECK: usize = 512;
+pub const MAX_UNIQUE_ITEMS_CHECK: usize = 65_536;
+const MAX_SCAN_VALUES: usize = 4_096;
 
 pub const MAX_LLM_INPUT_BYTES: usize = 32 * 1024;
 pub const HARD_LLM_INPUT_BYTES: usize = 64 * 1024;
@@ -134,6 +137,7 @@ enum AdditionalProperties {
 
 #[derive(Debug)]
 struct ObjectSchema {
+    ref_target: Option<Box<SchemaNode>>,
     types: Vec<SchemaType>,
     enum_values: Option<Vec<Value>>,
     const_value: Option<Value>,
@@ -152,7 +156,9 @@ struct ObjectSchema {
     max_items: Option<usize>,
     unique_items: bool,
     properties: Vec<(String, SchemaNode)>,
+    pattern_properties: Vec<(String, Regex, SchemaNode)>,
     required: Vec<String>,
+    dependent_required: Vec<(String, Vec<String>)>,
     additional_properties: AdditionalProperties,
     min_properties: Option<usize>,
     max_properties: Option<usize>,
@@ -161,6 +167,9 @@ struct ObjectSchema {
     one_of: Vec<SchemaNode>,
     all_of: Vec<SchemaNode>,
     not: Option<Box<SchemaNode>>,
+    if_schema: Option<Box<SchemaNode>>,
+    then_schema: Option<Box<SchemaNode>>,
+    else_schema: Option<Box<SchemaNode>>,
     description: Option<String>,
 }
 
@@ -182,7 +191,9 @@ impl CompiledSchema {
     /// Compiles and validates `schema` under hard recursion (`MAX_SCHEMA_DEPTH = 16`),
     /// node count (`MAX_SCHEMA_NODES = 256`), linear-time regex (`64 KiB`), and no-external-`$ref` bounds.
     pub fn compile(schema: &Value) -> GatewayResult<Self> {
-        scan_for_forbidden_refs(schema, 0).map_err(GatewayError::InvalidRequest)?;
+        let mut scan_visited = 0usize;
+        scan_for_forbidden_refs(schema, 0, &mut scan_visited)
+            .map_err(GatewayError::InvalidRequest)?;
         let mut node_count = 0usize;
         let mut max_depth_seen = 0usize;
         let mut active_refs = HashSet::new();
@@ -223,10 +234,45 @@ impl CompiledSchema {
     }
 }
 
-fn scan_for_forbidden_refs(val: &Value, depth: usize) -> Result<(), String> {
+fn count_data_values_bounded(val: &Value, depth: usize, visited: &mut usize) -> Result<(), String> {
     if depth > MAX_SCHEMA_DEPTH + 4 {
         return Err(format!(
             "JSON Schema exceeds maximum nesting depth {MAX_SCHEMA_DEPTH}"
+        ));
+    }
+    *visited = visited.saturating_add(1);
+    if *visited > MAX_SCAN_VALUES {
+        return Err(format!(
+            "JSON Schema exceeds maximum total value count {MAX_SCAN_VALUES}"
+        ));
+    }
+    match val {
+        Value::Object(map) => {
+            for v in map.values() {
+                count_data_values_bounded(v, depth + 1, visited)?;
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                count_data_values_bounded(v, depth + 1, visited)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn scan_for_forbidden_refs(val: &Value, depth: usize, visited: &mut usize) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH + 4 {
+        return Err(format!(
+            "JSON Schema exceeds maximum nesting depth {MAX_SCHEMA_DEPTH}"
+        ));
+    }
+    *visited = visited.saturating_add(1);
+    if *visited > MAX_SCAN_VALUES {
+        return Err(format!(
+            "JSON Schema exceeds maximum total value count {MAX_SCAN_VALUES}"
         ));
     }
     match val {
@@ -248,14 +294,42 @@ fn scan_for_forbidden_refs(val: &Value, depth: usize) -> Result<(), String> {
                     ));
                 }
             }
-            for v in map.values() {
-                scan_for_forbidden_refs(v, depth + 1)?;
+            for (k, v) in map {
+                match k.as_str() {
+                    "const" | "enum" | "default" | "examples" | "required"
+                    | "dependentRequired" | "type" | "description" | "title" | "$comment"
+                    | "format" | "pattern" | "$schema" | "$id" | "$ref" => {
+                        count_data_values_bounded(v, depth + 1, visited)?;
+                    }
+                    "properties" | "$defs" | "definitions" | "patternProperties"
+                    | "dependentSchemas" => {
+                        if let Some(submap) = v.as_object() {
+                            for sub in submap.values() {
+                                scan_for_forbidden_refs(sub, depth + 1, visited)?;
+                            }
+                        } else {
+                            count_data_values_bounded(v, depth + 1, visited)?;
+                        }
+                    }
+                    "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                        if let Some(arr) = v.as_array() {
+                            for sub in arr {
+                                scan_for_forbidden_refs(sub, depth + 1, visited)?;
+                            }
+                        } else {
+                            count_data_values_bounded(v, depth + 1, visited)?;
+                        }
+                    }
+                    _ => {
+                        scan_for_forbidden_refs(v, depth + 1, visited)?;
+                    }
+                }
             }
             Ok(())
         }
         Value::Array(arr) => {
             for v in arr {
-                scan_for_forbidden_refs(v, depth + 1)?;
+                scan_for_forbidden_refs(v, depth + 1, visited)?;
             }
             Ok(())
         }
@@ -295,19 +369,40 @@ fn compile_node(
                         .to_owned(),
                 );
             }
-            if let Some(ref_val) = obj.get("$ref") {
+            let ref_target = if let Some(ref_val) = obj.get("$ref") {
                 let ref_str = ref_val
                     .as_str()
                     .ok_or_else(|| "JSON Schema `$ref` must be a string".to_owned())?;
-                return resolve_local_ref(
+                let resolved = resolve_local_ref(
                     ref_str,
                     root_schema,
                     depth,
                     node_count,
                     max_depth_seen,
                     active_refs,
-                );
-            }
+                )?;
+                let has_sibling_constraints = obj.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "$ref"
+                            | "$defs"
+                            | "definitions"
+                            | "$schema"
+                            | "$id"
+                            | "$comment"
+                            | "title"
+                            | "description"
+                            | "default"
+                            | "examples"
+                    )
+                });
+                if !has_sibling_constraints {
+                    return Ok(resolved);
+                }
+                Some(Box::new(resolved))
+            } else {
+                None
+            };
 
             let types = parse_types(obj.get("type"))?;
             let enum_values = match obj.get("enum") {
@@ -407,6 +502,38 @@ fn compile_node(
                 }
             }
 
+            let mut pattern_properties = Vec::new();
+            if let Some(pp_val) = obj.get("patternProperties") {
+                let pp_map = pp_val.as_object().ok_or_else(|| {
+                    "JSON Schema `patternProperties` must be an object".to_owned()
+                })?;
+                for (pat_str, sub_val) in pp_map {
+                    if pat_str.chars().count() > MAX_PATTERN_CHARS {
+                        return Err(format!(
+                            "JSON Schema `patternProperties` regex exceeds max length {MAX_PATTERN_CHARS}"
+                        ));
+                    }
+                    let compiled_re = RegexBuilder::new(pat_str)
+                        .size_limit(MAX_REGEX_SIZE_BYTES)
+                        .dfa_size_limit(MAX_REGEX_SIZE_BYTES)
+                        .build()
+                        .map_err(|e| {
+                            format!(
+                                "JSON Schema `patternProperties` regex `{pat_str}` rejected (invalid or exceeds 64 KiB cap): {e}"
+                            )
+                        })?;
+                    let sub = compile_node(
+                        sub_val,
+                        root_schema,
+                        depth + 1,
+                        node_count,
+                        max_depth_seen,
+                        active_refs,
+                    )?;
+                    pattern_properties.push((pat_str.clone(), compiled_re, sub));
+                }
+            }
+
             let mut required = Vec::new();
             if let Some(req_val) = obj.get("required") {
                 let req_arr = req_val
@@ -417,6 +544,28 @@ fn compile_node(
                         "JSON Schema `required` entries must be strings".to_owned()
                     })?;
                     required.push(s.to_owned());
+                }
+            }
+
+            let mut dependent_required = Vec::new();
+            if let Some(dr_val) = obj.get("dependentRequired") {
+                let dr_map = dr_val.as_object().ok_or_else(|| {
+                    "JSON Schema `dependentRequired` must be an object".to_owned()
+                })?;
+                for (trigger_key, reqs_val) in dr_map {
+                    let reqs_arr = reqs_val.as_array().ok_or_else(|| {
+                        format!("JSON Schema `dependentRequired.{trigger_key}` must be an array")
+                    })?;
+                    let mut reqs = Vec::with_capacity(reqs_arr.len());
+                    for item in reqs_arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            format!(
+                                "JSON Schema `dependentRequired.{trigger_key}` entries must be strings"
+                            )
+                        })?;
+                        reqs.push(s.to_owned());
+                    }
+                    dependent_required.push((trigger_key.clone(), reqs));
                 }
             }
 
@@ -491,12 +640,46 @@ fn compile_node(
                     active_refs,
                 )?)),
             };
+            let if_schema = match obj.get("if") {
+                None => None,
+                Some(v) => Some(Box::new(compile_node(
+                    v,
+                    root_schema,
+                    depth + 1,
+                    node_count,
+                    max_depth_seen,
+                    active_refs,
+                )?)),
+            };
+            let then_schema = match obj.get("then") {
+                None => None,
+                Some(v) => Some(Box::new(compile_node(
+                    v,
+                    root_schema,
+                    depth + 1,
+                    node_count,
+                    max_depth_seen,
+                    active_refs,
+                )?)),
+            };
+            let else_schema = match obj.get("else") {
+                None => None,
+                Some(v) => Some(Box::new(compile_node(
+                    v,
+                    root_schema,
+                    depth + 1,
+                    node_count,
+                    max_depth_seen,
+                    active_refs,
+                )?)),
+            };
             let description = obj
                 .get("description")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
 
             Ok(SchemaNode::Object(Box::new(ObjectSchema {
+                ref_target,
                 types,
                 enum_values,
                 const_value,
@@ -515,7 +698,9 @@ fn compile_node(
                 max_items,
                 unique_items,
                 properties,
+                pattern_properties,
                 required,
+                dependent_required,
                 additional_properties,
                 min_properties,
                 max_properties,
@@ -524,6 +709,9 @@ fn compile_node(
                 one_of,
                 all_of,
                 not,
+                if_schema,
+                then_schema,
+                else_schema,
                 description,
             })))
         }
@@ -672,6 +860,73 @@ fn join_pointer(base: &str, segment: &str) -> String {
     }
 }
 
+fn parse_ascii_u32(b: &[u8], start: usize, len: usize) -> Option<u32> {
+    let slice = b.get(start..start.checked_add(len)?)?;
+    let mut acc = 0u32;
+    for &ch in slice {
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(ch - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn is_valid_rfc3339_date_bytes(b: &[u8]) -> bool {
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day)) = (
+        parse_ascii_u32(b, 0, 4),
+        parse_ascii_u32(b, 5, 2),
+        parse_ascii_u32(b, 8, 2),
+    ) else {
+        return false;
+    };
+    let max_day = crate::search_providers::days_in_gregorian_month(i64::from(year), month);
+    max_day > 0 && day >= 1 && day <= max_day
+}
+
+fn is_valid_rfc3339_datetime_bytes(b: &[u8]) -> bool {
+    if b.len() < 20 || !is_valid_rfc3339_date_bytes(&b[0..10]) {
+        return false;
+    }
+    if !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let (Some(h), Some(m), Some(s)) = (
+        parse_ascii_u32(b, 11, 2),
+        parse_ascii_u32(b, 14, 2),
+        parse_ascii_u32(b, 17, 2),
+    ) else {
+        return false;
+    };
+    if h > 23 || m > 59 || s > 60 {
+        return false;
+    }
+    let mut idx = 19usize;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return false;
+        }
+    }
+    match b.get(idx..) {
+        Some(b"Z" | b"z") => true,
+        Some(rest) if rest.len() == 6 && matches!(rest[0], b'+' | b'-') && rest[3] == b':' => {
+            matches!(
+                (parse_ascii_u32(rest, 1, 2), parse_ascii_u32(rest, 4, 2)),
+                (Some(oh), Some(om)) if oh <= 23 && om <= 59
+            )
+        }
+        _ => false,
+    }
+}
+
 fn validate_format(format: &str, value: &str) -> bool {
     match format {
         "uri" | "url" => Url::parse(value).is_ok(),
@@ -683,30 +938,14 @@ fn validate_format(format: &str, value: &str) -> bool {
                 && !domain.is_empty()
                 && !domain.contains('@')
                 && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
                 && !value
                     .bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         }
-        "date" => {
-            let b = value.as_bytes();
-            b.len() == 10
-                && b[4] == b'-'
-                && b[7] == b'-'
-                && value[0..4].parse::<u32>().is_ok()
-                && value[5..7]
-                    .parse::<u32>()
-                    .is_ok_and(|m| (1..=12).contains(&m))
-                && value[8..10]
-                    .parse::<u32>()
-                    .is_ok_and(|d| (1..=31).contains(&d))
-        }
-        "date-time" => {
-            value.len() >= 20
-                && validate_format("date", &value[0..10])
-                && matches!(value.as_bytes()[10], b'T' | b't')
-                && value.as_bytes()[13] == b':'
-                && value.as_bytes()[16] == b':'
-        }
+        "date" => is_valid_rfc3339_date_bytes(value.as_bytes()),
+        "date-time" => is_valid_rfc3339_datetime_bytes(value.as_bytes()),
         "uuid" => {
             let b = value.as_bytes();
             b.len() == 36
@@ -722,6 +961,113 @@ fn validate_format(format: &str, value: &str) -> bool {
         "ipv6" => value.parse::<std::net::Ipv6Addr>().is_ok(),
         _ => true,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanonicalNumber {
+    Int(i128),
+    FloatBits(u64),
+}
+
+fn canonicalize_number(n: &Number) -> CanonicalNumber {
+    if let Some(i) = n.as_i64() {
+        return CanonicalNumber::Int(i128::from(i));
+    }
+    if let Some(u) = n.as_u64() {
+        return CanonicalNumber::Int(i128::from(u));
+    }
+    if let Some(f) = n.as_f64() {
+        if f == 0.0 {
+            return CanonicalNumber::Int(0);
+        }
+        if f.is_finite()
+            && f.fract() == 0.0
+            && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f)
+        {
+            return CanonicalNumber::Int(f as i128);
+        }
+        return CanonicalNumber::FloatBits(f.to_bits());
+    }
+    CanonicalNumber::FloatBits(0)
+}
+
+fn json_values_equal(a: &Value, b: &Value, depth: usize) -> bool {
+    if depth > MAX_VALUE_DEPTH {
+        return a == b;
+    }
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => canonicalize_number(x) == canonicalize_number(y),
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| json_values_equal(x, y, depth + 1))
+        }
+        (Value::Object(xm), Value::Object(ym)) => {
+            xm.len() == ym.len()
+                && xm.iter().all(|(k, xv)| {
+                    ym.get(k)
+                        .is_some_and(|yv| json_values_equal(xv, yv, depth + 1))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn hash_canonical_json_into<H: Hasher>(val: &Value, depth: usize, hasher: &mut H) {
+    if depth > MAX_VALUE_DEPTH {
+        hasher.write(b"X");
+        return;
+    }
+    match val {
+        Value::Null => hasher.write(b"N"),
+        Value::Bool(b) => hasher.write(if *b { b"T" } else { b"F" }),
+        Value::Number(n) => match canonicalize_number(n) {
+            CanonicalNumber::Int(i) => {
+                hasher.write(b"I");
+                hasher.write(&i.to_le_bytes());
+            }
+            CanonicalNumber::FloatBits(bits) => {
+                hasher.write(b"D");
+                hasher.write(&bits.to_le_bytes());
+            }
+        },
+        Value::String(s) => {
+            hasher.write(b"S");
+            hasher.write(&(s.len() as u64).to_le_bytes());
+            hasher.write(s.as_bytes());
+        }
+        Value::Array(arr) => {
+            hasher.write(b"A");
+            hasher.write(&(arr.len() as u64).to_le_bytes());
+            for item in arr {
+                hash_canonical_json_into(item, depth + 1, hasher);
+            }
+        }
+        Value::Object(map) => {
+            hasher.write(b"O");
+            hasher.write(&(map.len() as u64).to_le_bytes());
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            for k in keys {
+                hasher.write(&(k.len() as u64).to_le_bytes());
+                hasher.write(k.as_bytes());
+                if let Some(v) = map.get(k) {
+                    hash_canonical_json_into(v, depth + 1, hasher);
+                }
+            }
+        }
+    }
+}
+
+fn canonical_json_hash(state: &RandomState, val: &Value) -> u64 {
+    let mut hasher = state.build_hasher();
+    hash_canonical_json_into(val, 0, &mut hasher);
+    hasher.finish()
 }
 
 fn validate_node(
@@ -749,6 +1095,10 @@ fn validate_node(
             push_err(errors, path, "value rejected by `false` schema");
         }
         SchemaNode::Object(schema) => {
+            if let Some(ref target) = schema.ref_target {
+                validate_node(target, value, path, depth + 1, errors);
+            }
+
             if !schema.types.is_empty() && !schema.types.iter().any(|t| t.matches(value)) {
                 let expected: Vec<&str> = schema.types.iter().map(|t| t.as_str()).collect();
                 push_err(
@@ -763,7 +1113,9 @@ fn validate_node(
             }
 
             if let Some(ref allowed) = schema.enum_values
-                && !allowed.iter().any(|candidate| candidate == value)
+                && !allowed
+                    .iter()
+                    .any(|candidate| json_values_equal(candidate, value, 0))
             {
                 push_err(
                     errors,
@@ -773,7 +1125,7 @@ fn validate_node(
             }
 
             if let Some(ref expected_const) = schema.const_value
-                && value != expected_const
+                && !json_values_equal(value, expected_const, 0)
             {
                 push_err(errors, path, "value does not match required `const`");
             }
@@ -808,8 +1160,23 @@ fn validate_node(
                     );
                 }
                 if let Some(mult) = schema.multiple_of {
-                    let ratio = num / mult;
-                    if !ratio.is_finite() || (ratio - ratio.round()).abs() > 1e-9 {
+                    let exact_int_ok =
+                        if mult.fract() == 0.0 && (1.0..=9_007_199_254_740_992.0).contains(&mult) {
+                            value
+                                .as_number()
+                                .and_then(|n_obj| match canonicalize_number(n_obj) {
+                                    CanonicalNumber::Int(vi) => Some(vi % (mult as i128) == 0),
+                                    CanonicalNumber::FloatBits(_) => None,
+                                })
+                        } else {
+                            None
+                        };
+                    let is_multiple = exact_int_ok.unwrap_or_else(|| {
+                        let ratio = num / mult;
+                        let tol = (f64::EPSILON * 64.0 * ratio.abs()).clamp(1e-9, 1e-3);
+                        ratio.is_finite() && (ratio - ratio.round()).abs() <= tol
+                    });
+                    if !is_multiple {
                         push_err(
                             errors,
                             path,
@@ -880,17 +1247,23 @@ fn validate_node(
                 }
                 if schema.unique_items {
                     let check_len = arr.len().min(MAX_UNIQUE_ITEMS_CHECK);
-                    'outer: for i in 0..check_len {
-                        for j in (i + 1)..check_len {
-                            if arr[i] == arr[j] {
+                    let hash_state = RandomState::new();
+                    let mut buckets: HashMap<u64, Vec<usize>> =
+                        HashMap::with_capacity(check_len.min(256));
+                    'outer: for (idx, item) in arr.iter().take(check_len).enumerate() {
+                        let h = canonical_json_hash(&hash_state, item);
+                        let bucket = buckets.entry(h).or_default();
+                        for &prev_idx in bucket.iter() {
+                            if json_values_equal(&arr[prev_idx], item, 0) {
                                 push_err(
                                     errors,
                                     path,
-                                    format!("duplicate items at indices {i} and {j}"),
+                                    format!("duplicate items at indices {prev_idx} and {idx}"),
                                 );
                                 break 'outer;
                             }
                         }
+                        bucket.push(idx);
                     }
                 }
                 for (idx, item) in arr.iter().enumerate() {
@@ -937,10 +1310,35 @@ fn validate_node(
                         );
                     }
                 }
+                for (trigger_key, dep_reqs) in &schema.dependent_required {
+                    if obj.contains_key(trigger_key) {
+                        for req_key in dep_reqs {
+                            if !obj.contains_key(req_key) {
+                                push_err(
+                                    errors,
+                                    &join_pointer(path, req_key),
+                                    format!(
+                                        "property `{req_key}` is required when `{trigger_key}` is present"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 for (prop_key, prop_schema) in &schema.properties {
                     if let Some(prop_val) = obj.get(prop_key) {
                         let prop_path = join_pointer(path, prop_key);
                         validate_node(prop_schema, prop_val, &prop_path, depth + 1, errors);
+                    }
+                }
+                if !schema.pattern_properties.is_empty() {
+                    for (k, v) in obj {
+                        let prop_path = join_pointer(path, k);
+                        for (_, re, pat_schema) in &schema.pattern_properties {
+                            if re.is_match(k) {
+                                validate_node(pat_schema, v, &prop_path, depth + 1, errors);
+                            }
+                        }
                     }
                 }
                 if let Some(ref pn_schema) = schema.property_names {
@@ -953,7 +1351,12 @@ fn validate_node(
                     AdditionalProperties::Allow => {}
                     AdditionalProperties::Deny => {
                         for k in obj.keys() {
-                            if !schema.properties.iter().any(|(pk, _)| pk == k) {
+                            let declared = schema.properties.iter().any(|(pk, _)| pk == k)
+                                || schema
+                                    .pattern_properties
+                                    .iter()
+                                    .any(|(_, re, _)| re.is_match(k));
+                            if !declared {
                                 push_err(
                                     errors,
                                     &join_pointer(path, k),
@@ -964,7 +1367,12 @@ fn validate_node(
                     }
                     AdditionalProperties::Schema(extra_schema) => {
                         for (k, v) in obj {
-                            if !schema.properties.iter().any(|(pk, _)| pk == k) {
+                            let declared = schema.properties.iter().any(|(pk, _)| pk == k)
+                                || schema
+                                    .pattern_properties
+                                    .iter()
+                                    .any(|(_, re, _)| re.is_match(k));
+                            if !declared {
                                 validate_node(
                                     extra_schema,
                                     v,
@@ -1018,6 +1426,17 @@ fn validate_node(
                 validate_node(not_schema, value, path, depth + 1, &mut sub_errs);
                 if sub_errs.is_empty() {
                     push_err(errors, path, "value matched forbidden `not` schema");
+                }
+            }
+            if let Some(ref if_s) = schema.if_schema {
+                let mut cond_errs = Vec::new();
+                validate_node(if_s, value, path, depth + 1, &mut cond_errs);
+                if cond_errs.is_empty() {
+                    if let Some(ref then_s) = schema.then_schema {
+                        validate_node(then_s, value, path, depth + 1, errors);
+                    }
+                } else if let Some(ref else_s) = schema.else_schema {
+                    validate_node(else_s, value, path, depth + 1, errors);
                 }
             }
         }
@@ -1227,6 +1646,11 @@ fn extract_json_ld_from_html(html: &str, evidence: &mut ExtractionEvidence) {
             break;
         };
         let tag_start = cursor + rel_start;
+        let next_b = lower.as_bytes().get(tag_start + 7).copied();
+        if !matches!(next_b, Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')) {
+            cursor = tag_start + 7;
+            continue;
+        }
         let Some(rel_gt) = lower[tag_start..].find('>') else {
             break;
         };
@@ -1237,7 +1661,10 @@ fn extract_json_ld_from_html(html: &str, evidence: &mut ExtractionEvidence) {
             break;
         };
         let content_end = content_start + rel_close;
-        cursor = content_end + 9;
+        let after_close = content_end + 8;
+        cursor = lower[after_close..]
+            .find('>')
+            .map_or(lower.len(), |rel| after_close + rel + 1);
 
         if !open_tag.contains("application/ld+json") {
             continue;
@@ -1825,7 +2252,14 @@ fn populate_object_deterministic(
     reranker: &L05HybridReranker,
     depth: usize,
 ) -> Map<String, Value> {
-    let mut out = Map::new();
+    let mut out = if depth < MAX_SCHEMA_DEPTH
+        && let Some(ref target) = obj_schema.ref_target
+        && let SchemaNode::Object(ref_obj) = target.as_ref()
+    {
+        populate_object_deterministic(ref_obj, ev, payload, reranker, depth + 1)
+    } else {
+        Map::new()
+    };
     for (prop_name, prop_schema) in &obj_schema.properties {
         if let Some(val) =
             extract_field_deterministic(prop_name, prop_schema, ev, payload, reranker, depth)
@@ -1894,6 +2328,7 @@ impl LlmExtractorConfig {
     pub fn new(raw_url: &str, model: impl Into<String>) -> GatewayResult<Self> {
         let mut endpoint_url = Url::parse(raw_url.trim())
             .map_err(|e| GatewayError::InvalidRequest(format!("invalid --extract-llm-url: {e}")))?;
+        endpoint_url.set_fragment(None);
         let path = endpoint_url.path().trim_end_matches('/');
         if path.is_empty() {
             endpoint_url.set_path("/v1/chat/completions");
@@ -2052,7 +2487,7 @@ impl LlmStructuredExtractor {
             .map_err(map_llm_transport_err)?;
 
         if !(200..300).contains(&resp.status) {
-            return Err(GatewayError::Internal(format!(
+            return Err(GatewayError::BadGateway(format!(
                 "extract LLM endpoint returned HTTP status {}",
                 resp.status
             )));
@@ -2097,25 +2532,49 @@ fn map_llm_transport_err(err: TransportError) -> GatewayError {
         TransportError::BodyTooLarge { limit } => GatewayError::PayloadTooLarge(format!(
             "extract LLM response exceeds {limit} byte limit"
         )),
-        other => GatewayError::Internal(format!("extract LLM transport error: {other}")),
+        other => GatewayError::BadGateway(format!("extract LLM transport error: {other}")),
     }
 }
 
 fn extract_json_from_openai_envelope(outer: &Value) -> GatewayResult<Value> {
+    if let Some(refusal) = outer
+        .pointer("/choices/0/message/refusal")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(GatewayError::SchemaValidationFailed(format!(
+            "extract LLM refused structured output: {}",
+            truncate_utf8_bytes(refusal, 256)
+        )));
+    }
     if let Some(parsed) = outer.pointer("/choices/0/message/parsed")
         && !parsed.is_null()
     {
         return Ok(parsed.clone());
     }
-    let content = outer
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            GatewayError::SchemaValidationFailed(
+    let content_owned: String = match outer.pointer("/choices/0/message/content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let joined = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if joined.is_empty() {
+                return Err(GatewayError::SchemaValidationFailed(
+                    "extract LLM response content array had no text parts".to_owned(),
+                ));
+            }
+            joined
+        }
+        _ => {
+            return Err(GatewayError::SchemaValidationFailed(
                 "extract LLM response missing choices[0].message.content".to_owned(),
-            )
-        })?;
-    let stripped = strip_optional_json_fence(content);
+            ));
+        }
+    };
+    let stripped = strip_optional_json_fence(&content_owned);
     serde_json::from_str::<Value>(stripped).map_err(|e| {
         GatewayError::SchemaValidationFailed(format!(
             "extract LLM message content is not valid JSON: {e}"
@@ -2278,5 +2737,171 @@ mod tests {
             LlmExtractorConfig::new("http://127.0.0.1:8080/v1/chat/completions", "gpt-4o-mini")
                 .expect("parse");
         assert!(LlmStructuredExtractor::new(lo_cfg).is_err());
+    }
+
+    #[test]
+    fn utf8_boundaries_and_rfc3339_calendar_validation_never_panic() {
+        assert!(!validate_format("date-time", "aéééééééééé"));
+        assert!(!validate_format("date", "2026-01-0é"));
+        assert!(!validate_format("date", "2026-02-31"));
+        assert!(!validate_format("date", "2026-02-29"));
+        assert!(validate_format("date", "2024-02-29"));
+        assert!(!validate_format("date-time", "2026-01-01Txx:yy:zzZ"));
+        assert!(!validate_format("date-time", "2026-01-01T25:00:00Z"));
+        assert!(!validate_format("date-time", "2026-01-01T12:00:00"));
+        assert!(validate_format("date-time", "2026-01-01T12:00:00Z"));
+        assert!(validate_format(
+            "date-time",
+            "2026-01-01T12:00:00.123+05:30"
+        ));
+
+        let mut ev = ExtractionEvidence::default();
+        extract_json_ld_from_html(
+            r#"<script type="application/ld+json">{"name":"Acme"}</scripté<script type="application/ld+json">{"sku":"X1"}</script>"#,
+            &mut ev,
+        );
+        assert_eq!(ev.json_ld_values.get("name"), Some(&json!("Acme")));
+    }
+
+    #[test]
+    fn ref_siblings_property_named_ref_and_scan_bounds_enforced() {
+        let s_sib = json!({
+            "$defs": { "price": { "type": "number", "maximum": 1000 } },
+            "$ref": "#/$defs/price",
+            "minimum": 100
+        });
+        let c_sib = CompiledSchema::compile(&s_sib).expect("compile $ref with siblings");
+        assert!(c_sib.validate(&json!(250)).valid);
+        assert!(!c_sib.validate(&json!(5)).valid);
+        assert!(!c_sib.validate(&json!(5000)).valid);
+
+        let s_prop = json!({
+            "type": "object",
+            "properties": {
+                "$ref": { "type": "string" },
+                "literal": { "const": { "$ref": "https://example.com/ok" } }
+            },
+            "required": ["$ref"]
+        });
+        let c_prop = CompiledSchema::compile(&s_prop).expect("property named $ref must compile");
+        assert!(c_prop.validate(&json!({ "$ref": "abc" })).valid);
+
+        let s_evil_def = json!({
+            "$defs": { "unused": { "$ref": "http://169.254.169.254/latest/meta-data/" } },
+            "type": "object"
+        });
+        assert!(CompiledSchema::compile(&s_evil_def).is_err());
+
+        let big_enum: Vec<Value> = (0..5_000).map(|i| json!(i)).collect();
+        assert!(CompiledSchema::compile(&json!({ "enum": big_enum })).is_err());
+    }
+
+    #[test]
+    fn draft_2020_12_dependent_required_pattern_props_if_then_else_numeric_eq_and_large_unique() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "kind": { "type": "string" },
+                "card": { "type": "string" },
+                "billing": { "type": "string" },
+                "amount": { "type": "number", "multipleOf": 0.01 },
+                "code": { "enum": [1, 2, 3] },
+                "items": { "type": "array", "uniqueItems": true }
+            },
+            "patternProperties": {
+                "^x_[a-z]+$": { "type": "integer", "minimum": 1 }
+            },
+            "dependentRequired": {
+                "card": ["billing"]
+            },
+            "additionalProperties": false,
+            "if": {
+                "properties": { "kind": { "const": "pro" } },
+                "required": ["kind"]
+            },
+            "then": {
+                "required": ["amount"]
+            },
+            "else": {
+                "properties": { "amount": { "maximum": 10 } }
+            }
+        });
+        let compiled = CompiledSchema::compile(&schema).expect("compile draft 2020-12");
+
+        let ok_val = json!({
+            "kind": "pro",
+            "card": "4111",
+            "billing": "123 Main",
+            "amount": 1_000_000.03,
+            "code": 1.0,
+            "x_rank": 5
+        });
+        assert!(
+            compiled.validate(&ok_val).valid,
+            "{:?}",
+            compiled.validate(&ok_val)
+        );
+
+        let mut big_arr: Vec<Value> = (0..600).map(|i| json!(i)).collect();
+        big_arr.push(json!(599));
+        let bad_val = json!({
+            "kind": "pro",
+            "card": "4111",
+            "x_rank": 0,
+            "unknown": true,
+            "items": big_arr
+        });
+        let rep = compiled.validate(&bad_val);
+        assert!(!rep.valid);
+        assert!(rep.errors.iter().any(|e| e.message.contains("billing")));
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.message.contains("additional property"))
+        );
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.message.contains("duplicate items at indices 599 and 600"))
+        );
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.message.contains("missing required property `amount`"))
+        );
+
+        let u_compiled =
+            CompiledSchema::compile(&json!({ "type": "array", "uniqueItems": true })).expect("c");
+        assert!(!u_compiled.validate(&json!([1, 1.0])).valid);
+        assert!(u_compiled.validate(&json!([1, "1", true])).valid);
+
+        let bad_pp = json!({
+            "type": "object",
+            "patternProperties": { "((a{100}){100}){10}": { "type": "string" } }
+        });
+        assert!(CompiledSchema::compile(&bad_pp).is_err());
+
+        let refusal = json!({ "choices": [{ "message": { "refusal": "policy declined" } }] });
+        let err = extract_json_from_openai_envelope(&refusal).expect_err("must fail on refusal");
+        assert_eq!(err.error_code(), "SCHEMA_VALIDATION_FAILED");
+        assert!(err.to_string().contains("policy declined"));
+
+        let parts = json!({
+            "choices": [{
+                "message": {
+                    "content": [{ "type": "text", "text": "{\"ok\":true}" }]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_json_from_openai_envelope(&parts).expect("parts"),
+            json!({ "ok": true })
+        );
+
+        // Large non-multiples must NOT slip past multipleOf floating-point tolerance.
+        let m_schema =
+            CompiledSchema::compile(&json!({ "type": "number", "multipleOf": 0.01 })).expect("m");
+        assert!(m_schema.validate(&json!(1_000_000.03)).valid);
+        assert!(!m_schema.validate(&json!(10_000_000_000.005)).valid);
     }
 }

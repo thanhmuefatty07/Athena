@@ -868,6 +868,10 @@ impl GatewayHttpHandle {
     pub async fn shutdown(mut self) {
         self.state.mcp_state.begin_drain();
         self.shutdown_token.cancel();
+        self.state
+            .crawl_jobs
+            .drain_on_shutdown(std::time::Duration::from_secs(3))
+            .await;
         if let Some(hb) = self.heartbeat_handle.take() {
             hb.abort();
         }

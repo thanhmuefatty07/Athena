@@ -1915,3 +1915,366 @@ async fn phase4_edge_cases_auto_async_webhook_no_redirect_crawl_delay_cursor_and
     gw.shutdown().await;
     site_handle.abort();
 }
+
+#[tokio::test]
+async fn phase4_review_post_redirect_exclude_paths_shutdown_drain_persist_race_and_zero_hydrate() {
+    let tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-p4-review", current_unix_secs());
+
+    // 1. Site with same-host 302 `/public` -> `/admin/secret`, normal `/ok`, and slow `/slow/*`
+    let app = Router::new()
+        .route(
+            "/robots.txt",
+            get(|| async { (StatusCode::OK, [("content-type", "text/plain")], "User-agent: *\nAllow: /\n") }),
+        )
+        .route(
+            "/",
+            get(|| async {
+                Html("<!doctype html><html><head><title>Root</title></head><body><main><h1>Root</h1><p>Hub with redirect bypass test.</p><a href=\"/ok\">OK</a> <a href=\"/public\">Public Redirect</a></main></body></html>")
+            }),
+        )
+        .route(
+            "/ok",
+            get(|| async {
+                Html("<!doctype html><html><head><title>OK</title></head><body><main><h1>OK Page</h1><p>Allowed page content.</p></main></body></html>")
+            }),
+        )
+        .route("/public", get(|| async { Redirect::temporary("/admin/secret") }))
+        .route(
+            "/admin/secret",
+            get(|| async {
+                Html("<!doctype html><html><head><title>Admin Secret</title></head><body><main><h1>TOP SECRET ADMIN</h1><p>Must never be crawled when excludePaths has /admin.</p></main></body></html>")
+            }),
+        )
+        .route(
+            "/slow-hub",
+            get(|| async {
+                let mut links = String::new();
+                for i in 0..80 {
+                    links.push_str(&format!("<a href=\"/slow/{i}\">S{i}</a> "));
+                }
+                Html(format!("<!doctype html><html><head><title>Slow Hub</title></head><body><main><h1>Slow</h1><p>Paced hub.</p>{links}</main></body></html>"))
+            }),
+        )
+        .route(
+            "/slow/{id}",
+            get(|AxumPath(id): AxumPath<usize>| async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Html(format!("<!doctype html><html><head><title>Slow {id}</title></head><body><main><h1>Slow {id}</h1><p>Slow content {id}.</p></main></body></html>"))
+            }),
+        )
+        .route(
+            "/slow-hook",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                (StatusCode::OK, "too slow")
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind review");
+    let site_addr = listener.local_addr().expect("addr");
+    let site_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let jobs_dir = tmp_dir.path().join("review-jobs");
+
+    let gw = start_gateway(
+        build_loopback_engine(None, None),
+        Some(jobs_dir.clone()),
+        Some(SsrfPolicy::loopback_for_tests(false)),
+    )
+    .await;
+
+    // 1a. Reject > 64 excludePaths with 400
+    let too_many_excludes: Vec<String> = (0..65).map(|i| format!("/e{i}")).collect();
+    let (st_65, _, _) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/crawl",
+        &tok,
+        Some(&json!({
+            "url": format!("http://{site_addr}/"),
+            "limit": 5,
+            "excludePaths": too_many_excludes
+        })),
+    )
+    .await;
+    assert_eq!(st_65, 400, ">64 excludePaths must return 400");
+
+    // 1b. Post-redirect excludePaths blocks same-host 302 `/public` -> `/admin/secret`
+    let (st_ex, _, ex_q) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/crawl",
+        &tok,
+        Some(&json!({
+            "url": format!("http://{site_addr}/"),
+            "limit": 10,
+            "maxDepth": 2,
+            "async": true,
+            "excludePaths": ["/admin"]
+        })),
+    )
+    .await;
+    assert_eq!(st_ex, 202);
+    let ex_id = ex_q["id"].as_str().expect("id").to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ex_done = loop {
+        let (st, _, j) =
+            http_request(gw.addr, "GET", &format!("/v2/crawl/{ex_id}"), &tok, None).await;
+        assert_eq!(st, 200);
+        if j["status"] == "completed" {
+            break j;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "excludePaths crawl timed out: {j}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let ex_docs = ex_done["data"].as_array().expect("data");
+    assert_eq!(
+        ex_docs.len(),
+        2,
+        "expected only / and /ok, got: {ex_docs:?}"
+    );
+    for doc in ex_docs {
+        let src = doc["metadata"]["sourceURL"].as_str().unwrap_or("");
+        assert!(
+            !src.contains("/admin"),
+            "same-host 302 leaked excluded path: {src}"
+        );
+    }
+
+    // 2. Concurrent DELETE cancellation vs periodic persistence on --jobs-dir:
+    //    disk snapshot MUST stay terminal `cancelled` after restart (never clobbered to `running`).
+    let (st_c_enq, _, c_q) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/crawl",
+        &tok,
+        Some(&json!({
+            "url": format!("http://{site_addr}/slow-hub"),
+            "limit": 80,
+            "maxDepth": 2,
+            "concurrency": 4,
+            "async": true
+        })),
+    )
+    .await;
+    assert_eq!(st_c_enq, 202);
+    let cancel_job_id = c_q["id"].as_str().expect("id").to_owned();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (st_del, _, del_body) = http_request(
+        gw.addr,
+        "DELETE",
+        &format!("/v2/crawl/{cancel_job_id}"),
+        &tok,
+        None,
+    )
+    .await;
+    assert_eq!(st_del, 200);
+    assert_eq!(del_body["status"], "cancelled");
+
+    // 3. Mid-flight daemon shutdown with slow 10s webhook MUST drain promptly (<2s),
+    //    NOT stall on outbound webhook delivery, and persist terminal `failed` status.
+    let (st_sd_enq, _, sd_q) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/crawl",
+        &tok,
+        Some(&json!({
+            "url": format!("http://{site_addr}/slow-hub"),
+            "limit": 80,
+            "maxDepth": 2,
+            "concurrency": 4,
+            "async": true,
+            "webhook": {
+                "url": format!("http://{site_addr}/slow-hook"),
+                "secret": "shutdown-secret-123456"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_sd_enq, 202);
+    let shutdown_job_id = sd_q["id"].as_str().expect("id").to_owned();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let sd_started = Instant::now();
+    gw.shutdown().await;
+    let sd_elapsed = sd_started.elapsed();
+    assert!(
+        sd_elapsed < Duration::from_secs(2),
+        "daemon shutdown must drain crawl workers promptly without stalling on slow webhook (took {sd_elapsed:?})"
+    );
+
+    // Restart fresh gateway 2 with same --jobs-dir and verify both jobs persisted cleanly.
+    let gw2 = start_gateway(
+        build_loopback_engine(None, None),
+        Some(jobs_dir.clone()),
+        None,
+    )
+    .await;
+
+    let (st_c_rec, _, c_rec) = http_request(
+        gw2.addr,
+        "GET",
+        &format!("/v2/crawl/{cancel_job_id}"),
+        &tok,
+        None,
+    )
+    .await;
+    assert_eq!(st_c_rec, 200);
+    assert_eq!(
+        c_rec["status"], "cancelled",
+        "cancelled job MUST remain cancelled across restart (no stale running overwrite): {c_rec}"
+    );
+
+    let (st_sd_rec, _, sd_rec) = http_request(
+        gw2.addr,
+        "GET",
+        &format!("/v2/crawl/{shutdown_job_id}"),
+        &tok,
+        None,
+    )
+    .await;
+    assert_eq!(st_sd_rec, 200);
+    assert_eq!(
+        sd_rec["status"], "failed",
+        "mid-flight job interrupted by shutdown must persist as failed: {sd_rec}"
+    );
+    assert!(
+        sd_rec["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("shutdown") || e.contains("restart")),
+        "expected shutdown/restart error message: {sd_rec}"
+    );
+    gw2.shutdown().await;
+
+    // 4. POST /v2/search with scrapeOptions.maxResults = 0 hydrates 0 hits
+    let (mock_addr, mock_handle) = spawn_mock_search_and_docs_server().await;
+    let exa_cfg = ExaSearchConfig {
+        api_key: RedactedSecret::new("exa-test-key-secret".to_owned()).expect("key"),
+        endpoint_url: Url::parse(&format!("http://{mock_addr}/exa/search")).expect("url"),
+        cost_usd_micro: 5_000,
+        max_response_bytes: 1024 * 1024,
+        timeout: Duration::from_secs(5),
+        ssrf_policy: Some(SsrfPolicy::loopback_for_tests(false)),
+    };
+    let search_prov: Arc<dyn athena_core::SearchProvider> =
+        Arc::new(ExaSearchProvider::new(exa_cfg).expect("exa"));
+    let gw_search = start_gateway(build_loopback_engine(Some(search_prov), None), None, None).await;
+    let (st_z, _, z_json) = http_request(
+        gw_search.addr,
+        "POST",
+        "/v2/search",
+        &tok,
+        Some(&json!({
+            "query": "rust zero hydrate",
+            "limit": 3,
+            "scrapeOptions": {
+                "maxResults": 0,
+                "formats": ["markdown"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_z, 200, "search maxResults=0 failed: {z_json}");
+    assert_eq!(z_json["hydratedCount"].as_u64(), Some(0));
+    assert_eq!(z_json["hydrationErrors"].as_u64(), Some(0));
+    assert!(
+        z_json["data"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .all(|item| item.get("scraped").is_none()),
+        "maxResults=0 must not scrape any hit: {z_json}"
+    );
+    gw_search.shutdown().await;
+    mock_handle.abort();
+
+    // 5. BYO LLM upstream 500 => 502 BAD_GATEWAY; refusal => 422 SCHEMA_VALIDATION_FAILED
+    let err_llm_app = Router::new()
+        .route(
+            "/err500/v1/chat/completions",
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "upstream boom") }),
+        )
+        .route(
+            "/refuse/v1/chat/completions",
+            post(|| async {
+                axum::Json(json!({
+                    "choices": [{
+                        "message": { "refusal": "cannot extract private data" }
+                    }]
+                }))
+            }),
+        );
+    let llm_l = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind llm err");
+    let llm_addr = llm_l.local_addr().expect("addr");
+    let llm_h = tokio::spawn(async move {
+        let _ = axum::serve(llm_l, err_llm_app).await;
+    });
+
+    let llm_500 = Arc::new(
+        LlmStructuredExtractor::new(
+            LlmExtractorConfig::new(&format!("http://{llm_addr}/err500/v1"), "gpt-4o-mini")
+                .expect("cfg")
+                .with_ssrf_policy(SsrfPolicy::loopback_for_tests(false)),
+        )
+        .expect("llm500"),
+    );
+    let gw_500 = start_gateway(build_loopback_engine(None, Some(llm_500)), None, None).await;
+    let (st_502, _, body_502) = http_request(
+        gw_500.addr,
+        "POST",
+        "/v2/extract",
+        &tok,
+        Some(&json!({
+            "html": "<main><p>hello</p></main>",
+            "extractionMode": "llm",
+            "schema": { "type": "object", "properties": { "a": { "type": "string" } } }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_502, 502,
+        "LLM 500 must map to 502 Bad Gateway: {body_502}"
+    );
+    assert_eq!(body_502["error"]["code"], "BAD_GATEWAY");
+    gw_500.shutdown().await;
+
+    let llm_ref = Arc::new(
+        LlmStructuredExtractor::new(
+            LlmExtractorConfig::new(&format!("http://{llm_addr}/refuse/v1"), "gpt-4o-mini")
+                .expect("cfg")
+                .with_ssrf_policy(SsrfPolicy::loopback_for_tests(false)),
+        )
+        .expect("llmref"),
+    );
+    let gw_ref = start_gateway(build_loopback_engine(None, Some(llm_ref)), None, None).await;
+    let (st_422, _, body_422) = http_request(
+        gw_ref.addr,
+        "POST",
+        "/v2/extract",
+        &tok,
+        Some(&json!({
+            "html": "<main><p>hello</p></main>",
+            "extractionMode": "llm",
+            "schema": { "type": "object", "properties": { "a": { "type": "string" } } }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_422, 422,
+        "LLM refusal must fail closed with 422: {body_422}"
+    );
+    assert_eq!(body_422["error"]["code"], "SCHEMA_VALIDATION_FAILED");
+    gw_ref.shutdown().await;
+
+    llm_h.abort();
+    site_handle.abort();
+}

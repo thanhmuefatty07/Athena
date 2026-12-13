@@ -627,9 +627,11 @@ pub fn build_search_provider_from_config(
             let mut cfg = ExaSearchConfig::from_env(key_env)?;
             cfg.timeout = eff_timeout;
             if let Some(ref ep) = eff.search_endpoint {
-                cfg.endpoint_url = url::Url::parse(ep).map_err(|e| {
+                let mut parsed = url::Url::parse(ep).map_err(|e| {
                     GatewayError::InvalidRequest(format!("invalid --search-endpoint: {e}"))
                 })?;
+                parsed.set_fragment(None);
+                cfg.endpoint_url = parsed;
             }
             Arc::new(ExaSearchProvider::new(cfg)?)
         }
@@ -642,9 +644,11 @@ pub fn build_search_provider_from_config(
             let mut cfg = BraveSearchConfig::from_env(key_env)?;
             cfg.timeout = eff_timeout;
             if let Some(ref ep) = eff.search_endpoint {
-                cfg.endpoint_url = url::Url::parse(ep).map_err(|e| {
+                let mut parsed = url::Url::parse(ep).map_err(|e| {
                     GatewayError::InvalidRequest(format!("invalid --search-endpoint: {e}"))
                 })?;
+                parsed.set_fragment(None);
+                cfg.endpoint_url = parsed;
             }
             Arc::new(BraveSearchProvider::new(cfg)?)
         }
@@ -672,9 +676,11 @@ pub fn build_search_provider_from_config(
             let mut cfg = TavilySearchConfig::from_env(key_env)?;
             cfg.timeout = eff_timeout;
             if let Some(ref ep) = eff.search_endpoint {
-                cfg.endpoint_url = url::Url::parse(ep).map_err(|e| {
+                let mut parsed = url::Url::parse(ep).map_err(|e| {
                     GatewayError::InvalidRequest(format!("invalid --search-endpoint: {e}"))
                 })?;
+                parsed.set_fragment(None);
+                cfg.endpoint_url = parsed;
             }
             Arc::new(TavilySearchProvider::new(cfg)?)
         }

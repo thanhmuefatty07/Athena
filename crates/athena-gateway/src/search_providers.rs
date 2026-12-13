@@ -39,6 +39,7 @@ pub const DEFAULT_SEARXNG_COST_USD_MICRO: u64 = 0;
 pub const DEFAULT_TAVILY_COST_USD_MICRO: u64 = 8_000;
 
 pub const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SEARCH_COST_USD_MICRO: u64 = 1_000_000_000;
 pub const MAX_SEARCH_QUERY_CHARS: usize = 2_048;
 pub const MAX_SEARCH_SNIPPET_CHARS: usize = 2_048;
 pub const MAX_SEARCH_TITLE_CHARS: usize = 512;
@@ -81,6 +82,12 @@ fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn saturating_add_atomic(counter: &AtomicU64, delta: u64) {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_add(delta))
+    });
 }
 
 fn map_transport_err(provider: &str, err: TransportError) -> CoreError {
@@ -215,18 +222,18 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
 }
 
 fn normalize_domain(raw: &str) -> Option<String> {
-    let stripped = raw
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_matches('.')
-        .to_ascii_lowercase();
+    let lower = raw.trim().to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(&lower);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let stripped = host_part.trim_matches('.').to_owned();
     if stripped.is_empty()
         || stripped
             .bytes()
@@ -293,55 +300,115 @@ fn sanitize_hit_url(raw: &str) -> Option<Url> {
     Some(parsed)
 }
 
-/// Parses ISO-8601 `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS...` timestamps into Unix milliseconds
-/// without adding external date/time crates.
+fn parse_ascii_digits(b: &[u8], start: usize, len: usize) -> Option<u32> {
+    let slice = b.get(start..start.checked_add(len)?)?;
+    let mut acc = 0u32;
+    for &ch in slice {
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(ch - b'0'))?;
+    }
+    Some(acc)
+}
+
+pub(crate) const fn days_in_gregorian_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parses ISO-8601 / RFC 3339 `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]` timestamps
+/// into Unix milliseconds using pure ASCII byte arithmetic (never slices UTF-8 mid-codepoint).
 #[must_use]
 pub(crate) fn parse_iso8601_unix_ms(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    if s.len() < 10 {
+    let b = raw.trim().as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' {
-        return None;
-    }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let year = i64::from(parse_ascii_digits(b, 0, 4)?);
+    let month = parse_ascii_digits(b, 5, 2)?;
+    let day = parse_ascii_digits(b, 8, 2)?;
+    let max_day = days_in_gregorian_month(year, month);
+    if !(1970..=9999).contains(&year) || max_day == 0 || day < 1 || day > max_day {
         return None;
     }
 
-    let (hour, min, sec) = if s.len() >= 19 && matches!(b[10], b'T' | b't' | b' ') {
+    let (hour, min, sec, tz_offset_secs) = if b.len() == 10 {
+        (0i64, 0i64, 0i64, 0i64)
+    } else if b.len() >= 19 && matches!(b[10], b'T' | b't' | b' ') {
         if b[13] != b':' || b[16] != b':' {
             return None;
         }
-        let h: u32 = s[11..13].parse().ok()?;
-        let m: u32 = s[14..16].parse().ok()?;
-        let sc: u32 = s[17..19].parse().ok()?;
+        let h = parse_ascii_digits(b, 11, 2)?;
+        let m = parse_ascii_digits(b, 14, 2)?;
+        let sc = parse_ascii_digits(b, 17, 2)?;
         if h > 23 || m > 59 || sc > 60 {
             return None;
         }
-        (h as i64, m as i64, sc.min(59) as i64)
+        let mut idx = 19usize;
+        if b.get(idx) == Some(&b'.') {
+            idx += 1;
+            let frac_start = idx;
+            while idx < b.len() && b[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == frac_start {
+                return None;
+            }
+        }
+        let tz_secs = match b.get(idx..) {
+            None | Some(b"") | Some(b"Z") | Some(b"z") => 0i64,
+            Some(rest) if rest.len() == 6 && matches!(rest[0], b'+' | b'-') && rest[3] == b':' => {
+                let oh = parse_ascii_digits(rest, 1, 2)?;
+                let om = parse_ascii_digits(rest, 4, 2)?;
+                if oh > 23 || om > 59 {
+                    return None;
+                }
+                let mag = i64::from(oh) * 3_600 + i64::from(om) * 60;
+                if rest[0] == b'+' { mag } else { -mag }
+            }
+            Some(rest) if rest.len() == 5 && matches!(rest[0], b'+' | b'-') => {
+                let oh = parse_ascii_digits(rest, 1, 2)?;
+                let om = parse_ascii_digits(rest, 3, 2)?;
+                if oh > 23 || om > 59 {
+                    return None;
+                }
+                let mag = i64::from(oh) * 3_600 + i64::from(om) * 60;
+                if rest[0] == b'+' { mag } else { -mag }
+            }
+            _ => return None,
+        };
+        (i64::from(h), i64::from(m), i64::from(sc.min(59)), tz_secs)
     } else {
-        (0i64, 0i64, 0i64)
+        return None;
     };
 
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
-    let m = month as i64;
-    let d = day as i64;
+    let m = i64::from(month);
+    let d = i64::from(day);
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     if days < 0 {
         return None;
     }
-    let total_secs = days
+    let local_secs = days
         .checked_mul(86_400)?
-        .checked_add(hour * 3600 + min * 60 + sec)?;
-    u64::try_from(total_secs).ok()?.checked_mul(1_000)
+        .checked_add(hour * 3_600 + min * 60 + sec)?;
+    let utc_secs = local_secs.checked_sub(tz_offset_secs)?;
+    u64::try_from(utc_secs).ok()?.checked_mul(1_000)
 }
 
 fn format_unix_secs_iso8601_utc(unix_secs: u64) -> String {
@@ -573,10 +640,11 @@ impl SearchProvider for ExaSearchProvider {
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .map_or(self.config.cost_usd_micro, |usd| {
-                    (usd * 1_000_000.0).round() as u64
+                    (usd * 1_000_000.0)
+                        .min(MAX_SEARCH_COST_USD_MICRO as f64)
+                        .round() as u64
                 });
-            self.total_cost_usd_micro
-                .fetch_add(cost_micro, Ordering::AcqRel);
+            saturating_add_atomic(&self.total_cost_usd_micro, cost_micro);
 
             let mut raw_items = Vec::new();
             if let Some(arr) = parsed.get("results").and_then(Value::as_array) {
@@ -643,6 +711,31 @@ impl SearchProvider for ExaSearchProvider {
 }
 
 // ---------------------------------------------------------------------------
+fn parse_brave_locale(raw: &str) -> (Option<String>, Option<String>) {
+    let parts: Vec<String> = raw
+        .trim()
+        .split(['-', '_'])
+        .map(|p| {
+            p.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(8)
+                .collect::<String>()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    let lang = parts
+        .first()
+        .filter(|s| (2..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(|s| s.to_ascii_lowercase());
+    let country = parts
+        .iter()
+        .skip(1)
+        .rev()
+        .find(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(|s| s.to_ascii_uppercase());
+    (lang, country)
+}
+
 // 2. BraveSearchProvider (`GET https://api.search.brave.com/res/v1/web/search`)
 // ---------------------------------------------------------------------------
 
@@ -718,7 +811,13 @@ impl SearchProvider for BraveSearchProvider {
     fn search<'a>(&'a self, request: SearchRequest) -> BoxFuture<'a, CoreResult<SearchResponse>> {
         Box::pin(async move {
             let query = validate_search_request(&request)?;
-            let count = request.limit.clamp(1, 20);
+            let has_domain_filters =
+                !request.allowed_domains.is_empty() || !request.excluded_domains.is_empty();
+            let count = if has_domain_filters {
+                20
+            } else {
+                request.limit.clamp(1, 20)
+            };
             let started = Instant::now();
 
             let mut url = self.config.endpoint_url.clone();
@@ -727,21 +826,12 @@ impl SearchProvider for BraveSearchProvider {
                 pairs.append_pair("q", &query);
                 pairs.append_pair("count", &count.to_string());
                 if let Some(ref locale) = request.locale {
-                    let clean: String = locale
-                        .trim()
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                        .take(16)
-                        .collect();
-                    if let Some((lang, rest)) = clean.split_once(['-', '_']) {
-                        if !lang.is_empty() {
-                            pairs.append_pair("search_lang", &lang.to_ascii_lowercase());
-                        }
-                        if !rest.is_empty() {
-                            pairs.append_pair("country", &rest.to_ascii_uppercase());
-                        }
-                    } else if !clean.is_empty() {
-                        pairs.append_pair("search_lang", &clean.to_ascii_lowercase());
+                    let (lang, country) = parse_brave_locale(locale);
+                    if let Some(l) = lang {
+                        pairs.append_pair("search_lang", &l);
+                    }
+                    if let Some(c) = country {
+                        pairs.append_pair("country", &c);
                     }
                 }
                 if let Some(window_s) = request.freshness_window_secs
@@ -796,8 +886,7 @@ impl SearchProvider for BraveSearchProvider {
             })?;
 
             let cost_micro = self.config.cost_usd_micro;
-            self.total_cost_usd_micro
-                .fetch_add(cost_micro, Ordering::AcqRel);
+            saturating_add_atomic(&self.total_cost_usd_micro, cost_micro);
 
             let mut raw_items = Vec::new();
             if let Some(arr) = parsed.pointer("/web/results").and_then(Value::as_array) {
@@ -867,6 +956,7 @@ pub struct SearxngSearchConfig {
 
 impl SearxngSearchConfig {
     pub fn new(mut endpoint_url: Url) -> GatewayResult<Self> {
+        endpoint_url.set_fragment(None);
         if endpoint_url.path().is_empty() || endpoint_url.path() == "/" {
             endpoint_url.set_path("/search");
         }
@@ -1005,8 +1095,7 @@ impl SearchProvider for SearxngSearchProvider {
             })?;
 
             let cost_micro = self.config.cost_usd_micro;
-            self.total_cost_usd_micro
-                .fetch_add(cost_micro, Ordering::AcqRel);
+            saturating_add_atomic(&self.total_cost_usd_micro, cost_micro);
 
             let mut raw_items = Vec::new();
             if let Some(arr) = parsed.get("results").and_then(Value::as_array) {
@@ -1203,8 +1292,7 @@ impl SearchProvider for TavilySearchProvider {
             })?;
 
             let cost_micro = self.config.cost_usd_micro;
-            self.total_cost_usd_micro
-                .fetch_add(cost_micro, Ordering::AcqRel);
+            saturating_add_atomic(&self.total_cost_usd_micro, cost_micro);
 
             let mut raw_items = Vec::new();
             if let Some(arr) = parsed.get("results").and_then(Value::as_array) {
@@ -1323,5 +1411,56 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("exa-super-secret-value-999"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn iso8601_handles_multibyte_utf8_calendar_bounds_and_timezones() {
+        // Multi-byte UTF-8 at byte slice boundaries MUST return None without panicking.
+        assert!(parse_iso8601_unix_ms("2026-01-0é").is_none());
+        assert!(parse_iso8601_unix_ms("2026-01-01T12:00:0é").is_none());
+        assert!(parse_iso8601_unix_ms("éééé-01-01T00:00:00Z").is_none());
+
+        // Exact Gregorian calendar bounds (leap vs non-leap years).
+        assert!(parse_iso8601_unix_ms("2024-02-29").is_some());
+        assert!(parse_iso8601_unix_ms("2026-02-29").is_none());
+        assert!(parse_iso8601_unix_ms("2026-02-31").is_none());
+        assert!(parse_iso8601_unix_ms("2026-04-31").is_none());
+
+        // Timezone offset normalization (+02:00 / -05:30 / fractional seconds).
+        let utc = parse_iso8601_unix_ms("2026-01-15T12:30:45Z").expect("utc");
+        assert_eq!(
+            parse_iso8601_unix_ms("2026-01-15T14:30:45+02:00"),
+            Some(utc)
+        );
+        assert_eq!(
+            parse_iso8601_unix_ms("2026-01-15T07:00:45-05:30"),
+            Some(utc)
+        );
+        assert_eq!(parse_iso8601_unix_ms("2026-01-15T12:30:45.789Z"), Some(utc));
+        assert!(parse_iso8601_unix_ms("2026-01-15T12:30:45+25:00").is_none());
+        assert!(parse_iso8601_unix_ms("2026-01-15T12:30:45garbage").is_none());
+    }
+
+    #[test]
+    fn normalize_domain_and_brave_locale_and_cost_saturation() {
+        assert_eq!(
+            normalize_domain("HTTPS://Example.COM:8443/docs?a=1").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            normalize_domain("HTTP://Sub.Example.Org./path").as_deref(),
+            Some("sub.example.org")
+        );
+        assert_eq!(
+            parse_brave_locale("zh-Hans-CN"),
+            (Some("zh".to_owned()), Some("CN".to_owned()))
+        );
+        assert_eq!(
+            parse_brave_locale("en_us"),
+            (Some("en".to_owned()), Some("US".to_owned()))
+        );
+        let counter = AtomicU64::new(u64::MAX - 5);
+        saturating_add_atomic(&counter, 100);
+        assert_eq!(counter.load(Ordering::Acquire), u64::MAX);
     }
 }

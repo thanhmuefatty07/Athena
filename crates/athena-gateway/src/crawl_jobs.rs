@@ -24,10 +24,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+use tokio::sync::Notify;
 use url::Url;
 
 pub const MAX_ASYNC_CRAWL_LIMIT: usize = 1_000;
@@ -48,6 +49,9 @@ const MAX_WEBHOOK_CUSTOM_HEADERS: usize = 16;
 const MAX_WEBHOOK_HEADER_NAME_LEN: usize = 128;
 const MAX_WEBHOOK_HEADER_VALUE_LEN: usize = 1_024;
 const MAX_WEBHOOK_SECRET_LEN: usize = 512;
+const MAX_WEBHOOK_EVENTS: usize = 16;
+const MAX_CRAWL_PATH_FILTERS: usize = 64;
+const MAX_CRAWL_PATH_FILTER_LEN: usize = 512;
 const MAX_PERSISTED_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CRAWL_DELAY_MS: u64 = 10_000;
 const SNAPSHOT_INTERVAL_PAGES: usize = 20;
@@ -124,7 +128,7 @@ impl CrawlJobStatus {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CrawlWebhookRequest {
     pub url: String,
     #[serde(default)]
@@ -133,6 +137,17 @@ pub struct CrawlWebhookRequest {
     pub secret: Option<String>,
     #[serde(default)]
     pub events: Vec<String>,
+}
+
+impl std::fmt::Debug for CrawlWebhookRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrawlWebhookRequest")
+            .field("url", &self.url)
+            .field("headers_count", &self.headers.len())
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("events", &self.events)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -249,9 +264,9 @@ pub fn validate_webhook_headers(
                 "webhook header `{k}` value exceeds max {MAX_WEBHOOK_HEADER_VALUE_LEN} bytes"
             )));
         }
-        if v.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        if v.bytes().any(|b| !(0x20..0x7F).contains(&b)) {
             return Err(GatewayError::InvalidRequest(format!(
-                "webhook header `{k}` value contains forbidden control/CRLF characters"
+                "webhook header `{k}` value contains forbidden control, CRLF, or non-ASCII characters"
             )));
         }
         let lc = k.to_ascii_lowercase();
@@ -263,6 +278,8 @@ pub fn validate_webhook_headers(
                 | "connection"
                 | "keep-alive"
                 | "upgrade"
+                | "expect"
+                | "content-encoding"
                 | "proxy-authorization"
                 | "proxy-connection"
                 | "te"
@@ -358,12 +375,23 @@ pub async fn validate_webhook_target(
     default_secret: &[u8],
 ) -> GatewayResult<ValidatedWebhookTarget> {
     let headers = validate_webhook_headers(&input.headers)?;
+    if input.events.len() > MAX_WEBHOOK_EVENTS {
+        return Err(GatewayError::InvalidRequest(format!(
+            "webhook events count {} exceeds max {MAX_WEBHOOK_EVENTS}",
+            input.events.len()
+        )));
+    }
     let secret = match input.secret.as_deref() {
         Some(raw) => {
             if raw.len() > MAX_WEBHOOK_SECRET_LEN {
                 return Err(GatewayError::InvalidRequest(format!(
                     "webhook secret exceeds max {MAX_WEBHOOK_SECRET_LEN} bytes"
                 )));
+            }
+            if raw.trim().is_empty() || raw.bytes().any(|b| b.is_ascii_control()) {
+                return Err(GatewayError::InvalidRequest(
+                    "webhook secret must be non-empty and contain no control characters".to_owned(),
+                ));
             }
             RedactedSecret::new(raw.to_owned())?
         }
@@ -418,6 +446,28 @@ pub async fn deliver_webhook_with_retries(
     payload: &Value,
     tenant: &str,
 ) -> WebhookDeliveryStatus {
+    let never_cancel = CancellationToken::new();
+    deliver_webhook_with_retries_cancellable(
+        target,
+        ssrf_policy,
+        timeout,
+        event_name,
+        payload,
+        tenant,
+        &never_cancel,
+    )
+    .await
+}
+
+async fn deliver_webhook_with_retries_cancellable(
+    target: &ValidatedWebhookTarget,
+    ssrf_policy: &SsrfPolicy,
+    timeout: Duration,
+    event_name: &str,
+    payload: &Value,
+    tenant: &str,
+    shutdown: &CancellationToken,
+) -> WebhookDeliveryStatus {
     let body_bytes = match serde_json::to_vec(payload) {
         Ok(b) => b,
         Err(e) => {
@@ -431,11 +481,13 @@ pub async fn deliver_webhook_with_retries(
         }
     };
 
+    let effective_timeout = timeout.max(Duration::from_millis(500));
+
     // HardenedHttpTransport enforces SSRF DNS pinning, 0 redirects, bounded timeout & response bytes.
     let transport = HardenedHttpTransport::new(
         NetConfig {
             max_body_bytes: 64 * 1024,
-            request_timeout: timeout.max(Duration::from_millis(500)),
+            request_timeout: effective_timeout,
             accept_markdown: false,
             ..NetConfig::default()
         },
@@ -446,6 +498,16 @@ pub async fn deliver_webhook_with_retries(
     let mut last_error = None;
 
     for attempt in 1..=MAX_WEBHOOK_ATTEMPTS {
+        if shutdown.is_cancelled() {
+            return WebhookDeliveryStatus {
+                configured: true,
+                delivered: false,
+                attempts: attempt.saturating_sub(1),
+                last_status,
+                last_error: Some("webhook delivery aborted by daemon shutdown".to_owned()),
+            };
+        }
+
         let ts = now_unix_secs();
         let sig_hdr = sign_webhook_payload(target.secret.as_str().as_bytes(), ts, &body_bytes);
 
@@ -464,15 +526,26 @@ pub async fn deliver_webhook_with_retries(
             conditional_etag: None,
             conditional_last_modified: None,
             accept_markdown: false,
-            timeout_ms: timeout.as_millis() as u64,
+            timeout_ms: effective_timeout.as_millis() as u64,
             max_body_bytes: 64 * 1024,
             tenant_partition: tenant.to_owned(),
         };
 
-        match transport
-            .fetch_http_with_body(egress, Some(Bytes::from(body_bytes.clone())))
-            .await
-        {
+        let fetch_res = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                return WebhookDeliveryStatus {
+                    configured: true,
+                    delivered: false,
+                    attempts: attempt,
+                    last_status,
+                    last_error: Some("webhook delivery aborted by daemon shutdown".to_owned()),
+                };
+            }
+            r = transport.fetch_http_with_body(egress, Some(Bytes::from(body_bytes.clone()))) => r,
+        };
+
+        match fetch_res {
             Ok(resp) => {
                 last_status = Some(resp.status);
                 if (200..300).contains(&resp.status) {
@@ -532,7 +605,19 @@ pub async fn deliver_webhook_with_retries(
         }
 
         let backoff_ms = 100u64.saturating_mul(1u64 << (attempt - 1));
-        tokio::time::sleep(Duration::from_millis(backoff_ms.min(1_000))).await;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                return WebhookDeliveryStatus {
+                    configured: true,
+                    delivered: false,
+                    attempts: attempt,
+                    last_status,
+                    last_error: Some("webhook retry aborted by daemon shutdown".to_owned()),
+                };
+            }
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms.min(1_000))) => {}
+        }
     }
 
     WebhookDeliveryStatus {
@@ -565,6 +650,9 @@ fn check_secure_dir_unix(dir: &Path, meta: &fs::Metadata) -> GatewayResult<()> {
             dir.display()
         )));
     }
+    if (mode & 0o077) != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
     Ok(())
 }
 
@@ -587,10 +675,13 @@ pub fn ensure_secure_jobs_dir(dir: &Path) -> GatewayResult<()> {
         return Ok(());
     }
 
-    fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let meta = fs::symlink_metadata(dir)?;
         if meta.file_type().is_symlink() {
@@ -600,6 +691,10 @@ pub fn ensure_secure_jobs_dir(dir: &Path) -> GatewayResult<()> {
             )));
         }
         check_secure_dir_unix(dir, &meta)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
     }
     Ok(())
 }
@@ -646,6 +741,7 @@ fn persist_job_atomic(dir: &Path, job: &PersistedCrawlJob) -> GatewayResult<()> 
         let mut file = opts.open(&tmp_path)?;
         file.write_all(&bytes)?;
         file.flush()?;
+        file.sync_data()?;
         Ok(())
     })();
 
@@ -691,6 +787,15 @@ fn load_persisted_jobs(
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(expected_uid) = crate::uds::current_effective_uid()
+                && meta.uid() != expected_uid
+            {
+                continue;
+            }
         }
         let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
@@ -787,10 +892,33 @@ struct CrawlStoreInner {
     total_bytes: usize,
 }
 
+struct ActiveWorkerGuard {
+    active_workers: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle_notify.notify_waiters();
+        }
+    }
+}
+
+struct JobUpdateOutcome {
+    snapshot: Option<PersistedCrawlJob>,
+    should_persist: bool,
+    evicted_ids: Vec<String>,
+    byte_limit_hit: bool,
+}
+
 /// Bounded, tenant-isolated, optionally disk-persisted async crawl job manager.
 pub struct CrawlJobManager {
     config: CrawlJobStoreConfig,
-    inner: RwLock<CrawlStoreInner>,
+    inner: Arc<RwLock<CrawlStoreInner>>,
+    persist_lock: Arc<Mutex<()>>,
+    active_workers: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
     shutdown_token: CancellationToken,
 }
 
@@ -806,12 +934,19 @@ impl CrawlJobManager {
         if let Some(ref dir) = config.jobs_dir {
             let ttl_ms = config.ttl.as_millis() as u64;
             let loaded = load_persisted_jobs(dir, ttl_ms, config.max_jobs.max(1), now_unix_ms())?;
-            for job in loaded {
+            // Keep the NEWEST persisted jobs when enforcing `max_total_bytes` on restart.
+            let mut kept_newest_first = Vec::with_capacity(loaded.len());
+            for job in loaded.into_iter().rev() {
                 let bytes = estimate_job_bytes(&job);
                 if total_bytes.saturating_add(bytes) > config.max_total_bytes {
+                    remove_persisted_job_file(dir, &job.id);
                     continue;
                 }
                 total_bytes = total_bytes.saturating_add(bytes);
+                kept_newest_first.push((job, bytes));
+            }
+            kept_newest_first.reverse();
+            for (job, bytes) in kept_newest_first {
                 let id = job.id.clone();
                 order.push_back(id.clone());
                 jobs.insert(
@@ -827,11 +962,14 @@ impl CrawlJobManager {
 
         Ok(Self {
             config,
-            inner: RwLock::new(CrawlStoreInner {
+            inner: Arc::new(RwLock::new(CrawlStoreInner {
                 jobs,
                 order,
                 total_bytes,
-            }),
+            })),
+            persist_lock: Arc::new(Mutex::new(())),
+            active_workers: Arc::new(AtomicUsize::new(0)),
+            idle_notify: Arc::new(Notify::new()),
             shutdown_token,
         })
     }
@@ -846,16 +984,45 @@ impl CrawlJobManager {
         self.config.jobs_dir.as_deref()
     }
 
-    fn sweep_and_evict_locked(&self, guard: &mut CrawlStoreInner, incoming_bytes: usize) {
+    #[must_use]
+    pub fn active_worker_count(&self) -> usize {
+        self.active_workers.load(Ordering::Acquire)
+    }
+
+    /// Waits (up to `timeout`) for all spawned async crawl workers to exit and flush snapshots on shutdown.
+    pub async fn drain_on_shutdown(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.idle_notify.notified();
+            if self.active_workers.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn sweep_and_evict_locked(
+        &self,
+        guard: &mut CrawlStoreInner,
+        incoming_bytes: usize,
+        exclude_id: Option<&str>,
+    ) -> Vec<String> {
         let now_ms = now_unix_ms();
         let ttl_ms = self.config.ttl.as_millis() as u64;
+        let mut evicted = Vec::new();
 
-        // 1. Evict expired terminal jobs.
         let expired: Vec<String> = guard
             .jobs
             .iter()
-            .filter(|(_, rec)| {
-                rec.job.status.is_terminal()
+            .filter(|(id, rec)| {
+                exclude_id != Some(id.as_str())
+                    && rec.job.status.is_terminal()
                     && now_ms.saturating_sub(rec.job.updated_at_unix_ms) > ttl_ms
             })
             .map(|(id, _)| id.clone())
@@ -863,27 +1030,26 @@ impl CrawlJobManager {
         for id in expired {
             if let Some(removed) = guard.jobs.remove(&id) {
                 guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
-                if let Some(ref dir) = self.config.jobs_dir {
-                    remove_persisted_job_file(dir, &id);
-                }
+                evicted.push(id);
             }
         }
         guard.order.retain(|id| guard.jobs.contains_key(id));
 
-        // 2. Evict oldest terminal jobs while over count or byte ceiling.
         let max_jobs = self.config.max_jobs.max(1);
         let max_bytes = self.config.max_total_bytes.max(1024 * 1024);
-        while guard.jobs.len() >= max_jobs
+        let check_count = exclude_id.is_none();
+        while (check_count && guard.jobs.len() >= max_jobs)
             || guard.total_bytes.saturating_add(incoming_bytes) > max_bytes
         {
             let victim = guard
                 .order
                 .iter()
                 .find(|id| {
-                    guard
-                        .jobs
-                        .get(*id)
-                        .is_some_and(|rec| rec.job.status.is_terminal())
+                    exclude_id != Some(id.as_str())
+                        && guard
+                            .jobs
+                            .get(*id)
+                            .is_some_and(|rec| rec.job.status.is_terminal())
                 })
                 .cloned();
             let Some(id) = victim else {
@@ -891,12 +1057,12 @@ impl CrawlJobManager {
             };
             if let Some(removed) = guard.jobs.remove(&id) {
                 guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
-                if let Some(ref dir) = self.config.jobs_dir {
-                    remove_persisted_job_file(dir, &id);
-                }
+                evicted.push(id.clone());
             }
             guard.order.retain(|x| x != &id);
         }
+
+        evicted
     }
 
     /// Enqueues a validated async crawl job, spawns its bounded concurrent worker pool, and
@@ -905,12 +1071,30 @@ impl CrawlJobManager {
         self: &Arc<Self>,
         engine: Arc<GatewayEngine>,
         tenant_id: String,
-        params: AsyncCrawlParams,
+        mut params: AsyncCrawlParams,
     ) -> GatewayResult<String> {
-        let validated_webhook = match params.webhook {
-            Some(ref wh) => Some(
+        if params.include_paths.len() > MAX_CRAWL_PATH_FILTERS
+            || params.exclude_paths.len() > MAX_CRAWL_PATH_FILTERS
+        {
+            return Err(GatewayError::InvalidRequest(format!(
+                "includePaths and excludePaths each allow at most {MAX_CRAWL_PATH_FILTERS} entries"
+            )));
+        }
+        if params
+            .include_paths
+            .iter()
+            .chain(params.exclude_paths.iter())
+            .any(|p| p.len() > MAX_CRAWL_PATH_FILTER_LEN || p.bytes().any(|b| b.is_ascii_control()))
+        {
+            return Err(GatewayError::InvalidRequest(format!(
+                "crawl path filter entries must be <= {MAX_CRAWL_PATH_FILTER_LEN} bytes with no control characters"
+            )));
+        }
+
+        let validated_webhook = match params.webhook.take() {
+            Some(wh) => Some(
                 validate_webhook_target(
-                    wh,
+                    &wh,
                     &self.config.webhook_ssrf_policy,
                     &self.config.default_webhook_secret,
                 )
@@ -952,16 +1136,23 @@ impl CrawlJobManager {
         let approx_bytes = estimate_job_bytes(&job);
         let cancel_token = CancellationToken::new();
 
-        {
+        let evicted_ids = {
             let mut guard = self
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.sweep_and_evict_locked(&mut guard, approx_bytes);
-            if guard.jobs.len() >= self.config.max_jobs.max(1) {
+            let evicted = self.sweep_and_evict_locked(&mut guard, approx_bytes, None);
+            let max_jobs = self.config.max_jobs.max(1);
+            let max_bytes = self.config.max_total_bytes.max(1024 * 1024);
+            if guard.jobs.len() >= max_jobs {
                 return Err(GatewayError::PayloadTooLarge(format!(
                     "crawl job store at capacity ({} active jobs)",
                     self.config.max_jobs
+                )));
+            }
+            if guard.total_bytes.saturating_add(approx_bytes) > max_bytes {
+                return Err(GatewayError::PayloadTooLarge(format!(
+                    "crawl job store byte capacity ({max_bytes} bytes) exhausted"
                 )));
             }
             guard.total_bytes = guard.total_bytes.saturating_add(approx_bytes);
@@ -969,19 +1160,27 @@ impl CrawlJobManager {
             guard.jobs.insert(
                 id.clone(),
                 CrawlJobRecord {
-                    job: job.clone(),
+                    job,
                     approx_bytes,
                     cancel_token: cancel_token.clone(),
                 },
             );
-        }
+            evicted
+        };
 
-        self.persist_snapshot_async(job).await;
+        self.remove_evicted_files_async(evicted_ids).await;
+        self.persist_job_by_id_async(&id).await;
 
+        self.active_workers.fetch_add(1, Ordering::AcqRel);
+        let worker_guard = ActiveWorkerGuard {
+            active_workers: Arc::clone(&self.active_workers),
+            idle_notify: Arc::clone(&self.idle_notify),
+        };
         let manager = Arc::clone(self);
         let job_id = id.clone();
         let shutdown = self.shutdown_token.clone();
         tokio::spawn(async move {
+            let _guard = worker_guard;
             run_async_crawl_job(
                 manager,
                 engine,
@@ -1072,7 +1271,7 @@ impl CrawlJobManager {
                 "crawl job `{id}` not found"
             )));
         }
-        let snapshot_to_persist = {
+        let should_persist = {
             let mut guard = self
                 .inner
                 .write()
@@ -1093,14 +1292,14 @@ impl CrawlJobManager {
                 rec.job.status = CrawlJobStatus::Cancelled;
                 rec.job.updated_at_unix_ms = now_ms;
                 rec.job.finished_at_unix_ms = Some(now_ms);
-                Some(rec.job.clone())
+                true
             } else {
-                None
+                false
             }
         };
 
-        if let Some(snap) = snapshot_to_persist {
-            self.persist_snapshot_async(snap).await;
+        if should_persist {
+            self.persist_job_by_id_async(id).await;
         }
 
         let status = {
@@ -1121,17 +1320,66 @@ impl CrawlJobManager {
         }))
     }
 
-    async fn persist_snapshot_async(&self, job: PersistedCrawlJob) {
+    /// Serializes disk persistence under `persist_lock` and reads the latest live in-memory state
+    /// right before writing, eliminating stale snapshot overwrites and evicted-file resurrection.
+    async fn persist_job_by_id_async(&self, id: &str) {
         let Some(dir) = self.config.jobs_dir.clone() else {
             return;
         };
+        let inner = Arc::clone(&self.inner);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        let job_id = id.to_owned();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = persist_job_atomic(&dir, &job);
+            let _disk_guard = persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let latest = {
+                let guard = inner
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.jobs.get(&job_id).map(|rec| rec.job.clone())
+            };
+            match latest {
+                Some(job) => {
+                    let _ = persist_job_atomic(&dir, &job);
+                }
+                None => {
+                    remove_persisted_job_file(&dir, &job_id);
+                }
+            }
         })
         .await;
     }
 
-    fn update_job<F>(&self, id: &str, f: F) -> Option<PersistedCrawlJob>
+    async fn remove_evicted_files_async(&self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(dir) = self.config.jobs_dir.clone() else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _disk_guard = persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in ids {
+                let still_live = {
+                    let guard = inner
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.jobs.contains_key(&id)
+                };
+                if !still_live {
+                    remove_persisted_job_file(&dir, &id);
+                }
+            }
+        })
+        .await;
+    }
+
+    fn update_job<F>(&self, id: &str, f: F) -> Option<JobUpdateOutcome>
     where
         F: FnOnce(&mut PersistedCrawlJob) -> bool,
     {
@@ -1140,18 +1388,32 @@ impl CrawlJobManager {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let max_bytes = self.config.max_total_bytes.max(1024 * 1024);
-        let current_total = guard.total_bytes;
-        let (final_total, snapshot) = {
+
+        let (old_bytes, prev_data_len, should_persist, new_bytes, grew) = {
             let rec = guard.jobs.get_mut(id)?;
             let old_bytes = rec.approx_bytes;
             let prev_data_len = rec.job.data.len();
-            let should_snapshot = f(&mut rec.job);
+            let should_persist = f(&mut rec.job);
             rec.job.updated_at_unix_ms = now_unix_ms();
             let new_bytes = estimate_job_bytes(&rec.job);
-            let next_total = current_total
-                .saturating_sub(old_bytes)
-                .saturating_add(new_bytes);
-            let updated_total = if next_total > max_bytes && rec.job.data.len() > prev_data_len {
+            let grew = rec.job.data.len() > prev_data_len;
+            (old_bytes, prev_data_len, should_persist, new_bytes, grew)
+        };
+
+        let mut evicted_ids = Vec::new();
+        let delta = new_bytes.saturating_sub(old_bytes);
+        if grew && guard.total_bytes.saturating_add(delta) > max_bytes {
+            evicted_ids = self.sweep_and_evict_locked(&mut guard, delta, Some(id));
+        }
+
+        let current_total = guard.total_bytes;
+        let next_total = current_total
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+
+        let (final_total, byte_limit_hit, snapshot) = {
+            let rec = guard.jobs.get_mut(id)?;
+            if next_total > max_bytes && rec.job.data.len() > prev_data_len {
                 rec.job.data.pop();
                 rec.job.completed = rec.job.data.len();
                 rec.job.total = rec.job.data.len();
@@ -1160,17 +1422,22 @@ impl CrawlJobManager {
                 ));
                 let trimmed_bytes = estimate_job_bytes(&rec.job);
                 rec.approx_bytes = trimmed_bytes;
-                current_total
+                let trimmed_total = current_total
                     .saturating_sub(old_bytes)
-                    .saturating_add(trimmed_bytes)
+                    .saturating_add(trimmed_bytes);
+                (trimmed_total, true, Some(rec.job.clone()))
             } else {
                 rec.approx_bytes = new_bytes;
-                next_total
-            };
-            (updated_total, should_snapshot.then(|| rec.job.clone()))
+                (next_total, false, should_persist.then(|| rec.job.clone()))
+            }
         };
         guard.total_bytes = final_total;
-        snapshot
+        Some(JobUpdateOutcome {
+            snapshot,
+            should_persist: should_persist || byte_limit_hit,
+            evicted_ids,
+            byte_limit_hit,
+        })
     }
 }
 // ---------------------------------------------------------------------------
@@ -1186,6 +1453,7 @@ fn canonical_host_lc(url: &Url) -> String {
 
 fn is_same_host_safe_port(candidate: &Url, root: &Url, root_host: &str) -> bool {
     if !matches!(candidate.scheme(), "http" | "https")
+        || (root.scheme() == "https" && candidate.scheme() != "https")
         || !candidate.username().is_empty()
         || candidate.password().is_some()
         || canonical_host_lc(candidate) != root_host
@@ -1265,6 +1533,7 @@ async fn acquire_rate_permit_cancellable(
             }
         };
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return None,
             _ = shutdown.cancelled() => return None,
             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
@@ -1299,39 +1568,7 @@ async fn run_async_crawl_job(
             .map_or_else(String::new, |p| format!(":{p}"))
     );
 
-    if let Some(snap) = manager.update_job(&job_id, |j| {
-        if !j.status.is_terminal() {
-            j.status = CrawlJobStatus::Running;
-            true
-        } else {
-            false
-        }
-    }) {
-        manager.persist_snapshot_async(snap).await;
-    }
-
-    // Fetch robots.txt once for the root origin (bounded to MAX_ROBOTS_BYTES).
-    let robots_policy = {
-        let mut robots_url = root_url.clone();
-        robots_url.set_path("/robots.txt");
-        robots_url.set_query(None);
-        robots_url.set_fragment(None);
-        tokio::select! {
-            _ = cancel_token.cancelled() => None,
-            _ = shutdown_token.cancelled() => None,
-            res = engine.fetch_page_raw(robots_url.as_str(), &tenant_id, false) => {
-                match res {
-                    Ok(page) => {
-                        let bounded = &page.body[..page.body.len().min(MAX_ROBOTS_BYTES)];
-                        Some(RobotsTxtPolicy::from_http_response(page.status_code, bounded))
-                    }
-                    Err(_) => Some(RobotsTxtPolicy::from_http_response(404, b"")),
-                }
-            }
-        }
-    };
-
-    let Some(robots_policy) = robots_policy else {
+    if cancel_token.is_cancelled() {
         finalize_job_and_webhook(
             &manager,
             &job_id,
@@ -1339,9 +1576,92 @@ async fn run_async_crawl_job(
             CrawlJobStatus::Cancelled,
             None,
             validated_webhook.as_ref(),
+            &shutdown_token,
         )
         .await;
         return;
+    }
+    if shutdown_token.is_cancelled() {
+        finalize_job_on_shutdown(&manager, &job_id).await;
+        return;
+    }
+
+    if let Some(out) = manager.update_job(&job_id, |j| {
+        if !j.status.is_terminal() {
+            j.status = CrawlJobStatus::Running;
+            true
+        } else {
+            false
+        }
+    }) && out.should_persist
+    {
+        manager.persist_job_by_id_async(&job_id).await;
+    }
+
+    // Fetch robots.txt once for the root origin (bounded to MAX_ROBOTS_BYTES).
+    let robots_outcome: Option<Result<RobotsTxtPolicy, String>> = {
+        let mut robots_url = root_url.clone();
+        robots_url.set_path("/robots.txt");
+        robots_url.set_query(None);
+        robots_url.set_fragment(None);
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => None,
+            _ = shutdown_token.cancelled() => None,
+            res = engine.fetch_page_raw(robots_url.as_str(), &tenant_id, false) => {
+                match res {
+                    Ok(page) => {
+                        let same_origin = Url::parse(&page.final_url)
+                            .ok()
+                            .is_some_and(|u| is_same_host_safe_port(&u, &root_url, &root_host));
+                        if same_origin {
+                            let bounded = &page.body[..page.body.len().min(MAX_ROBOTS_BYTES)];
+                            Some(Ok(RobotsTxtPolicy::from_http_response(page.status_code, bounded)))
+                        } else {
+                            Some(Ok(RobotsTxtPolicy::from_http_response(404, b"")))
+                        }
+                    }
+                    Err(err @ (GatewayError::SsrfDenied(_) | GatewayError::Forbidden(_))) => {
+                        Some(Err(format!("robots.txt fetch denied: {err}")))
+                    }
+                    Err(_) => Some(Ok(RobotsTxtPolicy::from_http_response(404, b""))),
+                }
+            }
+        }
+    };
+
+    let robots_policy = match robots_outcome {
+        None => {
+            if cancel_token.is_cancelled() {
+                finalize_job_and_webhook(
+                    &manager,
+                    &job_id,
+                    &tenant_id,
+                    CrawlJobStatus::Cancelled,
+                    None,
+                    validated_webhook.as_ref(),
+                    &shutdown_token,
+                )
+                .await;
+            } else {
+                finalize_job_on_shutdown(&manager, &job_id).await;
+            }
+            return;
+        }
+        Some(Err(err_msg)) => {
+            finalize_job_and_webhook(
+                &manager,
+                &job_id,
+                &tenant_id,
+                CrawlJobStatus::Failed,
+                Some(err_msg),
+                validated_webhook.as_ref(),
+                &shutdown_token,
+            )
+            .await;
+            return;
+        }
+        Some(Ok(policy)) => policy,
     };
 
     let crawl_delay_ms = robots_policy.crawl_delay_ms;
@@ -1355,6 +1675,24 @@ async fn run_async_crawl_job(
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let mut visited: HashSet<String> = HashSet::new();
     let mut recorded_final_urls: HashSet<String> = HashSet::new();
+
+    if params
+        .exclude_paths
+        .iter()
+        .any(|p| root_url.path().starts_with(p))
+    {
+        finalize_job_and_webhook(
+            &manager,
+            &job_id,
+            &tenant_id,
+            CrawlJobStatus::Failed,
+            Some("root URL matched excludePaths".to_owned()),
+            validated_webhook.as_ref(),
+            &shutdown_token,
+        )
+        .await;
+        return;
+    }
 
     if robots_policy.is_allowed(&url_path_and_query(&root_url)) {
         let root_str = root_url.as_str().to_owned();
@@ -1372,6 +1710,7 @@ async fn run_async_crawl_job(
             CrawlJobStatus::Failed,
             Some("root URL disallowed by robots.txt".to_owned()),
             validated_webhook.as_ref(),
+            &shutdown_token,
         )
         .await;
         return;
@@ -1382,7 +1721,7 @@ async fn run_async_crawl_job(
     let mut in_flight = FuturesUnordered::new();
 
     loop {
-        if cancel_token.is_cancelled() || shutdown_token.is_cancelled() {
+        if cancel_token.is_cancelled() {
             in_flight.clear();
             finalize_job_and_webhook(
                 &manager,
@@ -1391,8 +1730,14 @@ async fn run_async_crawl_job(
                 CrawlJobStatus::Cancelled,
                 None,
                 validated_webhook.as_ref(),
+                &shutdown_token,
             )
             .await;
+            return;
+        }
+        if shutdown_token.is_cancelled() {
+            in_flight.clear();
+            finalize_job_on_shutdown(&manager, &job_id).await;
             return;
         }
 
@@ -1415,6 +1760,7 @@ async fn run_async_crawl_job(
                     return (target_url, depth, None);
                 };
                 let res = tokio::select! {
+                    biased;
                     _ = ctok.cancelled() => return (target_url, depth, None),
                     _ = stok.cancelled() => return (target_url, depth, None),
                     r = eng.scrape_url(&target_url, &ten, &fmts, None, only_main, false) => r,
@@ -1443,21 +1789,14 @@ async fn run_async_crawl_job(
                     CrawlJobStatus::Cancelled,
                     None,
                     validated_webhook.as_ref(),
+                    &shutdown_token,
                 )
                 .await;
                 return;
             }
             _ = shutdown_token.cancelled() => {
                 in_flight.clear();
-                finalize_job_and_webhook(
-                    &manager,
-                    &job_id,
-                    &tenant_id,
-                    CrawlJobStatus::Cancelled,
-                    None,
-                    validated_webhook.as_ref(),
-                )
-                .await;
+                finalize_job_on_shutdown(&manager, &job_id).await;
                 return;
             }
             item = in_flight.next() => item,
@@ -1474,6 +1813,9 @@ async fn run_async_crawl_job(
             Ok((page, payload)) => {
                 // Enforce post-redirect same-host/port containment (blocks cross-host 301/302 escape).
                 let Ok(mut final_parsed) = Url::parse(&page.final_url) else {
+                    if depth == 0 && completed_count == 0 {
+                        root_failed_err = Some("root URL redirected to invalid URL".to_owned());
+                    }
                     manager.update_job(&job_id, |j| {
                         j.skipped_off_origin += 1;
                         false
@@ -1482,6 +1824,9 @@ async fn run_async_crawl_job(
                 };
                 final_parsed.set_fragment(None);
                 if !is_same_host_safe_port(&final_parsed, &root_url, &root_host) {
+                    if depth == 0 && completed_count == 0 {
+                        root_failed_err = Some("root URL redirected off-origin".to_owned());
+                    }
                     manager.update_job(&job_id, |j| {
                         j.skipped_off_origin += 1;
                         false
@@ -1489,6 +1834,10 @@ async fn run_async_crawl_job(
                     continue;
                 }
                 if !robots_policy.is_allowed(&url_path_and_query(&final_parsed)) {
+                    if depth == 0 && completed_count == 0 {
+                        root_failed_err =
+                            Some("root URL redirected to path disallowed by robots.txt".to_owned());
+                    }
                     manager.update_job(&job_id, |j| {
                         j.skipped_robots += 1;
                         false
@@ -1496,14 +1845,35 @@ async fn run_async_crawl_job(
                     continue;
                 }
 
+                // Enforce path filters post-redirect so same-host 302s cannot bypass excludePaths/includePaths.
+                let final_path = final_parsed.path();
+                if params
+                    .exclude_paths
+                    .iter()
+                    .any(|p| final_path.starts_with(p))
+                {
+                    if depth == 0 && completed_count == 0 {
+                        root_failed_err =
+                            Some("root URL redirected to path matched by excludePaths".to_owned());
+                    }
+                    continue;
+                }
+                if depth > 0
+                    && !params.include_paths.is_empty()
+                    && !params
+                        .include_paths
+                        .iter()
+                        .any(|p| final_path.starts_with(p))
+                {
+                    continue;
+                }
+
                 let final_canonical = final_parsed.as_str().to_owned();
                 if !recorded_final_urls.insert(final_canonical.clone()) {
-                    // Relative/same-host 301/302 landed on an already-crawled canonical page; deduplicate cleanly.
                     continue;
                 }
                 visited.insert(final_canonical);
 
-                // Discover outbound links before pushing document.
                 if depth < max_depth {
                     let max_visited = limit.saturating_mul(4).max(64);
                     for raw_link in &payload.links {
@@ -1542,17 +1912,35 @@ async fn run_async_crawl_job(
                     }
                 }
 
-                if completed_count < limit {
+                if completed_count < limit
+                    && !cancel_token.is_cancelled()
+                    && !shutdown_token.is_cancelled()
+                {
                     let doc = to_scrape_data(&page, &payload);
-                    completed_count += 1;
-                    let maybe_snap = manager.update_job(&job_id, |j| {
+                    let mut appended = false;
+                    let update_out = manager.update_job(&job_id, |j| {
+                        if j.status.is_terminal() {
+                            return false;
+                        }
                         j.data.push(doc);
                         j.completed = j.data.len();
                         j.total = j.data.len();
+                        appended = true;
                         j.completed % SNAPSHOT_INTERVAL_PAGES == 0
                     });
-                    if let Some(snap) = maybe_snap {
-                        manager.persist_snapshot_async(snap).await;
+                    if let Some(out) = update_out {
+                        manager.remove_evicted_files_async(out.evicted_ids).await;
+                        if out.byte_limit_hit {
+                            manager.persist_job_by_id_async(&job_id).await;
+                            in_flight.clear();
+                            break;
+                        }
+                        if appended {
+                            completed_count += 1;
+                        }
+                        if out.should_persist {
+                            manager.persist_job_by_id_async(&job_id).await;
+                        }
                     }
                 }
                 if completed_count >= limit {
@@ -1565,15 +1953,21 @@ async fn run_async_crawl_job(
                     root_failed_err = Some(err.to_string());
                 }
                 manager.update_job(&job_id, |j| {
-                    j.failed += 1;
+                    if !j.status.is_terminal() {
+                        j.failed += 1;
+                    }
                     false
                 });
             }
         }
     }
 
-    let (final_status, final_err) = if cancel_token.is_cancelled() || shutdown_token.is_cancelled()
-    {
+    if shutdown_token.is_cancelled() && !cancel_token.is_cancelled() {
+        finalize_job_on_shutdown(&manager, &job_id).await;
+        return;
+    }
+
+    let (final_status, final_err) = if cancel_token.is_cancelled() {
         (CrawlJobStatus::Cancelled, None)
     } else if completed_count == 0 && root_failed_err.is_some() {
         (CrawlJobStatus::Failed, root_failed_err)
@@ -1588,8 +1982,27 @@ async fn run_async_crawl_job(
         final_status,
         final_err,
         validated_webhook.as_ref(),
+        &shutdown_token,
     )
     .await;
+}
+
+async fn finalize_job_on_shutdown(manager: &CrawlJobManager, job_id: &str) {
+    if let Some(out) = manager.update_job(job_id, |j| {
+        if !j.status.is_terminal() {
+            j.status = CrawlJobStatus::Failed;
+            j.finished_at_unix_ms = Some(now_unix_ms());
+            if j.error.is_none() {
+                j.error = Some("interrupted by daemon shutdown".to_owned());
+            }
+            true
+        } else {
+            false
+        }
+    }) && out.should_persist
+    {
+        manager.persist_job_by_id_async(job_id).await;
+    }
 }
 
 async fn finalize_job_and_webhook(
@@ -1599,8 +2012,9 @@ async fn finalize_job_and_webhook(
     status: CrawlJobStatus,
     error: Option<String>,
     webhook: Option<&ValidatedWebhookTarget>,
+    shutdown_token: &CancellationToken,
 ) {
-    let maybe_snap = manager.update_job(job_id, |j| {
+    let maybe_out = manager.update_job(job_id, |j| {
         if !j.status.is_terminal() {
             j.status = status;
             j.finished_at_unix_ms = Some(now_unix_ms());
@@ -1611,8 +2025,10 @@ async fn finalize_job_and_webhook(
         true
     });
 
-    if let Some(snap) = maybe_snap {
-        manager.persist_snapshot_async(snap.clone()).await;
+    if let Some(out) = maybe_out
+        && let Some(snap) = out.snapshot
+    {
+        manager.persist_job_by_id_async(job_id).await;
 
         if let Some(wh) = webhook {
             let event_name = snap.status.as_str();
@@ -1630,20 +2046,24 @@ async fn finalize_job_and_webhook(
                     "error": snap.error,
                     "timestamp": now_unix_secs(),
                 });
-                let delivery = deliver_webhook_with_retries(
+                let delivery = deliver_webhook_with_retries_cancellable(
                     wh,
                     &manager.config.webhook_ssrf_policy,
                     manager.config.webhook_timeout,
                     event_name,
                     &payload,
                     tenant_id,
+                    shutdown_token,
                 )
                 .await;
-                if let Some(updated) = manager.update_job(job_id, |j| {
-                    j.webhook_status = Some(delivery);
-                    true
-                }) {
-                    manager.persist_snapshot_async(updated).await;
+                if manager
+                    .update_job(job_id, |j| {
+                        j.webhook_status = Some(delivery);
+                        true
+                    })
+                    .is_some()
+                {
+                    manager.persist_job_by_id_async(job_id).await;
                 }
             }
         }
@@ -1770,9 +2190,168 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             let link_path = tmp.path().join("symlink_jobs");
             std::os::unix::fs::symlink(&jobs_dir, &link_path).expect("symlink");
             assert!(ensure_secure_jobs_dir(&link_path).is_err());
+
+            // 0755 dir gets tightened to 0700; 0777 dir is rejected fail-closed.
+            let readable_dir = tmp.path().join("readable_jobs");
+            fs::create_dir(&readable_dir).expect("mkdir");
+            fs::set_permissions(&readable_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+            ensure_secure_jobs_dir(&readable_dir).expect("tighten 755");
+            let mode = fs::metadata(&readable_dir)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+
+            let writable_dir = tmp.path().join("writable_jobs");
+            fs::create_dir(&writable_dir).expect("mkdir");
+            fs::set_permissions(&writable_dir, fs::Permissions::from_mode(0o777))
+                .expect("chmod 777");
+            assert!(ensure_secure_jobs_dir(&writable_dir).is_err());
         }
+    }
+
+    #[test]
+    fn webhook_debug_redacts_secret_headers_block_non_ascii_and_https_downgrade_blocked() {
+        let req = CrawlWebhookRequest {
+            url: "https://hooks.example.com/athena".to_owned(),
+            headers: HashMap::new(),
+            secret: Some("super-secret-webhook-key-98765".to_owned()),
+            events: vec!["completed".to_owned()],
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("super-secret-webhook-key-98765"));
+        assert!(dbg.contains("<redacted>"));
+
+        let mut non_ascii = HashMap::new();
+        non_ascii.insert("X-Custom".to_owned(), "café".to_owned());
+        assert!(validate_webhook_headers(&non_ascii).is_err());
+
+        let mut bad_expect = HashMap::new();
+        bad_expect.insert("Expect".to_owned(), "100-continue".to_owned());
+        assert!(validate_webhook_headers(&bad_expect).is_err());
+
+        let mut bad_ce = HashMap::new();
+        bad_ce.insert("Content-Encoding".to_owned(), "gzip".to_owned());
+        assert!(validate_webhook_headers(&bad_ce).is_err());
+
+        let root_https = Url::parse("https://example.com/").expect("url");
+        let cand_http = Url::parse("http://example.com/downgraded").expect("url");
+        assert!(!is_same_host_safe_port(
+            &cand_http,
+            &root_https,
+            "example.com"
+        ));
+
+        let root_http = Url::parse("http://example.com/").expect("url");
+        let cand_https = Url::parse("https://example.com/upgraded").expect("url");
+        assert!(is_same_host_safe_port(
+            &cand_https,
+            &root_http,
+            "example.com"
+        ));
+    }
+
+    #[tokio::test]
+    async fn webhook_target_rejects_empty_secret_with_clear_error_and_excess_events() {
+        let policy = SsrfPolicy::loopback_for_tests(false);
+        let bad_secret = CrawlWebhookRequest {
+            url: "http://127.0.0.1:9999/hook".to_owned(),
+            headers: HashMap::new(),
+            secret: Some("   ".to_owned()),
+            events: Vec::new(),
+        };
+        let err = validate_webhook_target(&bad_secret, &policy, b"default-secret-1234")
+            .await
+            .expect_err("empty secret must fail");
+        assert!(err.to_string().contains("webhook secret"));
+        assert!(!err.to_string().contains("tier3"));
+
+        let too_many_events = CrawlWebhookRequest {
+            url: "http://127.0.0.1:9999/hook".to_owned(),
+            headers: HashMap::new(),
+            secret: Some("valid-secret-1234".to_owned()),
+            events: vec!["completed".to_owned(); MAX_WEBHOOK_EVENTS + 1],
+        };
+        assert!(
+            validate_webhook_target(&too_many_events, &policy, b"default-secret-1234")
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn startup_byte_cap_retains_newest_persisted_jobs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let jobs_dir = tmp.path().join("jobs-cap");
+        ensure_secure_jobs_dir(&jobs_dir).expect("dir");
+
+        let now_ms = now_unix_ms();
+        let old_id = generate_job_uuid_v4();
+        let new_id = generate_job_uuid_v4();
+        let big_md = "x".repeat(4_000);
+
+        let make_job = |id: &str, created_at: u64| PersistedCrawlJob {
+            id: id.to_owned(),
+            tenant_id: "tenant-cap".to_owned(),
+            root_url: "https://example.com/".to_owned(),
+            status: CrawlJobStatus::Completed,
+            limit: 1,
+            max_depth: 1,
+            concurrency: 1,
+            total: 1,
+            completed: 1,
+            failed: 0,
+            skipped_robots: 0,
+            skipped_off_origin: 0,
+            created_at_unix_ms: created_at,
+            updated_at_unix_ms: created_at,
+            finished_at_unix_ms: Some(created_at),
+            error: None,
+            webhook_status: None,
+            data: vec![ScrapeDocumentData {
+                markdown: Some(big_md.clone()),
+                toon: None,
+                sandbox_toon: None,
+                aae_jsonl: None,
+                raw_html: None,
+                links: Vec::new(),
+                metadata: crate::v2::ScrapeMetadata {
+                    title: None,
+                    source_url: "https://example.com/".to_owned(),
+                    status_code: 200,
+                    content_type: "text/html".to_owned(),
+                    rights_state: "allowed".to_owned(),
+                    content_blake3: "abc".to_owned(),
+                    parser_backend: "html5ever".to_owned(),
+                    chunks_count: 1,
+                    tables_count: 0,
+                    selected_tier: None,
+                    provider_id: None,
+                    cost_usd_micro: None,
+                    document_format: None,
+                    needs_ocr: None,
+                    page_count: None,
+                },
+            }],
+        };
+
+        persist_job_atomic(&jobs_dir, &make_job(&old_id, now_ms - 5_000)).expect("write old");
+        persist_job_atomic(&jobs_dir, &make_job(&new_id, now_ms - 1_000)).expect("write new");
+
+        let cfg = CrawlJobStoreConfig {
+            jobs_dir: Some(jobs_dir.clone()),
+            max_total_bytes: 6_000,
+            ..CrawlJobStoreConfig::default()
+        };
+        let mgr = CrawlJobManager::new(cfg, CancellationToken::new()).expect("mgr");
+        assert!(mgr.get_job_page(&new_id, "tenant-cap", 0, 10).is_ok());
+        assert!(mgr.get_job_page(&old_id, "tenant-cap", 0, 10).is_err());
+        assert!(!jobs_dir.join(format!("{old_id}.json")).exists());
     }
 }
