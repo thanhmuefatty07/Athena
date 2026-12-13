@@ -663,7 +663,10 @@ pub fn build_search_provider_from_config(
             let mut cfg = SearxngSearchConfig::new(parsed)?;
             cfg.timeout = eff_timeout;
             if let Some(ref key_env) = eff.search_api_key_env {
-                cfg = cfg.with_api_key(RedactedSecret::from_env(key_env)?);
+                cfg = cfg.with_api_key(RedactedSecret::from_env_labeled(
+                    key_env,
+                    "searxng API key",
+                )?);
             }
             Arc::new(SearxngSearchProvider::new(cfg)?)
         }
@@ -703,7 +706,10 @@ pub fn build_llm_extractor_from_config(
     let mut cfg = LlmExtractorConfig::new(raw_url, model)?;
     cfg.timeout = timeout.max(Duration::from_secs(10));
     if let Some(ref key_env) = eff.extract_llm_key_env {
-        cfg = cfg.with_api_key(RedactedSecret::from_env(key_env)?);
+        cfg = cfg.with_api_key(RedactedSecret::from_env_labeled(
+            key_env,
+            "extract LLM API key",
+        )?);
     }
     Ok(Some(Arc::new(LlmStructuredExtractor::new(cfg)?)))
 }

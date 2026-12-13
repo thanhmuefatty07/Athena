@@ -44,6 +44,9 @@ pub const MAX_SEARCH_QUERY_CHARS: usize = 2_048;
 pub const MAX_SEARCH_SNIPPET_CHARS: usize = 2_048;
 pub const MAX_SEARCH_TITLE_CHARS: usize = 512;
 pub const MAX_SEARCH_LIMIT: usize = 50;
+pub const MAX_RAW_SEARCH_RESULTS: usize = 500;
+pub const MAX_SEARCH_DOMAIN_FILTERS: usize = 64;
+const MAX_SEARCH_DOMAIN_LEN: usize = 255;
 
 /// Supported CLI/env `--search-provider` selections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +125,28 @@ fn validate_search_request(req: &SearchRequest) -> CoreResult<String> {
             "search query must not contain CR/LF/NUL control characters".to_owned(),
         ));
     }
+    if req.allowed_domains.len() > MAX_SEARCH_DOMAIN_FILTERS
+        || req.excluded_domains.len() > MAX_SEARCH_DOMAIN_FILTERS
+    {
+        return Err(CoreError::InvalidUrl(format!(
+            "allowedDomains and excludedDomains each allow at most {MAX_SEARCH_DOMAIN_FILTERS} entries"
+        )));
+    }
+    for d in req
+        .allowed_domains
+        .iter()
+        .chain(req.excluded_domains.iter())
+    {
+        if d.len() > MAX_SEARCH_DOMAIN_LEN
+            || d.bytes().any(|b| b.is_ascii_control())
+            || normalize_domain(d).is_none()
+        {
+            return Err(CoreError::InvalidUrl(
+                "invalid search domain filter entry (must be <= 255 bytes valid host with no control chars)"
+                    .to_owned(),
+            ));
+        }
+    }
     Ok(trimmed.to_owned())
 }
 
@@ -132,9 +157,13 @@ fn build_pinned_search_transport(
     max_response_bytes: usize,
     timeout: Duration,
 ) -> GatewayResult<Arc<HardenedHttpTransport>> {
-    let host = endpoint.host_str().ok_or_else(|| {
-        GatewayError::InvalidRequest(format!("{provider} endpoint URL missing host"))
-    })?;
+    let host = endpoint
+        .host_str()
+        .map(|h| h.trim_end_matches('.'))
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| {
+            GatewayError::InvalidRequest(format!("{provider} endpoint URL missing host"))
+        })?;
     let policy = ssrf_policy.unwrap_or_else(|| SsrfPolicy::for_host(host));
     validate_and_canonicalize_url(endpoint.as_str(), &policy).map_err(|e| {
         GatewayError::InvalidRequest(format!("invalid {provider} endpoint URL: {e}"))
@@ -261,25 +290,17 @@ pub(crate) fn domain_matches_filter(host: &str, domain: &str) -> bool {
 
 fn hit_passes_domain_filters(
     url: &Url,
-    allowed_domains: &[String],
-    excluded_domains: &[String],
+    had_allowed: bool,
+    allowed_norm: &[String],
+    excluded_norm: &[String],
 ) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    if !allowed_domains.is_empty()
-        && !allowed_domains
-            .iter()
-            .filter_map(|d| normalize_domain(d))
-            .any(|d| domain_matches_filter(host, &d))
-    {
+    if had_allowed && !allowed_norm.iter().any(|d| domain_matches_filter(host, d)) {
         return false;
     }
-    if excluded_domains
-        .iter()
-        .filter_map(|d| normalize_domain(d))
-        .any(|d| domain_matches_filter(host, &d))
-    {
+    if excluded_norm.iter().any(|d| domain_matches_filter(host, d)) {
         return false;
     }
     true
@@ -446,6 +467,17 @@ type RawSearchItem = (String, String, Option<String>, Option<u64>, Option<f64>);
 
 fn finalize_hits(raw_items: Vec<RawSearchItem>, req: &SearchRequest) -> Vec<SearchHit> {
     let limit = req.limit.clamp(1, MAX_SEARCH_LIMIT);
+    let had_allowed = !req.allowed_domains.is_empty();
+    let allowed_norm: Vec<String> = req
+        .allowed_domains
+        .iter()
+        .filter_map(|d| normalize_domain(d))
+        .collect();
+    let excluded_norm: Vec<String> = req
+        .excluded_domains
+        .iter()
+        .filter_map(|d| normalize_domain(d))
+        .collect();
     let mut seen = HashSet::new();
     let mut hits = Vec::with_capacity(limit.min(raw_items.len()));
     for (raw_url, raw_title, raw_snippet, published_at_unix_ms, score) in raw_items {
@@ -455,7 +487,7 @@ fn finalize_hits(raw_items: Vec<RawSearchItem>, req: &SearchRequest) -> Vec<Sear
         let Some(url) = sanitize_hit_url(&raw_url) else {
             continue;
         };
-        if !hit_passes_domain_filters(&url, &req.allowed_domains, &req.excluded_domains) {
+        if !hit_passes_domain_filters(&url, had_allowed, &allowed_norm, &excluded_norm) {
             continue;
         }
         if !seen.insert(url.as_str().to_owned()) {
@@ -501,7 +533,7 @@ pub struct ExaSearchConfig {
 
 impl ExaSearchConfig {
     pub fn from_env(api_key_env: &str) -> GatewayResult<Self> {
-        let api_key = RedactedSecret::from_env(api_key_env)?;
+        let api_key = RedactedSecret::from_env_labeled(api_key_env, "search API key")?;
         let endpoint_url = Url::parse(DEFAULT_EXA_ENDPOINT)
             .map_err(|e| GatewayError::Internal(format!("invalid default Exa URL: {e}")))?;
         Ok(Self {
@@ -615,7 +647,10 @@ impl SearchProvider for ExaSearchProvider {
                 conditional_last_modified: None,
                 accept_markdown: false,
                 timeout_ms: self.config.timeout.as_millis() as u64,
-                max_body_bytes: self.config.max_response_bytes,
+                max_body_bytes: self
+                    .config
+                    .max_response_bytes
+                    .clamp(16 * 1024, MAX_SEARCH_RESPONSE_BYTES),
                 tenant_partition: request.tenant_partition.clone(),
             };
 
@@ -632,8 +667,9 @@ impl SearchProvider for ExaSearchProvider {
                 )));
             }
 
-            let parsed: Value = serde_json::from_slice(&resp.body)
-                .map_err(|e| CoreError::Internal(format!("exa response JSON parse error: {e}")))?;
+            let parsed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+                CoreError::TransportError(format!("exa response JSON parse error: {e}"))
+            })?;
 
             let cost_micro = parsed
                 .pointer("/costDollars/total")
@@ -648,7 +684,7 @@ impl SearchProvider for ExaSearchProvider {
 
             let mut raw_items = Vec::new();
             if let Some(arr) = parsed.get("results").and_then(Value::as_array) {
-                for item in arr {
+                for item in arr.iter().take(MAX_RAW_SEARCH_RESULTS) {
                     let Some(url) = item.get("url").and_then(Value::as_str) else {
                         continue;
                     };
@@ -752,7 +788,7 @@ pub struct BraveSearchConfig {
 
 impl BraveSearchConfig {
     pub fn from_env(api_key_env: &str) -> GatewayResult<Self> {
-        let api_key = RedactedSecret::from_env(api_key_env)?;
+        let api_key = RedactedSecret::from_env_labeled(api_key_env, "search API key")?;
         let endpoint_url = Url::parse(DEFAULT_BRAVE_ENDPOINT)
             .map_err(|e| GatewayError::Internal(format!("invalid default Brave URL: {e}")))?;
         Ok(Self {
@@ -864,7 +900,10 @@ impl SearchProvider for BraveSearchProvider {
                 conditional_last_modified: None,
                 accept_markdown: false,
                 timeout_ms: self.config.timeout.as_millis() as u64,
-                max_body_bytes: self.config.max_response_bytes,
+                max_body_bytes: self
+                    .config
+                    .max_response_bytes
+                    .clamp(16 * 1024, MAX_SEARCH_RESPONSE_BYTES),
                 tenant_partition: request.tenant_partition.clone(),
             };
 
@@ -882,7 +921,7 @@ impl SearchProvider for BraveSearchProvider {
             }
 
             let parsed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
-                CoreError::Internal(format!("brave response JSON parse error: {e}"))
+                CoreError::TransportError(format!("brave response JSON parse error: {e}"))
             })?;
 
             let cost_micro = self.config.cost_usd_micro;
@@ -890,7 +929,7 @@ impl SearchProvider for BraveSearchProvider {
 
             let mut raw_items = Vec::new();
             if let Some(arr) = parsed.pointer("/web/results").and_then(Value::as_array) {
-                for item in arr {
+                for item in arr.iter().take(MAX_RAW_SEARCH_RESULTS) {
                     let Some(url) = item.get("url").and_then(Value::as_str) else {
                         continue;
                     };
@@ -1073,7 +1112,10 @@ impl SearchProvider for SearxngSearchProvider {
                 conditional_last_modified: None,
                 accept_markdown: false,
                 timeout_ms: self.config.timeout.as_millis() as u64,
-                max_body_bytes: self.config.max_response_bytes,
+                max_body_bytes: self
+                    .config
+                    .max_response_bytes
+                    .clamp(16 * 1024, MAX_SEARCH_RESPONSE_BYTES),
                 tenant_partition: request.tenant_partition.clone(),
             };
 
@@ -1091,7 +1133,7 @@ impl SearchProvider for SearxngSearchProvider {
             }
 
             let parsed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
-                CoreError::Internal(format!("searxng response JSON parse error: {e}"))
+                CoreError::TransportError(format!("searxng response JSON parse error: {e}"))
             })?;
 
             let cost_micro = self.config.cost_usd_micro;
@@ -1099,7 +1141,7 @@ impl SearchProvider for SearxngSearchProvider {
 
             let mut raw_items = Vec::new();
             if let Some(arr) = parsed.get("results").and_then(Value::as_array) {
-                for item in arr {
+                for item in arr.iter().take(MAX_RAW_SEARCH_RESULTS) {
                     let Some(url) = item.get("url").and_then(Value::as_str) else {
                         continue;
                     };
@@ -1163,7 +1205,7 @@ pub struct TavilySearchConfig {
 
 impl TavilySearchConfig {
     pub fn from_env(api_key_env: &str) -> GatewayResult<Self> {
-        let api_key = RedactedSecret::from_env(api_key_env)?;
+        let api_key = RedactedSecret::from_env_labeled(api_key_env, "search API key")?;
         let endpoint_url = Url::parse(DEFAULT_TAVILY_ENDPOINT)
             .map_err(|e| GatewayError::Internal(format!("invalid default Tavily URL: {e}")))?;
         Ok(Self {
@@ -1270,7 +1312,10 @@ impl SearchProvider for TavilySearchProvider {
                 conditional_last_modified: None,
                 accept_markdown: false,
                 timeout_ms: self.config.timeout.as_millis() as u64,
-                max_body_bytes: self.config.max_response_bytes,
+                max_body_bytes: self
+                    .config
+                    .max_response_bytes
+                    .clamp(16 * 1024, MAX_SEARCH_RESPONSE_BYTES),
                 tenant_partition: request.tenant_partition.clone(),
             };
 
@@ -1288,7 +1333,7 @@ impl SearchProvider for TavilySearchProvider {
             }
 
             let parsed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
-                CoreError::Internal(format!("tavily response JSON parse error: {e}"))
+                CoreError::TransportError(format!("tavily response JSON parse error: {e}"))
             })?;
 
             let cost_micro = self.config.cost_usd_micro;
@@ -1296,7 +1341,7 @@ impl SearchProvider for TavilySearchProvider {
 
             let mut raw_items = Vec::new();
             if let Some(arr) = parsed.get("results").and_then(Value::as_array) {
-                for item in arr {
+                for item in arr.iter().take(MAX_RAW_SEARCH_RESULTS) {
                     let Some(url) = item.get("url").and_then(Value::as_str) else {
                         continue;
                     };
@@ -1462,5 +1507,52 @@ mod tests {
         let counter = AtomicU64::new(u64::MAX - 5);
         saturating_add_atomic(&counter, 100);
         assert_eq!(counter.load(Ordering::Acquire), u64::MAX);
+    }
+
+    #[test]
+    fn domain_filter_bounds_and_trailing_dot_endpoint_and_labeled_env_errors() {
+        let too_many: Vec<String> = (0..=MAX_SEARCH_DOMAIN_FILTERS)
+            .map(|i| format!("d{i}.example.com"))
+            .collect();
+        let req_many = SearchRequest {
+            query: "rust".to_owned(),
+            limit: 5,
+            locale: None,
+            freshness_window_secs: None,
+            allowed_domains: too_many,
+            excluded_domains: Vec::new(),
+            tenant_partition: "t".to_owned(),
+        };
+        assert!(validate_search_request(&req_many).is_err());
+
+        let req_bad_dom = SearchRequest {
+            query: "rust".to_owned(),
+            limit: 5,
+            locale: None,
+            freshness_window_secs: None,
+            allowed_domains: vec!["bad\r\n.example.com".to_owned()],
+            excluded_domains: Vec::new(),
+            tenant_partition: "t".to_owned(),
+        };
+        assert!(validate_search_request(&req_bad_dom).is_err());
+
+        let err = ExaSearchConfig::from_env("ATHENA_DEFINITELY_UNSET_SEARCH_KEY_XYZ")
+            .expect_err("unset env must error");
+        assert!(err.to_string().contains("search API key"));
+        assert!(!err.to_string().contains("tier3"));
+
+        let cfg = ExaSearchConfig {
+            api_key: RedactedSecret::new_labeled("exa-key-123".to_owned(), "search API key")
+                .expect("secret"),
+            endpoint_url: Url::parse("https://api.exa.ai./search").expect("url"),
+            cost_usd_micro: DEFAULT_EXA_COST_USD_MICRO,
+            max_response_bytes: MAX_SEARCH_RESPONSE_BYTES,
+            timeout: Duration::from_secs(10),
+            ssrf_policy: None,
+        };
+        assert!(
+            ExaSearchProvider::new(cfg).is_ok(),
+            "trailing-dot canonical host must match pinned SsrfPolicy::for_host"
+        );
     }
 }

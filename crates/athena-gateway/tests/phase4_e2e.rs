@@ -12,15 +12,17 @@
 
 use athena_core::{EgressTransport, SearchProvider};
 use athena_gateway::{
-    BraveSearchConfig, BraveSearchProvider, ExaSearchConfig, ExaSearchProvider, GatewayEngine,
-    GatewayHttpConfig, GatewayHttpHandle, LlmExtractorConfig, LlmStructuredExtractor,
-    MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, RedactedSecret, RouterCostPolicy, SearxngSearchConfig,
-    SearxngSearchProvider, TavilySearchConfig, TavilySearchProvider, TieredAcquisitionRouter,
-    WEBHOOK_EVENT_HEADER, WEBHOOK_SIGNATURE_HEADER, verify_webhook_signature,
+    AsyncCrawlParams, BraveSearchConfig, BraveSearchProvider, CrawlJobManager, CrawlJobStoreConfig,
+    ExaSearchConfig, ExaSearchProvider, GatewayEngine, GatewayHttpConfig, GatewayHttpHandle,
+    LlmExtractorConfig, LlmStructuredExtractor, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, RedactedSecret,
+    RouterCostPolicy, SearxngSearchConfig, SearxngSearchProvider, TavilySearchConfig,
+    TavilySearchProvider, TieredAcquisitionRouter, WEBHOOK_EVENT_HEADER, WEBHOOK_SIGNATURE_HEADER,
+    verify_webhook_signature,
 };
 use athena_legal::{LegalPolicyConfig, UrlValidationPolicy, ZeroBypassAcquirer};
 use athena_mcp::{
-    AuthConfig, HostAllowlistPolicy, TimeoutPolicy, current_unix_secs, issue_hmac_bearer_token,
+    AuthConfig, CancellationToken, HostAllowlistPolicy, TimeoutPolicy, current_unix_secs,
+    issue_hmac_bearer_token,
 };
 use athena_net::NetConfig;
 use athena_net::cache::CacheConfig;
@@ -2277,4 +2279,581 @@ async fn phase4_review_post_redirect_exclude_paths_shutdown_drain_persist_race_a
 
     llm_h.abort();
     site_handle.abort();
+}
+
+#[tokio::test]
+async fn phase4_adversarial_sync_crawl_containment_byte_cap_stress_malicious_search_and_llm_dos() {
+    let tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-p4-adv", current_unix_secs());
+
+    // 1. Sync & async /v2/crawl post-redirect containment:
+    //    - `/public-enc` redirects 302 -> `/%61dmin/secret` (percent-encoded excludePaths bypass)
+    //    - `/escape` redirects 302 -> another loopback port (off-origin cross-port escape)
+    let (escape_addr, escape_hits, escape_handle) = spawn_escape_site().await;
+    let esc_target = format!("http://{escape_addr}/escaped");
+
+    let site_app = Router::new()
+        .route(
+            "/robots.txt",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/plain")],
+                    "User-agent: *\nAllow: /\n",
+                )
+            }),
+        )
+        .route(
+            "/",
+            get(|| async {
+                Html(
+                    "<!doctype html><html><head><title>Adv Root</title></head><body><main>\
+                     <h1>Adv Root</h1>\
+                     <a href=\"/ok\">OK</a>\
+                     <a href=\"/public-enc\">Encoded Redirect</a>\
+                     <a href=\"/escape\">Escape Redirect</a>\
+                     </main></body></html>",
+                )
+            }),
+        )
+        .route(
+            "/ok",
+            get(|| async {
+                Html("<!doctype html><html><head><title>OK</title></head><body><main><h1>OK</h1><p>Allowed safe content.</p></main></body></html>")
+            }),
+        )
+        .route(
+            "/public-enc",
+            get(|| async { Redirect::temporary("/%61dmin/secret") }),
+        )
+        .route(
+            "/admin/secret",
+            get(|| async {
+                Html("<!doctype html><html><head><title>Admin</title></head><body><main><h1>TOP SECRET</h1><p>Admin secret leaked!</p></main></body></html>")
+            }),
+        )
+        .route(
+            "/escape",
+            get(move || {
+                let target = esc_target.clone();
+                async move { Redirect::temporary(&target) }
+            }),
+        )
+        .route(
+            "/heavy/{id}",
+            get(|AxumPath(id): AxumPath<usize>| async move {
+                let body = "HeavyContentBlock ".repeat(350);
+                Html(format!(
+                    "<!doctype html><html><head><title>Heavy {id}</title></head><body><main>\
+                     <h1>Heavy {id}</h1><p>{body}</p>\
+                     <a href=\"/heavy/{next}\">Next</a></main></body></html>",
+                    next = id + 1
+                ))
+            }),
+        );
+
+    let site_l = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind adv site");
+    let site_addr = site_l.local_addr().expect("addr");
+    let site_handle = tokio::spawn(async move {
+        let _ = axum::serve(site_l, site_app).await;
+    });
+
+    let gw = start_gateway(build_loopback_engine(None, None), None, None).await;
+
+    // 1a. Sync /v2/crawl must block BOTH `/%61dmin/secret` (percent-encoded excludePaths) AND cross-port escape!
+    let (st_sync, _, sync_json) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/crawl",
+        &tok,
+        Some(&json!({
+            "url": format!("http://{site_addr}/"),
+            "limit": 10,
+            "maxDepth": 2,
+            "async": false,
+            "excludePaths": ["/admin"]
+        })),
+    )
+    .await;
+    assert_eq!(st_sync, 200, "sync crawl failed: {sync_json}");
+    let sync_data = sync_json["data"].as_array().expect("sync data");
+    assert_eq!(
+        sync_data.len(),
+        2,
+        "sync crawl must only return root and /ok (blocking encoded /admin and cross-port escape): {sync_json}"
+    );
+    let sync_dump = sync_json.to_string();
+    assert!(
+        !sync_dump.contains("TOP SECRET"),
+        "sync crawl leaked /%61dmin/secret: {sync_dump}"
+    );
+    assert!(
+        !sync_dump.contains("Escaped Off-Origin"),
+        "sync crawl leaked off-origin escape: {sync_dump}"
+    );
+
+    // 1b. Sync /v2/crawl root URL matching percent-encoded excludePaths returns 400
+    let (st_root_ex, _, _) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/crawl",
+        &tok,
+        Some(&json!({
+            "url": format!("http://{site_addr}/%61dmin/secret"),
+            "limit": 5,
+            "async": false,
+            "excludePaths": ["/admin"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_root_ex, 400,
+        "encoded excluded root URL must fail with 400"
+    );
+
+    // 1c. Async /v2/crawl also blocks `/%61dmin/secret` post-redirect
+    let (st_async, _, async_q) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/crawl",
+        &tok,
+        Some(&json!({
+            "url": format!("http://{site_addr}/"),
+            "limit": 10,
+            "maxDepth": 2,
+            "async": true,
+            "excludePaths": ["/admin"]
+        })),
+    )
+    .await;
+    assert_eq!(st_async, 202);
+    let aid = async_q["id"].as_str().expect("id").to_owned();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let async_done = loop {
+        let (st, _, j) =
+            http_request(gw.addr, "GET", &format!("/v2/crawl/{aid}"), &tok, None).await;
+        assert_eq!(st, 200);
+        if j["status"] == "completed" {
+            break j;
+        }
+        assert!(Instant::now() < deadline, "async crawl timeout: {j}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(async_done["completed"].as_u64(), Some(2));
+    assert!(!async_done.to_string().contains("TOP SECRET"));
+    gw.shutdown().await;
+
+    // 2. High-contention CrawlJobManager tight byte-cap eviction + Failed status on byte limit + shutdown race
+    let stress_tmp = tempfile::tempdir().expect("tempdir");
+    let stress_dir = stress_tmp.path().join("stress-jobs");
+    let shutdown_tok = CancellationToken::new();
+    let mgr = Arc::new(
+        CrawlJobManager::new(
+            CrawlJobStoreConfig {
+                jobs_dir: Some(stress_dir.clone()),
+                max_jobs: 4,
+                max_total_bytes: 16 * 1024, // Tight 16 KiB cap (respected at runtime!)
+                ..CrawlJobStoreConfig::default()
+            },
+            shutdown_tok.clone(),
+        )
+        .expect("stress mgr"),
+    );
+    let eng = build_loopback_engine(None, None);
+
+    let mut job_ids = Vec::new();
+    for i in 0..4usize {
+        let jid = mgr
+            .enqueue_job(
+                Arc::clone(&eng),
+                format!("tenant-stress-{}", i % 2),
+                AsyncCrawlParams {
+                    root_url: Url::parse(&format!("http://{site_addr}/heavy/{}", i * 10))
+                        .expect("url"),
+                    limit: 8,
+                    max_depth: 5,
+                    concurrency: 2,
+                    formats: vec!["markdown".to_owned()],
+                    only_main_content: true,
+                    include_paths: Vec::new(),
+                    exclude_paths: Vec::new(),
+                    webhook: None,
+                },
+            )
+            .await
+            .expect("enqueue stress job");
+        job_ids.push((jid, format!("tenant-stress-{}", i % 2)));
+    }
+
+    // Concurrently poll pagination while workers contend for the tight 16 KiB store cap
+    let stress_deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_byte_limit_failed = false;
+    loop {
+        let mut all_terminal = true;
+        for (jid, ten) in &job_ids {
+            if let Ok(page) = mgr.get_job_page(jid, ten, 0, 10) {
+                let st = page["status"].as_str().unwrap_or("");
+                if st == "failed"
+                    && page["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("byte limit"))
+                {
+                    saw_byte_limit_failed = true;
+                }
+                if !matches!(st, "completed" | "failed" | "cancelled") {
+                    all_terminal = false;
+                }
+            }
+        }
+        if all_terminal && mgr.active_worker_count() == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < stress_deadline,
+            "stress crawl jobs did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_byte_limit_failed,
+        "at least one heavy crawl under tight 16 KiB cap must fail cleanly with byte limit error (never silently complete)"
+    );
+
+    // Enqueue one more job to trigger eviction of oldest terminal job(s) and verify disk sync
+    let extra_res = mgr
+        .enqueue_job(
+            Arc::clone(&eng),
+            "tenant-stress-0".to_owned(),
+            AsyncCrawlParams {
+                root_url: Url::parse(&format!("http://{site_addr}/ok")).expect("url"),
+                limit: 1,
+                max_depth: 0,
+                concurrency: 1,
+                formats: vec!["markdown".to_owned()],
+                only_main_content: true,
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                webhook: None,
+            },
+        )
+        .await;
+    assert!(
+        extra_res.is_ok(),
+        "evicting terminal jobs should allow new enqueue: {extra_res:?}"
+    );
+    let extra_id = extra_res.expect("extra id");
+    let wait_extra = Instant::now() + Duration::from_secs(5);
+    while mgr.active_worker_count() > 0 && Instant::now() < wait_extra {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Cancel shutdown_token and verify new enqueue fails closed immediately with 0 active workers
+    shutdown_tok.cancel();
+    mgr.drain_on_shutdown(Duration::from_secs(2)).await;
+    assert_eq!(mgr.active_worker_count(), 0);
+    let post_shutdown_err = mgr
+        .enqueue_job(
+            Arc::clone(&eng),
+            "tenant-stress-0".to_owned(),
+            AsyncCrawlParams {
+                root_url: Url::parse(&format!("http://{site_addr}/ok")).expect("url"),
+                limit: 1,
+                max_depth: 0,
+                concurrency: 1,
+                formats: vec!["markdown".to_owned()],
+                only_main_content: true,
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                webhook: None,
+            },
+        )
+        .await
+        .expect_err("enqueue after shutdown must fail");
+    assert!(post_shutdown_err.to_string().contains("shutting down"));
+    assert_eq!(mgr.active_worker_count(), 0);
+
+    // Restart recovery from stress_dir must keep the newest job cleanly
+    let mgr2 = CrawlJobManager::new(
+        CrawlJobStoreConfig {
+            jobs_dir: Some(stress_dir.clone()),
+            max_jobs: 4,
+            max_total_bytes: 16 * 1024,
+            ..CrawlJobStoreConfig::default()
+        },
+        CancellationToken::new(),
+    )
+    .expect("restart stress mgr");
+    assert!(
+        mgr2.get_job_page(&extra_id, "tenant-stress-0", 0, 10)
+            .is_ok(),
+        "newest job must survive restart under tight byte cap"
+    );
+
+    // 3. Malicious SearchProvider responses: 2500-element results array + huge cost + 302 redirect + non-JSON 200 + >64 allowedDomains
+    let upstream_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&upstream_calls);
+    let mal_search_app = Router::new()
+        .route(
+            "/huge",
+            post(move || {
+                let c = Arc::clone(&calls_ref);
+                async move {
+                    c.fetch_add(1, Ordering::AcqRel);
+                    let results: Vec<Value> = (0..2_500)
+                        .map(|i| {
+                            json!({
+                                "url": format!("https://example.com/item/{i}"),
+                                "title": format!("Item {i}"),
+                                "text": "snippet",
+                                "score": 0.9
+                            })
+                        })
+                        .collect();
+                    axum::Json(json!({
+                        "requestId": "req-huge",
+                        "costDollars": { "total": 1e30 },
+                        "results": results
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/redir-imds",
+            post(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data/") }),
+        )
+        .route(
+            "/redir-local",
+            post(|| async { Redirect::temporary("/huge") }),
+        )
+        .route(
+            "/html200",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Html("<html><body>WAF block page</body></html>"),
+                )
+            }),
+        );
+
+    let ms_l = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mal search");
+    let ms_addr = ms_l.local_addr().expect("addr");
+    let ms_handle = tokio::spawn(async move {
+        let _ = axum::serve(ms_l, mal_search_app).await;
+    });
+
+    let make_exa_gw = |path: &str| {
+        let ep = format!("http://{ms_addr}{path}");
+        let cfg = ExaSearchConfig {
+            api_key: RedactedSecret::new("exa-adv-key-123".to_owned()).expect("key"),
+            endpoint_url: Url::parse(&ep).expect("url"),
+            cost_usd_micro: 5_000,
+            max_response_bytes: 2 * 1024 * 1024,
+            timeout: Duration::from_secs(5),
+            ssrf_policy: Some(SsrfPolicy::loopback_for_tests(false)),
+        };
+        let prov: Arc<dyn SearchProvider> = Arc::new(ExaSearchProvider::new(cfg).expect("exa"));
+        build_loopback_engine(Some(prov), None)
+    };
+
+    let gw_huge = start_gateway(make_exa_gw("/huge"), None, None).await;
+    // 3a. >64 allowedDomains rejected with 400 BEFORE hitting upstream
+    let too_many_doms: Vec<String> = (0..65).map(|i| format!("d{i}.example.com")).collect();
+    let (st_doms, _, _) = http_request(
+        gw_huge.addr,
+        "POST",
+        "/v2/search",
+        &tok,
+        Some(&json!({ "query": "rust", "allowedDomains": too_many_doms })),
+    )
+    .await;
+    assert_eq!(st_doms, 400, ">64 allowedDomains must return 400");
+    assert_eq!(
+        upstream_calls.load(Ordering::Acquire),
+        0,
+        "invalid domain filters must not hit upstream"
+    );
+
+    // 3b. 2500-item array bounded cleanly & costDollars=1e30 capped at MAX_SEARCH_COST_USD_MICRO (1_000_000_000)
+    let (st_huge, _, huge_json) = http_request(
+        gw_huge.addr,
+        "POST",
+        "/v2/search",
+        &tok,
+        Some(&json!({ "query": "rust", "limit": 5 })),
+    )
+    .await;
+    assert_eq!(st_huge, 200, "huge array search failed: {huge_json}");
+    assert_eq!(huge_json["data"].as_array().expect("hits").len(), 5);
+    assert_eq!(huge_json["costUsdMicro"].as_u64(), Some(1_000_000_000));
+    gw_huge.shutdown().await;
+
+    // 3c. Search endpoint 302 -> IMDS => 403 SSRF denied; 302 -> /huge => 502 BAD_GATEWAY (0 redirects followed)
+    let gw_redir_imds = start_gateway(make_exa_gw("/redir-imds"), None, None).await;
+    let (st_ri, _, ri_json) = http_request(
+        gw_redir_imds.addr,
+        "POST",
+        "/v2/search",
+        &tok,
+        Some(&json!({ "query": "rust" })),
+    )
+    .await;
+    assert_eq!(
+        st_ri, 403,
+        "search 302 -> IMDS must return 403 SSRF denied: {ri_json}"
+    );
+    gw_redir_imds.shutdown().await;
+
+    let calls_before_redir = upstream_calls.load(Ordering::Acquire);
+    let gw_redir_local = start_gateway(make_exa_gw("/redir-local"), None, None).await;
+    let (st_rl, _, rl_json) = http_request(
+        gw_redir_local.addr,
+        "POST",
+        "/v2/search",
+        &tok,
+        Some(&json!({ "query": "rust" })),
+    )
+    .await;
+    assert_eq!(
+        st_rl, 502,
+        "search 302 -> /huge must return 502 (0 redirects): {rl_json}"
+    );
+    assert_eq!(rl_json["error"]["code"], "BAD_GATEWAY");
+    assert_eq!(
+        upstream_calls.load(Ordering::Acquire),
+        calls_before_redir,
+        "search provider must NEVER follow 302 redirects"
+    );
+    gw_redir_local.shutdown().await;
+
+    // 3d. Search endpoint non-JSON HTML 200 => 502 BAD_GATEWAY (not 500)
+    let gw_html = start_gateway(make_exa_gw("/html200"), None, None).await;
+    let (st_html, _, html_json) = http_request(
+        gw_html.addr,
+        "POST",
+        "/v2/search",
+        &tok,
+        Some(&json!({ "query": "rust" })),
+    )
+    .await;
+    assert_eq!(
+        st_html, 502,
+        "non-JSON search 200 must return 502: {html_json}"
+    );
+    assert_eq!(html_json["error"]["code"], "BAD_GATEWAY");
+    gw_html.shutdown().await;
+    ms_handle.abort();
+
+    // 4. Adversarial BYO LLM: $ref amplification blocked with 400 pre-LLM; complexity-blowup LLM JSON fails closed with 422 in <2s
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let llm_hits_ref = Arc::clone(&llm_hits);
+    let adv_llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let h = Arc::clone(&llm_hits_ref);
+            async move {
+                h.fetch_add(1, Ordering::AcqRel);
+                let mut big_obj = serde_json::Map::new();
+                for i in 0..5_000 {
+                    big_obj.insert(format!("k_{i}"), json!(1));
+                }
+                let content = Value::Object(big_obj).to_string();
+                axum::Json(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": content }
+                    }]
+                }))
+            }
+        }),
+    );
+    let adv_llm_l = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind adv llm");
+    let adv_llm_addr = adv_llm_l.local_addr().expect("addr");
+    let adv_llm_h = tokio::spawn(async move {
+        let _ = axum::serve(adv_llm_l, adv_llm_app).await;
+    });
+
+    let adv_llm = Arc::new(
+        LlmStructuredExtractor::new(
+            LlmExtractorConfig::new(&format!("http://{adv_llm_addr}/v1"), "gpt-4o-mini")
+                .expect("cfg")
+                .with_ssrf_policy(SsrfPolicy::loopback_for_tests(false)),
+        )
+        .expect("adv llm"),
+    );
+    let gw_llm = start_gateway(build_loopback_engine(None, Some(adv_llm)), None, None).await;
+
+    // 4a. $ref data amplification rejected with 400 BEFORE contacting LLM
+    let big_const = "Z".repeat(40_000);
+    let mut amp_props = serde_json::Map::new();
+    for i in 0..20 {
+        amp_props.insert(format!("f{i}"), json!({ "$ref": "#/$defs/big" }));
+    }
+    let (st_amp, _, _) = http_request(
+        gw_llm.addr,
+        "POST",
+        "/v2/extract",
+        &tok,
+        Some(&json!({
+            "html": "<main><p>doc</p></main>",
+            "extractionMode": "llm",
+            "schema": {
+                "$defs": { "big": { "const": big_const } },
+                "type": "object",
+                "properties": amp_props
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_amp, 400, "$ref data amplification must return 400");
+    assert_eq!(
+        llm_hits.load(Ordering::Acquire),
+        0,
+        "blocked schema must never invoke LLM"
+    );
+
+    // 4b. Adversarial oneOf + patternProperties vs 5,000-key LLM JSON fails closed with 422 rapidly
+    let branches: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "type": "object",
+                "patternProperties": {
+                    "^k_[0-9]+$": { "type": "integer", "minimum": i + 50 }
+                },
+                "additionalProperties": false
+            })
+        })
+        .collect();
+    let t0 = Instant::now();
+    let (st_dos, _, dos_json) = http_request(
+        gw_llm.addr,
+        "POST",
+        "/v2/extract",
+        &tok,
+        Some(&json!({
+            "html": "<main><p>doc</p></main>",
+            "extractionMode": "llm",
+            "schema": { "oneOf": branches }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_dos, 422,
+        "adversarial LLM response must fail closed with 422: {dos_json}"
+    );
+    assert_eq!(dos_json["error"]["code"], "SCHEMA_VALIDATION_FAILED");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "adversarial LLM validation took too long: {:?}",
+        t0.elapsed()
+    );
+
+    gw_llm.shutdown().await;
+    adv_llm_h.abort();
+    site_handle.abort();
+    escape_handle.abort();
+    let _ = escape_hits.load(Ordering::Acquire);
 }

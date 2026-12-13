@@ -61,22 +61,39 @@ pub struct RedactedSecret(String);
 
 impl RedactedSecret {
     pub fn new(raw: String) -> GatewayResult<Self> {
+        Self::new_labeled(raw, "tier3 API key")
+    }
+
+    pub(crate) fn new_labeled(raw: String, label: &str) -> GatewayResult<Self> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
-            return Err(GatewayError::InvalidRequest(
-                "tier3 API key must be non-empty and contain no control characters".to_owned(),
-            ));
+        if trimmed.is_empty() || trimmed.bytes().any(|b| !(0x20..0x7F).contains(&b)) {
+            return Err(GatewayError::InvalidRequest(format!(
+                "{label} must be non-empty printable ASCII with no control characters"
+            )));
         }
         Ok(Self(trimmed.to_owned()))
     }
 
+    pub(crate) fn new_exact(raw: String, label: &str) -> GatewayResult<Self> {
+        if raw.trim().is_empty() || raw.bytes().any(|b| b.is_ascii_control()) {
+            return Err(GatewayError::InvalidRequest(format!(
+                "{label} must be non-empty and contain no control characters"
+            )));
+        }
+        Ok(Self(raw))
+    }
+
     pub fn from_env(var_name: &str) -> GatewayResult<Self> {
+        Self::from_env_labeled(var_name, "tier3 API key")
+    }
+
+    pub(crate) fn from_env_labeled(var_name: &str, label: &str) -> GatewayResult<Self> {
         let val = std::env::var(var_name).map_err(|_| {
             GatewayError::InvalidRequest(format!(
-                "required tier3 API key environment variable `{var_name}` is not set"
+                "required {label} environment variable `{var_name}` is not set"
             ))
         })?;
-        Self::new(val)
+        Self::new_labeled(val, label)
     }
 
     #[must_use]

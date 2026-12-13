@@ -35,6 +35,8 @@ pub const MAX_PATTERN_CHARS: usize = 512;
 pub const MAX_VALUE_DEPTH: usize = 32;
 pub const MAX_VALIDATION_ERRORS: usize = 64;
 pub const MAX_UNIQUE_ITEMS_CHECK: usize = 65_536;
+pub const MAX_VALIDATION_STEPS: usize = 100_000;
+const MAX_COMPILED_SCHEMA_DATA_BYTES: usize = 256 * 1024;
 const MAX_SCAN_VALUES: usize = 4_096;
 
 pub const MAX_LLM_INPUT_BYTES: usize = 32 * 1024;
@@ -135,6 +137,12 @@ enum AdditionalProperties {
     Schema(Box<SchemaNode>),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ExactDecimal {
+    mantissa: i128,
+    exp: i32,
+}
+
 #[derive(Debug)]
 struct ObjectSchema {
     ref_target: Option<Box<SchemaNode>>,
@@ -145,7 +153,7 @@ struct ObjectSchema {
     maximum: Option<f64>,
     exclusive_minimum: Option<f64>,
     exclusive_maximum: Option<f64>,
-    multiple_of: Option<f64>,
+    multiple_of: Option<(f64, Option<ExactDecimal>)>,
     min_length: Option<usize>,
     max_length: Option<usize>,
     pattern: Option<(String, Regex)>,
@@ -156,6 +164,7 @@ struct ObjectSchema {
     max_items: Option<usize>,
     unique_items: bool,
     properties: Vec<(String, SchemaNode)>,
+    property_keys: HashSet<String>,
     pattern_properties: Vec<(String, Regex, SchemaNode)>,
     required: Vec<String>,
     dependent_required: Vec<(String, Vec<String>)>,
@@ -196,6 +205,7 @@ impl CompiledSchema {
             .map_err(GatewayError::InvalidRequest)?;
         let mut node_count = 0usize;
         let mut max_depth_seen = 0usize;
+        let mut data_bytes = 0usize;
         let mut active_refs = HashSet::new();
         let root = compile_node(
             schema,
@@ -203,6 +213,7 @@ impl CompiledSchema {
             0,
             &mut node_count,
             &mut max_depth_seen,
+            &mut data_bytes,
             &mut active_refs,
         )
         .map_err(GatewayError::InvalidRequest)?;
@@ -226,7 +237,8 @@ impl CompiledSchema {
     #[must_use]
     pub fn validate(&self, value: &Value) -> SchemaValidationReport {
         let mut errors = Vec::new();
-        validate_node(&self.root, value, "", 0, &mut errors);
+        let mut steps = 0usize;
+        validate_node(&self.root, value, "", 0, &mut steps, &mut errors);
         SchemaValidationReport {
             valid: errors.is_empty(),
             errors,
@@ -337,12 +349,174 @@ fn scan_for_forbidden_refs(val: &Value, depth: usize, visited: &mut usize) -> Re
     }
 }
 
+fn charge_compiled_data_bytes(data_bytes: &mut usize, add: usize) -> Result<(), String> {
+    *data_bytes = data_bytes.saturating_add(add);
+    if *data_bytes > MAX_COMPILED_SCHEMA_DATA_BYTES {
+        return Err(format!(
+            "JSON Schema compiled data size exceeds maximum {MAX_COMPILED_SCHEMA_DATA_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+fn estimate_value_data_bytes(val: &Value, depth: usize, acc: &mut usize) -> Result<(), String> {
+    if depth > MAX_VALUE_DEPTH {
+        return charge_compiled_data_bytes(acc, 64);
+    }
+    match val {
+        Value::Null | Value::Bool(_) => charge_compiled_data_bytes(acc, 8),
+        Value::Number(_) => charge_compiled_data_bytes(acc, 16),
+        Value::String(s) => charge_compiled_data_bytes(acc, s.len().saturating_add(16)),
+        Value::Array(arr) => {
+            charge_compiled_data_bytes(acc, 16)?;
+            for item in arr {
+                estimate_value_data_bytes(item, depth + 1, acc)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            charge_compiled_data_bytes(acc, 16)?;
+            for (k, v) in map {
+                charge_compiled_data_bytes(acc, k.len().saturating_add(8))?;
+                estimate_value_data_bytes(v, depth + 1, acc)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_exact_decimal(n: &Number) -> Option<ExactDecimal> {
+    let raw = n.to_string();
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 {
+        return None;
+    }
+    let (neg, unsigned) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    let (coeff_str, exp_part) = match unsigned.find(['e', 'E']) {
+        Some(idx) => (&unsigned[..idx], unsigned[idx + 1..].parse::<i32>().ok()?),
+        None => (unsigned, 0i32),
+    };
+    let (int_part, frac_part) = match coeff_str.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (coeff_str, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    for b in int_part.bytes().chain(frac_part.bytes()) {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        digits.push(b as char);
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(ExactDecimal {
+            mantissa: 0,
+            exp: 0,
+        });
+    }
+    let mut exp = exp_part.checked_sub(i32::try_from(frac_part.len()).ok()?)?;
+    let mut sig = trimmed;
+    while let Some(stripped) = sig.strip_suffix('0') {
+        sig = stripped;
+        exp = exp.checked_add(1)?;
+    }
+    let abs_m = sig.parse::<u128>().ok()?;
+    let mantissa = if neg {
+        if abs_m > (i128::MAX as u128) + 1 {
+            return None;
+        }
+        if abs_m == (i128::MAX as u128) + 1 {
+            i128::MIN
+        } else {
+            -(abs_m as i128)
+        }
+    } else {
+        i128::try_from(abs_m).ok()?
+    };
+    Some(ExactDecimal { mantissa, exp })
+}
+
+fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
+    if m <= 1 {
+        return 0;
+    }
+    a %= m;
+    b %= m;
+    if let Some(prod) = a.checked_mul(b) {
+        return prod % m;
+    }
+    let mut res = 0u128;
+    while b > 0 {
+        if (b & 1) == 1 {
+            let rem = m - res;
+            res = if a >= rem { a - rem } else { res + a };
+        }
+        b >>= 1;
+        if b > 0 {
+            let rem = m - a;
+            a = if a >= rem { a - rem } else { a + a };
+        }
+    }
+    res
+}
+
+fn pow10_mod_u128(mut exp: u32, m: u128) -> u128 {
+    if m <= 1 {
+        return 0;
+    }
+    let mut res = 1u128 % m;
+    let mut base = 10u128 % m;
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            res = mul_mod_u128(res, base, m);
+        }
+        base = mul_mod_u128(base, base, m);
+        exp >>= 1;
+    }
+    res
+}
+
+fn is_exact_decimal_multiple(val: ExactDecimal, div: ExactDecimal) -> bool {
+    let div_abs = div.mantissa.unsigned_abs();
+    if div_abs == 0 {
+        return false;
+    }
+    let val_abs = val.mantissa.unsigned_abs();
+    if val_abs == 0 {
+        return true;
+    }
+    if val.exp < div.exp {
+        return false;
+    }
+    let Some(diff) = val
+        .exp
+        .checked_sub(div.exp)
+        .and_then(|d| u32::try_from(d).ok())
+    else {
+        return false;
+    };
+    let rem_val = val_abs % div_abs;
+    let rem_pow = pow10_mod_u128(diff, div_abs);
+    mul_mod_u128(rem_val, rem_pow, div_abs) == 0
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_node(
     node: &Value,
     root_schema: &Value,
     depth: usize,
     node_count: &mut usize,
     max_depth_seen: &mut usize,
+    data_bytes: &mut usize,
     active_refs: &mut HashSet<String>,
 ) -> Result<SchemaNode, String> {
     if depth > MAX_SCHEMA_DEPTH {
@@ -379,6 +553,7 @@ fn compile_node(
                     depth,
                     node_count,
                     max_depth_seen,
+                    data_bytes,
                     active_refs,
                 )?;
                 let has_sibling_constraints = obj.keys().any(|k| {
@@ -407,12 +582,23 @@ fn compile_node(
             let types = parse_types(obj.get("type"))?;
             let enum_values = match obj.get("enum") {
                 None => None,
-                Some(Value::Array(arr)) if !arr.is_empty() => Some(arr.clone()),
+                Some(Value::Array(arr)) if !arr.is_empty() => {
+                    for item in arr {
+                        estimate_value_data_bytes(item, 0, data_bytes)?;
+                    }
+                    Some(arr.clone())
+                }
                 Some(_) => {
                     return Err("JSON Schema `enum` must be a non-empty array".to_owned());
                 }
             };
-            let const_value = obj.get("const").cloned();
+            let const_value = match obj.get("const") {
+                None => None,
+                Some(v) => {
+                    estimate_value_data_bytes(v, 0, data_bytes)?;
+                    Some(v.clone())
+                }
+            };
 
             let minimum = parse_finite_number(obj.get("minimum"), "minimum")?;
             let maximum = parse_finite_number(obj.get("maximum"), "maximum")?;
@@ -420,12 +606,17 @@ fn compile_node(
                 parse_finite_number(obj.get("exclusiveMinimum"), "exclusiveMinimum")?;
             let exclusive_maximum =
                 parse_finite_number(obj.get("exclusiveMaximum"), "exclusiveMaximum")?;
-            let multiple_of = parse_finite_number(obj.get("multipleOf"), "multipleOf")?;
-            if let Some(m) = multiple_of
-                && m <= 0.0
-            {
-                return Err("JSON Schema `multipleOf` must be strictly > 0".to_owned());
-            }
+            let multiple_of = match obj.get("multipleOf") {
+                None => None,
+                Some(v) => {
+                    let f = parse_finite_number(Some(v), "multipleOf")?.unwrap_or(0.0);
+                    if f <= 0.0 {
+                        return Err("JSON Schema `multipleOf` must be strictly > 0".to_owned());
+                    }
+                    let exact = v.as_number().and_then(parse_exact_decimal);
+                    Some((f, exact))
+                }
+            };
 
             let min_length = parse_usize(obj.get("minLength"), "minLength")?;
             let max_length = parse_usize(obj.get("maxLength"), "maxLength")?;
@@ -464,6 +655,7 @@ fn compile_node(
                     depth + 1,
                     node_count,
                     max_depth_seen,
+                    data_bytes,
                     active_refs,
                 )?)),
             };
@@ -474,6 +666,7 @@ fn compile_node(
                 depth + 1,
                 node_count,
                 max_depth_seen,
+                data_bytes,
                 active_refs,
             )?;
             let min_items = parse_usize(obj.get("minItems"), "minItems")?;
@@ -485,19 +678,23 @@ fn compile_node(
             };
 
             let mut properties = Vec::new();
+            let mut property_keys = HashSet::new();
             if let Some(props_val) = obj.get("properties") {
                 let props_map = props_val
                     .as_object()
                     .ok_or_else(|| "JSON Schema `properties` must be an object".to_owned())?;
                 for (k, v) in props_map {
+                    charge_compiled_data_bytes(data_bytes, k.len().saturating_add(8))?;
                     let sub = compile_node(
                         v,
                         root_schema,
                         depth + 1,
                         node_count,
                         max_depth_seen,
+                        data_bytes,
                         active_refs,
                     )?;
+                    property_keys.insert(k.clone());
                     properties.push((k.clone(), sub));
                 }
             }
@@ -528,6 +725,7 @@ fn compile_node(
                         depth + 1,
                         node_count,
                         max_depth_seen,
+                        data_bytes,
                         active_refs,
                     )?;
                     pattern_properties.push((pat_str.clone(), compiled_re, sub));
@@ -543,6 +741,7 @@ fn compile_node(
                     let s = item.as_str().ok_or_else(|| {
                         "JSON Schema `required` entries must be strings".to_owned()
                     })?;
+                    charge_compiled_data_bytes(data_bytes, s.len().saturating_add(8))?;
                     required.push(s.to_owned());
                 }
             }
@@ -563,6 +762,7 @@ fn compile_node(
                                 "JSON Schema `dependentRequired.{trigger_key}` entries must be strings"
                             )
                         })?;
+                        charge_compiled_data_bytes(data_bytes, s.len().saturating_add(8))?;
                         reqs.push(s.to_owned());
                     }
                     dependent_required.push((trigger_key.clone(), reqs));
@@ -578,6 +778,7 @@ fn compile_node(
                     depth + 1,
                     node_count,
                     max_depth_seen,
+                    data_bytes,
                     active_refs,
                 )?)),
                 Some(_) => {
@@ -598,6 +799,7 @@ fn compile_node(
                     depth + 1,
                     node_count,
                     max_depth_seen,
+                    data_bytes,
                     active_refs,
                 )?)),
             };
@@ -609,6 +811,7 @@ fn compile_node(
                 depth + 1,
                 node_count,
                 max_depth_seen,
+                data_bytes,
                 active_refs,
             )?;
             let one_of = compile_node_list(
@@ -618,6 +821,7 @@ fn compile_node(
                 depth + 1,
                 node_count,
                 max_depth_seen,
+                data_bytes,
                 active_refs,
             )?;
             let all_of = compile_node_list(
@@ -627,6 +831,7 @@ fn compile_node(
                 depth + 1,
                 node_count,
                 max_depth_seen,
+                data_bytes,
                 active_refs,
             )?;
             let not = match obj.get("not") {
@@ -637,6 +842,7 @@ fn compile_node(
                     depth + 1,
                     node_count,
                     max_depth_seen,
+                    data_bytes,
                     active_refs,
                 )?)),
             };
@@ -648,6 +854,7 @@ fn compile_node(
                     depth + 1,
                     node_count,
                     max_depth_seen,
+                    data_bytes,
                     active_refs,
                 )?)),
             };
@@ -659,6 +866,7 @@ fn compile_node(
                     depth + 1,
                     node_count,
                     max_depth_seen,
+                    data_bytes,
                     active_refs,
                 )?)),
             };
@@ -670,6 +878,7 @@ fn compile_node(
                     depth + 1,
                     node_count,
                     max_depth_seen,
+                    data_bytes,
                     active_refs,
                 )?)),
             };
@@ -677,6 +886,9 @@ fn compile_node(
                 .get("description")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            if let Some(ref d) = description {
+                charge_compiled_data_bytes(data_bytes, d.len().saturating_add(8))?;
+            }
 
             Ok(SchemaNode::Object(Box::new(ObjectSchema {
                 ref_target,
@@ -698,6 +910,7 @@ fn compile_node(
                 max_items,
                 unique_items,
                 properties,
+                property_keys,
                 pattern_properties,
                 required,
                 dependent_required,
@@ -718,12 +931,14 @@ fn compile_node(
         _ => Err("JSON Schema node must be an object or boolean".to_owned()),
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn resolve_local_ref(
     ref_str: &str,
     root_schema: &Value,
     depth: usize,
     node_count: &mut usize,
     max_depth_seen: &mut usize,
+    data_bytes: &mut usize,
     active_refs: &mut HashSet<String>,
 ) -> Result<SchemaNode, String> {
     let trimmed = ref_str.trim();
@@ -740,16 +955,20 @@ fn resolve_local_ref(
     if def_name.is_empty() || def_name.contains('/') || def_name.contains("..") {
         return Err(format!("invalid local JSON Schema `$ref` `{trimmed}`"));
     }
+    let unescaped_name = def_name.replace("~1", "/").replace("~0", "~");
     if !active_refs.insert(trimmed.to_owned()) {
         return Err(format!(
             "cyclic local JSON Schema `$ref` `{trimmed}` is forbidden"
         ));
     }
-    let target = root_schema
+    let Some(target) = root_schema
         .get(container_key)
         .and_then(Value::as_object)
-        .and_then(|defs| defs.get(def_name))
-        .ok_or_else(|| format!("unresolved local JSON Schema `$ref` `{trimmed}`"))?;
+        .and_then(|defs| defs.get(&unescaped_name))
+    else {
+        active_refs.remove(trimmed);
+        return Err(format!("unresolved local JSON Schema `$ref` `{trimmed}`"));
+    };
 
     let compiled = compile_node(
         target,
@@ -757,12 +976,14 @@ fn resolve_local_ref(
         depth + 1,
         node_count,
         max_depth_seen,
+        data_bytes,
         active_refs,
     );
     active_refs.remove(trimmed);
     compiled
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_node_list(
     raw: Option<&Value>,
     keyword: &str,
@@ -770,6 +991,7 @@ fn compile_node_list(
     depth: usize,
     node_count: &mut usize,
     max_depth_seen: &mut usize,
+    data_bytes: &mut usize,
     active_refs: &mut HashSet<String>,
 ) -> Result<Vec<SchemaNode>, String> {
     let Some(val) = raw else {
@@ -786,6 +1008,7 @@ fn compile_node_list(
             depth,
             node_count,
             max_depth_seen,
+            data_bytes,
             active_refs,
         )?);
     }
@@ -980,10 +1203,7 @@ fn canonicalize_number(n: &Number) -> CanonicalNumber {
         if f == 0.0 {
             return CanonicalNumber::Int(0);
         }
-        if f.is_finite()
-            && f.fract() == 0.0
-            && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f)
-        {
+        if f.is_finite() && f.fract() == 0.0 && (-1.7e38..=1.7e38).contains(&f) {
             return CanonicalNumber::Int(f as i128);
         }
         return CanonicalNumber::FloatBits(f.to_bits());
@@ -1070,14 +1290,43 @@ fn canonical_json_hash(state: &RandomState, val: &Value) -> u64 {
     hasher.finish()
 }
 
+fn charge_validation_steps(
+    steps: &mut usize,
+    cost: usize,
+    path: &str,
+    errors: &mut Vec<SchemaValidationError>,
+) -> bool {
+    *steps = steps.saturating_add(cost);
+    if *steps > MAX_VALIDATION_STEPS {
+        if !errors
+            .iter()
+            .any(|e| e.message.contains("complexity budget exceeded"))
+        {
+            push_err(
+                errors,
+                path,
+                format!(
+                    "schema validation complexity budget exceeded ({MAX_VALIDATION_STEPS} steps)"
+                ),
+            );
+        }
+        return false;
+    }
+    true
+}
+
 fn validate_node(
     node: &SchemaNode,
     value: &Value,
     path: &str,
     depth: usize,
+    steps: &mut usize,
     errors: &mut Vec<SchemaValidationError>,
 ) {
     if errors.len() >= MAX_VALIDATION_ERRORS {
+        return;
+    }
+    if !charge_validation_steps(steps, 1, path, errors) {
         return;
     }
     if depth > MAX_VALUE_DEPTH {
@@ -1096,7 +1345,10 @@ fn validate_node(
         }
         SchemaNode::Object(schema) => {
             if let Some(ref target) = schema.ref_target {
-                validate_node(target, value, path, depth + 1, errors);
+                validate_node(target, value, path, depth + 1, steps, errors);
+                if *steps > MAX_VALIDATION_STEPS || errors.len() >= MAX_VALIDATION_ERRORS {
+                    return;
+                }
             }
 
             if !schema.types.is_empty() && !schema.types.iter().any(|t| t.matches(value)) {
@@ -1112,16 +1364,20 @@ fn validate_node(
                 );
             }
 
-            if let Some(ref allowed) = schema.enum_values
-                && !allowed
+            if let Some(ref allowed) = schema.enum_values {
+                if !charge_validation_steps(steps, allowed.len().max(1), path, errors) {
+                    return;
+                }
+                if !allowed
                     .iter()
                     .any(|candidate| json_values_equal(candidate, value, 0))
-            {
-                push_err(
-                    errors,
-                    path,
-                    "value does not match any allowed `enum` entry",
-                );
+                {
+                    push_err(
+                        errors,
+                        path,
+                        "value does not match any allowed `enum` entry",
+                    );
+                }
             }
 
             if let Some(ref expected_const) = schema.const_value
@@ -1159,28 +1415,23 @@ fn validate_node(
                         format!("number {num} is >= exclusiveMaximum {ex_max}"),
                     );
                 }
-                if let Some(mult) = schema.multiple_of {
-                    let exact_int_ok =
-                        if mult.fract() == 0.0 && (1.0..=9_007_199_254_740_992.0).contains(&mult) {
-                            value
-                                .as_number()
-                                .and_then(|n_obj| match canonicalize_number(n_obj) {
-                                    CanonicalNumber::Int(vi) => Some(vi % (mult as i128) == 0),
-                                    CanonicalNumber::FloatBits(_) => None,
-                                })
-                        } else {
-                            None
-                        };
-                    let is_multiple = exact_int_ok.unwrap_or_else(|| {
-                        let ratio = num / mult;
-                        let tol = (f64::EPSILON * 64.0 * ratio.abs()).clamp(1e-9, 1e-3);
+                if let Some((mult_f64, mult_exact)) = schema.multiple_of {
+                    let exact_ok = mult_exact.and_then(|div_dec| {
+                        value
+                            .as_number()
+                            .and_then(parse_exact_decimal)
+                            .map(|val_dec| is_exact_decimal_multiple(val_dec, div_dec))
+                    });
+                    let is_multiple = exact_ok.unwrap_or_else(|| {
+                        let ratio = num / mult_f64;
+                        let tol = (f64::EPSILON * 16.0 * ratio.abs()).clamp(1e-12, 1e-6);
                         ratio.is_finite() && (ratio - ratio.round()).abs() <= tol
                     });
                     if !is_multiple {
                         push_err(
                             errors,
                             path,
-                            format!("number {num} is not a multiple of {mult}"),
+                            format!("number {num} is not a multiple of {mult_f64}"),
                         );
                     }
                 }
@@ -1206,14 +1457,18 @@ fn validate_node(
                         format!("string length {char_len} is > maxLength {max_l}"),
                     );
                 }
-                if let Some((ref pat_str, ref regex)) = schema.pattern
-                    && !regex.is_match(s)
-                {
-                    push_err(
-                        errors,
-                        path,
-                        format!("string does not match pattern `{pat_str}`"),
-                    );
+                if let Some((ref pat_str, ref regex)) = schema.pattern {
+                    let regex_cost = (s.len() / 64).saturating_add(1);
+                    if !charge_validation_steps(steps, regex_cost, path, errors) {
+                        return;
+                    }
+                    if !regex.is_match(s) {
+                        push_err(
+                            errors,
+                            path,
+                            format!("string does not match pattern `{pat_str}`"),
+                        );
+                    }
                 }
                 if let Some(ref fmt) = schema.format
                     && !validate_format(fmt, s)
@@ -1246,32 +1501,60 @@ fn validate_node(
                     );
                 }
                 if schema.unique_items {
-                    let check_len = arr.len().min(MAX_UNIQUE_ITEMS_CHECK);
-                    let hash_state = RandomState::new();
-                    let mut buckets: HashMap<u64, Vec<usize>> =
-                        HashMap::with_capacity(check_len.min(256));
-                    'outer: for (idx, item) in arr.iter().take(check_len).enumerate() {
-                        let h = canonical_json_hash(&hash_state, item);
-                        let bucket = buckets.entry(h).or_default();
-                        for &prev_idx in bucket.iter() {
-                            if json_values_equal(&arr[prev_idx], item, 0) {
-                                push_err(
-                                    errors,
-                                    path,
-                                    format!("duplicate items at indices {prev_idx} and {idx}"),
-                                );
-                                break 'outer;
+                    if arr.len() > MAX_UNIQUE_ITEMS_CHECK {
+                        push_err(
+                            errors,
+                            path,
+                            format!(
+                                "array length {} exceeds uniqueItems verification limit {MAX_UNIQUE_ITEMS_CHECK}",
+                                arr.len()
+                            ),
+                        );
+                    } else {
+                        let hash_state = RandomState::new();
+                        let mut buckets: HashMap<u64, Vec<usize>> =
+                            HashMap::with_capacity(arr.len().min(256));
+                        'outer: for (idx, item) in arr.iter().enumerate() {
+                            if !charge_validation_steps(steps, 1, path, errors) {
+                                return;
                             }
+                            let h = canonical_json_hash(&hash_state, item);
+                            let bucket = buckets.entry(h).or_default();
+                            for &prev_idx in bucket.iter() {
+                                if !charge_validation_steps(steps, 1, path, errors) {
+                                    return;
+                                }
+                                if json_values_equal(&arr[prev_idx], item, 0) {
+                                    push_err(
+                                        errors,
+                                        path,
+                                        format!("duplicate items at indices {prev_idx} and {idx}"),
+                                    );
+                                    break 'outer;
+                                }
+                            }
+                            bucket.push(idx);
                         }
-                        bucket.push(idx);
                     }
                 }
-                for (idx, item) in arr.iter().enumerate() {
-                    let item_path = join_pointer(path, &idx.to_string());
-                    if let Some(prefix_schema) = schema.prefix_items.get(idx) {
-                        validate_node(prefix_schema, item, &item_path, depth + 1, errors);
-                    } else if let Some(ref item_schema) = schema.items {
-                        validate_node(item_schema, item, &item_path, depth + 1, errors);
+                if !schema.prefix_items.is_empty() || schema.items.is_some() {
+                    for (idx, item) in arr.iter().enumerate() {
+                        if errors.len() >= MAX_VALIDATION_ERRORS || *steps > MAX_VALIDATION_STEPS {
+                            break;
+                        }
+                        let item_path = join_pointer(path, &idx.to_string());
+                        if let Some(prefix_schema) = schema.prefix_items.get(idx) {
+                            validate_node(
+                                prefix_schema,
+                                item,
+                                &item_path,
+                                depth + 1,
+                                steps,
+                                errors,
+                            );
+                        } else if let Some(ref item_schema) = schema.items {
+                            validate_node(item_schema, item, &item_path, depth + 1, steps, errors);
+                        }
                     }
                 }
             }
@@ -1302,6 +1585,9 @@ fn validate_node(
                     );
                 }
                 for req_key in &schema.required {
+                    if errors.len() >= MAX_VALIDATION_ERRORS {
+                        break;
+                    }
                     if !obj.contains_key(req_key) {
                         push_err(
                             errors,
@@ -1311,6 +1597,9 @@ fn validate_node(
                     }
                 }
                 for (trigger_key, dep_reqs) in &schema.dependent_required {
+                    if errors.len() >= MAX_VALIDATION_ERRORS {
+                        break;
+                    }
                     if obj.contains_key(trigger_key) {
                         for req_key in dep_reqs {
                             if !obj.contains_key(req_key) {
@@ -1326,36 +1615,70 @@ fn validate_node(
                     }
                 }
                 for (prop_key, prop_schema) in &schema.properties {
+                    if errors.len() >= MAX_VALIDATION_ERRORS || *steps > MAX_VALIDATION_STEPS {
+                        break;
+                    }
                     if let Some(prop_val) = obj.get(prop_key) {
                         let prop_path = join_pointer(path, prop_key);
-                        validate_node(prop_schema, prop_val, &prop_path, depth + 1, errors);
+                        validate_node(prop_schema, prop_val, &prop_path, depth + 1, steps, errors);
                     }
                 }
+                let track_pattern_matches = !schema.pattern_properties.is_empty()
+                    && !matches!(schema.additional_properties, AdditionalProperties::Allow);
+                let mut matched_by_pattern: HashSet<&str> = if track_pattern_matches {
+                    HashSet::with_capacity(obj.len().min(64))
+                } else {
+                    HashSet::new()
+                };
                 if !schema.pattern_properties.is_empty() {
                     for (k, v) in obj {
+                        if errors.len() >= MAX_VALIDATION_ERRORS || *steps > MAX_VALIDATION_STEPS {
+                            break;
+                        }
                         let prop_path = join_pointer(path, k);
                         for (_, re, pat_schema) in &schema.pattern_properties {
+                            if !charge_validation_steps(steps, 1, &prop_path, errors) {
+                                return;
+                            }
                             if re.is_match(k) {
-                                validate_node(pat_schema, v, &prop_path, depth + 1, errors);
+                                if track_pattern_matches {
+                                    matched_by_pattern.insert(k.as_str());
+                                }
+                                validate_node(pat_schema, v, &prop_path, depth + 1, steps, errors);
                             }
                         }
                     }
                 }
                 if let Some(ref pn_schema) = schema.property_names {
                     for k in obj.keys() {
+                        if errors.len() >= MAX_VALIDATION_ERRORS || *steps > MAX_VALIDATION_STEPS {
+                            break;
+                        }
                         let k_val = Value::String(k.clone());
-                        validate_node(pn_schema, &k_val, &join_pointer(path, k), depth + 1, errors);
+                        validate_node(
+                            pn_schema,
+                            &k_val,
+                            &join_pointer(path, k),
+                            depth + 1,
+                            steps,
+                            errors,
+                        );
                     }
                 }
                 match &schema.additional_properties {
                     AdditionalProperties::Allow => {}
                     AdditionalProperties::Deny => {
                         for k in obj.keys() {
-                            let declared = schema.properties.iter().any(|(pk, _)| pk == k)
-                                || schema
-                                    .pattern_properties
-                                    .iter()
-                                    .any(|(_, re, _)| re.is_match(k));
+                            if errors.len() >= MAX_VALIDATION_ERRORS
+                                || *steps > MAX_VALIDATION_STEPS
+                            {
+                                break;
+                            }
+                            if !charge_validation_steps(steps, 1, path, errors) {
+                                return;
+                            }
+                            let declared = schema.property_keys.contains(k.as_str())
+                                || matched_by_pattern.contains(k.as_str());
                             if !declared {
                                 push_err(
                                     errors,
@@ -1367,17 +1690,23 @@ fn validate_node(
                     }
                     AdditionalProperties::Schema(extra_schema) => {
                         for (k, v) in obj {
-                            let declared = schema.properties.iter().any(|(pk, _)| pk == k)
-                                || schema
-                                    .pattern_properties
-                                    .iter()
-                                    .any(|(_, re, _)| re.is_match(k));
+                            if errors.len() >= MAX_VALIDATION_ERRORS
+                                || *steps > MAX_VALIDATION_STEPS
+                            {
+                                break;
+                            }
+                            if !charge_validation_steps(steps, 1, path, errors) {
+                                return;
+                            }
+                            let declared = schema.property_keys.contains(k.as_str())
+                                || matched_by_pattern.contains(k.as_str());
                             if !declared {
                                 validate_node(
                                     extra_schema,
                                     v,
                                     &join_pointer(path, k),
                                     depth + 1,
+                                    steps,
                                     errors,
                                 );
                             }
@@ -1388,29 +1717,55 @@ fn validate_node(
 
             if !schema.all_of.is_empty() {
                 for sub in &schema.all_of {
-                    validate_node(sub, value, path, depth + 1, errors);
+                    if errors.len() >= MAX_VALIDATION_ERRORS || *steps > MAX_VALIDATION_STEPS {
+                        break;
+                    }
+                    validate_node(sub, value, path, depth + 1, steps, errors);
                 }
             }
-            if !schema.any_of.is_empty() {
-                let any_ok = schema.any_of.iter().any(|sub| {
+            if !schema.any_of.is_empty() && *steps <= MAX_VALIDATION_STEPS {
+                let mut any_ok = false;
+                for sub in &schema.any_of {
                     let mut sub_errs = Vec::new();
-                    validate_node(sub, value, path, depth + 1, &mut sub_errs);
-                    sub_errs.is_empty()
-                });
+                    validate_node(sub, value, path, depth + 1, steps, &mut sub_errs);
+                    if *steps > MAX_VALIDATION_STEPS {
+                        push_err(
+                            errors,
+                            path,
+                            format!(
+                                "schema validation complexity budget exceeded ({MAX_VALIDATION_STEPS} steps)"
+                            ),
+                        );
+                        return;
+                    }
+                    if sub_errs.is_empty() {
+                        any_ok = true;
+                        break;
+                    }
+                }
                 if !any_ok {
                     push_err(errors, path, "value did not satisfy any `anyOf` branch");
                 }
             }
-            if !schema.one_of.is_empty() {
-                let matches_count = schema
-                    .one_of
-                    .iter()
-                    .filter(|sub| {
-                        let mut sub_errs = Vec::new();
-                        validate_node(sub, value, path, depth + 1, &mut sub_errs);
-                        sub_errs.is_empty()
-                    })
-                    .count();
+            if !schema.one_of.is_empty() && *steps <= MAX_VALIDATION_STEPS {
+                let mut matches_count = 0usize;
+                for sub in &schema.one_of {
+                    let mut sub_errs = Vec::new();
+                    validate_node(sub, value, path, depth + 1, steps, &mut sub_errs);
+                    if *steps > MAX_VALIDATION_STEPS {
+                        push_err(
+                            errors,
+                            path,
+                            format!(
+                                "schema validation complexity budget exceeded ({MAX_VALIDATION_STEPS} steps)"
+                            ),
+                        );
+                        return;
+                    }
+                    if sub_errs.is_empty() {
+                        matches_count += 1;
+                    }
+                }
                 if matches_count != 1 {
                     push_err(
                         errors,
@@ -1421,28 +1776,51 @@ fn validate_node(
                     );
                 }
             }
-            if let Some(ref not_schema) = schema.not {
+            if let Some(ref not_schema) = schema.not
+                && *steps <= MAX_VALIDATION_STEPS
+            {
                 let mut sub_errs = Vec::new();
-                validate_node(not_schema, value, path, depth + 1, &mut sub_errs);
+                validate_node(not_schema, value, path, depth + 1, steps, &mut sub_errs);
+                if *steps > MAX_VALIDATION_STEPS {
+                    push_err(
+                        errors,
+                        path,
+                        format!(
+                            "schema validation complexity budget exceeded ({MAX_VALIDATION_STEPS} steps)"
+                        ),
+                    );
+                    return;
+                }
                 if sub_errs.is_empty() {
                     push_err(errors, path, "value matched forbidden `not` schema");
                 }
             }
-            if let Some(ref if_s) = schema.if_schema {
+            if let Some(ref if_s) = schema.if_schema
+                && *steps <= MAX_VALIDATION_STEPS
+            {
                 let mut cond_errs = Vec::new();
-                validate_node(if_s, value, path, depth + 1, &mut cond_errs);
+                validate_node(if_s, value, path, depth + 1, steps, &mut cond_errs);
+                if *steps > MAX_VALIDATION_STEPS {
+                    push_err(
+                        errors,
+                        path,
+                        format!(
+                            "schema validation complexity budget exceeded ({MAX_VALIDATION_STEPS} steps)"
+                        ),
+                    );
+                    return;
+                }
                 if cond_errs.is_empty() {
                     if let Some(ref then_s) = schema.then_schema {
-                        validate_node(then_s, value, path, depth + 1, errors);
+                        validate_node(then_s, value, path, depth + 1, steps, errors);
                     }
                 } else if let Some(ref else_s) = schema.else_schema {
-                    validate_node(else_s, value, path, depth + 1, errors);
+                    validate_node(else_s, value, path, depth + 1, steps, errors);
                 }
             }
         }
     }
 }
-
 fn value_type_name(val: &Value) -> &'static str {
     match val {
         Value::Null => "null",
@@ -1953,7 +2331,8 @@ fn coerce_string_for_schema(raw: &str, schema: &SchemaNode) -> Option<Value> {
 
 fn coerce_json_value_for_schema(val: &Value, schema: &SchemaNode) -> Option<Value> {
     let mut errs = Vec::new();
-    validate_node(schema, val, "", 0, &mut errs);
+    let mut steps = 0usize;
+    validate_node(schema, val, "", 0, &mut steps, &mut errs);
     if errs.is_empty() {
         return Some(val.clone());
     }
@@ -2036,12 +2415,19 @@ fn parse_bool_candidate(raw: &str) -> Option<bool> {
 }
 
 fn extract_table_array(item_schema: &SchemaNode, ev: &ExtractionEvidence) -> Option<Value> {
-    let SchemaNode::Object(item_obj) = item_schema else {
+    let SchemaNode::Object(raw_obj) = item_schema else {
         return None;
     };
-    if item_obj.properties.is_empty() {
+    let item_obj = if !raw_obj.properties.is_empty() {
+        raw_obj.as_ref()
+    } else if let Some(ref target) = raw_obj.ref_target
+        && let SchemaNode::Object(ref_obj) = target.as_ref()
+        && !ref_obj.properties.is_empty()
+    {
+        ref_obj.as_ref()
+    } else {
         return None;
-    }
+    };
 
     let mut best_rows: Vec<Value> = Vec::new();
     let mut best_score = 0usize;
@@ -2260,6 +2646,17 @@ fn populate_object_deterministic(
     } else {
         Map::new()
     };
+    if depth < MAX_SCHEMA_DEPTH {
+        for sub in &obj_schema.all_of {
+            if let SchemaNode::Object(sub_obj) = sub {
+                for (k, v) in
+                    populate_object_deterministic(sub_obj, ev, payload, reranker, depth + 1)
+                {
+                    out.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
     for (prop_name, prop_schema) in &obj_schema.properties {
         if let Some(val) =
             extract_field_deterministic(prop_name, prop_schema, ev, payload, reranker, depth)
@@ -2382,9 +2779,14 @@ impl std::fmt::Debug for LlmStructuredExtractor {
 
 impl LlmStructuredExtractor {
     pub fn new(config: LlmExtractorConfig) -> GatewayResult<Self> {
-        let host = config.endpoint_url.host_str().ok_or_else(|| {
-            GatewayError::InvalidRequest("extract LLM endpoint URL missing host".to_owned())
-        })?;
+        let host = config
+            .endpoint_url
+            .host_str()
+            .map(|h| h.trim_end_matches('.'))
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| {
+                GatewayError::InvalidRequest("extract LLM endpoint URL missing host".to_owned())
+            })?;
         let policy = config
             .ssrf_policy
             .clone()
@@ -2476,7 +2878,10 @@ impl LlmStructuredExtractor {
             conditional_last_modified: None,
             accept_markdown: false,
             timeout_ms: self.config.timeout.as_millis() as u64,
-            max_body_bytes: self.config.max_response_bytes,
+            max_body_bytes: self
+                .config
+                .max_response_bytes
+                .clamp(16 * 1024, MAX_LLM_RESPONSE_BYTES),
             tenant_partition: tenant.to_owned(),
         };
 
@@ -2556,6 +2961,17 @@ fn extract_json_from_openai_envelope(outer: &Value) -> GatewayResult<Value> {
     let content_owned: String = match outer.pointer("/choices/0/message/content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(parts)) => {
+            if let Some(part_refusal) = parts
+                .iter()
+                .find_map(|p| p.get("refusal").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Err(GatewayError::SchemaValidationFailed(format!(
+                    "extract LLM refused structured output: {}",
+                    truncate_utf8_bytes(part_refusal, 256)
+                )));
+            }
             let joined = parts
                 .iter()
                 .filter_map(|p| p.get("text").and_then(Value::as_str))
@@ -2584,14 +3000,16 @@ fn extract_json_from_openai_envelope(outer: &Value) -> GatewayResult<Value> {
 
 fn strip_optional_json_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if let Some(after_open) = trimmed.strip_prefix("```") {
-        let body = after_open
-            .strip_prefix("json")
-            .or_else(|| after_open.strip_prefix("JSON"))
-            .unwrap_or(after_open);
-        let body = body.trim_start_matches(['\r', '\n']);
-        if let Some(inner) = body.strip_suffix("```") {
-            return inner.trim();
+    if let Some(after_open) = trimmed.strip_prefix("```")
+        && let Some(inner_with_lang) = after_open.strip_suffix("```")
+    {
+        if let Some((first_line, rest)) = inner_with_lang.split_once('\n') {
+            let lang = first_line.trim();
+            if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
+                return rest.trim();
+            }
+        } else {
+            return inner_with_lang.trim();
         }
     }
     trimmed
@@ -2903,5 +3321,110 @@ mod tests {
             CompiledSchema::compile(&json!({ "type": "number", "multipleOf": 0.01 })).expect("m");
         assert!(m_schema.validate(&json!(1_000_000.03)).valid);
         assert!(!m_schema.validate(&json!(10_000_000_000.005)).valid);
+        // Exact decimal multipleOf must reject values inside old 1e-3 / 1e-9 f64 tolerance bands.
+        assert!(!m_schema.validate(&json!(10_000_000_000.000_01)).valid);
+        let m_tenth =
+            CompiledSchema::compile(&json!({ "type": "number", "multipleOf": 0.1 })).expect("m10");
+        assert!(m_tenth.validate(&json!(0.3)).valid);
+        assert!(!m_tenth.validate(&json!(0.10000000005)).valid);
+        let m_big = CompiledSchema::compile(
+            &json!({ "type": "number", "multipleOf": 10_000_000_000_000_000u64 }),
+        )
+        .expect("mb");
+        assert!(m_big.validate(&json!(20_000_000_000_000_000u64)).valid);
+        assert!(!m_big.validate(&json!(10_000_000_000_000_001u64)).valid);
+    }
+
+    #[test]
+    fn schema_dos_defenses_ref_amplification_step_budget_unique_items_limit_and_rfc6901() {
+        // 1. $ref amplification of large const payload must be rejected at compile time (<= 256 KiB)
+        let big_const = "A".repeat(40_000);
+        let mut props = Map::new();
+        for i in 0..20 {
+            props.insert(format!("p{i}"), json!({ "$ref": "#/$defs/big" }));
+        }
+        let amp_schema = json!({
+            "$defs": { "big": { "const": big_const } },
+            "type": "object",
+            "properties": props
+        });
+        assert!(
+            CompiledSchema::compile(&amp_schema).is_err(),
+            "$ref data amplification must fail closed at compile time"
+        );
+
+        // 2. uniqueItems > MAX_UNIQUE_ITEMS_CHECK must fail closed (never silently skip duplicates)
+        let u_schema =
+            CompiledSchema::compile(&json!({ "type": "array", "uniqueItems": true })).expect("u");
+        let huge_arr: Vec<Value> = (0..=MAX_UNIQUE_ITEMS_CHECK).map(|i| json!(i)).collect();
+        let u_rep = u_schema.validate(&Value::Array(huge_arr));
+        assert!(
+            !u_rep.valid,
+            "array > MAX_UNIQUE_ITEMS_CHECK must fail closed"
+        );
+        assert!(
+            u_rep
+                .errors
+                .iter()
+                .any(|e| e.message.contains("uniqueItems verification limit")),
+            "unexpected error: {:?}",
+            u_rep.errors
+        );
+
+        // 3. Adversarial oneOf + patternProperties must finish rapidly and fail closed on budget
+        let mut branches = Vec::new();
+        for i in 0..12 {
+            branches.push(json!({
+                "type": "object",
+                "patternProperties": {
+                    "^k_[0-9]+$": { "type": "integer", "minimum": i + 100 }
+                },
+                "additionalProperties": false
+            }));
+        }
+        let adv_schema = CompiledSchema::compile(&json!({ "oneOf": branches })).expect("adv");
+        let mut big_obj = Map::new();
+        for i in 0..6_000 {
+            big_obj.insert(format!("k_{i}"), json!(1));
+        }
+        let started = std::time::Instant::now();
+        let adv_rep = adv_schema.validate(&Value::Object(big_obj));
+        assert!(!adv_rep.valid);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "adversarial validation exceeded 2s budget: {:?}",
+            started.elapsed()
+        );
+
+        // 4. RFC 6901 ~1 / ~0 pointer unescape in local $defs
+        let rfc_schema = json!({
+            "$defs": { "a/b~c": { "type": "integer", "minimum": 1 } },
+            "$ref": "#/$defs/a~1b~0c"
+        });
+        let rfc_compiled = CompiledSchema::compile(&rfc_schema).expect("rfc6901");
+        assert!(rfc_compiled.validate(&json!(5)).valid);
+        assert!(!rfc_compiled.validate(&json!(0)).valid);
+
+        // 5. OpenAI content-part refusal and mixed-case JSON fence
+        let part_refusal = json!({
+            "choices": [{
+                "message": {
+                    "content": [{ "type": "refusal", "refusal": "disallowed request" }]
+                }
+            }]
+        });
+        let r_err = extract_json_from_openai_envelope(&part_refusal).expect_err("part refusal");
+        assert_eq!(r_err.error_code(), "SCHEMA_VALIDATION_FAILED");
+        assert!(r_err.to_string().contains("disallowed request"));
+
+        assert_eq!(
+            strip_optional_json_fence("```Json  \n{\"x\":1}\n```"),
+            "{\"x\":1}"
+        );
+
+        // 6. Trailing-dot LLM endpoint host must match pinned SsrfPolicy::for_host
+        let llm_cfg =
+            LlmExtractorConfig::new("https://api.openai.com./v1", "gpt-4o-mini").expect("cfg");
+        assert!(LlmStructuredExtractor::new(llm_cfg).is_ok());
     }
 }

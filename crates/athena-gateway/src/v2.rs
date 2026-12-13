@@ -2,7 +2,7 @@
 
 use crate::crawl_jobs::{
     AsyncCrawlParams, CrawlWebhookRequest, DEFAULT_CRAWL_CONCURRENCY, MAX_ASYNC_CRAWL_DEPTH,
-    MAX_ASYNC_CRAWL_LIMIT, MAX_CRAWL_CONCURRENCY,
+    MAX_ASYNC_CRAWL_LIMIT, MAX_CRAWL_CONCURRENCY, path_matches_exclude,
 };
 use crate::engine::{
     ExtractionResultPayload, FetchedPage, GatewayEngine, active_parser_backend,
@@ -372,10 +372,17 @@ pub async fn execute_extract(
         }
         None => None,
     };
+    let will_use_llm = match mode_pref {
+        ExtractModePreference::Deterministic => false,
+        ExtractModePreference::Llm | ExtractModePreference::Auto => {
+            engine.llm_extractor().is_some()
+        }
+    };
 
     if let Some(b64) = req.content_base64 {
         let decoded = decode_base64_bounded(&b64, engine.budget().max_html_bytes)?;
         let raw_html_for_schema = if compiled_schema.is_some()
+            && !will_use_llm
             && athena_docs::sniff_is_html_fast(
                 &decoded,
                 req.content_type.as_deref(),
@@ -465,6 +472,7 @@ pub async fn execute_extract(
 
     if let Some(html) = req.html {
         let raw_html_for_schema = if compiled_schema.is_some()
+            && !will_use_llm
             && athena_docs::sniff_is_html_fast(
                 html.as_bytes(),
                 req.content_type.as_deref(),
@@ -604,11 +612,12 @@ pub async fn execute_extract(
                         };
                         let schema_outcome = match (compiled_ref, raw_schema_ref) {
                             (Some(compiled), Some(raw_schema)) => {
-                                let raw_html_for_schema = if athena_docs::sniff_is_html_fast(
-                                    &page.body,
-                                    Some(page.content_type.as_str()),
-                                    None,
-                                ) {
+                                let raw_html_for_schema = if !will_use_llm
+                                    && athena_docs::sniff_is_html_fast(
+                                        &page.body,
+                                        Some(page.content_type.as_str()),
+                                        None,
+                                    ) {
                                     Some(page.body.clone())
                                 } else {
                                     None
@@ -848,7 +857,18 @@ pub async fn handle_v2_crawl(
     let max_depth = req.max_depth.unwrap_or(2).min(MAX_CRAWL_DEPTH);
     let root_host = canonical_host_lc(&root_url);
 
+    if req
+        .exclude_paths
+        .iter()
+        .any(|p| path_matches_exclude(root_url.path(), p))
+    {
+        return Err(GatewayError::InvalidRequest(
+            "root URL matched excludePaths".to_owned(),
+        ));
+    }
+
     let mut visited = HashSet::new();
+    let mut recorded_final_urls = HashSet::new();
     let mut queue = VecDeque::new();
     visited.insert(root_url.as_str().to_owned());
     queue.push_back((root_url.as_str().to_owned(), 0usize));
@@ -879,12 +899,56 @@ pub async fn handle_v2_crawl(
             }
         };
 
+        // Enforce post-redirect same-origin, scheme-downgrade, and path-filter containment.
+        let Ok(mut final_parsed) = Url::parse(&page.final_url) else {
+            if docs.is_empty() && depth == 0 {
+                return Err(GatewayError::Forbidden(
+                    "root URL redirected to invalid URL".to_owned(),
+                ));
+            }
+            continue;
+        };
+        final_parsed.set_fragment(None);
+        if !is_same_host_safe_port(&final_parsed, &root_url, &root_host) {
+            if docs.is_empty() && depth == 0 {
+                return Err(GatewayError::Forbidden(
+                    "root URL redirected off-origin".to_owned(),
+                ));
+            }
+            continue;
+        }
+        let final_path = final_parsed.path();
+        if req
+            .exclude_paths
+            .iter()
+            .any(|p| path_matches_exclude(final_path, p))
+        {
+            if docs.is_empty() && depth == 0 {
+                return Err(GatewayError::Forbidden(
+                    "root URL redirected to path matched by excludePaths".to_owned(),
+                ));
+            }
+            continue;
+        }
+        if depth > 0
+            && !req.include_paths.is_empty()
+            && !req.include_paths.iter().any(|p| final_path.starts_with(p))
+        {
+            continue;
+        }
+        let final_canonical = final_parsed.as_str().to_owned();
+        if !recorded_final_urls.insert(final_canonical.clone()) {
+            continue;
+        }
+        visited.insert(final_canonical);
+
         if depth < max_depth {
             for link in &payload.links {
                 if visited.len() >= limit.saturating_mul(2) {
                     break;
                 }
-                let Ok(mut parsed_link) = Url::parse(link) else {
+                let Ok(mut parsed_link) = Url::parse(link).or_else(|_| final_parsed.join(link))
+                else {
                     continue;
                 };
                 parsed_link.set_fragment(None);
@@ -897,7 +961,11 @@ pub async fn handle_v2_crawl(
                 {
                     continue;
                 }
-                if req.exclude_paths.iter().any(|p| path.starts_with(p)) {
+                if req
+                    .exclude_paths
+                    .iter()
+                    .any(|p| path_matches_exclude(path, p))
+                {
                     continue;
                 }
                 let canonical = parsed_link.as_str().to_owned();

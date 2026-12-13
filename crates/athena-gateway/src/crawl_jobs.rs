@@ -53,6 +53,8 @@ const MAX_WEBHOOK_EVENTS: usize = 16;
 const MAX_CRAWL_PATH_FILTERS: usize = 64;
 const MAX_CRAWL_PATH_FILTER_LEN: usize = 512;
 const MAX_PERSISTED_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SINGLE_JOB_BYTES: usize = 24 * 1024 * 1024;
+const MIN_CRAWL_STORE_BYTES: usize = 4 * 1024;
 const MAX_CRAWL_DELAY_MS: u64 = 10_000;
 const SNAPSHOT_INTERVAL_PAGES: usize = 20;
 
@@ -150,12 +152,27 @@ impl std::fmt::Debug for CrawlWebhookRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ValidatedWebhookTarget {
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub secret: RedactedSecret,
     pub events: HashSet<String>,
+}
+
+impl std::fmt::Debug for ValidatedWebhookTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut redacted_url = self.url.clone();
+        if redacted_url.query().is_some() {
+            redacted_url.set_query(Some("<redacted>"));
+        }
+        f.debug_struct("ValidatedWebhookTarget")
+            .field("url", &redacted_url.as_str())
+            .field("headers_count", &self.headers.len())
+            .field("secret", &self.secret)
+            .field("events", &self.events)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -209,7 +226,7 @@ pub struct AsyncCrawlParams {
     pub webhook: Option<CrawlWebhookRequest>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CrawlJobStoreConfig {
     pub jobs_dir: Option<PathBuf>,
     pub max_jobs: usize,
@@ -218,6 +235,23 @@ pub struct CrawlJobStoreConfig {
     pub webhook_ssrf_policy: SsrfPolicy,
     pub webhook_timeout: Duration,
     pub default_webhook_secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for CrawlJobStoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrawlJobStoreConfig")
+            .field("jobs_dir", &self.jobs_dir)
+            .field("max_jobs", &self.max_jobs)
+            .field("ttl", &self.ttl)
+            .field("max_total_bytes", &self.max_total_bytes)
+            .field("webhook_ssrf_policy", &self.webhook_ssrf_policy)
+            .field("webhook_timeout", &self.webhook_timeout)
+            .field(
+                "default_webhook_secret",
+                &format_args!("<redacted:{} bytes>", self.default_webhook_secret.len()),
+            )
+            .finish()
+    }
 }
 
 impl Default for CrawlJobStoreConfig {
@@ -393,9 +427,9 @@ pub async fn validate_webhook_target(
                     "webhook secret must be non-empty and contain no control characters".to_owned(),
                 ));
             }
-            RedactedSecret::new(raw.to_owned())?
+            RedactedSecret::new_exact(raw.to_owned(), "webhook secret")?
         }
-        None => RedactedSecret::new(hex_encode(default_secret))?,
+        None => RedactedSecret::new_exact(hex_encode(default_secret), "webhook secret")?,
     };
 
     let validated =
@@ -753,6 +787,12 @@ fn persist_job_atomic(dir: &Path, job: &PersistedCrawlJob) -> GatewayResult<()> 
         let _ = fs::remove_file(&tmp_path);
         return Err(GatewayError::Io(err));
     }
+    #[cfg(unix)]
+    {
+        if let Ok(dir_fd) = fs::File::open(dir) {
+            let _ = dir_fd.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -776,7 +816,12 @@ fn load_persisted_jobs(
     now_ms: u64,
 ) -> GatewayResult<Vec<PersistedCrawlJob>> {
     ensure_secure_jobs_dir(dir)?;
-    let mut loaded = Vec::new();
+    #[cfg(unix)]
+    let expected_uid = crate::uds::current_effective_uid().ok();
+
+    let max_candidates = max_jobs.saturating_mul(4).max(1_024);
+    let mut candidates: Vec<(u128, PathBuf, String)> = Vec::new();
+
     for entry in fs::read_dir(dir)? {
         let Ok(entry) = entry else {
             continue;
@@ -790,10 +835,13 @@ fn load_persisted_jobs(
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            if let Ok(expected_uid) = crate::uds::current_effective_uid()
-                && meta.uid() != expected_uid
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if let Some(uid) = expected_uid
+                && meta.uid() != uid
             {
+                continue;
+            }
+            if (meta.permissions().mode() & 0o022) != 0 {
                 continue;
             }
         }
@@ -813,6 +861,25 @@ fn load_persisted_jobs(
         if meta.len() as usize > MAX_PERSISTED_SNAPSHOT_BYTES {
             continue;
         }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0u128, |d| d.as_nanos());
+        candidates.push((mtime_ns, path, stem.to_owned()));
+    }
+
+    // Sort newest-first by mtime before reading payloads so an oversized directory
+    // never loads gigabytes of old snapshots into RAM on restart.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+    if candidates.len() > max_candidates {
+        for (_, old_path, _) in candidates.drain(max_candidates..) {
+            let _ = fs::remove_file(old_path);
+        }
+    }
+
+    let mut loaded = Vec::with_capacity(max_jobs.min(candidates.len()));
+    for (_, path, stem) in candidates {
         let Ok(raw) = fs::read(&path) else {
             continue;
         };
@@ -866,6 +933,14 @@ fn estimate_doc_bytes(doc: &ScrapeDocumentData) -> usize {
     for l in &doc.links {
         b = b.saturating_add(l.len());
     }
+    if let Some(ref title) = doc.metadata.title {
+        b = b.saturating_add(title.len());
+    }
+    b = b
+        .saturating_add(doc.metadata.source_url.len())
+        .saturating_add(doc.metadata.content_type.len())
+        .saturating_add(doc.metadata.rights_state.len())
+        .saturating_add(doc.metadata.content_blake3.len());
     b
 }
 
@@ -899,7 +974,7 @@ struct ActiveWorkerGuard {
 
 impl Drop for ActiveWorkerGuard {
     fn drop(&mut self) {
-        if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.active_workers.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.idle_notify.notify_waiters();
         }
     }
@@ -931,14 +1006,15 @@ impl CrawlJobManager {
         let mut order = VecDeque::new();
         let mut total_bytes = 0usize;
 
+        let effective_max_bytes = config.max_total_bytes.max(MIN_CRAWL_STORE_BYTES);
         if let Some(ref dir) = config.jobs_dir {
-            let ttl_ms = config.ttl.as_millis() as u64;
+            let ttl_ms = u64::try_from(config.ttl.as_millis()).unwrap_or(u64::MAX);
             let loaded = load_persisted_jobs(dir, ttl_ms, config.max_jobs.max(1), now_unix_ms())?;
             // Keep the NEWEST persisted jobs when enforcing `max_total_bytes` on restart.
             let mut kept_newest_first = Vec::with_capacity(loaded.len());
             for job in loaded.into_iter().rev() {
                 let bytes = estimate_job_bytes(&job);
-                if total_bytes.saturating_add(bytes) > config.max_total_bytes {
+                if total_bytes.saturating_add(bytes) > effective_max_bytes {
                     remove_persisted_job_file(dir, &job.id);
                     continue;
                 }
@@ -986,7 +1062,17 @@ impl CrawlJobManager {
 
     #[must_use]
     pub fn active_worker_count(&self) -> usize {
-        self.active_workers.load(Ordering::Acquire)
+        self.active_workers.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn effective_max_total_bytes(&self) -> usize {
+        self.config.max_total_bytes.max(MIN_CRAWL_STORE_BYTES)
+    }
+
+    #[inline]
+    fn effective_ttl_ms(&self) -> u64 {
+        u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Waits (up to `timeout`) for all spawned async crawl workers to exit and flush snapshots on shutdown.
@@ -994,7 +1080,7 @@ impl CrawlJobManager {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.idle_notify.notified();
-            if self.active_workers.load(Ordering::Acquire) == 0 {
+            if self.active_workers.load(Ordering::SeqCst) == 0 {
                 return;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1014,7 +1100,7 @@ impl CrawlJobManager {
         exclude_id: Option<&str>,
     ) -> Vec<String> {
         let now_ms = now_unix_ms();
-        let ttl_ms = self.config.ttl.as_millis() as u64;
+        let ttl_ms = self.effective_ttl_ms();
         let mut evicted = Vec::new();
 
         let expired: Vec<String> = guard
@@ -1036,7 +1122,7 @@ impl CrawlJobManager {
         guard.order.retain(|id| guard.jobs.contains_key(id));
 
         let max_jobs = self.config.max_jobs.max(1);
-        let max_bytes = self.config.max_total_bytes.max(1024 * 1024);
+        let max_bytes = self.effective_max_total_bytes();
         let check_count = exclude_id.is_none();
         while (check_count && guard.jobs.len() >= max_jobs)
             || guard.total_bytes.saturating_add(incoming_bytes) > max_bytes
@@ -1136,46 +1222,57 @@ impl CrawlJobManager {
         let approx_bytes = estimate_job_bytes(&job);
         let cancel_token = CancellationToken::new();
 
-        let evicted_ids = {
+        // Reserve active worker slot BEFORE checking shutdown_token (SeqCst) so
+        // `drain_on_shutdown` can never return while an `enqueue_job` is mid-spawn.
+        self.active_workers.fetch_add(1, Ordering::SeqCst);
+        let worker_guard = ActiveWorkerGuard {
+            active_workers: Arc::clone(&self.active_workers),
+            idle_notify: Arc::clone(&self.idle_notify),
+        };
+        if self.shutdown_token.is_cancelled() {
+            return Err(GatewayError::Internal(
+                "crawl job manager is shutting down".to_owned(),
+            ));
+        }
+
+        let (evicted_ids, insert_res) = {
             let mut guard = self
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let evicted = self.sweep_and_evict_locked(&mut guard, approx_bytes, None);
             let max_jobs = self.config.max_jobs.max(1);
-            let max_bytes = self.config.max_total_bytes.max(1024 * 1024);
-            if guard.jobs.len() >= max_jobs {
-                return Err(GatewayError::PayloadTooLarge(format!(
+            let max_bytes = self.effective_max_total_bytes();
+            let res = if guard.jobs.len() >= max_jobs {
+                Err(GatewayError::PayloadTooLarge(format!(
                     "crawl job store at capacity ({} active jobs)",
                     self.config.max_jobs
-                )));
-            }
-            if guard.total_bytes.saturating_add(approx_bytes) > max_bytes {
-                return Err(GatewayError::PayloadTooLarge(format!(
+                )))
+            } else if guard.total_bytes.saturating_add(approx_bytes) > max_bytes {
+                Err(GatewayError::PayloadTooLarge(format!(
                     "crawl job store byte capacity ({max_bytes} bytes) exhausted"
-                )));
-            }
-            guard.total_bytes = guard.total_bytes.saturating_add(approx_bytes);
-            guard.order.push_back(id.clone());
-            guard.jobs.insert(
-                id.clone(),
-                CrawlJobRecord {
-                    job,
-                    approx_bytes,
-                    cancel_token: cancel_token.clone(),
-                },
-            );
-            evicted
+                )))
+            } else {
+                guard.total_bytes = guard.total_bytes.saturating_add(approx_bytes);
+                guard.order.push_back(id.clone());
+                guard.jobs.insert(
+                    id.clone(),
+                    CrawlJobRecord {
+                        job,
+                        approx_bytes,
+                        cancel_token: cancel_token.clone(),
+                    },
+                );
+                Ok(())
+            };
+            (evicted, res)
         };
 
+        // Always delete evicted job snapshots from disk even when insertion fails with 413.
         self.remove_evicted_files_async(evicted_ids).await;
+        insert_res?;
         self.persist_job_by_id_async(&id).await;
 
-        self.active_workers.fetch_add(1, Ordering::AcqRel);
-        let worker_guard = ActiveWorkerGuard {
-            active_workers: Arc::clone(&self.active_workers),
-            idle_notify: Arc::clone(&self.idle_notify),
-        };
         let manager = Arc::clone(self);
         let job_id = id.clone();
         let shutdown = self.shutdown_token.clone();
@@ -1220,6 +1317,13 @@ impl CrawlJobManager {
             )));
         };
         if !bool::from(rec.job.tenant_id.as_bytes().ct_eq(tenant_id.as_bytes())) {
+            return Err(GatewayError::NotFound(format!(
+                "crawl job `{id}` not found"
+            )));
+        }
+        if rec.job.status.is_terminal()
+            && now_unix_ms().saturating_sub(rec.job.updated_at_unix_ms) > self.effective_ttl_ms()
+        {
             return Err(GatewayError::NotFound(format!(
                 "crawl job `{id}` not found"
             )));
@@ -1387,7 +1491,8 @@ impl CrawlJobManager {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let max_bytes = self.config.max_total_bytes.max(1024 * 1024);
+        let max_bytes = self.effective_max_total_bytes();
+        let max_job_bytes = max_bytes.min(MAX_SINGLE_JOB_BYTES);
 
         let (old_bytes, prev_data_len, should_persist, new_bytes, grew) = {
             let rec = guard.jobs.get_mut(id)?;
@@ -1413,13 +1518,17 @@ impl CrawlJobManager {
 
         let (final_total, byte_limit_hit, snapshot) = {
             let rec = guard.jobs.get_mut(id)?;
-            if next_total > max_bytes && rec.job.data.len() > prev_data_len {
+            if (next_total > max_bytes || new_bytes > max_job_bytes)
+                && rec.job.data.len() > prev_data_len
+            {
                 rec.job.data.pop();
                 rec.job.completed = rec.job.data.len();
                 rec.job.total = rec.job.data.len();
-                rec.job.error = Some(format!(
-                    "crawl job store byte limit ({max_bytes} bytes) reached"
-                ));
+                rec.job.error = Some(if new_bytes > max_job_bytes {
+                    format!("crawl job snapshot byte limit ({max_job_bytes} bytes) reached")
+                } else {
+                    format!("crawl job store byte limit ({max_bytes} bytes) reached")
+                });
                 let trimmed_bytes = estimate_job_bytes(&rec.job);
                 rec.approx_bytes = trimmed_bytes;
                 let trimmed_total = current_total
@@ -1469,6 +1578,66 @@ fn url_path_and_query(url: &Url) -> String {
         Some(q) if !q.is_empty() => format!("{}?{q}", url.path()),
         _ => url.path().to_owned(),
     }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_and_normalize_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let decoded_str = String::from_utf8_lossy(&decoded);
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in decoded_str.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+/// Fail-closed `excludePaths` matcher: blocks if EITHER the raw URL path OR its
+/// percent-decoded, dot-segment-normalized path matches `filter` (preventing `/%61dmin`
+/// or `/%2e%2e/admin` bypasses).
+#[must_use]
+pub(crate) fn path_matches_exclude(raw_path: &str, filter: &str) -> bool {
+    if raw_path.starts_with(filter) {
+        return true;
+    }
+    if raw_path.contains('%') || raw_path.contains("//") || raw_path.contains("/.") {
+        let normalized = percent_decode_and_normalize_path(raw_path);
+        if normalized.starts_with(filter) {
+            return true;
+        }
+    }
+    false
 }
 
 struct RatePermitGuard {
@@ -1679,7 +1848,7 @@ async fn run_async_crawl_job(
     if params
         .exclude_paths
         .iter()
-        .any(|p| root_url.path().starts_with(p))
+        .any(|p| path_matches_exclude(root_url.path(), p))
     {
         finalize_job_and_webhook(
             &manager,
@@ -1718,6 +1887,7 @@ async fn run_async_crawl_job(
 
     let mut completed_count = 0usize;
     let mut root_failed_err: Option<String> = None;
+    let mut byte_limit_hit = false;
     let mut in_flight = FuturesUnordered::new();
 
     loop {
@@ -1850,7 +2020,7 @@ async fn run_async_crawl_job(
                 if params
                     .exclude_paths
                     .iter()
-                    .any(|p| final_path.starts_with(p))
+                    .any(|p| path_matches_exclude(final_path, p))
                 {
                     if depth == 0 && completed_count == 0 {
                         root_failed_err =
@@ -1895,7 +2065,11 @@ async fn run_async_crawl_job(
                         {
                             continue;
                         }
-                        if params.exclude_paths.iter().any(|p| path.starts_with(p)) {
+                        if params
+                            .exclude_paths
+                            .iter()
+                            .any(|p| path_matches_exclude(path, p))
+                        {
                             continue;
                         }
                         if !robots_policy.is_allowed(&url_path_and_query(&candidate)) {
@@ -1931,7 +2105,7 @@ async fn run_async_crawl_job(
                     if let Some(out) = update_out {
                         manager.remove_evicted_files_async(out.evicted_ids).await;
                         if out.byte_limit_hit {
-                            manager.persist_job_by_id_async(&job_id).await;
+                            byte_limit_hit = true;
                             in_flight.clear();
                             break;
                         }
@@ -1969,6 +2143,8 @@ async fn run_async_crawl_job(
 
     let (final_status, final_err) = if cancel_token.is_cancelled() {
         (CrawlJobStatus::Cancelled, None)
+    } else if byte_limit_hit {
+        (CrawlJobStatus::Failed, None)
     } else if completed_count == 0 && root_failed_err.is_some() {
         (CrawlJobStatus::Failed, root_failed_err)
     } else {
@@ -2353,5 +2529,129 @@ mod tests {
         assert!(mgr.get_job_page(&new_id, "tenant-cap", 0, 10).is_ok());
         assert!(mgr.get_job_page(&old_id, "tenant-cap", 0, 10).is_err());
         assert!(!jobs_dir.join(format!("{old_id}.json")).exists());
+    }
+
+    #[tokio::test]
+    async fn webhook_secret_preserves_exact_spaces_config_debug_redacts_and_exclude_blocks_percent_encoding()
+     {
+        let cfg = CrawlJobStoreConfig {
+            default_webhook_secret: b"top-secret-default-hmac-bytes".to_vec(),
+            ..CrawlJobStoreConfig::default()
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains("top-secret-default-hmac-bytes"));
+        assert!(!cfg_dbg.contains("116, 111, 112"));
+        assert!(cfg_dbg.contains("<redacted:"));
+
+        let policy = SsrfPolicy::loopback_for_tests(false);
+        let mut hdrs = HashMap::new();
+        hdrs.insert(
+            "Authorization".to_owned(),
+            "Bearer ultra-secret-header".to_owned(),
+        );
+        let wh_req = CrawlWebhookRequest {
+            url: "http://127.0.0.1:9999/hook?token=query-secret-val".to_owned(),
+            headers: hdrs,
+            secret: Some(" padded-secret-123 ".to_owned()),
+            events: Vec::new(),
+        };
+        let target = validate_webhook_target(&wh_req, &policy, b"fallback-default-secret")
+            .await
+            .expect("valid webhook");
+        let sig = sign_webhook_payload(target.secret.as_str().as_bytes(), 1_750_000_000, b"{}");
+        assert!(verify_webhook_signature(
+            b" padded-secret-123 ",
+            &sig,
+            b"{}",
+            1_750_000_000,
+            60
+        ));
+        assert!(!verify_webhook_signature(
+            b"padded-secret-123",
+            &sig,
+            b"{}",
+            1_750_000_000,
+            60
+        ));
+        let target_dbg = format!("{target:?}");
+        assert!(!target_dbg.contains("ultra-secret-header"));
+        assert!(!target_dbg.contains("query-secret-val"));
+        assert!(!target_dbg.contains("padded-secret-123"));
+
+        assert!(path_matches_exclude("/%61dmin/secret", "/admin"));
+        assert!(path_matches_exclude(
+            "/public/%2e%2e/admin/secret",
+            "/admin"
+        ));
+        assert!(path_matches_exclude("//admin/secret", "/admin"));
+        assert!(!path_matches_exclude("/public/docs", "/admin"));
+    }
+
+    #[test]
+    fn get_job_page_rejects_expired_terminal_jobs_and_load_skips_world_writable_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let jobs_dir = tmp.path().join("jobs-perm");
+        ensure_secure_jobs_dir(&jobs_dir).expect("dir");
+
+        let now_ms = now_unix_ms();
+        let good_id = generate_job_uuid_v4();
+        let bad_perm_id = generate_job_uuid_v4();
+        let make_job = |id: &str, updated_at: u64| PersistedCrawlJob {
+            id: id.to_owned(),
+            tenant_id: "tenant-ttl".to_owned(),
+            root_url: "https://example.com/".to_owned(),
+            status: CrawlJobStatus::Completed,
+            limit: 1,
+            max_depth: 1,
+            concurrency: 1,
+            total: 0,
+            completed: 0,
+            failed: 0,
+            skipped_robots: 0,
+            skipped_off_origin: 0,
+            created_at_unix_ms: updated_at,
+            updated_at_unix_ms: updated_at,
+            finished_at_unix_ms: Some(updated_at),
+            error: None,
+            webhook_status: None,
+            data: Vec::new(),
+        };
+
+        persist_job_atomic(&jobs_dir, &make_job(&good_id, now_ms)).expect("write good");
+        persist_job_atomic(&jobs_dir, &make_job(&bad_perm_id, now_ms)).expect("write bad_perm");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                jobs_dir.join(format!("{bad_perm_id}.json")),
+                fs::Permissions::from_mode(0o666),
+            )
+            .expect("chmod 666");
+        }
+
+        let cfg = CrawlJobStoreConfig {
+            jobs_dir: Some(jobs_dir.clone()),
+            ttl: Duration::from_secs(60),
+            ..CrawlJobStoreConfig::default()
+        };
+        let mgr = CrawlJobManager::new(cfg, CancellationToken::new()).expect("mgr");
+        assert!(mgr.get_job_page(&good_id, "tenant-ttl", 0, 10).is_ok());
+        #[cfg(unix)]
+        assert!(
+            mgr.get_job_page(&bad_perm_id, "tenant-ttl", 0, 10).is_err(),
+            "world-writable snapshot file must be ignored on load"
+        );
+
+        {
+            let mut guard = mgr.inner.write().expect("lock");
+            if let Some(rec) = guard.jobs.get_mut(&good_id) {
+                rec.job.updated_at_unix_ms = now_ms.saturating_sub(120_000);
+            }
+        }
+        assert!(
+            mgr.get_job_page(&good_id, "tenant-ttl", 0, 10).is_err(),
+            "expired terminal job must not be served past TTL"
+        );
     }
 }
