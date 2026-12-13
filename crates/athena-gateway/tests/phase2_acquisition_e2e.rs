@@ -1022,7 +1022,10 @@ async fn post_gateway_json(
     stream.write_all(&payload).await.unwrap();
     stream.flush().await.unwrap();
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut raw))
+        .await
+        .expect("http post_json read_to_end timeout")
+        .unwrap();
     let s = String::from_utf8_lossy(&raw);
     let (head, body_s) = s.split_once("\r\n\r\n").unwrap();
     let status = head

@@ -30,10 +30,10 @@ use athena_design_kb::DesignKb;
 use athena_docs::{DocsBudget, DocumentFormat, parse_document_as, sniff_format};
 use athena_gateway::{
     AcquisitionRuntimeConfig, DEFAULT_UDS_MAX_CONNECTIONS, GatewayDaemonConfig, QaRunMode,
-    QaRunRequest, SkillVerificationReport, UdsClient, default_lock_path, default_pid_path,
-    default_socket_path, discover_skills_root, execute_qa_run_with_ledger, read_qa_ledger_file,
-    run_gateway_server, run_uds_daemon_server, verify_skills_tree, verify_socket_security,
-    wait_for_shutdown_signal,
+    QaRunRequest, ShutdownSignal, SkillVerificationReport, UdsClient, default_lock_path,
+    default_pid_path, default_socket_path, discover_skills_root, execute_qa_run_with_ledger,
+    read_qa_ledger_file, run_gateway_server, run_uds_daemon_server, verify_skills_tree,
+    verify_socket_security,
 };
 use athena_legal::crypto::{base64_encode_std, blake3_hex};
 use athena_legal::{
@@ -1576,6 +1576,7 @@ fn run_serve_mcp(
         .map_err(|e| CliError::Server(format!("failed starting tokio runtime: {e}")))?;
 
     rt.block_on(async move {
+        let shutdown_signal = ShutdownSignal::install();
         let handle = McpServerHandle::start(cfg)
             .await
             .map_err(|e| CliError::Server(e.to_string()))?;
@@ -1588,7 +1589,7 @@ fn run_serve_mcp(
             "parser_backend": build_info().parser_feature
         });
         let _ = writeln!(io::stderr(), "{ready}");
-        wait_for_shutdown_signal().await;
+        shutdown_signal.wait().await;
         handle.state.begin_drain();
         let drain_evt = json!({
             "level": "info",
@@ -1770,7 +1771,25 @@ fn run_daemon_status(socket: Option<PathBuf>) -> Result<(), CliError> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn proc_stat_indicates_terminated(stat_contents: &str) -> bool {
+    // Format: "<pid> (<comm>) <state> ..." where `<comm>` may contain spaces or `)`.
+    stat_contents
+        .rfind(')')
+        .and_then(|idx| stat_contents.get(idx + 1..))
+        .and_then(|rest| rest.trim_start().as_bytes().first().copied())
+        .is_some_and(|state| matches!(state, b'Z' | b'X' | b'x'))
+}
+
 fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) if proc_stat_indicates_terminated(&stat) => return false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            _ => {}
+        }
+    }
     #[cfg(unix)]
     {
         Command::new("kill")
@@ -2598,5 +2617,23 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn proc_stat_parser_detects_zombies_with_parenthesized_comm_names() {
+        assert!(proc_stat_indicates_terminated(
+            "19329 (athena) Z 1 19329 19329 0 -1"
+        ));
+        assert!(proc_stat_indicates_terminated(
+            "42 (chrome (gpu) helper) X 1 42 42 0 -1"
+        ));
+        assert!(proc_stat_indicates_terminated("42 (dead) x 1 42 42 0 -1"));
+        assert!(!proc_stat_indicates_terminated(
+            "19329 (athena) S 1 19329 19329 0 -1"
+        ));
+        assert!(!proc_stat_indicates_terminated(
+            "19329 (athena) R 1 19329 19329 0 -1"
+        ));
+        assert!(!proc_stat_indicates_terminated("malformed-no-parens"));
     }
 }

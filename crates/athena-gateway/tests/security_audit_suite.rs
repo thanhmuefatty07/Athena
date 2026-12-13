@@ -1393,12 +1393,16 @@ async fn phase1_uds_symlink_rejection_flock_safety_idle_read_timeout_and_coordin
     client.write_all(req_big.as_bytes()).await.expect("write");
     let mut line = Vec::new();
     let mut b = [0u8; 1];
-    while client.read_exact(&mut b).await.is_ok() {
-        line.push(b[0]);
-        if b[0] == b'\n' {
-            break;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.read_exact(&mut b).await.is_ok() {
+            line.push(b[0]);
+            if b[0] == b'\n' {
+                break;
+            }
         }
-    }
+    })
+    .await
+    .expect("timed out reading UDS extract response");
     let big_resp: Value = serde_json::from_slice(&line).expect("json");
     assert_eq!(big_resp["ok"], json!(true));
     assert!(
@@ -1414,19 +1418,25 @@ async fn phase1_uds_symlink_rejection_flock_safety_idle_read_timeout_and_coordin
         .await
         .expect("write shutdown");
     let mut sd_line = Vec::new();
-    while client.read_exact(&mut b).await.is_ok() {
-        sd_line.push(b[0]);
-        if b[0] == b'\n' {
-            break;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.read_exact(&mut b).await.is_ok() {
+            sd_line.push(b[0]);
+            if b[0] == b'\n' {
+                break;
+            }
         }
-    }
+    })
+    .await
+    .expect("timed out reading UDS shutdown response");
     let sd_resp: Value = serde_json::from_slice(&sd_line).expect("shutdown json");
     assert_eq!(sd_resp["ok"], json!(true));
 
     tokio::time::timeout(Duration::from_secs(2), shared_cancel.cancelled())
         .await
         .expect("shared CancellationToken must trigger on UDS shutdown RPC");
-    uds.wait().await;
+    tokio::time::timeout(Duration::from_secs(5), uds.wait())
+        .await
+        .expect("UDS server hung waiting for shutdown");
     http.shutdown().await;
     assert!(
         lock_ok.exists(),
@@ -1808,10 +1818,13 @@ async fn phase1_review_qa_loop_future_cancel_kills_grandchild_group_and_cleans_t
     let dir = std::env::temp_dir().join(format!("athena-qa-cancel-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let pid_file = dir.join("grandchild.pid");
+    let pid_tmp = dir.join("grandchild.pid.tmp");
     let script = dir.join("hang_driver.mjs");
     let js = format!(
-        "import {{ spawn }} from 'node:child_process';\nimport {{ writeFileSync }} from 'node:fs';\nconst g = spawn('sleep', ['45'], {{ stdio: 'ignore' }});\nwriteFileSync({}, String(g.pid));\nsetInterval(() => {{}}, 1000);\n",
-        serde_json::to_string(pid_file.to_str().expect("utf8 path")).expect("json str")
+        "import {{ spawn }} from 'node:child_process';\nimport {{ renameSync, writeFileSync }} from 'node:fs';\nconst g = spawn('sleep', ['45'], {{ stdio: 'ignore' }});\nwriteFileSync({}, String(g.pid));\nrenameSync({}, {});\nsetInterval(() => {{}}, 1000);\n",
+        serde_json::to_string(pid_tmp.to_str().expect("utf8 path")).expect("json str"),
+        serde_json::to_string(pid_tmp.to_str().expect("utf8 path")).expect("json str"),
+        serde_json::to_string(pid_file.to_str().expect("utf8 path")).expect("json str"),
     );
     std::fs::write(&script, js).expect("write script");
 
@@ -1823,13 +1836,32 @@ async fn phase1_review_qa_loop_future_cancel_kills_grandchild_group_and_cleans_t
         ..QaRunRequest::default()
     };
 
-    // Simulate Axum backend_execution_timeout dropping the handler future mid-flight.
-    let timed = tokio::time::timeout(
-        Duration::from_millis(450),
-        execute_qa_run_with_ledger(None, req),
-    )
-    .await;
-    assert!(timed.is_err(), "expected outer timeout to cancel future");
+    // Wait deterministically until the grandchild PID file is atomically published, then
+    // drop `execute_qa_run_with_ledger` mid-flight (simulating Axum `backend_execution_timeout`).
+    let pid_file_poll = pid_file.clone();
+    let cancelled_after_spawn = tokio::select! {
+        res = execute_qa_run_with_ledger(None, req) => {
+            panic!("qa driver completed unexpectedly before future cancellation: {res:?}");
+        }
+        ready = async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&pid_file_poll)
+                    && raw.trim().parse::<u32>().is_ok()
+                {
+                    return true;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => ready,
+    };
+    assert!(
+        cancelled_after_spawn,
+        "grandchild pid file was not written within 10s"
+    );
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     #[cfg(unix)]
@@ -1839,11 +1871,30 @@ async fn phase1_review_qa_loop_future_cancel_kills_grandchild_group_and_cleans_t
             .trim()
             .parse()
             .expect("valid pid");
-        let alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &gpid.to_string()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let terminated_in_procfs = {
+            #[cfg(target_os = "linux")]
+            {
+                match std::fs::read_to_string(format!("/proc/{gpid}/stat")) {
+                    Ok(stat) => stat
+                        .rfind(')')
+                        .and_then(|idx| stat.get(idx + 1..))
+                        .and_then(|rest| rest.trim_start().as_bytes().first().copied())
+                        .is_some_and(|st| matches!(st, b'Z' | b'X' | b'x')),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
+        let alive = !terminated_in_procfs
+            && std::process::Command::new("/bin/kill")
+                .args(["-0", &gpid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
         assert!(
             !alive,
             "grandchild PID {gpid} must be terminated when QA future is cancelled"

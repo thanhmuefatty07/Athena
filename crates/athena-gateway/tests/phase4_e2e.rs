@@ -65,10 +65,19 @@ async fn http_request(
     req.push_str("\r\n");
     req.push_str(body_bytes);
 
-    let mut stream = TcpStream::connect(addr).await.expect("connect gateway");
-    stream.write_all(req.as_bytes()).await.expect("write req");
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .expect("connect gateway timeout")
+        .expect("connect gateway");
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
+        .await
+        .expect("write req timeout")
+        .expect("write req");
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.expect("read resp");
+    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut raw))
+        .await
+        .expect("read resp timeout")
+        .expect("read resp");
     let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, body_part) = text.split_once("\r\n\r\n").expect("http split");
     let status: u16 = head
@@ -528,7 +537,12 @@ async fn async_crawl_200_page_graph_redirects_robots_pagination_isolation_webhoo
     let mut collected_urls = std::collections::HashSet::new();
     let mut cursor = Some("0".to_owned());
     let mut pages_fetched = 0usize;
+    let page_deadline = Instant::now() + Duration::from_secs(15);
     while let Some(c) = cursor {
+        assert!(
+            Instant::now() < page_deadline && pages_fetched < 32,
+            "pagination loop exceeded bound (pages_fetched={pages_fetched})"
+        );
         let (st, _, page) = http_request(
             gw.addr,
             "GET",

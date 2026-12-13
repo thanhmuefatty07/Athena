@@ -253,7 +253,9 @@ async fn uds_0600_permissions_500x_roundtrip_p50_and_graceful_shutdown() {
 
     let shut = client.shutdown().await.expect("shutdown");
     assert!(shut.ok);
-    srv.wait().await;
+    tokio::time::timeout(Duration::from_secs(5), srv.wait())
+        .await
+        .expect("UDS server hung waiting for shutdown");
     assert!(!sock.exists(), "socket file must be removed after shutdown");
     assert!(
         !pid_path.exists(),

@@ -1,0 +1,4 @@
+# Hard per-test timeout guard so no hung test can silently burn CI job budgets.
+[profile.default]
+slow-timeout = { period = "45s", terminate-after = 3 }
+leak-timeout = "5s"

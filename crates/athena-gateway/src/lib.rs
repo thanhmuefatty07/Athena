@@ -44,7 +44,7 @@ pub use crawl_jobs::{
 };
 pub use daemon::{
     AcquisitionRuntimeConfig, AthenadCli, DEFAULT_GATEWAY_MAX_BODY_BYTES, GatewayDaemonConfig,
-    HARD_GATEWAY_MAX_BODY_BYTES, build_default_gateway_engine,
+    HARD_GATEWAY_MAX_BODY_BYTES, ShutdownSignal, build_default_gateway_engine,
     build_gateway_engine_with_acquisition, build_tiered_router_from_config,
     derive_ed25519_seed_from_secret, load_auth_secret, run_athenad_cli, run_gateway_server,
     run_uds_daemon_server, wait_for_shutdown_signal,

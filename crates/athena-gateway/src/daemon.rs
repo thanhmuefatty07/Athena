@@ -825,26 +825,52 @@ pub fn build_default_gateway_engine(
     }
 }
 
-/// Waits cleanly for `SIGINT` or Unix `SIGTERM`.
-pub async fn wait_for_shutdown_signal() {
+/// Pre-registered `SIGINT`/`SIGTERM` waiter so callers can install OS signal handlers
+/// *before* binding listeners or emitting readiness events (eliminating startup SIGTERM races).
+pub struct ShutdownSignal {
     #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignal {
+    /// Installs the Unix `SIGTERM` signal listener eagerly within the active Tokio runtime.
+    #[must_use]
+    pub fn install() -> Self {
+        #[cfg(unix)]
+        {
+            let sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            Self { sigterm }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Waits cleanly for `SIGINT` or Unix `SIGTERM`.
+    pub async fn wait(mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(mut sigterm) = self.sigterm.take() {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}
                     _ = sigterm.recv() => {}
                 }
-            }
-            Err(_) => {
+            } else {
                 let _ = tokio::signal::ctrl_c().await;
             }
         }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+}
+
+/// Waits cleanly for `SIGINT` or Unix `SIGTERM`.
+pub async fn wait_for_shutdown_signal() {
+    ShutdownSignal::install().wait().await;
 }
 
 fn init_stderr_tracing() {
@@ -914,6 +940,7 @@ fn run_uds_daemon_server_with_options(
         .map_err(|e| GatewayError::Internal(format!("failed starting tokio runtime: {e}")))?;
 
     rt.block_on(async move {
+        let shutdown_signal = ShutdownSignal::install();
         let mut handle = UdsServerHandle::start(cfg, engine).await?;
         let ready = json!({
             "level": "info",
@@ -926,7 +953,7 @@ fn run_uds_daemon_server_with_options(
         let _ = writeln!(io::stderr(), "{ready}");
         tokio::select! {
             _ = handle.wait() => {}
-            _ = wait_for_shutdown_signal() => {
+            _ = shutdown_signal.wait() => {
                 handle.shutdown().await;
             }
         }
@@ -1003,6 +1030,7 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
         let host_policy = HostAllowlistPolicy::new(host_entries)
             .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
 
+        let shutdown_signal = ShutdownSignal::install();
         let shutdown_token = CancellationToken::new();
         let mut uds_handle = if let Some(ref sock_path) = cfg.socket {
             let mut uds_cfg = UdsConfig::new(sock_path.clone());
@@ -1084,7 +1112,7 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
         let _ = writeln!(io::stderr(), "{ready}");
 
         tokio::select! {
-            _ = wait_for_shutdown_signal() => {
+            _ = shutdown_signal.wait() => {
                 shutdown_token.cancel();
             }
             _ = shutdown_token.cancelled() => {}

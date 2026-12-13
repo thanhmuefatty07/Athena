@@ -1,0 +1,9 @@
+# Hard per-test timeout guard so no hung test can silently burn CI job budgets.
+[profile.default]
+slow-timeout = { period = "45s", terminate-after = 3 }
+leak-timeout = "5s"
+
+# Isolate microsecond wall-clock H3 latency test from parallel CPU-heavy tests (Chrome/100k-chunk stress).
+[[profile.default.overrides]]
+filter = 'test(=ath_02_quinn_pooling_reuses_single_udp_port_and_cuts_p50_latency_10x)'
+threads-required = 'num-test-threads'

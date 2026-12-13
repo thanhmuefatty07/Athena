@@ -297,7 +297,18 @@ fn ath_09_11_serve_mcp_loads_secret_from_file_and_drains_cleanly_on_sigterm() {
         .expect("send SIGTERM");
     assert!(kill_status.success());
 
-    let status = child.wait().expect("wait child");
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait child") {
+            break st;
+        }
+        if std::time::Instant::now() >= wait_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("serve-mcp hung on SIGTERM after 5s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     assert!(
         status.success(),
         "serve-mcp must exit cleanly on SIGTERM: {status:?}"
@@ -439,16 +450,33 @@ fn cli_daemon_start_status_extract_via_daemon_and_stop_zero_orphans() {
     assert_eq!(stop_json["orphans"].as_u64(), Some(0));
     assert!(!sock.exists(), "socket must be cleaned up on stop");
 
-    let alive = Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("kill -0");
-    assert!(
-        !alive.success(),
-        "daemon pid {pid} must not remain as orphan"
-    );
+    let proc_terminated_in_procfs = {
+        #[cfg(target_os = "linux")]
+        {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat
+                    .rfind(')')
+                    .and_then(|idx| stat.get(idx + 1..))
+                    .and_then(|rest| rest.trim_start().as_bytes().first().copied())
+                    .is_some_and(|st| matches!(st, b'Z' | b'X' | b'x')),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    };
+    let alive = !proc_terminated_in_procfs
+        && Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill -0")
+            .success();
+    assert!(!alive, "daemon pid {pid} must not remain as orphan");
 
     let _ = std::fs::remove_dir_all(&run_dir);
 }

@@ -570,7 +570,10 @@ async fn athenad_cli_supports_public_discovery_public_scheme_and_mcp_tools_full(
     );
 
     let deadline = Instant::now() + Duration::from_secs(15);
-    while TcpStream::connect(addr).await.is_err() {
+    while !matches!(
+        tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    ) {
         assert!(
             guard.0.try_wait().unwrap().is_none(),
             "athenad exited early"
@@ -603,7 +606,18 @@ async fn athenad_cli_supports_public_discovery_public_scheme_and_mcp_tools_full(
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &guard.0.id().to_string()])
             .status();
-        let status = guard.0.wait().expect("wait");
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = guard.0.try_wait().expect("try_wait") {
+                break st;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = guard.0.kill();
+                let _ = guard.0.wait();
+                panic!("athenad hung on SIGTERM after 5s");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
         assert!(
             status.success(),
             "expected clean SIGTERM exit, got {status}"
@@ -839,7 +853,10 @@ async fn live_responses_satisfy_openapi_schemas_and_cli_core_overrides_env_full(
     );
 
     let deadline = Instant::now() + Duration::from_secs(15);
-    while TcpStream::connect(addr).await.is_err() {
+    while !matches!(
+        tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    ) {
         assert!(
             guard.0.try_wait().unwrap().is_none(),
             "athenad exited early"
@@ -871,7 +888,18 @@ async fn live_responses_satisfy_openapi_schemas_and_cli_core_overrides_env_full(
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &guard.0.id().to_string()])
             .status();
-        let status = guard.0.wait().expect("wait");
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = guard.0.try_wait().expect("try_wait") {
+                break st;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = guard.0.kill();
+                let _ = guard.0.wait();
+                panic!("athenad hung on SIGTERM after 5s");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
         assert!(
             status.success(),
             "expected clean SIGTERM exit, got {status}"

@@ -356,6 +356,8 @@ jobs:
         toolchain: ['1.100.1', 'stable']
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -380,6 +382,7 @@ jobs:
           set -euo pipefail
           rustc -Vv
           cargo nextest --version
+          node --version || true
       - name: Build pinned x86_64 Lexbor static library for workspace tests
         shell: bash
         run: |
@@ -411,10 +414,10 @@ jobs:
           ATHENA_CHROME_NO_SANDBOX: '1'
         run: |
           set -euo pipefail
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-cli --no-default-features --features alloc-mimalloc
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-net --no-default-features --features tls-ring
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-cli --no-default-features --features alloc-mimalloc
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-net --no-default-features --features tls-ring
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: matrix.toolchain == '1.100.1'
         with:
@@ -473,6 +476,8 @@ jobs:
     timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -498,6 +503,7 @@ jobs:
           uname -m
           rustc -Vv
           cargo nextest --version
+          node --version || true
       - name: Build pinned ARM64 Lexbor static library for workspace tests
         shell: bash
         run: |
@@ -529,9 +535,9 @@ jobs:
           ATHENA_CHROME_NO_SANDBOX: '1'
         run: |
           set -euo pipefail
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast -p athena-cli --no-default-features --features alloc-mimalloc
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-cli --no-default-features --features alloc-mimalloc
       - name: Run fast cargo-nextest on athena-bench-rs core crates (ARM64)
         shell: bash
         run: |

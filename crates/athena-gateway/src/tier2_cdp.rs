@@ -1816,23 +1816,58 @@ async fn copy_with_cap<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
+fn process_group_kill_args<'a>(signal_flag: &'a str, target: &'a str) -> Vec<&'a str> {
+    #[cfg(target_os = "linux")]
+    {
+        vec![signal_flag, "--", target]
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        vec![signal_flag, target]
+    }
+}
+
+#[cfg(unix)]
 fn signal_process_group_sync(pgid: u32, signal_flag: &str) -> bool {
     let target = format!("-{pgid}");
+    let args = process_group_kill_args(signal_flag, &target);
     let status = std::process::Command::new("/bin/kill")
-        .args([signal_flag, &target])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .or_else(|_| {
             std::process::Command::new("kill")
-                .args([signal_flag, &target])
+                .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
         });
     status.is_ok_and(|st| st.success())
+}
+
+#[cfg(unix)]
+async fn signal_process_group_async(pgid: u32, signal_flag: &str) {
+    let target = format!("-{pgid}");
+    let args = process_group_kill_args(signal_flag, &target);
+    let primary = tokio::process::Command::new("/bin/kill")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    if primary.is_err() {
+        let _ = tokio::process::Command::new("kill")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
 }
 
 #[cfg(unix)]
@@ -2084,45 +2119,14 @@ async fn terminate_chrome_process_group(
 
     #[cfg(unix)]
     if let Some(pid) = saved_pgid {
-        let pgid = format!("-{pid}");
-        let term = tokio::process::Command::new("/bin/kill")
-            .args(["-TERM", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if term.is_err() {
-            let _ = tokio::process::Command::new("kill")
-                .args(["-TERM", &pgid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
+        signal_process_group_async(pid, "-TERM").await;
         // Brief grace pause without reaping `child` first so the leader PID stays pinned in
         // the process table until `-KILL -pgid` completes (eliminating any PID-reuse window).
         tokio::time::sleep(Duration::from_millis(60)).await;
         // ALWAYS SIGKILL the entire process group unconditionally so Chrome helper
         // processes (GPU/Network/Utility) cannot outlive the main browser or recreate
         // files in `--user-data-dir` after main child exits.
-        let kill_res = tokio::process::Command::new("/bin/kill")
-            .args(["-KILL", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if kill_res.is_err() {
-            let _ = tokio::process::Command::new("kill")
-                .args(["-KILL", &pgid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
+        signal_process_group_async(pid, "-KILL").await;
     }
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -2738,7 +2742,7 @@ mod tests {
         s.write_all(raw_req.as_bytes()).await.unwrap();
         s.flush().await.unwrap();
         let mut out = Vec::new();
-        let _ = s.read_to_end(&mut out).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await;
         String::from_utf8_lossy(&out).into_owned()
     }
 
@@ -3249,7 +3253,11 @@ mod tests {
             .await
             .unwrap();
         let mut tls_resp = Vec::new();
-        let _ = tls_client.read_to_end(&mut tls_resp).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            tls_client.read_to_end(&mut tls_resp),
+        )
+        .await;
         assert!(
             String::from_utf8_lossy(&tls_resp).contains("TLS_CONNECT_OK!!"),
             "HTTPS CONNECT tunnel response: {}",
@@ -3485,5 +3493,22 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp.body).contains("WSS TLS CDP OK"));
 
         srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tier2_process_group_kill_args_matches_platform_kill_cli() {
+        let kill_args = process_group_kill_args("-KILL", "-4242");
+        let probe_args = process_group_kill_args("-0", "-4242");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(kill_args, vec!["-KILL", "--", "-4242"]);
+            assert_eq!(probe_args, vec!["-0", "--", "-4242"]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(kill_args, vec!["-KILL", "-4242"]);
+            assert_eq!(probe_args, vec!["-0", "-4242"]);
+        }
     }
 }

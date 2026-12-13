@@ -407,21 +407,56 @@ fn resolve_driver_script(override_path: Option<&str>) -> GatewayResult<PathBuf> 
 }
 
 #[cfg(unix)]
+fn process_group_kill_args<'a>(signal_flag: &'a str, target: &'a str) -> Vec<&'a str> {
+    #[cfg(target_os = "linux")]
+    {
+        vec![signal_flag, "--", target]
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        vec![signal_flag, target]
+    }
+}
+
+#[cfg(unix)]
 fn signal_process_group_sync(pgid: u32, signal_flag: &str) {
     let target = format!("-{pgid}");
+    let args = process_group_kill_args(signal_flag, &target);
     let primary = std::process::Command::new("/bin/kill")
-        .args([signal_flag, &target])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
     if primary.is_err() {
         let _ = std::process::Command::new("kill")
-            .args([signal_flag, &target])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+}
+
+#[cfg(unix)]
+async fn signal_process_group_async(pgid: u32, signal_flag: &str) {
+    let target = format!("-{pgid}");
+    let args = process_group_kill_args(signal_flag, &target);
+    let primary = tokio::process::Command::new("/bin/kill")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    if primary.is_err() {
+        let _ = tokio::process::Command::new("kill")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
     }
 }
 
@@ -487,40 +522,9 @@ async fn terminate_process_group_and_child(
 ) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        let pgid = format!("-{pid}");
-        let term = tokio::process::Command::new("/bin/kill")
-            .args(["-TERM", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if term.is_err() {
-            let _ = tokio::process::Command::new("kill")
-                .args(["-TERM", &pgid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
+        signal_process_group_async(pid, "-TERM").await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let kill_res = tokio::process::Command::new("/bin/kill")
-            .args(["-KILL", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if kill_res.is_err() {
-            let _ = tokio::process::Command::new("kill")
-                .args(["-KILL", &pgid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
+        signal_process_group_async(pid, "-KILL").await;
     }
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -1393,4 +1397,18 @@ pub async fn handle_qa_ledger(
 pub fn read_qa_ledger_file(path: Option<&Path>) -> GatewayResult<QaLedgerResponse> {
     let ledger = QaCoverageLedger::new(path.map(Path::to_path_buf));
     Ok(ledger.to_response())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::process_group_kill_args;
+
+    #[test]
+    fn process_group_kill_args_uses_end_of_options_marker_on_linux_only() {
+        let args = process_group_kill_args("-KILL", "-12345");
+        #[cfg(target_os = "linux")]
+        assert_eq!(args, vec!["-KILL", "--", "-12345"]);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(args, vec!["-KILL", "-12345"]);
+    }
 }
