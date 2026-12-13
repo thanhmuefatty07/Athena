@@ -64,13 +64,16 @@ export function signTenantHeader(secret, tenantId) {
         .digest('hex');
 }
 export function signWebhookPayload(secret, timestampUnixS, body) {
+    if (!Number.isInteger(timestampUnixS) || timestampUnixS < 0) {
+        throw new Error('timestampUnixS must be a non-negative integer');
+    }
     const secretBuf = toBuffer(secret);
     const bodyBuf = toBuffer(body);
-    const prefix = Buffer.from(`${Math.trunc(timestampUnixS)}.`, 'ascii');
+    const prefix = Buffer.from(`${timestampUnixS}.`, 'ascii');
     const mac = createHmac('sha256', secretBuf)
         .update(Buffer.concat([prefix, bodyBuf]))
         .digest('hex');
-    return `t=${Math.trunc(timestampUnixS)},v1=${mac}`;
+    return `t=${timestampUnixS},v1=${mac}`;
 }
 export function verifyWebhookSignature(secret, signatureHeader, body, options) {
     if (typeof signatureHeader !== 'string' || !signatureHeader.trim()) {
@@ -107,6 +110,9 @@ export function verifyWebhookSignature(secret, signatureHeader, body, options) {
         return false;
     }
     const now = options?.nowUnixS ?? Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(now)) {
+        return false;
+    }
     if (Math.abs(now - ts) > maxSkewSecs) {
         return false;
     }
@@ -165,30 +171,41 @@ export class AthenaClient {
         }
         this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     }
+    static setHeaderCi(headers, name, value) {
+        const lower = name.toLowerCase();
+        for (const existing of Object.keys(headers)) {
+            if (existing.toLowerCase() === lower) {
+                delete headers[existing];
+            }
+        }
+        headers[name] = value;
+    }
     buildHeaders(accept = 'application/json', hasBody = false) {
         const headers = {
             Accept: accept,
             'User-Agent': 'athena-js/0.1.0',
-            ...this.defaultHeaders,
         };
         if (hasBody) {
             headers['Content-Type'] = 'application/json';
         }
+        for (const [k, v] of Object.entries(this.defaultHeaders)) {
+            AthenaClient.setHeaderCi(headers, k, v);
+        }
         if (this.authMode === 'bearer') {
             if (!this.bearerToken)
                 throw new Error("authMode='bearer' requires bearerToken");
-            headers.Authorization = `Bearer ${this.bearerToken}`;
+            AthenaClient.setHeaderCi(headers, 'Authorization', `Bearer ${this.bearerToken}`);
         }
         else if (this.authMode === 'hmac_bearer') {
             if (!this.hmacSecret)
                 throw new Error("authMode='hmac_bearer' requires hmacSecret");
-            headers.Authorization = `Bearer ${signHmacBearerToken(this.hmacSecret, this.tenantId)}`;
+            AthenaClient.setHeaderCi(headers, 'Authorization', `Bearer ${signHmacBearerToken(this.hmacSecret, this.tenantId)}`);
         }
         else if (this.authMode === 'tenant_header') {
             if (!this.hmacSecret)
                 throw new Error("authMode='tenant_header' requires hmacSecret");
-            headers['X-Athena-Tenant'] = this.tenantId;
-            headers['X-Athena-Signature'] = signTenantHeader(this.hmacSecret, this.tenantId);
+            AthenaClient.setHeaderCi(headers, 'X-Athena-Tenant', this.tenantId);
+            AthenaClient.setHeaderCi(headers, 'X-Athena-Signature', signTenantHeader(this.hmacSecret, this.tenantId));
         }
         return headers;
     }
@@ -430,72 +447,115 @@ export class AthenaClient {
             body.formats = params.formats;
         if (params.prompt !== undefined)
             body.prompt = params.prompt;
-        const resp = await this.requestRaw('POST', '/v2/ag-ui/stream', {
-            body,
-            accept: 'text/event-stream',
-            signal: options?.signal,
-        });
-        if (!resp.body) {
-            throw new AthenaError('AG-UI stream response has empty body');
+        const streamCtrl = new AbortController();
+        const onExternalAbort = () => streamCtrl.abort(options?.signal?.reason);
+        if (options?.signal) {
+            if (options.signal.aborted) {
+                streamCtrl.abort(options.signal.reason);
+            }
+            else {
+                options.signal.addEventListener('abort', onExternalAbort, { once: true });
+            }
         }
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-        const parseBlock = (block) => {
-            let eventName = 'message';
-            const dataLines = [];
-            for (const rawLine of block.split(/\r?\n/)) {
-                if (!rawLine || rawLine.startsWith(':'))
-                    continue;
-                if (rawLine.startsWith('event:')) {
-                    eventName = rawLine.slice(6).trim();
-                }
-                else if (rawLine.startsWith('data:')) {
-                    dataLines.push(rawLine.slice(5).trimStart());
-                }
-            }
-            if (dataLines.length === 0)
-                return null;
-            const raw = dataLines.join('\n');
-            let parsed = {};
-            try {
-                const obj = JSON.parse(raw);
-                if (obj && typeof obj === 'object') {
-                    parsed = obj;
-                }
-            }
-            catch {
-                parsed = { raw };
-            }
-            const eventType = typeof parsed.type === 'string' ? parsed.type : eventName;
-            return { event: eventName, type: eventType, data: parsed, raw };
-        };
+        let reader = null;
         try {
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done)
-                    break;
-                buffer += decoder.decode(value, { stream: true });
-                let sepIdx = buffer.search(/\r?\n\r?\n/);
-                while (sepIdx !== -1) {
-                    const block = buffer.slice(0, sepIdx);
-                    const sepMatch = buffer.slice(sepIdx).match(/^\r?\n\r?\n/);
-                    buffer = buffer.slice(sepIdx + (sepMatch ? sepMatch[0].length : 2));
-                    const evt = parseBlock(block);
+            const resp = await this.requestRaw('POST', '/v2/ag-ui/stream', {
+                body,
+                accept: 'text/event-stream',
+                signal: streamCtrl.signal,
+            });
+            if (!resp.body) {
+                throw new AthenaError('AG-UI stream response has empty body');
+            }
+            reader = resp.body.getReader();
+            const activeReader = reader;
+            const onMidStreamAbort = () => {
+                void activeReader.cancel(streamCtrl.signal.reason).catch(() => { });
+            };
+            if (streamCtrl.signal.aborted) {
+                onMidStreamAbort();
+            }
+            else {
+                streamCtrl.signal.addEventListener('abort', onMidStreamAbort, { once: true });
+            }
+            const decoder = new TextDecoder('utf-8');
+            let buffer = '';
+            const parseBlock = (block) => {
+                let eventName = 'message';
+                const dataLines = [];
+                for (const rawLine of block.split(/\r?\n/)) {
+                    if (!rawLine || rawLine.startsWith(':'))
+                        continue;
+                    if (rawLine.startsWith('event:')) {
+                        eventName = rawLine.slice(6).trim();
+                    }
+                    else if (rawLine.startsWith('data:')) {
+                        dataLines.push(rawLine.startsWith('data: ') ? rawLine.slice(6) : rawLine.slice(5));
+                    }
+                }
+                if (dataLines.length === 0)
+                    return null;
+                const raw = dataLines.join('\n');
+                let parsed = {};
+                try {
+                    const obj = JSON.parse(raw);
+                    if (obj && typeof obj === 'object') {
+                        parsed = obj;
+                    }
+                }
+                catch {
+                    parsed = { raw };
+                }
+                const eventType = typeof parsed.type === 'string' ? parsed.type : eventName;
+                return { event: eventName, type: eventType, data: parsed, raw };
+            };
+            try {
+                while (true) {
+                    if (streamCtrl.signal.aborted) {
+                        throw new AthenaError('AG-UI stream aborted');
+                    }
+                    const { done, value } = await activeReader.read();
+                    if (done)
+                        break;
+                    buffer += decoder.decode(value, { stream: true });
+                    let sepIdx = buffer.search(/\r?\n\r?\n/);
+                    while (sepIdx !== -1) {
+                        const block = buffer.slice(0, sepIdx);
+                        const sepMatch = buffer.slice(sepIdx).match(/^\r?\n\r?\n/);
+                        buffer = buffer.slice(sepIdx + (sepMatch ? sepMatch[0].length : 2));
+                        const evt = parseBlock(block);
+                        if (evt)
+                            yield evt;
+                        sepIdx = buffer.search(/\r?\n\r?\n/);
+                    }
+                }
+                if (streamCtrl.signal.aborted) {
+                    throw new AthenaError('AG-UI stream aborted');
+                }
+                buffer += decoder.decode();
+                if (buffer.trim()) {
+                    const evt = parseBlock(buffer);
                     if (evt)
                         yield evt;
-                    sepIdx = buffer.search(/\r?\n\r?\n/);
                 }
             }
-            buffer += decoder.decode();
-            if (buffer.trim()) {
-                const evt = parseBlock(buffer);
-                if (evt)
-                    yield evt;
+            finally {
+                streamCtrl.signal.removeEventListener('abort', onMidStreamAbort);
             }
         }
         finally {
-            reader.releaseLock();
+            if (options?.signal) {
+                options.signal.removeEventListener('abort', onExternalAbort);
+            }
+            if (reader) {
+                try {
+                    await reader.cancel();
+                }
+                catch {
+                    // ignore already-closed stream errors
+                }
+                reader.releaseLock();
+            }
         }
     }
 }

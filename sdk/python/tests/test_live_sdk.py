@@ -88,9 +88,23 @@ class TestWebhookSignatureUnit(unittest.TestCase):
                 secret, future_hdr, body, now_unix_s=now, max_skew_secs=300
             )
         )
-        # Malformed headers
-        for bad in ("", "t=123", "v1=" + "a" * 64, "t=abc,v1=" + "a" * 64, "t=1,v1=short"):
+        # Malformed headers & adversarial Unicode digits / NaN / bool / negative skew
+        for bad in (
+            "",
+            "t=123",
+            "v1=" + "a" * 64,
+            "t=abc,v1=" + "a" * 64,
+            "t=1,v1=short",
+            "t=\u00b2,v1=" + "a" * 64,
+            "t=\u0661\u0662,v1=" + "a" * 64,
+        ):
             self.assertFalse(verify_webhook_signature(secret, bad, body, now_unix_s=now))
+        self.assertFalse(verify_webhook_signature(secret, hdr, body, now_unix_s=float("nan")))
+        self.assertFalse(verify_webhook_signature(secret, hdr, body, now_unix_s=float("inf")))
+        self.assertFalse(verify_webhook_signature(secret, hdr, body, now_unix_s=now, max_skew_secs=-1))
+        self.assertFalse(verify_webhook_signature(secret, hdr, body, now_unix_s=now, max_skew_secs=True))
+        with self.assertRaises(ValueError):
+            sign_webhook_payload(secret, -5, body)
 
 
 class TestAthenaPythonSdkLive(unittest.TestCase):
@@ -169,12 +183,20 @@ class TestAthenaPythonSdkLive(unittest.TestCase):
             h = client.health()
             self.assertTrue(h["success"])
 
-        # 3. Signed tenant header auth
+        # 3. Signed tenant header auth + case-insensitive default_headers override safety
         with AthenaClient(
             self.base_url,
             hmac_secret=self.hmac_secret,
             tenant_id="py-tenant-hdr",
             auth_mode="tenant_header",
+        ) as client:
+            h = client.health()
+            self.assertTrue(h["success"])
+
+        with AthenaClient(
+            self.base_url,
+            bearer_token=self.static_bearer,
+            default_headers={"authorization": "Bearer stale-duplicate"},
         ) as client:
             h = client.health()
             self.assertTrue(h["success"])

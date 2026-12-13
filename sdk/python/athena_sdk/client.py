@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -74,6 +75,13 @@ class AthenaClient:
     def __exit__(self, *_exc: object) -> None:
         return None
 
+    @staticmethod
+    def _set_header_ci(headers: dict[str, str], name: str, value: str) -> None:
+        target = name.lower()
+        for existing in [k for k in headers if k.lower() == target]:
+            del headers[existing]
+        headers[name] = value
+
     def _build_headers(self, *, accept: str = "application/json", has_body: bool = False) -> dict[str, str]:
         headers: dict[str, str] = {
             "Accept": accept,
@@ -81,23 +89,26 @@ class AthenaClient:
         }
         if has_body:
             headers["Content-Type"] = "application/json"
-        headers.update(self._default_headers)
+        for k, v in self._default_headers.items():
+            self._set_header_ci(headers, k, v)
 
         if self._auth_mode == "bearer":
             if not self._bearer_token:
                 raise ValueError("auth_mode='bearer' requires bearer_token")
-            headers["Authorization"] = f"Bearer {self._bearer_token}"
+            self._set_header_ci(headers, "Authorization", f"Bearer {self._bearer_token}")
         elif self._auth_mode == "hmac_bearer":
             if self._hmac_secret is None:
                 raise ValueError("auth_mode='hmac_bearer' requires hmac_secret")
             tok = sign_hmac_bearer_token(self._hmac_secret, self._tenant_id)
-            headers["Authorization"] = f"Bearer {tok}"
+            self._set_header_ci(headers, "Authorization", f"Bearer {tok}")
         elif self._auth_mode == "tenant_header":
             if self._hmac_secret is None:
                 raise ValueError("auth_mode='tenant_header' requires hmac_secret")
-            headers["X-Athena-Tenant"] = self._tenant_id
-            headers["X-Athena-Signature"] = sign_tenant_header(
-                self._hmac_secret, self._tenant_id
+            self._set_header_ci(headers, "X-Athena-Tenant", self._tenant_id)
+            self._set_header_ci(
+                headers,
+                "X-Athena-Signature",
+                sign_tenant_header(self._hmac_secret, self._tenant_id),
             )
         return headers
 
@@ -155,6 +166,8 @@ class AthenaClient:
             ) from exc
         except urllib.error.URLError as exc:
             raise AthenaError(f"gateway transport error: {exc.reason}") from exc
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise AthenaError(f"gateway transport error: {exc}") from exc
 
     def _request_json(
         self,

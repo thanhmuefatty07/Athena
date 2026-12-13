@@ -810,7 +810,7 @@ function parseCliFlags(argv) {
   return opts;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const cliOpts = parseCliFlags(process.argv.slice(2));
   runDesign20Eval(cliOpts)
     .then((ledger) => {

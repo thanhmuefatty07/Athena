@@ -213,8 +213,8 @@ pub struct AthenadCli {
     pub trust_forwarded_proto: bool,
 
     /// MCP tool surface profile (`core` = 4 tools <=650 o200k tok default; `full` adds map/crawl/search).
-    #[arg(long = "mcp-tools", value_enum, default_value_t = McpToolsProfile::Core)]
-    pub mcp_tools: McpToolsProfile,
+    #[arg(long = "mcp-tools", value_enum)]
+    pub mcp_tools: Option<McpToolsProfile>,
 }
 
 /// Runtime Tier-0/1/2/3 acquisition configuration wired into `athenad`'s `TieredAcquisitionRouter`.
@@ -390,7 +390,7 @@ pub struct GatewayDaemonConfig {
     pub public_discovery: bool,
     pub public_scheme: Option<String>,
     pub trust_forwarded_proto: bool,
-    pub mcp_tools: McpToolsProfile,
+    pub mcp_tools: Option<McpToolsProfile>,
 }
 
 impl From<AthenadCli> for GatewayDaemonConfig {
@@ -1053,8 +1053,8 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
             .transpose()?;
         gw_cfg.trust_forwarded_proto =
             cfg.trust_forwarded_proto || env_bool("ATHENA_TRUST_FORWARDED_PROTO");
-        gw_cfg.mcp_tools_profile = if cfg.mcp_tools != McpToolsProfile::Core {
-            cfg.mcp_tools
+        gw_cfg.mcp_tools_profile = if let Some(explicit) = cfg.mcp_tools {
+            explicit
         } else if let Ok(raw_profile) = env::var("ATHENA_MCP_TOOLS")
             && !raw_profile.trim().is_empty()
         {

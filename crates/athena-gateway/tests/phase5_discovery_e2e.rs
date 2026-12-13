@@ -610,3 +610,271 @@ async fn athenad_cli_supports_public_discovery_public_scheme_and_mcp_tools_full(
         );
     }
 }
+
+fn assert_matches_openapi_schema(spec: &Value, schema_name: &str, payload: &Value) {
+    let schema = &spec["components"]["schemas"][schema_name];
+    assert!(schema.is_object(), "OpenAPI missing schema `{schema_name}`");
+    let obj = payload
+        .as_object()
+        .unwrap_or_else(|| panic!("payload for `{schema_name}` must be JSON object: {payload}"));
+    let props = schema["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("schema `{schema_name}` missing properties"));
+    if let Some(req) = schema.get("required").and_then(Value::as_array) {
+        for field in req {
+            let name = field.as_str().expect("required field str");
+            assert!(
+                obj.contains_key(name),
+                "live `{schema_name}` response missing OpenAPI-required field `{name}`: {payload}"
+            );
+        }
+    }
+    for key in obj.keys() {
+        assert!(
+            props.contains_key(key),
+            "live `{schema_name}` response contains undeclared field `{key}` not in OpenAPI schema: {payload}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_responses_satisfy_openapi_schemas_and_cli_core_overrides_env_full() {
+    let gw = start_gateway(false, None, false, McpToolsProfile::Core).await;
+    let tok = issue_hmac_bearer_token(TEST_SECRET, "openapi-contract", current_unix_secs());
+
+    let (st_oa, _, oa_body) =
+        http_req(gw.addr, "GET", "/openapi.json", Some(&tok), &[], None).await;
+    assert_eq!(st_oa, 200);
+    let spec: Value = serde_json::from_str(&oa_body).expect("openapi json");
+
+    // 1. GET /v2/health
+    let (st, _, body) = http_req(gw.addr, "GET", "/v2/health", Some(&tok), &[], None).await;
+    assert_eq!(st, 200);
+    assert_matches_openapi_schema(
+        &spec,
+        "HealthResponse",
+        &serde_json::from_str(&body).unwrap(),
+    );
+
+    // 2. POST /v2/design/extract
+    let (st, _, body) = http_req(
+        gw.addr,
+        "POST",
+        "/v2/design/extract",
+        Some(&tok),
+        &[],
+        Some(&json!({ "html": r#"<!doctype html><html lang="en"><head><title>T</title><style>body{color:#111;background:#fff;}</style></head><body><h1>Hi</h1></body></html>"# })),
+    )
+    .await;
+    assert_eq!(st, 200, "design/extract failed: {body}");
+    assert_matches_openapi_schema(
+        &spec,
+        "DesignExtractResponse",
+        &serde_json::from_str(&body).unwrap(),
+    );
+
+    // 3. POST /v2/design/diff & POST /v2/design/compare using real 32x32 PNG icon from repo
+    let png_bytes = std::fs::read(repo_root().join("apps/athena-studio/src-tauri/icons/32x32.png"))
+        .expect("read 32x32.png");
+    let png_b64 = athena_legal::crypto::base64_encode_std(&png_bytes);
+    let (st, _, body) = http_req(
+        gw.addr,
+        "POST",
+        "/v2/design/diff",
+        Some(&tok),
+        &[],
+        Some(&json!({ "expectedPngBase64": png_b64, "actualPngBase64": png_b64 })),
+    )
+    .await;
+    assert_eq!(st, 200, "design/diff failed: {body}");
+    assert_matches_openapi_schema(
+        &spec,
+        "DesignDiffResponse",
+        &serde_json::from_str(&body).unwrap(),
+    );
+
+    let (st, _, body) = http_req(
+        gw.addr,
+        "POST",
+        "/v2/design/compare",
+        Some(&tok),
+        &[],
+        Some(&json!({ "expectedPngBase64": png_b64, "actualPngBase64": png_b64 })),
+    )
+    .await;
+    assert_eq!(st, 200, "design/compare failed: {body}");
+    assert_matches_openapi_schema(
+        &spec,
+        "DesignCompareResponse",
+        &serde_json::from_str(&body).unwrap(),
+    );
+
+    // 4. POST /v2/a2ui/surface
+    let (st, _, body) = http_req(
+        gw.addr,
+        "POST",
+        "/v2/a2ui/surface",
+        Some(&tok),
+        &[],
+        Some(&json!({ "title": "Contract", "body": "Verified" })),
+    )
+    .await;
+    assert_eq!(st, 200, "a2ui/surface failed: {body}");
+    assert_matches_openapi_schema(
+        &spec,
+        "A2uiSurfaceResponse",
+        &serde_json::from_str(&body).unwrap(),
+    );
+
+    // 5. POST /v2/qa/run & GET /v2/qa/ledger
+    let (st, _, body) = http_req(
+        gw.addr,
+        "POST",
+        "/v2/qa/run",
+        Some(&tok),
+        &[],
+        Some(&json!({ "mode": "static", "html": r#"<!doctype html><html lang="en"><head><title>T</title></head><body><main><h1>Ok</h1></main></body></html>"# })),
+    )
+    .await;
+    assert_eq!(st, 200, "qa/run failed: {body}");
+    assert_matches_openapi_schema(
+        &spec,
+        "QaRunResponse",
+        &serde_json::from_str(&body).unwrap(),
+    );
+
+    let (st, _, body) = http_req(gw.addr, "GET", "/v2/qa/ledger", Some(&tok), &[], None).await;
+    assert_eq!(st, 200, "qa/ledger failed: {body}");
+    assert_matches_openapi_schema(
+        &spec,
+        "QaLedgerResponse",
+        &serde_json::from_str(&body).unwrap(),
+    );
+
+    // 6. POST /v2/crawl (async) -> GET /v2/crawl/{id} -> DELETE /v2/crawl/{id}
+    let (st, _, body) = http_req(
+        gw.addr,
+        "POST",
+        "/v2/crawl",
+        Some(&tok),
+        &[],
+        Some(&json!({ "url": "https://docs.example.org/guide", "async": true, "limit": 2 })),
+    )
+    .await;
+    assert_eq!(st, 202, "async crawl failed: {body}");
+    let accepted: Value = serde_json::from_str(&body).unwrap();
+    assert_matches_openapi_schema(&spec, "CrawlAsyncAcceptedResponse", &accepted);
+    let job_id = accepted["id"].as_str().expect("job id");
+
+    let (st, _, body) = http_req(
+        gw.addr,
+        "GET",
+        &format!("/v2/crawl/{job_id}"),
+        Some(&tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "crawl status failed: {body}");
+    assert_matches_openapi_schema(
+        &spec,
+        "CrawlJobStatusResponse",
+        &serde_json::from_str(&body).unwrap(),
+    );
+
+    let (st, _, body) = http_req(
+        gw.addr,
+        "DELETE",
+        &format!("/v2/crawl/{job_id}"),
+        Some(&tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "crawl cancel failed: {body}");
+    assert_matches_openapi_schema(
+        &spec,
+        "CrawlJobCancelResponse",
+        &serde_json::from_str(&body).unwrap(),
+    );
+
+    gw.shutdown().await;
+
+    // 7. Verify explicit CLI `--mcp-tools=core` overrides env `ATHENA_MCP_TOOLS=full`
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let bind = format!("127.0.0.1:{port}");
+    let addr: SocketAddr = bind.parse().unwrap();
+    let secret = "athenad-phase5-override-secret-32b!";
+
+    struct Guard(std::process::Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let mut guard = Guard(
+        std::process::Command::new(env!("CARGO_BIN_EXE_athenad"))
+            .args([
+                "--bind",
+                &bind,
+                "--allowed-host",
+                &bind,
+                "--auth-secret-env",
+                "ATHENA_PHASE5_OVERRIDE_SECRET",
+                "--mcp-tools",
+                "core",
+            ])
+            .env("ATHENA_PHASE5_OVERRIDE_SECRET", secret)
+            .env("ATHENA_MCP_TOOLS", "full")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn athenad"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect(addr).await.is_err() {
+        assert!(
+            guard.0.try_wait().unwrap().is_none(),
+            "athenad exited early"
+        );
+        assert!(Instant::now() < deadline, "athenad bind timeout");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let tok_cli = issue_hmac_bearer_token(secret.as_bytes(), "cli-core", current_unix_secs());
+    let (st_mcp, _, mcp_body) = http_req(
+        addr,
+        "POST",
+        "/mcp",
+        Some(&tok_cli),
+        &[],
+        Some(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st_mcp, 200);
+    let mcp: Value = serde_json::from_str(&mcp_body).expect("mcp json");
+    assert_eq!(
+        mcp["result"]["tools"].as_array().map(Vec::len),
+        Some(4),
+        "explicit --mcp-tools=core MUST override ATHENA_MCP_TOOLS=full: {mcp}"
+    );
+
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &guard.0.id().to_string()])
+            .status();
+        let status = guard.0.wait().expect("wait");
+        assert!(
+            status.success(),
+            "expected clean SIGTERM exit, got {status}"
+        );
+    }
+}

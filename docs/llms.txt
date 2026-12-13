@@ -19,7 +19,7 @@
 - `POST /v2/extract`: Clean Markdown/TOON/AAE-JSONL or Draft 2020-12 JSON Schema extraction from HTML, batch URLs (`<=16`), or base64 binary documents (`content_base64`).
 - `GET|POST /v2/ag-ui/stream`: Real-time incremental AG-UI Server-Sent Events stream.
 - `POST /v2/a2ui/surface`: Strict-allowlist Google A2UI v0.8 surface generator and validator.
-- `POST /v2/design/{kb,extract,tokens,audit,diff,compare}`: Deterministic design KB, CSS token extractor, 34-rule audit, and OKLab HyAB+SSIM visual diff.
+- `GET|POST /v2/design/tokens` & `POST /v2/design/{kb,extract,audit,diff,compare}`: Deterministic design KB, CSS token extractor, 34-rule audit, and OKLab HyAB+SSIM visual diff.
 - `POST /v2/qa/run` & `GET /v2/qa/ledger`: Bounded (`<=3` iterations) visual QA convergence loop and tenant-isolated ledger.
 - `GET /v2/skills` & `POST /v2/skills/verify`: SHA-256 and zero-hook skills verification.
 - `POST /mcp`, `GET /mcp/diagnostics`, `GET /healthz`: Dual MCP Streamable HTTP (`--mcp-tools=core` default `<=650` `o200k` tokens; `--mcp-tools=full` adds `athena_map`, `athena_crawl`, `athena_search`).

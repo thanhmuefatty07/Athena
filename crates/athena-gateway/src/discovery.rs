@@ -470,12 +470,12 @@ fn openapi_paths() -> Value {
     paths.insert("/v2/design/compare".to_owned(), json!({
             "post": {
                 "operationId": "postV2DesignCompare",
-                "summary": "Compare baseline and candidate HTML/URL design audit scorecards",
+                "summary": "Compare baseline and candidate PNG snapshots via OKLab HyAB+AA perceptual diff and SSIM",
                 "tags": ["Design Intelligence"],
                 "requestBody": json_body("DesignCompareRequest"),
                 "responses": {
-                    "200": json_ok("Score deltas and category regressions/improvements", "DesignCompareResponse"),
-                    "400": json_err("Missing baseline or candidate inputs"),
+                    "200": json_ok("Visual diff score, SSIM, bounding boxes, and diagnostic notes", "DesignCompareResponse"),
+                    "400": json_err("Missing or invalid baseline/candidate PNG inputs"),
                     "401": json_err("Unauthorized")
                 }
             }
@@ -709,19 +709,31 @@ fn openapi_components() -> Value {
                     "success": { "type": "boolean" },
                     "id": { "type": "string" },
                     "status": { "type": "string", "enum": ["queued", "running", "completed", "cancelled", "failed"] },
+                    "rootUrl": { "type": "string", "format": "uri" },
                     "total": { "type": "integer" },
                     "completed": { "type": "integer" },
                     "failed": { "type": "integer" },
+                    "skippedRobots": { "type": "integer" },
+                    "skippedOffOrigin": { "type": "integer" },
+                    "limit": { "type": "integer" },
+                    "maxDepth": { "type": "integer" },
+                    "concurrency": { "type": "integer" },
+                    "createdAtUnixMs": { "type": "integer" },
+                    "updatedAtUnixMs": { "type": "integer" },
+                    "finishedAtUnixMs": { "type": ["integer", "null"] },
+                    "error": { "type": ["string", "null"] },
+                    "webhookStatus": { "type": ["object", "null"] },
+                    "cursor": { "type": "string" },
                     "nextCursor": { "type": ["string", "null"] },
-                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/ScrapeDocumentData" } },
-                    "webhook": { "type": ["object", "null"] }
+                    "next": { "type": ["string", "null"] },
+                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/ScrapeDocumentData" } }
                 },
-                "required": ["success", "id", "status", "total", "completed", "data"]
+                "required": ["success", "id", "status", "rootUrl", "total", "completed", "failed", "cursor", "data"]
             }));
     schemas.insert("CrawlJobCancelResponse".to_owned(), json!({
                 "type": "object",
-                "properties": { "success": { "type": "boolean" }, "id": { "type": "string" }, "status": { "type": "string" }, "cancelled": { "type": "boolean" } },
-                "required": ["success", "id", "status", "cancelled"]
+                "properties": { "success": { "type": "boolean" }, "id": { "type": "string" }, "status": { "type": "string", "enum": ["queued", "running", "completed", "cancelled", "failed"] } },
+                "required": ["success", "id", "status"]
             }));
     schemas.insert(
         "MapRequest".to_owned(),
@@ -854,12 +866,12 @@ fn openapi_components() -> Value {
             }));
     schemas.insert("A2uiSurfaceRequest".to_owned(), json!({
                 "type": "object",
-                "properties": { "surfaceId": { "type": "string" }, "title": { "type": "string" }, "url": { "type": "string", "format": "uri" }, "html": { "type": "string" }, "query": { "type": "string" }, "messages": { "type": "array", "items": { "type": "object" } } }
+                "properties": { "surfaceId": { "type": "string" }, "title": { "type": "string" }, "url": { "type": "string", "format": "uri" }, "html": { "type": "string" }, "baseUrl": { "type": "string", "format": "uri" }, "body": { "type": "string" }, "query": { "type": "string" }, "messages": { "type": "array", "items": { "type": "object" } } }
             }));
     schemas.insert("A2uiSurfaceResponse".to_owned(), json!({
                 "type": "object",
-                "properties": { "success": { "type": "boolean" }, "specVersion": { "type": "string" }, "surfaceId": { "type": "string" }, "messages": { "type": "array", "items": { "type": "object" } } },
-                "required": ["success", "specVersion", "messages"]
+                "properties": { "success": { "type": "boolean" }, "specVersion": { "type": "string" }, "surfaceId": { "type": "string" }, "validatedComponents": { "type": "integer", "minimum": 0 }, "messages": { "type": "array", "items": { "type": "object" } } },
+                "required": ["success", "specVersion", "surfaceId", "validatedComponents", "messages"]
             }));
     schemas.insert("DesignKbRequest".to_owned(), json!({
                 "type": "object",
@@ -880,13 +892,32 @@ fn openapi_components() -> Value {
             }));
     schemas.insert("DesignExtractRequest".to_owned(), json!({
                 "type": "object",
-                "properties": { "html": { "type": "string" }, "url": { "type": "string", "format": "uri" } }
+                "properties": { "html": { "type": "string" }, "url": { "type": "string", "format": "uri" }, "query": { "type": "string" }, "viewportWidth": { "type": "integer", "minimum": 1 }, "viewportHeight": { "type": "integer", "minimum": 1 }, "includeComputedStyles": { "type": "boolean", "default": false } }
             }));
-    schemas.insert("DesignExtractResponse".to_owned(), json!({
-                "type": "object",
-                "properties": { "success": { "type": "boolean" }, "source": { "type": "string" }, "tokens": { "type": "object" } },
-                "required": ["success", "tokens"]
-            }));
+    schemas.insert(
+        "DesignExtractResponse".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "success": { "type": "boolean" },
+                "phase": { "type": "string" },
+                "status": { "type": "string" },
+                "tokens": {
+                    "type": "object",
+                    "properties": {
+                        "colors": { "type": "array", "items": { "type": "string" } },
+                        "font_families": { "type": "array", "items": { "type": "string" } },
+                        "spacing_scale": { "type": "array", "items": { "type": "string" } },
+                        "radii": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["colors", "font_families", "spacing_scale", "radii"]
+                },
+                "bundle": { "type": "object" },
+                "audit": { "$ref": "#/components/schemas/DesignAuditResponse" }
+            },
+            "required": ["success", "phase", "status", "tokens", "bundle", "audit"]
+        }),
+    );
     schemas.insert("DesignAuditRequest".to_owned(), json!({
                 "type": "object",
                 "properties": { "html": { "type": "string" }, "url": { "type": "string", "format": "uri" }, "includeSarif": { "type": "boolean", "default": false }, "maxDepth": { "type": "integer", "default": 512 } }
@@ -902,17 +933,17 @@ fn openapi_components() -> Value {
             }));
     schemas.insert("DesignDiffResponse".to_owned(), json!({
                 "type": "object",
-                "properties": { "success": { "type": "boolean" }, "width": { "type": "integer" }, "height": { "type": "integer" }, "totalPixels": { "type": "integer" }, "diffPixels": { "type": "integer" }, "aaPixels": { "type": "integer" }, "mismatchRatio": { "type": "number" }, "mismatchPercent": { "type": "number" }, "ssim": { "type": "number" }, "boundingBoxes": { "type": "array", "items": { "type": "object" } }, "diffPngBase64": { "type": "string", "contentEncoding": "base64" } },
-                "required": ["success", "width", "height", "ssim", "mismatchPercent"]
+                "properties": { "success": { "type": "boolean" }, "phase": { "type": "string" }, "width": { "type": "integer" }, "height": { "type": "integer" }, "totalPixels": { "type": "integer" }, "diffPixels": { "type": "integer" }, "aaPixels": { "type": "integer" }, "mismatchRatio": { "type": "number" }, "mismatchPercent": { "type": "number" }, "ssim": { "type": "number" }, "boundingBoxes": { "type": "array", "items": { "type": "object" } }, "diffPngBase64": { "type": "string", "contentEncoding": "base64" } },
+                "required": ["success", "phase", "width", "height", "totalPixels", "diffPixels", "aaPixels", "mismatchRatio", "mismatchPercent", "ssim", "boundingBoxes"]
             }));
     schemas.insert("DesignCompareRequest".to_owned(), json!({
                 "type": "object",
-                "properties": { "baselineHtml": { "type": "string" }, "candidateHtml": { "type": "string" }, "baselineUrl": { "type": "string", "format": "uri" }, "candidateUrl": { "type": "string", "format": "uri" } }
+                "properties": { "baselineUrl": { "type": "string", "format": "uri" }, "candidateUrl": { "type": "string", "format": "uri" }, "expectedPngBase64": { "type": "string", "contentEncoding": "base64" }, "actualPngBase64": { "type": "string", "contentEncoding": "base64" }, "threshold": { "type": "number", "default": 0.1 }, "emitDiffPng": { "type": "boolean", "default": false } }
             }));
     schemas.insert("DesignCompareResponse".to_owned(), json!({
                 "type": "object",
-                "properties": { "success": { "type": "boolean" }, "baselineScore": { "type": "number" }, "candidateScore": { "type": "number" }, "scoreDelta": { "type": "number" } },
-                "required": ["success", "baselineScore", "candidateScore", "scoreDelta"]
+                "properties": { "success": { "type": "boolean" }, "phase": { "type": "string" }, "status": { "type": "string" }, "diff_score": { "type": ["number", "null"] }, "ssim": { "type": ["number", "null"] }, "bounding_boxes": { "type": "array", "items": { "type": "object" } }, "notes": { "type": "array", "items": { "type": "string" } }, "diff_png_base64": { "type": ["string", "null"], "contentEncoding": "base64" } },
+                "required": ["success", "phase", "status", "bounding_boxes", "notes"]
             }));
     schemas.insert("AgentSkillsIndex".to_owned(), json!({
                 "type": "object",
@@ -940,13 +971,13 @@ fn openapi_components() -> Value {
             }));
     schemas.insert("QaRunResponse".to_owned(), json!({
                 "type": "object",
-                "properties": { "success": { "type": "boolean" }, "passed": { "type": "boolean" }, "maxIterations": { "type": "integer" }, "iterationsRun": { "type": "integer" }, "blockingReasons": { "type": "array", "items": { "type": "string" } }, "iterations": { "type": "array", "items": { "type": "object" } }, "ledgerEntry": { "type": "object" } },
-                "required": ["success", "passed", "iterationsRun"]
+                "properties": { "success": { "type": "boolean" }, "phase": { "type": "string" }, "mode": { "type": "string", "enum": ["static", "browser"] }, "archetypeId": { "type": "string" }, "artifactUri": { "type": "string" }, "maxIterations": { "type": "integer" }, "iterationsRun": { "type": "integer" }, "passed": { "type": "boolean" }, "blockingReasons": { "type": "array", "items": { "type": "string" } }, "iterations": { "type": "array", "items": { "type": "object" } }, "ledgerEntry": { "type": "object" }, "ledgerSummary": { "type": "object" } },
+                "required": ["success", "phase", "mode", "archetypeId", "artifactUri", "maxIterations", "iterationsRun", "passed", "blockingReasons", "iterations", "ledgerEntry", "ledgerSummary"]
             }));
     schemas.insert("QaLedgerResponse".to_owned(), json!({
                 "type": "object",
-                "properties": { "success": { "type": "boolean" }, "totalEntries": { "type": "integer" }, "passedCount": { "type": "integer" }, "failedCount": { "type": "integer" }, "maxIterationsBound": { "type": "integer" }, "entries": { "type": "array", "items": { "type": "object" } } },
-                "required": ["success", "totalEntries", "entries"]
+                "properties": { "success": { "type": "boolean" }, "phase": { "type": "string" }, "totalEntries": { "type": "integer" }, "passedCount": { "type": "integer" }, "failedCount": { "type": "integer" }, "maxIterationsBound": { "type": "integer" }, "ledgerPath": { "type": ["string", "null"] }, "entries": { "type": "array", "items": { "type": "object" } } },
+                "required": ["success", "phase", "totalEntries", "passedCount", "failedCount", "maxIterationsBound", "entries"]
             }));
     schemas.insert("UtcpManual".to_owned(), json!({
                 "type": "object",
@@ -1079,7 +1110,7 @@ pub fn render_llms_txt() -> String {
 - `POST /v2/extract`: Clean Markdown/TOON/AAE-JSONL or Draft 2020-12 JSON Schema extraction from HTML, batch URLs (`<=16`), or base64 binary documents (`content_base64`).
 - `GET|POST /v2/ag-ui/stream`: Real-time incremental AG-UI Server-Sent Events stream.
 - `POST /v2/a2ui/surface`: Strict-allowlist Google A2UI v0.8 surface generator and validator.
-- `POST /v2/design/{{kb,extract,tokens,audit,diff,compare}}`: Deterministic design KB, CSS token extractor, 34-rule audit, and OKLab HyAB+SSIM visual diff.
+- `GET|POST /v2/design/tokens` & `POST /v2/design/{{kb,extract,audit,diff,compare}}`: Deterministic design KB, CSS token extractor, 34-rule audit, and OKLab HyAB+SSIM visual diff.
 - `POST /v2/qa/run` & `GET /v2/qa/ledger`: Bounded (`<=3` iterations) visual QA convergence loop and tenant-isolated ledger.
 - `GET /v2/skills` & `POST /v2/skills/verify`: SHA-256 and zero-hook skills verification.
 - `POST /mcp`, `GET /mcp/diagnostics`, `GET /healthz`: Dual MCP Streamable HTTP (`--mcp-tools=core` default `<=650` `o200k` tokens; `--mcp-tools=full` adds `athena_map`, `athena_crawl`, `athena_search`).

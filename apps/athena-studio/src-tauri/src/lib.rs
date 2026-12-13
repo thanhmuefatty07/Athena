@@ -28,6 +28,10 @@ pub struct GatewayIpcRequest {
     pub socket_path: Option<String>,
     #[serde(default)]
     pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub mcp_protocol_version: Option<String>,
+    #[serde(default)]
+    pub mcp_session_id: Option<String>,
 }
 
 /// Response envelope returned to Athena Studio WebView over Tauri IPC.
@@ -69,6 +73,7 @@ fn validate_ipc_path(raw: &str) -> Result<String, String> {
         || trimmed.starts_with("//")
         || trimmed.contains('\\')
         || trimmed.contains("..")
+        || trimmed.contains('#')
         || trimmed
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
@@ -103,10 +108,15 @@ pub fn parse_loopback_gateway_target(raw: &str) -> Result<LoopbackTarget, String
     {
         return Err("IPC_TARGET_FORBIDDEN: malformed gatewayUrl".to_owned());
     }
-    let authority = trimmed.strip_prefix("http://").ok_or_else(|| {
-        "IPC_TARGET_FORBIDDEN: only loopback http:// gatewayUrl is permitted".to_owned()
-    })?;
-    if authority.contains('@')
+    let authority = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return Err(
+            "IPC_TARGET_FORBIDDEN: only loopback http:// gatewayUrl is permitted".to_owned(),
+        );
+    };
+    if authority.is_empty()
+        || authority.contains('@')
         || authority.contains('/')
         || authority.contains('?')
         || authority.contains('#')
@@ -121,8 +131,8 @@ pub fn parse_loopback_gateway_target(raw: &str) -> Result<LoopbackTarget, String
         let ip: Ipv6Addr = host_str
             .parse()
             .map_err(|_| "IPC_TARGET_FORBIDDEN: invalid IPv6 address".to_owned())?;
-        if !ip.is_loopback() {
-            return Err("IPC_TARGET_FORBIDDEN: non-loopback IPv6 host rejected".to_owned());
+        if ip != Ipv6Addr::LOCALHOST {
+            return Err("IPC_TARGET_FORBIDDEN: only [::1] IPv6 loopback is permitted".to_owned());
         }
         let port = if let Some(p_raw) = port_part.strip_prefix(':') {
             p_raw
@@ -151,8 +161,10 @@ pub fn parse_loopback_gateway_target(raw: &str) -> Result<LoopbackTarget, String
                 "IPC_TARGET_FORBIDDEN: external or non-IPv4 host rejected".to_owned()
             })?
         };
-        if !ip.is_loopback() {
-            return Err("IPC_TARGET_FORBIDDEN: non-loopback IPv4 host rejected".to_owned());
+        if ip != Ipv4Addr::LOCALHOST {
+            return Err(
+                "IPC_TARGET_FORBIDDEN: only 127.0.0.1 IPv4 loopback is permitted".to_owned(),
+            );
         }
         (IpAddr::V4(ip), port, format!("{ip}:{port}"))
     };
@@ -170,6 +182,7 @@ pub fn parse_loopback_gateway_target(raw: &str) -> Result<LoopbackTarget, String
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut idx = 0usize;
+    let mut saw_eof = false;
     while idx < raw.len() {
         let Some(rel_crlf) = raw[idx..].windows(2).position(|w| w == b"\r\n") else {
             return Err("IPC_HTTP_ERROR: truncated chunked encoding header".to_owned());
@@ -177,24 +190,57 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         let size_line = std::str::from_utf8(&raw[idx..idx + rel_crlf])
             .map_err(|_| "IPC_HTTP_ERROR: invalid UTF-8 chunk size".to_owned())?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("IPC_HTTP_ERROR: invalid chunk size hex".to_owned());
+        }
         let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| "IPC_HTTP_ERROR: invalid chunk size hex".to_owned())?;
+            .map_err(|_| "IPC_HTTP_ERROR: chunk size overflow".to_owned())?;
         idx += rel_crlf + 2;
         if chunk_len == 0 {
+            let tail = &raw[idx..];
+            let valid_trailer_end =
+                tail.starts_with(b"\r\n") || tail.windows(4).any(|w| w == b"\r\n\r\n");
+            if !valid_trailer_end {
+                return Err("IPC_HTTP_ERROR: truncated chunked trailer terminator".to_owned());
+            }
+            saw_eof = true;
             break;
         }
         if out.len().saturating_add(chunk_len) > MAX_RESPONSE_BODY_BYTES {
             return Err("IPC_RESPONSE_TOO_LARGE: chunked body exceeded limit".to_owned());
         }
-        if idx.saturating_add(chunk_len + 2) > raw.len() {
+        let chunk_end = idx
+            .checked_add(chunk_len)
+            .and_then(|end| end.checked_add(2))
+            .ok_or_else(|| "IPC_HTTP_ERROR: chunk bounds overflow".to_owned())?;
+        if chunk_end > raw.len() {
             return Err("IPC_HTTP_ERROR: truncated chunk payload".to_owned());
         }
+        if &raw[idx + chunk_len..idx + chunk_len + 2] != b"\r\n" {
+            return Err("IPC_HTTP_ERROR: missing CRLF after chunk payload".to_owned());
+        }
         out.extend_from_slice(&raw[idx..idx + chunk_len]);
-        idx += chunk_len + 2;
+        idx = chunk_end;
+    }
+    if !saw_eof {
+        return Err("IPC_HTTP_ERROR: truncated chunked body (missing 0 terminator)".to_owned());
     }
     Ok(out)
 }
 
+fn validate_optional_header(name: &str, value: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() > 256 || contains_ctl(raw) {
+        return Err(format!(
+            "IPC_HEADER_FORBIDDEN: invalid `{name}` header value"
+        ));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_loopback_http(
     target: &LoopbackTarget,
     method: &str,
@@ -202,6 +248,8 @@ fn execute_loopback_http(
     body: Option<&str>,
     accept: &str,
     bearer_token: Option<&str>,
+    mcp_protocol_version: Option<&str>,
+    mcp_session_id: Option<&str>,
 ) -> Result<GatewayIpcResponse, String> {
     let body_bytes = body.map(str::as_bytes).unwrap_or(&[]);
     if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
@@ -225,11 +273,19 @@ fn execute_loopback_http(
     if let Some(tok) = bearer_token {
         req_buf.push_str(&format!("Authorization: Bearer {tok}\r\n"));
     }
+    if let Some(ver) = mcp_protocol_version {
+        req_buf.push_str(&format!("MCP-Protocol-Version: {ver}\r\n"));
+    }
+    if let Some(sid) = mcp_session_id {
+        req_buf.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
+    }
     if !body_bytes.is_empty() {
         req_buf.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             body_bytes.len()
         ));
+    } else if method == "POST" {
+        req_buf.push_str("Content-Length: 0\r\n");
     }
     req_buf.push_str("\r\n");
 
@@ -268,6 +324,7 @@ fn execute_loopback_http(
 
     let mut content_type = "application/json".to_owned();
     let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-type") {
@@ -276,6 +333,20 @@ fn execute_loopback_http(
                 && v.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                let parsed_cl = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "IPC_HTTP_ERROR: invalid Content-Length header".to_owned())?;
+                if parsed_cl > MAX_RESPONSE_BODY_BYTES {
+                    return Err("IPC_RESPONSE_TOO_LARGE: Content-Length exceeded 8 MiB".to_owned());
+                }
+                if let Some(prev) = content_length
+                    && prev != parsed_cl
+                {
+                    return Err("IPC_HTTP_ERROR: conflicting duplicate Content-Length".to_owned());
+                }
+                content_length = Some(parsed_cl);
             }
         }
     }
@@ -283,6 +354,11 @@ fn execute_loopback_http(
     let raw_body = &raw_resp[header_end + 4..];
     let decoded = if is_chunked {
         decode_chunked_body(raw_body)?
+    } else if let Some(expected_len) = content_length {
+        if raw_body.len() < expected_len {
+            return Err("IPC_HTTP_ERROR: truncated HTTP response body".to_owned());
+        }
+        raw_body[..expected_len].to_vec()
     } else {
         if raw_body.len() > MAX_RESPONSE_BODY_BYTES {
             return Err("IPC_RESPONSE_TOO_LARGE: response body exceeded 8 MiB".to_owned());
@@ -299,6 +375,56 @@ fn execute_loopback_http(
 }
 
 #[cfg(unix)]
+fn verify_no_symlink_ancestors(path: &std::path::Path) -> Result<(), String> {
+    use std::path::{Component, PathBuf};
+
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if matches!(comp, Component::RootDir) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if cur == std::path::Path::new("/tmp")
+            || cur == std::path::Path::new("/var")
+            || cur == std::path::Path::new("/etc")
+        {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|e| format!("IPC_UDS_UNAVAILABLE: cannot stat `{}`: {e}", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "IPC_UDS_FORBIDDEN: symlink component rejected at `{}`",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn normalize_uds_params(params: &mut serde_json::Value) {
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    const RENAMES: &[(&str, &str)] = &[
+        ("baseUrl", "base_url"),
+        ("onlyMainContent", "only_main_content"),
+        ("bypassCache", "bypass_cache"),
+        ("contentBase64", "content_base64"),
+        ("contentType", "content_type"),
+    ];
+    for (camel, snake) in RENAMES {
+        if !obj.contains_key(*snake)
+            && let Some(val) = obj.remove(*camel)
+        {
+            obj.insert((*snake).to_owned(), val);
+        }
+    }
+}
+
+#[cfg(unix)]
 fn execute_local_uds(
     socket_path: &str,
     method: &str,
@@ -309,6 +435,12 @@ fn execute_local_uds(
     use std::os::unix::net::UnixStream;
     use std::path::{Component, Path};
 
+    if let Some(raw_body) = body
+        && raw_body.len() > MAX_REQUEST_BODY_BYTES
+    {
+        return Err("IPC_BODY_TOO_LARGE: request body exceeded 4 MiB limit".to_owned());
+    }
+
     let trimmed = socket_path.trim();
     if trimmed.is_empty() || contains_ctl(trimmed) {
         return Err("IPC_UDS_FORBIDDEN: invalid socket path".to_owned());
@@ -317,6 +449,7 @@ fn execute_local_uds(
     if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("IPC_UDS_FORBIDDEN: socket path must be absolute without `..`".to_owned());
     }
+    verify_no_symlink_ancestors(p)?;
     let meta = std::fs::symlink_metadata(p)
         .map_err(|e| format!("IPC_UDS_UNAVAILABLE: cannot stat socket: {e}"))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
@@ -335,12 +468,13 @@ fn execute_local_uds(
             ));
         }
     };
-    let params: serde_json::Value = match body {
+    let mut params: serde_json::Value = match body {
         Some(raw) if !raw.trim().is_empty() => {
             serde_json::from_str(raw).map_err(|e| format!("IPC_UDS_INVALID_JSON: {e}"))?
         }
         _ => serde_json::json!({}),
     };
+    normalize_uds_params(&mut params);
     let req_line = serde_json::to_string(&serde_json::json!({
         "id": "tauri-ipc-1",
         "method": uds_method,
@@ -361,7 +495,12 @@ fn execute_local_uds(
         .map_err(|e| format!("IPC_UDS_WRITE_FAILED: {e}"))?;
 
     let mut line = String::new();
-    let mut reader = BufReader::new(stream.take(MAX_RESPONSE_BODY_BYTES as u64));
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|e| format!("IPC_UDS_CLONE: {e}"))?
+            .take(MAX_RESPONSE_BODY_BYTES as u64),
+    );
     reader
         .read_line(&mut line)
         .map_err(|e| format!("IPC_UDS_READ_FAILED: {e}"))?;
@@ -378,6 +517,32 @@ fn execute_local_uds(
             .cloned()
             .unwrap_or(serde_json::Value::Null);
         if uds_method == "health" {
+            let needs_info = inner
+                .as_object()
+                .is_some_and(|o| !o.contains_key("version") || !o.contains_key("parser_backend"));
+            if needs_info {
+                let info_req = "{\"id\":\"tauri-ipc-2\",\"method\":\"info\",\"params\":{}}\n";
+                if stream.write_all(info_req.as_bytes()).is_ok() && stream.flush().is_ok() {
+                    let mut info_line = String::new();
+                    if reader.read_line(&mut info_line).is_ok()
+                        && let Ok(info_json) =
+                            serde_json::from_str::<serde_json::Value>(info_line.trim())
+                        && info_json.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+                        && let (Some(dst), Some(src)) = (
+                            inner.as_object_mut(),
+                            info_json
+                                .get("result")
+                                .and_then(serde_json::Value::as_object),
+                        )
+                    {
+                        for k in ["version", "parser_backend", "tls_backend"] {
+                            if let Some(v) = src.get(k) {
+                                dst.entry(k.to_owned()).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(obj) = inner.as_object_mut() {
                 obj.entry("success".to_owned())
                     .or_insert_with(|| serde_json::json!(true));
@@ -423,7 +588,7 @@ pub fn execute_gateway_ipc_request(
         return execute_local_uds(sock, method, &path, request.body.as_deref());
     }
 
-    let raw_url = request
+    let explicit_url = request
         .gateway_url
         .as_deref()
         .map(str::trim)
@@ -434,8 +599,16 @@ pub fn execute_gateway_ipc_request(
                 .ok()
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
-        })
-        .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
+        });
+
+    if explicit_url.is_none()
+        && let Ok(env_sock) = std::env::var("ATHENA_UDS_SOCKET")
+        && !env_sock.trim().is_empty()
+    {
+        return execute_local_uds(&env_sock, method, &path, request.body.as_deref());
+    }
+
+    let raw_url = explicit_url.unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
     let target = parse_loopback_gateway_target(&raw_url)?;
 
     let accept = request
@@ -444,6 +617,11 @@ pub fn execute_gateway_ipc_request(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !contains_ctl(s) && s.len() <= 128)
         .unwrap_or("application/json");
+    let mcp_proto = validate_optional_header(
+        "MCP-Protocol-Version",
+        request.mcp_protocol_version.as_deref(),
+    )?;
+    let mcp_sid = validate_optional_header("Mcp-Session-Id", request.mcp_session_id.as_deref())?;
 
     let token = request
         .bearer_token
@@ -470,6 +648,8 @@ pub fn execute_gateway_ipc_request(
         request.body.as_deref(),
         accept,
         token.as_deref(),
+        mcp_proto.as_deref(),
+        mcp_sid.as_deref(),
     )
 }
 
@@ -613,6 +793,8 @@ mod tests {
             gateway_url: Some(format!("http://{addr}")),
             socket_path: None,
             bearer_token: Some("test-ipc-secret-token-32b!".to_owned()),
+            mcp_protocol_version: None,
+            mcp_session_id: None,
         })
         .expect("ipc response");
 
@@ -647,6 +829,8 @@ mod tests {
             gateway_url: None,
             socket_path: Some(symlink_path.to_string_lossy().into_owned()),
             bearer_token: None,
+            mcp_protocol_version: None,
+            mcp_session_id: None,
         });
         assert!(sym_res.is_err(), "symlink socket must be rejected");
 
@@ -669,6 +853,8 @@ mod tests {
             gateway_url: None,
             socket_path: Some(sock_path.to_string_lossy().into_owned()),
             bearer_token: None,
+            mcp_protocol_version: None,
+            mcp_session_id: None,
         })
         .expect("uds health ok");
         srv.join().expect("uds srv");
@@ -677,6 +863,169 @@ mod tests {
         assert_eq!(parsed["status"], serde_json::json!("ok"));
         assert_eq!(parsed["success"], serde_json::json!(true));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_and_http_edge_cases_and_strict_127_0_0_1_guard() {
+        assert!(parse_loopback_gateway_target("HTTP://127.0.0.1:8787").is_ok());
+        assert!(parse_loopback_gateway_target("http://127.0.0.2:8787").is_err());
+        assert!(parse_loopback_gateway_target("http://[::ffff:127.0.0.1]:8787").is_err());
+        assert!(validate_ipc_path("/v2/health#frag").is_err());
+
+        assert_eq!(
+            decode_chunked_body(b"4;ext=1\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\nX-Trailer: ok\r\n\r\n")
+                .unwrap(),
+            b"{\"a\":1}"
+        );
+        for bad in [
+            &b""[..],
+            b"5\r\nhello\r\n",
+            b"5\r\nhelloXX0\r\n\r\n",
+            b"0\r\n",
+            b"0\r\nX-Trailer: noend\r\n",
+            b"zz\r\nhi\r\n0\r\n\r\n",
+            b"+5\r\nhello\r\n0\r\n\r\n",
+            b"10\r\nshort\r\n0\r\n\r\n",
+        ] {
+            assert!(
+                decode_chunked_body(bad).is_err(),
+                "expected malformed/truncated chunked body to fail: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Empty POST sends Content-Length: 0 and truncated Content-Length response fails closed
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = sock.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            assert!(req_text.contains("Content-Length: 0\r\n"));
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{\"short\":1}";
+            sock.write_all(resp.as_bytes()).expect("write");
+        });
+
+        let err = execute_gateway_ipc_request(GatewayIpcRequest {
+            method: "POST".to_owned(),
+            path: "/v2/skills/verify".to_owned(),
+            body: None,
+            accept: None,
+            gateway_url: Some(format!("http://{addr}")),
+            socket_path: None,
+            bearer_token: None,
+            mcp_protocol_version: None,
+            mcp_session_id: None,
+        })
+        .expect_err("truncated Content-Length must fail closed");
+        srv.join().expect("srv");
+        assert!(err.contains("truncated"), "unexpected err: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uds_rejects_symlink_parent_dir_and_normalizes_camel_case_and_enriches_health() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("athena-tauri-uds-adv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_sub = dir.join("real");
+        std::fs::create_dir_all(&real_sub).expect("mkdir");
+        let sock_path = real_sub.join("athenad.sock");
+        let sym_dir = dir.join("link_dir");
+
+        let listener = UnixListener::bind(&sock_path).expect("bind uds");
+        std::os::unix::fs::symlink(&real_sub, &sym_dir).expect("symlink dir");
+
+        let blocked = execute_gateway_ipc_request(GatewayIpcRequest {
+            method: "GET".to_owned(),
+            path: "/v2/health".to_owned(),
+            body: None,
+            accept: None,
+            gateway_url: None,
+            socket_path: Some(sym_dir.join("athenad.sock").to_string_lossy().into_owned()),
+            bearer_token: None,
+            mcp_protocol_version: None,
+            mcp_session_id: None,
+        });
+        assert!(
+            blocked.is_err(),
+            "symlink parent directory must be rejected"
+        );
+
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept1");
+            let mut rdr = BufReader::new(s.try_clone().expect("clone"));
+            let mut l1 = String::new();
+            rdr.read_line(&mut l1).expect("read1");
+            s.write_all(b"{\"id\":\"tauri-ipc-1\",\"ok\":true,\"result\":{\"status\":\"ok\"}}\n")
+                .expect("write1");
+            let mut l2 = String::new();
+            rdr.read_line(&mut l2).expect("read2");
+            let q2: serde_json::Value = serde_json::from_str(l2.trim()).expect("json2");
+            assert_eq!(q2["method"], serde_json::json!("info"));
+            s.write_all(b"{\"id\":\"tauri-ipc-2\",\"ok\":true,\"result\":{\"version\":\"0.1.0\",\"parser_backend\":\"html5ever\",\"tls_backend\":\"rustls-aws-lc\"}}\n")
+                .expect("write2");
+            drop(s);
+
+            let (mut s2, _) = listener.accept().expect("accept2");
+            let mut rdr2 = BufReader::new(s2.try_clone().expect("clone2"));
+            let mut l3 = String::new();
+            rdr2.read_line(&mut l3).expect("read3");
+            let q3: serde_json::Value = serde_json::from_str(l3.trim()).expect("json3");
+            assert_eq!(
+                q3["params"]["base_url"],
+                serde_json::json!("https://docs.example.org/")
+            );
+            assert_eq!(q3["params"]["only_main_content"], serde_json::json!(false));
+            s2.write_all(
+                b"{\"id\":\"tauri-ipc-1\",\"ok\":true,\"result\":{\"markdown\":\"# Ok\"}}\n",
+            )
+            .expect("write3");
+        });
+
+        let h = execute_gateway_ipc_request(GatewayIpcRequest {
+            method: "GET".to_owned(),
+            path: "/v2/health".to_owned(),
+            body: None,
+            accept: None,
+            gateway_url: None,
+            socket_path: Some(sock_path.to_string_lossy().into_owned()),
+            bearer_token: None,
+            mcp_protocol_version: None,
+            mcp_session_id: None,
+        })
+        .expect("health");
+        let hj: serde_json::Value = serde_json::from_str(&h.body).unwrap();
+        assert_eq!(hj["version"], serde_json::json!("0.1.0"));
+        assert_eq!(hj["parser_backend"], serde_json::json!("html5ever"));
+
+        let e = execute_gateway_ipc_request(GatewayIpcRequest {
+            method: "POST".to_owned(),
+            path: "/v2/extract".to_owned(),
+            body: Some(r#"{"html":"<h1>Ok</h1>","baseUrl":"https://docs.example.org/","onlyMainContent":false}"#.to_owned()),
+            accept: None,
+            gateway_url: None,
+            socket_path: Some(sock_path.to_string_lossy().into_owned()),
+            bearer_token: None,
+            mcp_protocol_version: None,
+            mcp_session_id: None,
+        })
+        .expect("extract");
+        srv.join().expect("srv");
+        let ej: serde_json::Value = serde_json::from_str(&e.body).unwrap();
+        assert_eq!(ej["data"]["markdown"], serde_json::json!("# Ok"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

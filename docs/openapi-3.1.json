@@ -3,6 +3,13 @@
     "schemas": {
       "A2uiSurfaceRequest": {
         "properties": {
+          "baseUrl": {
+            "format": "uri",
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
           "html": {
             "type": "string"
           },
@@ -44,11 +51,17 @@
           },
           "surfaceId": {
             "type": "string"
+          },
+          "validatedComponents": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "success",
           "specVersion",
+          "surfaceId",
+          "validatedComponents",
           "messages"
         ],
         "type": "object"
@@ -161,13 +174,17 @@
       },
       "CrawlJobCancelResponse": {
         "properties": {
-          "cancelled": {
-            "type": "boolean"
-          },
           "id": {
             "type": "string"
           },
           "status": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
             "type": "string"
           },
           "success": {
@@ -177,8 +194,7 @@
         "required": [
           "success",
           "id",
-          "status",
-          "cancelled"
+          "status"
         ],
         "type": "object"
       },
@@ -187,23 +203,66 @@
           "completed": {
             "type": "integer"
           },
+          "concurrency": {
+            "type": "integer"
+          },
+          "createdAtUnixMs": {
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          },
           "data": {
             "items": {
               "$ref": "#/components/schemas/ScrapeDocumentData"
             },
             "type": "array"
           },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "failed": {
             "type": "integer"
           },
+          "finishedAtUnixMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "maxDepth": {
+            "type": "integer"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "nextCursor": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "rootUrl": {
+            "format": "uri",
+            "type": "string"
+          },
+          "skippedOffOrigin": {
+            "type": "integer"
+          },
+          "skippedRobots": {
+            "type": "integer"
           },
           "status": {
             "enum": [
@@ -221,7 +280,10 @@
           "total": {
             "type": "integer"
           },
-          "webhook": {
+          "updatedAtUnixMs": {
+            "type": "integer"
+          },
+          "webhookStatus": {
             "type": [
               "object",
               "null"
@@ -232,8 +294,11 @@
           "success",
           "id",
           "status",
+          "rootUrl",
           "total",
           "completed",
+          "failed",
+          "cursor",
           "data"
         ],
         "type": "object"
@@ -422,33 +487,71 @@
       },
       "DesignCompareRequest": {
         "properties": {
-          "baselineHtml": {
+          "actualPngBase64": {
+            "contentEncoding": "base64",
             "type": "string"
           },
           "baselineUrl": {
             "format": "uri",
             "type": "string"
           },
-          "candidateHtml": {
-            "type": "string"
-          },
           "candidateUrl": {
             "format": "uri",
             "type": "string"
+          },
+          "emitDiffPng": {
+            "default": false,
+            "type": "boolean"
+          },
+          "expectedPngBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "threshold": {
+            "default": 0.1,
+            "type": "number"
           }
         },
         "type": "object"
       },
       "DesignCompareResponse": {
         "properties": {
-          "baselineScore": {
-            "type": "number"
+          "bounding_boxes": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
           },
-          "candidateScore": {
-            "type": "number"
+          "diff_png_base64": {
+            "contentEncoding": "base64",
+            "type": [
+              "string",
+              "null"
+            ]
           },
-          "scoreDelta": {
-            "type": "number"
+          "diff_score": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "ssim": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
           },
           "success": {
             "type": "boolean"
@@ -456,9 +559,10 @@
         },
         "required": [
           "success",
-          "baselineScore",
-          "candidateScore",
-          "scoreDelta"
+          "phase",
+          "status",
+          "bounding_boxes",
+          "notes"
         ],
         "type": "object"
       },
@@ -532,6 +636,9 @@
           "mismatchRatio": {
             "type": "number"
           },
+          "phase": {
+            "type": "string"
+          },
           "ssim": {
             "type": "number"
           },
@@ -547,10 +654,16 @@
         },
         "required": [
           "success",
+          "phase",
           "width",
           "height",
+          "totalPixels",
+          "diffPixels",
+          "aaPixels",
+          "mismatchRatio",
+          "mismatchPercent",
           "ssim",
-          "mismatchPercent"
+          "boundingBoxes"
         ],
         "type": "object"
       },
@@ -559,28 +672,88 @@
           "html": {
             "type": "string"
           },
+          "includeComputedStyles": {
+            "default": false,
+            "type": "boolean"
+          },
+          "query": {
+            "type": "string"
+          },
           "url": {
             "format": "uri",
             "type": "string"
+          },
+          "viewportHeight": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "viewportWidth": {
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "type": "object"
       },
       "DesignExtractResponse": {
         "properties": {
-          "source": {
+          "audit": {
+            "$ref": "#/components/schemas/DesignAuditResponse"
+          },
+          "bundle": {
+            "type": "object"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "status": {
             "type": "string"
           },
           "success": {
             "type": "boolean"
           },
           "tokens": {
+            "properties": {
+              "colors": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "font_families": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "radii": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "spacing_scale": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "colors",
+              "font_families",
+              "spacing_scale",
+              "radii"
+            ],
             "type": "object"
           }
         },
         "required": [
           "success",
-          "tokens"
+          "phase",
+          "status",
+          "tokens",
+          "bundle",
+          "audit"
         ],
         "type": "object"
       },
@@ -985,11 +1158,20 @@
           "failedCount": {
             "type": "integer"
           },
+          "ledgerPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "maxIterationsBound": {
             "type": "integer"
           },
           "passedCount": {
             "type": "integer"
+          },
+          "phase": {
+            "type": "string"
           },
           "success": {
             "type": "boolean"
@@ -1000,7 +1182,11 @@
         },
         "required": [
           "success",
+          "phase",
           "totalEntries",
+          "passedCount",
+          "failedCount",
+          "maxIterationsBound",
           "entries"
         ],
         "type": "object"
@@ -1052,6 +1238,12 @@
       },
       "QaRunResponse": {
         "properties": {
+          "archetypeId": {
+            "type": "string"
+          },
+          "artifactUri": {
+            "type": "string"
+          },
           "blockingReasons": {
             "items": {
               "type": "string"
@@ -1070,11 +1262,24 @@
           "ledgerEntry": {
             "type": "object"
           },
+          "ledgerSummary": {
+            "type": "object"
+          },
           "maxIterations": {
             "type": "integer"
           },
+          "mode": {
+            "enum": [
+              "static",
+              "browser"
+            ],
+            "type": "string"
+          },
           "passed": {
             "type": "boolean"
+          },
+          "phase": {
+            "type": "string"
           },
           "success": {
             "type": "boolean"
@@ -1082,8 +1287,17 @@
         },
         "required": [
           "success",
+          "phase",
+          "mode",
+          "archetypeId",
+          "artifactUri",
+          "maxIterations",
+          "iterationsRun",
           "passed",
-          "iterationsRun"
+          "blockingReasons",
+          "iterations",
+          "ledgerEntry",
+          "ledgerSummary"
         ],
         "type": "object"
       },
@@ -2405,7 +2619,7 @@
                 }
               }
             },
-            "description": "Score deltas and category regressions/improvements"
+            "description": "Visual diff score, SSIM, bounding boxes, and diagnostic notes"
           },
           "400": {
             "content": {
@@ -2415,7 +2629,7 @@
                 }
               }
             },
-            "description": "Missing baseline or candidate inputs"
+            "description": "Missing or invalid baseline/candidate PNG inputs"
           },
           "401": {
             "content": {
@@ -2428,7 +2642,7 @@
             "description": "Unauthorized"
           }
         },
-        "summary": "Compare baseline and candidate HTML/URL design audit scorecards",
+        "summary": "Compare baseline and candidate PNG snapshots via OKLab HyAB+AA perceptual diff and SSIM",
         "tags": [
           "Design Intelligence"
         ]

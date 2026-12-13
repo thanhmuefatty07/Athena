@@ -407,6 +407,8 @@ jobs:
           cargo nextest run --locked --no-fail-fast --all-targets --features research-probes
       - name: Run fast cargo-nextest on crates/ production workspace (x86_64)
         shell: bash
+        env:
+          ATHENA_CHROME_NO_SANDBOX: '1'
         run: |
           set -euo pipefail
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast
@@ -523,6 +525,8 @@ jobs:
           cargo nextest run --locked --no-fail-fast --all-targets --features research-probes
       - name: Run fast cargo-nextest on crates/ production workspace (ARM64)
         shell: bash
+        env:
+          ATHENA_CHROME_NO_SANDBOX: '1'
         run: |
           set -euo pipefail
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast

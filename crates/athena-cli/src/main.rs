@@ -350,8 +350,8 @@ enum Commands {
         trust_forwarded_proto: bool,
 
         /// MCP tool surface profile (`core` default <=650 tok; `full` adds map/crawl/search).
-        #[arg(long = "mcp-tools", value_enum, default_value_t = athena_gateway::McpToolsProfile::Core)]
-        mcp_tools: athena_gateway::McpToolsProfile,
+        #[arg(long = "mcp-tools", value_enum)]
+        mcp_tools: Option<athena_gateway::McpToolsProfile>,
     },
 
     /// Phase-2 design intelligence commands (`kb`, `diff`, `audit`).
@@ -1887,7 +1887,7 @@ fn run_gateway(
     public_discovery: bool,
     public_scheme: Option<String>,
     trust_forwarded_proto: bool,
-    mcp_tools: athena_gateway::McpToolsProfile,
+    mcp_tools: Option<athena_gateway::McpToolsProfile>,
 ) -> Result<(), CliError> {
     let cfg = GatewayDaemonConfig {
         bind,

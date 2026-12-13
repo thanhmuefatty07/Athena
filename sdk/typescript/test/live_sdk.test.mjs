@@ -97,6 +97,11 @@ describe('athena-js webhook verification (unit)', () => {
     for (const bad of ['', 't=123', `v1=${'a'.repeat(64)}`, `t=abc,v1=${'a'.repeat(64)}`, 't=1,v1=short']) {
       assert.equal(verifyWebhookSignature(secret, bad, body, { nowUnixS: now }), false);
     }
+    // Non-finite nowUnixS (NaN / Infinity) MUST fail closed instead of bypassing replay check
+    const ancient = signWebhookPayload(secret, 1000, body);
+    assert.equal(verifyWebhookSignature(secret, ancient, body, { nowUnixS: Number.NaN }), false);
+    assert.equal(verifyWebhookSignature(secret, ancient, body, { nowUnixS: Number.POSITIVE_INFINITY }), false);
+    assert.throws(() => signWebhookPayload(secret, -1, body));
   });
 });
 
@@ -265,6 +270,36 @@ describe('athena-js live E2E against compiled athenad', () => {
     assert.ok(types.includes('RUN_FINISHED'), `missing RUN_FINISHED in ${types}`);
     assert.equal(types[0], 'RUN_STARTED');
     assert.equal(types[types.length - 1], 'RUN_FINISHED');
+
+    // Early break and mid-stream AbortSignal must cancel stream cleanly without hanging
+    const ac = new AbortController();
+    let seen = 0;
+    let abortedCaught = false;
+    try {
+      for await (const _evt of client.streamAgUi(
+        {
+          html: '<!doctype html><html lang="en"><body><main><h1>Abort Probe</h1><p>Testing mid-stream abort.</p></main></body></html>',
+          baseUrl: 'https://docs.example.org/abort',
+        },
+        { signal: ac.signal },
+      )) {
+        seen += 1;
+        if (seen === 1) ac.abort();
+      }
+    } catch {
+      abortedCaught = true;
+    }
+    assert.ok(seen >= 1, 'should receive at least first SSE frame before abort');
+    assert.ok(abortedCaught || seen < events.length, 'mid-stream abort should stop full stream');
+
+    // Case-insensitive defaultHeaders must not emit duplicate Authorization header
+    const ciClient = new AthenaClient({
+      baseUrl,
+      bearerToken: staticBearer,
+      defaultHeaders: { authorization: 'Bearer stale-duplicate' },
+    });
+    const ciHealth = await ciClient.health();
+    assert.equal(ciHealth.success, true);
   });
 
   it('surfaces SSRF 403, missing crawl job 404, and unconfigured search 501 cleanly', async () => {

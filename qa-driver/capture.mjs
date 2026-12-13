@@ -755,7 +755,7 @@ async function createCdpClient(wsUrl, timeoutMs) {
   return { send, on, once, close };
 }
 
-async function launchChromeForCdp(chromeBin, profileDir, timeoutMs) {
+async function launchChromeForCdp(chromeBin, profileDir, timeoutMs, trackedChildPids = []) {
   const args = [
     '--headless=new',
     '--remote-debugging-port=0',
@@ -776,7 +776,9 @@ async function launchChromeForCdp(chromeBin, profileDir, timeoutMs) {
   const child = spawn(chromeBin, args, {
     stdio: ['ignore', 'ignore', 'pipe'],
   });
+  if (child.pid) trackedChildPids.push(child.pid);
 
+  try {
   let stderrBuf = '';
   const browserWsUrl = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -824,6 +826,16 @@ async function launchChromeForCdp(chromeBin, profileDir, timeoutMs) {
   }
 
   return { child, browserWsUrl, pageWsUrl };
+  } catch (err) {
+    if (child.pid && isPidAlive(child.pid)) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    throw err;
+  }
 }
 
 function buildAxProjection(axNodes) {
@@ -867,15 +879,21 @@ async function captureViaNativeCdp({
   timeoutMs,
   trackedChildPids,
 }) {
-  const { child, pageWsUrl } = await launchChromeForCdp(chromeBin, profileDir, timeoutMs);
-  if (child.pid) trackedChildPids.push(child.pid);
+  const { child, pageWsUrl } = await launchChromeForCdp(
+    chromeBin,
+    profileDir,
+    timeoutMs,
+    trackedChildPids,
+  );
 
-  const cdp = await createCdpClient(pageWsUrl, timeoutMs);
+  let cdp = null;
   const consoleMessages = [];
   const pageErrors = [];
   const screenshots = [];
 
-  cdp.on('Runtime.consoleAPICalled', (params) => {
+  try {
+    cdp = await createCdpClient(pageWsUrl, timeoutMs);
+    cdp.on('Runtime.consoleAPICalled', (params) => {
     if (params.type === 'error') {
       const text = (params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
       consoleMessages.push({ type: 'error', text });
@@ -889,7 +907,6 @@ async function captureViaNativeCdp({
     pageErrors.push({ message: desc });
   });
 
-  try {
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Accessibility.enable');
@@ -997,7 +1014,7 @@ async function captureViaNativeCdp({
       uidProjection,
     };
   } finally {
-    cdp.close();
+    if (cdp) cdp.close();
     if (child.pid && isPidAlive(child.pid)) {
       try {
         child.kill('SIGTERM');

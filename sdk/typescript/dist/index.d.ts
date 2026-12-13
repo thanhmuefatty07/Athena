@@ -118,6 +118,7 @@ export declare class AthenaClient {
     private readonly defaultHeaders;
     private readonly fetchImpl;
     constructor(options?: AthenaClientOptions);
+    private static setHeaderCi;
     private buildHeaders;
     private requestRaw;
     private requestJson;

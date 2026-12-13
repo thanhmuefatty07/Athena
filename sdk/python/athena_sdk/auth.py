@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import re
 import time
 
@@ -37,6 +38,8 @@ def sign_hmac_bearer_token(
     if len(secret_bytes) < 16:
         raise ValueError("HMAC auth secret must be at least 16 bytes")
     tenant = validate_tenant_id(tenant_id)
+    if isinstance(issued_at_unix_s, bool):
+        raise ValueError("issued_at_unix_s must be an integer, not bool")
     ts = int(time.time()) if issued_at_unix_s is None else int(issued_at_unix_s)
     if ts < 0:
         raise ValueError("issued_at_unix_s must be non-negative")
@@ -61,9 +64,13 @@ def sign_webhook_payload(
     body: bytes | str,
 ) -> str:
     """Produces `t=<unix_s>,v1=<hmac_sha256_hex>` matching `athena-gateway` webhooks."""
+    if isinstance(timestamp_unix_s, bool):
+        raise ValueError("timestamp_unix_s must be an integer, not bool")
     secret_bytes = _as_bytes(secret)
     body_bytes = _as_bytes(body)
     ts = int(timestamp_unix_s)
+    if ts < 0:
+        raise ValueError("timestamp_unix_s must be non-negative")
     signed = f"{ts}.".encode("ascii") + body_bytes
     mac = hmac.new(secret_bytes, signed, hashlib.sha256).hexdigest()
     return f"t={ts},v1={mac}"
@@ -80,7 +87,18 @@ def verify_webhook_signature(
     """Constant-time verification of `X-Athena-Signature: t=<unix_s>,v1=<hex>` with replay window."""
     if not isinstance(signature_header, str) or not signature_header.strip():
         return False
-    if max_skew_secs < 0:
+    if (
+        isinstance(max_skew_secs, bool)
+        or not isinstance(max_skew_secs, (int, float))
+        or not math.isfinite(max_skew_secs)
+        or max_skew_secs < 0
+    ):
+        return False
+    if now_unix_s is not None and (
+        isinstance(now_unix_s, bool)
+        or not isinstance(now_unix_s, (int, float))
+        or not math.isfinite(now_unix_s)
+    ):
         return False
 
     secret_bytes = _as_bytes(secret)
@@ -103,7 +121,7 @@ def verify_webhook_signature(
 
     if ts_raw is None or sig_v1 is None:
         return False
-    if not ts_raw.isdigit() or not _HEX64_RE.match(sig_v1):
+    if not (ts_raw.isascii() and ts_raw.isdigit()) or not _HEX64_RE.match(sig_v1):
         return False
 
     ts = int(ts_raw)
