@@ -2874,3 +2874,229 @@ async fn phase4_adversarial_sync_crawl_containment_byte_cap_stress_malicious_sea
     escape_handle.abort();
     let _ = escape_hits.load(Ordering::Acquire);
 }
+
+/// Independent oracle for B1 Vietnamese table rows: rejects swapped Giá/Giờ or A/B values
+/// even when the JSON payload passes schema type validation.
+fn assert_b1_vietnamese_rows(rows: &[serde_json::Value]) {
+    assert_eq!(rows.len(), 2, "expected exactly 2 rows, got {rows:?}");
+    let mut seen_a = false;
+    let mut seen_b = false;
+    for r in rows {
+        let pkg = r["Gói"].as_str().unwrap_or("");
+        let price = r["Giá"].as_i64();
+        let hours = r["Giờ"].as_i64();
+        match pkg {
+            "A" => {
+                assert!(!seen_a, "duplicate row A: {rows:?}");
+                assert_eq!(price, Some(99), "row A Giá must be 99, got {r:?}");
+                assert_eq!(hours, Some(17), "row A Giờ must be 17, got {r:?}");
+                seen_a = true;
+            }
+            "B" => {
+                assert!(!seen_b, "duplicate row B: {rows:?}");
+                assert_eq!(price, Some(95), "row B Giá must be 95, got {r:?}");
+                assert_eq!(hours, Some(8), "row B Giờ must be 8, got {r:?}");
+                seen_b = true;
+            }
+            other => panic!("unexpected Gói key `{other}` in {rows:?}"),
+        }
+    }
+    assert!(seen_a && seen_b, "missing row A or B in {rows:?}");
+}
+
+#[tokio::test]
+async fn wave2_b1_vietnamese_unicode_table_and_multitier_headers_no_silent_collision() {
+    let tok = issue_hmac_bearer_token(TEST_SECRET, "tenant-b1-vi", current_unix_secs());
+    let gw = start_gateway(build_loopback_engine(None, None), None, None).await;
+
+    let vn_schema = json!({
+        "type": "object",
+        "properties": {
+            "specs": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "Gói": { "type": "string" },
+                        "Giá": { "type": "integer", "minimum": 0, "maximum": 100 },
+                        "Giờ": { "type": "integer", "minimum": 0, "maximum": 100 }
+                    },
+                    "required": ["Gói", "Giá", "Giờ"]
+                }
+            }
+        },
+        "required": ["specs"],
+        "additionalProperties": false
+    });
+
+    // 1. Canonical NFC Vietnamese headers: Giá=99, Giờ=17 (A); Giá=95, Giờ=8 (B).
+    let vn_html = r#"<!doctype html><html lang="vi"><body><main>
+      <table>
+        <thead><tr><th>Gói</th><th>Giá</th><th>Giờ</th></tr></thead>
+        <tbody>
+          <tr><td>A</td><td>99</td><td>17</td></tr>
+          <tr><td>B</td><td>95</td><td>8</td></tr>
+        </tbody>
+      </table>
+    </main></body></html>"#;
+
+    let (st, _, resp) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/extract",
+        &tok,
+        Some(&json!({
+            "html": vn_html,
+            "baseUrl": "https://vn.example/bang-gia",
+            "schema": vn_schema
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "B1 NFC request failed: {resp}");
+    let d = &resp["data"];
+    assert_eq!(d["extraction_mode"], "deterministic");
+    assert_eq!(d["schema_valid"], true, "B1 NFC schema_valid failed: {d}");
+    assert_eq!(d["validation_errors"].as_array().map(Vec::len), Some(0));
+    let rows = d["extracted"]["specs"].as_array().expect("specs array");
+    assert_b1_vietnamese_rows(rows);
+
+    // 2. Permuted columns + NFD decomposed Unicode headers vs NFC schema keys.
+    let nfd_permuted_html = format!(
+        "<!doctype html><html lang=\"vi\"><body><main><table><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody><tr><td>17</td><td>A</td><td>99</td></tr><tr><td>8</td><td>B</td><td>95</td></tr></tbody></table></main></body></html>",
+        "Gio\u{031b}\u{0300}", "Go\u{0301}i", "Gia\u{0301}"
+    );
+    let (st2, _, resp2) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/extract",
+        &tok,
+        Some(&json!({
+            "html": nfd_permuted_html,
+            "baseUrl": "https://vn.example/bang-gia-nfd",
+            "schema": vn_schema
+        })),
+    )
+    .await;
+    assert_eq!(st2, 200, "B1 NFD permuted request failed: {resp2}");
+    let d2 = &resp2["data"];
+    assert_eq!(d2["schema_valid"], true, "B1 NFD schema_valid failed: {d2}");
+    let rows2 = d2["extracted"]["specs"]
+        .as_array()
+        .expect("specs array nfd");
+    assert_b1_vietnamese_rows(rows2);
+
+    // 3. Multi-tier grouped headers: two parent groups (2025, 2026) both with child column `Price`.
+    let multitier_html = r#"<!doctype html><html><body><main>
+      <table>
+        <thead>
+          <tr><th rowspan="2">Plan</th><th colspan="1">2025</th><th colspan="1">2026</th></tr>
+          <tr><th>Price</th><th>Price</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Alpha</td><td>100</td><td>120</td></tr>
+          <tr><td>Beta</td><td>200</td><td>240</td></tr>
+        </tbody>
+      </table>
+    </main></body></html>"#;
+
+    // 3a. Ambiguous bare `Price` schema MUST NOT silently overwrite with 2026's value and return valid!
+    let ambig_schema = json!({
+        "type": "object",
+        "properties": {
+            "specs": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "Plan": { "type": "string" },
+                        "Price": { "type": "integer" }
+                    },
+                    "required": ["Plan", "Price"]
+                }
+            }
+        },
+        "required": ["specs"]
+    });
+    let (st3, _, resp3) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/extract",
+        &tok,
+        Some(&json!({
+            "html": multitier_html,
+            "baseUrl": "https://vn.example/multitier",
+            "schema": ambig_schema
+        })),
+    )
+    .await;
+    assert_eq!(st3, 200, "multitier ambig request failed: {resp3}");
+    let d3 = &resp3["data"];
+    assert_eq!(
+        d3["schema_valid"], false,
+        "ambiguous bare `Price` across 2025/2026 columns must NOT silently pick last column as valid: {d3}"
+    );
+
+    // 3b. Unambiguous grouped schema keys (`2025 Price`, `2026 Price`) MUST bind exact columns.
+    let unambi_schema = json!({
+        "type": "object",
+        "properties": {
+            "specs": {
+                "type": "array",
+                "minItems": 2,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "Plan": { "type": "string" },
+                        "2025 Price": { "type": "integer" },
+                        "2026 Price": { "type": "integer" }
+                    },
+                    "required": ["Plan", "2025 Price", "2026 Price"]
+                }
+            }
+        },
+        "required": ["specs"]
+    });
+    let (st4, _, resp4) = http_request(
+        gw.addr,
+        "POST",
+        "/v2/extract",
+        &tok,
+        Some(&json!({
+            "html": multitier_html,
+            "baseUrl": "https://vn.example/multitier-exact",
+            "schema": unambi_schema
+        })),
+    )
+    .await;
+    assert_eq!(st4, 200, "multitier exact request failed: {resp4}");
+    let d4 = &resp4["data"];
+    assert_eq!(d4["schema_valid"], true, "multitier exact must pass: {d4}");
+    let r4 = d4["extracted"]["specs"].as_array().expect("specs array mt");
+    assert_eq!(r4[0]["Plan"], "Alpha");
+    assert_eq!(r4[0]["2025 Price"], 100);
+    assert_eq!(r4[0]["2026 Price"], 120);
+    assert_eq!(r4[1]["Plan"], "Beta");
+    assert_eq!(r4[1]["2025 Price"], 200);
+    assert_eq!(r4[1]["2026 Price"], 240);
+
+    gw.shutdown().await;
+}
+
+#[test]
+fn wave2_b1_oracle_rejects_type_valid_swapped_cells() {
+    let swapped_same_row = vec![
+        json!({ "Gói": "A", "Giá": 17, "Giờ": 17 }),
+        json!({ "Gói": "B", "Giá": 95, "Giờ": 8 }),
+    ];
+    let r = std::panic::catch_unwind(|| assert_b1_vietnamese_rows(&swapped_same_row));
+    assert!(r.is_err(), "oracle must reject Giá=17, Giờ=17");
+
+    let swapped_ab = vec![
+        json!({ "Gói": "A", "Giá": 95, "Giờ": 17 }),
+        json!({ "Gói": "B", "Giá": 99, "Giờ": 8 }),
+    ];
+    let r2 = std::panic::catch_unwind(|| assert_b1_vietnamese_rows(&swapped_ab));
+    assert!(r2.is_err(), "oracle must reject swapped A/B prices");
+}

@@ -1842,24 +1842,43 @@ struct ExtractionEvidence {
     meta_tags: HashMap<String, String>,
     kv_pairs: HashMap<String, String>,
     heading_sections: HashMap<String, Vec<String>>,
-    table_rows: Vec<Vec<HashMap<String, String>>>,
+    table_rows: Vec<Vec<Vec<TableCellEvidence>>>,
     title: Option<String>,
     url: String,
     links: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct TableCellEvidence {
+    #[allow(dead_code)]
+    col: u16,
+    header_path_key: String,
+    leaf_header_key: String,
+    value: String,
+}
+
+/// Normalizes a field/column key using Unicode NFC (via `athena_core::normalize_nfc_full`,
+/// zero new crate edges) while preserving Unicode letters/digits and ASCII camelCase splits.
 fn normalize_field_key(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let nfc = athena_core::normalize_nfc_full(raw.trim());
+    let mut out = String::with_capacity(nfc.len());
     let mut prev_sep = true;
     let mut prev_lower = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() && prev_lower && !out.is_empty() && !prev_sep {
+    for ch in nfc.chars() {
+        if ch.is_alphanumeric() {
+            if ch.is_uppercase() && prev_lower && !out.is_empty() && !prev_sep {
                 out.push('_');
             }
-            out.push(ch.to_ascii_lowercase());
+            if ch.is_ascii() {
+                out.push(ch.to_ascii_lowercase());
+                prev_lower = ch.is_ascii_lowercase();
+            } else {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+                prev_lower = ch.is_lowercase();
+            }
             prev_sep = false;
-            prev_lower = ch.is_ascii_lowercase();
         } else if !prev_sep && !out.is_empty() {
             out.push('_');
             prev_sep = true;
@@ -2196,7 +2215,7 @@ fn build_evidence(
             let Some(cells) = by_row.get(&r) else {
                 continue;
             };
-            let mut row_map = HashMap::new();
+            let mut row_cells = Vec::new();
             let mut ordered: Vec<(u16, &athena_core::GroundedCell)> =
                 cells.iter().map(|c| (c.col, *c)).collect();
             ordered.sort_by_key(|(col, _)| *col);
@@ -2209,21 +2228,32 @@ fn build_evidence(
                 }
             }
 
-            for (_, cell) in ordered {
+            for (col, cell) in ordered {
                 let text = cell.text.trim();
                 if text.is_empty() {
                     continue;
                 }
                 let col_hdrs = table.cell_col_headers(cell);
                 if let Some(hdr) = col_hdrs.last() {
-                    let nk = normalize_field_key(hdr);
-                    if !nk.is_empty() {
-                        row_map.insert(nk, text.to_owned());
+                    let leaf_key = normalize_field_key(hdr);
+                    let path_parts: Vec<String> = col_hdrs
+                        .iter()
+                        .map(|h| normalize_field_key(h))
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    let path_key = path_parts.join("_");
+                    if !leaf_key.is_empty() {
+                        row_cells.push(TableCellEvidence {
+                            col,
+                            header_path_key: path_key,
+                            leaf_header_key: leaf_key,
+                            value: text.to_owned(),
+                        });
                     }
                 }
             }
-            if !row_map.is_empty() {
-                structured_rows.push(row_map);
+            if !row_cells.is_empty() {
+                structured_rows.push(row_cells);
             }
         }
         if !structured_rows.is_empty() {
@@ -2432,21 +2462,72 @@ fn extract_table_array(item_schema: &SchemaNode, ev: &ExtractionEvidence) -> Opt
     let mut best_rows: Vec<Value> = Vec::new();
     let mut best_score = 0usize;
 
+    fn resolve_unique_cell<'a>(row: &'a [TableCellEvidence], prop_name: &str) -> Option<&'a str> {
+        let norm = normalize_field_key(prop_name);
+        if norm.is_empty() {
+            return None;
+        }
+        // Priority 1: exact full header-path match (disambiguates multi-tier headers like `2025 Price`).
+        let mut exact_path = row.iter().filter(|c| c.header_path_key == norm);
+        if let Some(first) = exact_path.next() {
+            return if exact_path.next().is_none() {
+                Some(first.value.as_str())
+            } else {
+                None
+            };
+        }
+        // Priority 2: exact leaf header match (reject if >1 distinct columns share that leaf).
+        let mut exact_leaf = row.iter().filter(|c| c.leaf_header_key == norm);
+        if let Some(first) = exact_leaf.next() {
+            return if exact_leaf.next().is_none() {
+                Some(first.value.as_str())
+            } else {
+                None
+            };
+        }
+        // Priority 3: exact alias match against path or leaf (must be unique).
+        let aliases = candidate_key_aliases(prop_name);
+        for a in &aliases {
+            if a == &norm {
+                continue;
+            }
+            let mut m = row
+                .iter()
+                .filter(|c| c.header_path_key == *a || c.leaf_header_key == *a);
+            if let Some(first) = m.next() {
+                return if m.next().is_none() {
+                    Some(first.value.as_str())
+                } else {
+                    None
+                };
+            }
+        }
+        // Priority 4: unique substring match only when unambiguous (exact count == 1).
+        for a in &aliases {
+            let mut m = row.iter().filter(|c| {
+                c.header_path_key.contains(a.as_str())
+                    || a.contains(c.header_path_key.as_str())
+                    || c.leaf_header_key.contains(a.as_str())
+                    || a.contains(c.leaf_header_key.as_str())
+            });
+            if let Some(first) = m.next() {
+                return if m.next().is_none() {
+                    Some(first.value.as_str())
+                } else {
+                    None
+                };
+            }
+        }
+        None
+    }
+
     for table in &ev.table_rows {
         let mut candidate_rows = Vec::new();
         let mut matched_fields_total = 0usize;
         for row in table {
             let mut obj = Map::new();
             for (prop_name, prop_schema) in &item_obj.properties {
-                let aliases = candidate_key_aliases(prop_name);
-                let cell_val = aliases.iter().find_map(|a| {
-                    row.get(a).or_else(|| {
-                        row.iter()
-                            .find(|(hk, _)| hk.contains(a.as_str()) || a.contains(hk.as_str()))
-                            .map(|(_, v)| v)
-                    })
-                });
-                if let Some(raw_cell) = cell_val
+                if let Some(raw_cell) = resolve_unique_cell(row, prop_name)
                     && let Some(coerced) = coerce_string_for_schema(raw_cell, prop_schema)
                 {
                     obj.insert(prop_name.clone(), coerced);
