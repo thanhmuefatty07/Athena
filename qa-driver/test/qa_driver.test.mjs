@@ -221,6 +221,14 @@ test('capturePage rejects non-loopback proxyServer before launching browser', as
     () => capturePage({ url: 'http://127.0.0.1:9/', proxyServer: 'evil.example.com:8080' }),
     /Invalid --proxy-server/i,
   );
+  await assert.rejects(
+    () => capturePage({ url: 'http://127.0.0.1:9/', proxyServer: '127.0.0.1:0' }),
+    /Invalid --proxy-server/i,
+  );
+  await assert.rejects(
+    () => capturePage({ url: 'http://127.0.0.1:9/', proxyServer: '127.0.0.1:70000' }),
+    /Invalid --proxy-server/i,
+  );
 });
 
 test('capturePage catches horizontal overflow occurring ONLY in 375x812 dark mode', async () => {

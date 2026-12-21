@@ -349,6 +349,14 @@ describe('athena-js live E2E against compiled athenad', () => {
       html,
       baseUrl: 'https://docs.example.org/vi-b1',
       formats: ['markdown', 'toon'],
+      schema: {
+        type: 'object',
+        properties: {
+          'Khu vực': { type: 'string' },
+          'Độ trễ > p50': { type: 'string' },
+        },
+        required: ['Khu vực'],
+      },
       onlyMainContent: false,
     });
     assert.equal(res.success, true);
@@ -356,5 +364,7 @@ describe('athena-js live E2E against compiled athenad', () => {
     assert.ok(res.data.markdown.includes('phở'));
     assert.ok(res.data.markdown.includes('Hà Nội'));
     assert.ok(res.data.markdown.includes('12.5 ms'));
+    assert.ok(typeof res.data.toon === 'string' && res.data.toon.length > 0);
+    assert.ok(res.data.json !== undefined && res.data.json !== null);
   });
 });

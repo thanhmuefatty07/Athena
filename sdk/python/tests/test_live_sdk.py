@@ -344,10 +344,19 @@ class TestAthenaPythonSdkLive(unittest.TestCase):
             "<tr><td>Hà Nội</td><td>12.5 ms</td><td>24.0 ms</td></tr>"
             "</tbody></table></body></html>"
         )
+        schema = {
+            "type": "object",
+            "properties": {
+                "Khu vực": {"type": "string"},
+                "Độ trễ > p50": {"type": "string"},
+            },
+            "required": ["Khu vực"],
+        }
         res = client.extract(
             html=html,
             base_url="https://docs.example.org/vi-b1",
             formats=["markdown", "toon"],
+            schema=schema,
             only_main_content=False,
         )
         self.assertTrue(res["success"])
@@ -356,6 +365,8 @@ class TestAthenaPythonSdkLive(unittest.TestCase):
         self.assertIn("phở", md)
         self.assertIn("Hà Nội", md)
         self.assertIn("12.5 ms", md)
+        self.assertTrue(res["data"].get("toon"), "expected non-empty toon output")
+        self.assertIsNotNone(res["data"].get("json"), "expected structured json extraction")
 
 
 if __name__ == "__main__":

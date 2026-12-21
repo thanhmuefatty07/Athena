@@ -405,3 +405,78 @@ async fn wave6_qa_loop_rejects_incomplete_matrix_and_mobile_dark_overflow() {
         r_dark.blocking_reasons
     );
 }
+
+#[test]
+fn rev3_a2ui_rejects_backslash_protocol_relative_urls() {
+    for bad_url in ["/\\evil.example/x", "\\\\evil.example/x", "\\evil.example/x"] {
+        let msgs = vec![
+            json!({
+                "surfaceUpdate": {
+                    "surfaceId": "s-bs",
+                    "components": [{
+                        "id": "b1",
+                        "component": { "Button": { "label": "Go", "url": bad_url } }
+                    }]
+                }
+            }),
+            json!({ "beginRendering": { "surfaceId": "s-bs", "root": "b1" } }),
+        ];
+        assert!(
+            validate_a2ui_messages(&msgs).is_err(),
+            "backslash URL {bad_url:?} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rev3_qa_loop_rejects_lighthouse_with_state_and_missing_screenshots() {
+    let (handle, engine) = start_test_gw().await;
+    let state = Arc::clone(&handle.state);
+    // 1. Live gateway state + milestone_lighthouse: true must return InvalidRequest immediately.
+    let res_lh = execute_qa_run_with_ledger(
+        Some(&state),
+        QaRunRequest {
+            url: Some("http://127.0.0.1:9/".to_owned()),
+            mode: QaRunMode::Browser,
+            milestone_lighthouse: true,
+            max_iterations: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(res_lh, Err(athena_gateway::GatewayError::InvalidRequest(_))),
+        "expected InvalidRequest for milestone_lighthouse with live gateway state, got {res_lh:?}"
+    );
+    let _ = engine;
+    handle.shutdown().await;
+
+    // 2. Missing screenshots array must fail closed.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d_missing = tmp.path().join("missing_shots.mjs");
+    std::fs::write(
+        &d_missing,
+        "console.log(JSON.stringify({success:true,a11y:{critical_serious_count:0,violations:[]},shifts:{cls:0,matrix:[],overflow_375px:{overflowPx:0}},console_error_count:0,page_error_count:0,teardown:{lingering_count:0}}));\n",
+    )
+    .expect("write missing_shots");
+    let r = execute_qa_run_with_ledger(
+        None,
+        QaRunRequest {
+            url: Some("http://127.0.0.1:9/".to_owned()),
+            mode: QaRunMode::Browser,
+            driver_script: Some(d_missing.to_string_lossy().to_string()),
+            max_iterations: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("qa run");
+    assert!(!r.passed, "missing screenshots array must fail closed");
+    assert!(
+        r.blocking_reasons
+            .iter()
+            .any(|msg| msg.contains("missing required screenshots array")),
+        "unexpected reasons: {:?}",
+        r.blocking_reasons
+    );
+}

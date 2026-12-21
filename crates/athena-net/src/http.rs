@@ -404,6 +404,8 @@ impl HardenedHttpTransport {
                             | "x-api-key"
                             | "x-auth-token"
                             | "signature"
+                            | "signature-input"
+                            | "signature-agent"
                             | "x-rsl-payment-token"
                             | "if-none-match"
                             | "if-modified-since"

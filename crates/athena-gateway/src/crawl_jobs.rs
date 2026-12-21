@@ -1273,45 +1273,53 @@ impl CrawlJobManager {
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut evicted = self.sweep_and_evict_locked(&mut guard, approx_bytes, None);
             let max_jobs = self.config.max_jobs.max(1);
             let max_bytes = self.effective_max_total_bytes();
             let max_tenant_jobs = self.effective_max_jobs_per_tenant();
             let max_tenant_bytes = self.effective_max_bytes_per_tenant();
+            let mut evicted = Vec::new();
 
-            // Evict this tenant's oldest terminal jobs first if it would exceed per-tenant quota.
-            let tenant_usage = |g: &CrawlStoreInner| -> (usize, usize) {
-                g.jobs
-                    .values()
-                    .filter(|rec| rec.job.tenant_id == tenant_id)
-                    .fold((0usize, 0usize), |(c, b), rec| {
-                        (c + 1, b.saturating_add(rec.approx_bytes))
-                    })
-            };
-            loop {
-                let (tc, tb) = tenant_usage(&guard);
-                if tc < max_tenant_jobs && tb.saturating_add(approx_bytes) <= max_tenant_bytes {
-                    break;
+            // Check & evict ONLY the calling tenant's terminal jobs first in O(N) so a
+            // quota-exceeded tenant cannot evict other tenants' jobs before receiving 413.
+            let (mut tenant_jobs, mut tenant_bytes) = guard
+                .jobs
+                .values()
+                .filter(|rec| rec.job.tenant_id == tenant_id)
+                .fold((0usize, 0usize), |(c, b), rec| {
+                    (c + 1, b.saturating_add(rec.approx_bytes))
+                });
+            if tenant_jobs >= max_tenant_jobs
+                || tenant_bytes.saturating_add(approx_bytes) > max_tenant_bytes
+            {
+                let mut tenant_victims = Vec::new();
+                for vid in &guard.order {
+                    if tenant_jobs < max_tenant_jobs
+                        && tenant_bytes.saturating_add(approx_bytes) <= max_tenant_bytes
+                    {
+                        break;
+                    }
+                    if let Some(rec) = guard.jobs.get(vid)
+                        && rec.job.tenant_id == tenant_id
+                        && rec.job.status.is_terminal()
+                    {
+                        tenant_jobs = tenant_jobs.saturating_sub(1);
+                        tenant_bytes = tenant_bytes.saturating_sub(rec.approx_bytes);
+                        tenant_victims.push(vid.clone());
+                    }
                 }
-                let victim = guard
-                    .order
-                    .iter()
-                    .find(|vid| {
-                        guard.jobs.get(*vid).is_some_and(|rec| {
-                            rec.job.tenant_id == tenant_id && rec.job.status.is_terminal()
-                        })
-                    })
-                    .cloned();
-                let Some(vid) = victim else {
-                    break;
-                };
-                if let Some(removed) = guard.jobs.remove(&vid) {
-                    guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
-                    evicted.push(vid.clone());
+                if !tenant_victims.is_empty() {
+                    let victim_set: std::collections::HashSet<String> =
+                        tenant_victims.iter().cloned().collect();
+                    for vid in tenant_victims {
+                        if let Some(removed) = guard.jobs.remove(&vid) {
+                            guard.total_bytes =
+                                guard.total_bytes.saturating_sub(removed.approx_bytes);
+                            evicted.push(vid);
+                        }
+                    }
+                    guard.order.retain(|x| !victim_set.contains(x));
                 }
-                guard.order.retain(|x| x != &vid);
             }
-            let (tenant_jobs, tenant_bytes) = tenant_usage(&guard);
 
             let res = if tenant_jobs >= max_tenant_jobs {
                 Err(GatewayError::PayloadTooLarge(format!(
@@ -1321,6 +1329,13 @@ impl CrawlJobManager {
                 Err(GatewayError::PayloadTooLarge(format!(
                     "crawl job per-tenant byte capacity ({max_tenant_bytes} bytes) exhausted"
                 )))
+            } else {
+                evicted.extend(self.sweep_and_evict_locked(&mut guard, approx_bytes, None));
+                Ok(())
+            };
+
+            let res = if let Err(e) = res {
+                Err(e)
             } else if guard.jobs.len() >= max_jobs {
                 Err(GatewayError::PayloadTooLarge(format!(
                     "crawl job store at capacity ({} active jobs)",

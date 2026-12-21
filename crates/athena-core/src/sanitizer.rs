@@ -372,61 +372,82 @@ impl SanitizerContext {
         self.parse_css_block(&decoded);
     }
 
-    fn parse_css_block(&mut self, root_css: &str) {
-        const MAX_CSS_NESTING_DEPTH: usize = 16;
-        let mut work = vec![(root_css, 0usize)];
-        while let Some((css, nest_depth)) = work.pop() {
-            if nest_depth > MAX_CSS_NESTING_DEPTH {
+    fn parse_css_block(&mut self, css: &str) {
+        // Single-pass O(N) iterative parser preserving exact CSS source cascade order
+        // with zero recursion and zero nesting-depth drop bypass.
+        let bytes = css.as_bytes();
+        let mut i = 0usize;
+        let mut media_depth = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'}' {
+                media_depth = media_depth.saturating_sub(1);
+                i += 1;
                 continue;
             }
-            let bytes = css.as_bytes();
-            let mut i = 0usize;
+            let header_start = i;
+            let mut brace_pos = None;
+            let mut semi_pos = None;
+            let mut close_pos = None;
+            let mut quote = 0u8;
             while i < bytes.len() {
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    break;
-                }
-                let header_start = i;
-                let mut brace_pos = None;
-                let mut semi_pos = None;
-                let mut quote = 0u8;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    if quote != 0 {
-                        if b == b'\\' && i + 1 < bytes.len() {
-                            i += 2;
-                            continue;
-                        }
-                        if b == quote {
-                            quote = 0;
-                        }
-                        i += 1;
+                let b = bytes[i];
+                if quote != 0 {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
                         continue;
                     }
-                    if b == b'"' || b == b'\'' {
-                        quote = b;
-                    } else if b == b'{' {
-                        brace_pos = Some(i);
-                        break;
-                    } else if b == b';' {
-                        semi_pos = Some(i);
-                        break;
+                    if b == quote {
+                        quote = 0;
                     }
-                    i += 1;
-                }
-                if semi_pos.is_some() {
                     i += 1;
                     continue;
                 }
-                let Some(open_b) = brace_pos else {
+                if b == b'"' || b == b'\'' {
+                    quote = b;
+                } else if b == b'{' {
+                    brace_pos = Some(i);
                     break;
-                };
-                let header = css[header_start..open_b].trim();
-                let block_start = open_b + 1;
+                } else if b == b';' {
+                    semi_pos = Some(i);
+                    break;
+                } else if b == b'}' {
+                    close_pos = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            if semi_pos.is_some() {
+                i += 1;
+                continue;
+            }
+            if close_pos.is_some() {
+                media_depth = media_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            let Some(open_b) = brace_pos else {
+                break;
+            };
+            let header = css[header_start..open_b].trim();
+            if header.starts_with('@') {
+                if let Some(rest) = header.strip_prefix("@media") {
+                    let cond = rest.trim();
+                    if cond.is_empty() || cond == "all" || cond == "screen" {
+                        // Descend in-place to preserve exact cascade order at arbitrary depth.
+                        media_depth += 1;
+                        i = open_b + 1;
+                        continue;
+                    }
+                }
+                // Skip non-applicable at-rule bodies (e.g., @media print, @keyframes, @supports).
                 let mut depth = 1usize;
-                i = block_start;
+                i = open_b + 1;
                 quote = 0;
                 while i < bytes.len() && depth > 0 {
                     let b = bytes[i];
@@ -448,30 +469,51 @@ impl SanitizerContext {
                     } else if b == b'}' {
                         depth -= 1;
                         if depth == 0 {
+                            i += 1;
                             break;
                         }
                     }
                     i += 1;
                 }
-                let block_end = i.min(bytes.len());
-                if i < bytes.len() && bytes[i] == b'}' {
-                    i += 1;
-                }
-                let body = &css[block_start..block_end];
+                continue;
+            }
 
-                if header.starts_with('@') {
-                    if let Some(rest) = header.strip_prefix("@media") {
-                        let cond = rest.trim();
-                        if (cond.is_empty() || cond == "all" || cond == "screen")
-                            && nest_depth < MAX_CSS_NESTING_DEPTH
-                        {
-                            work.push((body, nest_depth + 1));
-                        }
+            let block_start = open_b + 1;
+            let mut depth = 1usize;
+            i = block_start;
+            quote = 0;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if quote != 0 {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
                     }
+                    if b == quote {
+                        quote = 0;
+                    }
+                    i += 1;
                     continue;
                 }
+                if b == b'"' || b == b'\'' {
+                    quote = b;
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            let block_end = i.min(bytes.len());
+            if i < bytes.len() && bytes[i] == b'}' {
+                i += 1;
+            }
+            let body = &css[block_start..block_end];
 
-                let mut eval = CssDeclEval::default();
+            let mut eval = CssDeclEval::default();
                 eval.ingest_declarations(body);
                 let rule_is_hidden = eval.display_hidden == Some(true)
                     || eval.visibility_hidden == Some(true)
@@ -519,7 +561,6 @@ impl SanitizerContext {
                         }
                     }
                 }
-            }
         }
     }
 

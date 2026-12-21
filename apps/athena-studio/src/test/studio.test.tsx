@@ -866,8 +866,8 @@ describe('Athena Blueprint Studio', () => {
         surfaceUpdate: {
           surfaceId: 's-all',
           components: [
-            { id: 'root', component: { Column: { children: { explicitList: twenty.slice(1).map((_, i) => `c${i}`) } } } },
-            ...twenty.slice(1).map((t, i) => ({
+            { id: 'root', component: { Column: { children: { explicitList: twenty.map((_, i) => `c${i}`) } } } },
+            ...twenty.map((t, i) => ({
               id: `c${i}`,
               component: { [t]: t === 'Image' ? { url: 'https://example.org/a.png', alt: 'ok' } : { text: t, label: t } },
             })),
@@ -889,5 +889,64 @@ describe('Athena Blueprint Studio', () => {
       },
     ]);
     expect(bad.valid).toBe(false);
+  });
+
+  it('rev3 blocks backslash URLs, onClick2, and allows unchecking pre-checked CheckBox', async () => {
+    const bs = validateA2uiSurfaceMessages([
+      {
+        surfaceUpdate: {
+          surfaceId: 's-bs',
+          components: [
+            { id: 'root', component: { Button: { label: 'go', url: '/\\evil.example/x' } } },
+          ],
+        },
+      },
+      { beginRendering: { surfaceId: 's-bs', root: 'root' } },
+    ]);
+    expect(bs.valid).toBe(false);
+
+    const bs2 = validateA2uiSurfaceMessages([
+      {
+        surfaceUpdate: {
+          surfaceId: 's-bs2',
+          components: [
+            { id: 'root', component: { Button: { label: 'go', url: '\\\\evil.example/x' } } },
+          ],
+        },
+      },
+      { beginRendering: { surfaceId: 's-bs2', root: 'root' } },
+    ]);
+    expect(bs2.valid).toBe(false);
+
+    const oc2 = validateA2uiSurfaceMessages([
+      {
+        dataModelUpdate: {
+          surfaceId: 's-oc2',
+          contents: [{ key: 'onClick2', valueString: 'alert(1)' }],
+        },
+      },
+    ]);
+    expect(oc2.valid).toBe(false);
+
+    const cbMessages = [
+      {
+        surfaceUpdate: {
+          surfaceId: 's-cb',
+          components: [
+            { id: 'cb1', component: { CheckBox: { label: 'Accept terms', checked: true } } },
+          ],
+        },
+      },
+      { beginRendering: { surfaceId: 's-cb', root: 'cb1' } },
+    ];
+    expect(validateA2uiSurfaceMessages(cbMessages).valid).toBe(true);
+    const { fireEvent } = await import('@testing-library/react');
+    const { getByRole } = render(<A2uiRenderer messages={cbMessages} />);
+    const cb = getByRole('checkbox', { name: 'Accept terms' }) as HTMLInputElement;
+    expect(cb.checked).toBe(true);
+    fireEvent.click(cb);
+    expect(cb.checked).toBe(false);
+    fireEvent.click(cb);
+    expect(cb.checked).toBe(true);
   });
 });

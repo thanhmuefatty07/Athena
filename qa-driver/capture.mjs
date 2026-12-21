@@ -1076,8 +1076,12 @@ export async function capturePage(options) {
     timeoutMs = 30000,
   } = options;
   const normalizedProxy = String(proxyServer || '').replace(/^http:\/\//i, '').trim();
-  if (normalizedProxy && !/^127\.0\.0\.1:\d{1,5}$/.test(normalizedProxy)) {
-    throw new Error(`Invalid --proxy-server (expected 127.0.0.1:<port>): ${proxyServer}`);
+  if (normalizedProxy) {
+    const pm = /^127\.0\.0\.1:(\d{1,5})$/.exec(normalizedProxy);
+    const portNum = pm ? Number(pm[1]) : 0;
+    if (!pm || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error(`Invalid --proxy-server (expected 127.0.0.1:<1..65535>): ${proxyServer}`);
+    }
   }
   if (normalizedProxy && milestoneLighthouse) {
     throw new Error('milestoneLighthouse is disabled when --proxy-server SSRF isolation is active');

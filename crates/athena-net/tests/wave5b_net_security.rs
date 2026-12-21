@@ -153,3 +153,93 @@ fn omega_mcp_001_source_cache_invalidate_tenant_clears_only_target_tenant() {
     assert_eq!(snap.entries, 1);
     assert_eq!(snap.retained_bytes, snap.exact_sum_bytes);
 }
+
+#[test]
+fn rev3_redirect_backslash_and_scheme_relative_obscure_ip_rejected() {
+    let mut policy = SsrfPolicy::strict();
+    policy.allow_ip_literals = true;
+    let cur_https = Url::parse("https://example.com/start").expect("url");
+    for loc in [
+        "/\\134744072/",
+        "\\\\134744072/",
+        "http:134744072/",
+        "https:\\\\134744072/",
+        "https:/\\0177.0.0.1/",
+        "https:/0x7f000001/",
+    ] {
+        let res = validate_redirect_target(&cur_https, loc, &policy);
+        assert!(
+            res.is_err(),
+            "obscure redirect {loc:?} must be rejected: {res:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rev3_cross_origin_redirect_strips_signature_headers() {
+    use athena_core::traits::EgressRequest;
+    use athena_net::NetConfig;
+    use athena_net::http::HardenedHttpTransport;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Server 2 captures headers received after cross-origin redirect.
+    let srv2 = TcpListener::bind("127.0.0.1:0").await.expect("bind srv2");
+    let addr2 = srv2.local_addr().expect("addr2");
+    let captured = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let cap_clone = std::sync::Arc::clone(&captured);
+    let t2 = tokio::spawn(async move {
+        if let Ok((mut s, _)) = srv2.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            *cap_clone.lock().await = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    // Server 1 issues 302 cross-origin redirect to Server 2 (different port = different origin).
+    let srv1 = TcpListener::bind("127.0.0.1:0").await.expect("bind srv1");
+    let addr1 = srv1.local_addr().expect("addr1");
+    let loc = format!("http://127.0.0.1:{}/target", addr2.port());
+    let t1 = tokio::spawn(async move {
+        if let Ok((mut s, _)) = srv1.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut policy = SsrfPolicy::loopback_for_tests(false);
+    policy.https_only = false;
+    let cfg = NetConfig::default();
+    let transport = HardenedHttpTransport::new(cfg, policy);
+    let req = EgressRequest {
+        url: Url::parse(&format!("http://127.0.0.1:{}/start", addr1.port())).expect("url"),
+        method: "GET".to_owned(),
+        headers: vec![
+            ("signature".to_owned(), "sig1=:AAAA:".to_owned()),
+            ("signature-input".to_owned(), "sig1=(\"@authority\")".to_owned()),
+            ("signature-agent".to_owned(), "\"https://agent.example\"".to_owned()),
+            ("x-safe-header".to_owned(), "keep-me".to_owned()),
+        ],
+        conditional_etag: None,
+        conditional_last_modified: None,
+        accept_markdown: false,
+        timeout_ms: 5000,
+        max_body_bytes: 1024,
+        tenant_partition: "rev3-test".to_owned(),
+    };
+    let resp = transport.fetch_http_with_redirects(req, 3).await.expect("redirect fetch ok");
+    assert_eq!(resp.status, 200);
+    let _ = tokio::join!(t1, t2);
+    let hdrs = captured.lock().await;
+    assert!(!hdrs.contains("\nsignature:"), "signature leaked: {hdrs}");
+    assert!(!hdrs.contains("\nsignature-input:"), "signature-input leaked: {hdrs}");
+    assert!(!hdrs.contains("\nsignature-agent:"), "signature-agent leaked: {hdrs}");
+    assert!(hdrs.contains("x-safe-header: keep-me"), "benign header lost: {hdrs}");
+}

@@ -1988,3 +1988,70 @@ fn wave1_resolver_fail_closed_security_and_primary_metric() {
         "negative websec_leak_rate must fail closed to Reject"
     );
 }
+
+#[test]
+fn rev3_unknown_metric_orientation_marks_ledger_unclean_and_holds() {
+    use athena_schema::{OracleScoreRow, PlaneProvenance, TableKind, TelemetryWriter};
+    use athena_stats::{AnalyzeConfig, analyze_telemetry_directory};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let p1 = tmp.path().join("plane1");
+    std::fs::create_dir_all(&p1).expect("mkdir");
+    let scores_path = p1.join("oracle_scores.parquet");
+    let mut w = TelemetryWriter::create(&scores_path, TableKind::OracleScoreRows).expect("writer");
+    let prov = PlaneProvenance::new("r1", "plane1_mac_m1_pro", "arm64", "15006f49824ae9c3d1ed863cdac5642469c37385", "[MEASURE]", "2026-12-21T00:00:00Z").expect("prov");
+    let mut rows = Vec::new();
+    for i in 0..8u64 {
+        for (cid, val) in [("arm_a", 0.9), ("arm_b", 0.1)] {
+            rows.push(OracleScoreRow {
+                provenance: prov.clone(),
+                doc_id: format!("d{i}"),
+                corpus: "test_corpus".to_owned(),
+                split: "locked_confirm".to_owned(),
+                psu_etld1: format!("site{i}.example"),
+                script_family: "Latin".to_owned(),
+                contender_id: cid.to_owned(),
+                oracle_name: "custom".to_owned(),
+                metric_id: "mystery_unregistered_score".to_owned(),
+                numerator: val,
+                denominator: 1.0,
+                value: val,
+                tokens_o200k: 100,
+                boilerplate_tokens_o200k: 0,
+                bytes_out: 400,
+                status: "ok".to_owned(),
+            });
+        }
+    }
+    w.append_rows(&rows).expect("append");
+    w.finish().expect("finish");
+
+    let out_dir = tmp.path().join("out");
+    let summary = analyze_telemetry_directory(&AnalyzeConfig {
+        telemetry_dir: tmp.path().to_path_buf(),
+        out_dir,
+        baseline_id: "arm_a".to_owned(),
+        b_draws: 500,
+        seed: 20261221,
+        alpha: 0.05,
+        m_family: 24,
+        core_decisions_template: None,
+        library_decisions_template: None,
+    })
+    .expect("analyze");
+    assert!(
+        !summary.decision_bundle.ledger_clean,
+        "unknown metric orientation must mark decision_bundle.ledger_clean=false"
+    );
+    assert!(
+        summary
+            .decision_bundle
+            .core_decisions
+            .values()
+            .chain(summary.decision_bundle.language_panels.values())
+            .chain(summary.decision_bundle.interactions.values())
+            .chain(summary.decision_bundle.libraries.values())
+            .all(|d| d.status == athena_stats::resolver::DecisionStatus::Hold),
+        "unknown metric orientation must fail closed to Hold for all decisions"
+    );
+}

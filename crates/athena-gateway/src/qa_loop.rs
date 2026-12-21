@@ -1135,6 +1135,12 @@ async fn execute_qa_run_for_tenant(
                 iter_temp_dir_guard = EphemeralDirGuard::new(Some(base_out));
             }
             let lighthouse = req.milestone_lighthouse && iter_idx == max_iterations;
+            if req.milestone_lighthouse && state.is_some() {
+                return Err(GatewayError::InvalidRequest(
+                    "milestoneLighthouse is unsupported on live gateway runs while SSRF proxy isolation is active"
+                        .to_owned(),
+                ));
+            }
 
             let ssrf_proxy = if let Some(gw_state) = state {
                 let proxy = crate::tier2_cdp::EphemeralSsrfProxy::start(
@@ -1215,6 +1221,11 @@ async fn execute_qa_run_for_tenant(
                         "viewport matrix incomplete or below 2x DPR (mask={seen_pairs:#04x}, expected=0xff)"
                     ));
                 }
+            } else {
+                blocking_reasons.push(
+                    "browser capture missing required screenshots array for 4x2@2x viewport matrix"
+                        .to_owned(),
+                );
             }
             let console_errs = capture_val
                 .get("console_error_count")

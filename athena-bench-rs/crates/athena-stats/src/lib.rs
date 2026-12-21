@@ -222,8 +222,9 @@ pub fn explicit_metric_orientation(metric_id: &str) -> Option<i8> {
 }
 
 /// Infer canonical metric orientation (`+1` lower-is-better, `-1` higher-is-better).
-/// Unknown unregistered metric IDs default conservatively to `+1` so they never silently
-/// flip a regression into an apparent improvement.
+/// Unknown unregistered metric IDs return `+1` as a fallback only for ad-hoc callers;
+/// [`analyze_telemetry_directory`] uses [`explicit_metric_orientation`] directly so
+/// unregistered metrics mark `ledger_clean = false` and fail closed to `HOLD`.
 #[must_use]
 pub fn infer_metric_orientation(metric_id: &str) -> i8 {
     explicit_metric_orientation(metric_id).unwrap_or(1)
@@ -326,7 +327,13 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
             let mut cart_rows_cand = Vec::new();
 
             for (m_idx, mid) in metrics_set.iter().enumerate() {
-                let sign = infer_metric_orientation(mid);
+                let sign = match explicit_metric_orientation(mid) {
+                    Some(s) => s,
+                    None => {
+                        ledger_clean = false;
+                        1
+                    }
+                };
                 let mut bn = Vec::with_capacity(ordered_docs.len());
                 let mut bd = Vec::with_capacity(ordered_docs.len());
                 let mut cn = Vec::with_capacity(ordered_docs.len());
@@ -389,7 +396,9 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
                         cd.push(0.0);
                     }
                 }
-                let _ = (duplicate_oracle_keys, unpaired_count);
+                if duplicate_oracle_keys > 0 || unpaired_count > 0 {
+                    ledger_clean = false;
+                }
                 if any_pair {
                     paired_inputs.push(PairedMetricInput {
                         metric_index: m_idx + 1,

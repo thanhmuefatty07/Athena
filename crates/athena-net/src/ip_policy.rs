@@ -541,10 +541,24 @@ pub fn validate_redirect_target(
     {
         return Err(SsrfError::InvalidRedirect(location.to_owned()));
     }
-    let raw_cand = if trimmed.starts_with("//") {
-        Some(format!("{}:{}", current_url.scheme(), trimmed))
-    } else if trimmed.contains("://") {
-        Some(trimmed.to_owned())
+    let norm = trimmed.replace('\\', "/");
+    let raw_cand = if norm.starts_with("//") {
+        Some(format!("{}:{norm}", current_url.scheme()))
+    } else if norm.contains("://") {
+        Some(norm)
+    } else if let Some((scheme, rest)) = norm.split_once(':')
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        if !scheme.eq_ignore_ascii_case(current_url.scheme()) {
+            Some(format!("{}://{}", scheme, rest.trim_start_matches('/')))
+        } else {
+            let trimmed_rest = rest.trim_start_matches('/');
+            if !rest.is_empty() && rest.starts_with('/') {
+                Some(format!("{scheme}://{trimmed_rest}"))
+            } else {
+                None
+            }
+        }
     } else {
         None
     };

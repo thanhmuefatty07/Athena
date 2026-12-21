@@ -262,7 +262,9 @@ function renderA2uiNode({
     }
     case 'CheckBox': {
       const label = resolveA2uiBinding(props.label ?? props.text, dm) || 'Option';
-      const checked = fieldValues[id] === 'true' || props.checked === true || props.value === true;
+      const checked = Object.prototype.hasOwnProperty.call(fieldValues, id)
+        ? fieldValues[id] === 'true'
+        : props.checked === true || props.value === true;
       return (
         <label key={id} className="inline-flex items-center gap-2 text-sm text-[var(--text-primary)]">
           <input

@@ -433,6 +433,9 @@ fn normalize_for_pattern_scan(s: &str) -> (String, String) {
 
 fn is_safe_general_url(s: &str) -> bool {
     let (_, compact) = normalize_for_pattern_scan(s);
+    if compact.starts_with("\\") || compact.starts_with("/\\") {
+        return false;
+    }
     if compact.is_empty()
         || compact.starts_with('/')
         || compact.starts_with('#')
@@ -440,7 +443,7 @@ fn is_safe_general_url(s: &str) -> bool {
     {
         return !compact.starts_with("//");
     }
-    let delim_pos = compact.find(['/', '?', '#']).unwrap_or(compact.len());
+    let delim_pos = compact.find(['/', '\\', '?', '#']).unwrap_or(compact.len());
     if let Some(colon_pos) = compact[..delim_pos].find(':') {
         let scheme = &compact[..colon_pos];
         return matches!(scheme, "http" | "https");

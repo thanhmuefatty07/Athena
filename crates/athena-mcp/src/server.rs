@@ -213,6 +213,24 @@ impl SessionStore {
         Some(proto)
     }
 
+    fn remove_session(&self, session_id: &str, tenant_id: &str) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owned = guard
+            .sessions
+            .get(session_id)
+            .is_some_and(|e| e.tenant_id == tenant_id);
+        if owned {
+            guard.sessions.remove(session_id);
+            guard.lru.retain(|(id, _)| id != session_id);
+            true
+        } else {
+            false
+        }
+    }
+
     fn revoke_tenant(&self, tenant_id: &str) -> usize {
         let mut guard = self
             .inner
@@ -694,14 +712,28 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                                 kl.as_str(),
                                 "set-cookie" | "www-authenticate" | "x-rsl-receipt"
                             ) || (kl == "vary" && v.split(',').any(|p| p.trim() == "*"))
-                                || (kl == "expires" && v.trim() == "0")
+                                || (kl == "expires" && {
+                                    let vt = v.trim();
+                                    // Fail closed on Expires: 0, negative numbers, or unparseable/non-GMT values.
+                                    vt.is_empty()
+                                        || vt.parse::<i64>().is_ok_and(|n| n <= 0)
+                                        || (!vt.ends_with("GMT") && vt.parse::<i64>().is_err())
+                                })
                                 || (kl == "cache-control" && {
-                                    let low = v.to_ascii_lowercase();
-                                    low.contains("private")
-                                        || low.contains("no-store")
-                                        || low.contains("no-cache")
-                                        || low.contains("must-revalidate")
-                                        || low.contains("max-age=0")
+                                    v.split(',').any(|raw| {
+                                        let dir = raw.trim().to_ascii_lowercase();
+                                        let name = dir
+                                            .split_once('=')
+                                            .map_or(dir.as_str(), |(k, _)| k.trim());
+                                        matches!(
+                                            name,
+                                            "private" | "no-store" | "no-cache" | "must-revalidate"
+                                        ) || (name == "max-age"
+                                            && dir.split_once('=').is_some_and(|(_, val)| {
+                                                val.trim().trim_matches('"').parse::<u64>().ok()
+                                                    == Some(0)
+                                            }))
+                                    })
                                 })
                         });
                     Ok(ToolExecutionOutput {
@@ -1278,13 +1310,36 @@ async fn authenticate_tenant_middleware(
 async fn handle_mcp_delete(
     State(state): State<Arc<McpRuntimeState>>,
     axum::Extension(tenant): axum::Extension<AuthenticatedTenant>,
+    headers: axum::http::HeaderMap,
 ) -> (StatusCode, Json<Value>) {
+    if let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let removed = state.sessions.remove_session(sid, tenant.as_str());
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "revoked": false,
+                "terminated": removed,
+                "session_id": sid,
+                "sessions_removed": usize::from(removed),
+                "cache_entries_removed": 0
+            })),
+        );
+    }
+    state
+        .auth
+        .revoke_tenant(tenant.as_str(), crate::auth::current_unix_secs());
     let sessions_removed = state.sessions.revoke_tenant(tenant.as_str());
     let cache_removed = state.cache.invalidate_tenant(tenant.as_str());
     (
         StatusCode::OK,
         Json(json!({
             "revoked": true,
+            "tenant_revoked": true,
             "sessions_removed": sessions_removed,
             "cache_entries_removed": cache_removed
         })),

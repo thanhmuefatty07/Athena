@@ -965,8 +965,23 @@ fn wave1_a1_code_treesitter_oracle_parquet_stats_roundtrip() {
     .expect("score code shards");
     assert_eq!(receipt.rows_emitted, 40);
 
-    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
-    let stats_bin = Path::new(&target_dir).join("debug/athena-stats");
+    let exe_name = if cfg!(windows) {
+        "athena-stats.exe"
+    } else {
+        "athena-stats"
+    };
+    let stats_bin = std::env::var_os("CARGO_BIN_EXE_athena-stats")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent()?.parent().map(|d| d.join(exe_name)))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| {
+            let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
+            Path::new(&target_dir).join("debug").join(exe_name)
+        });
     assert!(
         stats_bin.is_file(),
         "expected built athena-stats binary at {}",

@@ -7,7 +7,6 @@ use athena_gateway::{
 };
 use athena_mcp::{AuthConfig, HostAllowlistPolicy, TimeoutPolicy};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -296,7 +295,6 @@ async fn d2_abstention_and_failure_taxonomy_distinction() {
         "https://docs.example/missing-evidence",
         r#"<html><body><main><h1>Overview</h1><p>This page contains general background text about unrelated archival notes.</p></main></body></html>"#,
     );
-    let _unused: HashMap<String, String> = HashMap::new();
     let fetcher = Arc::new(FaultInjectingFetcher { inner });
     let engine = Arc::new(GatewayEngine::new(fetcher));
     let (handle, addr) = start_gateway(engine).await;
