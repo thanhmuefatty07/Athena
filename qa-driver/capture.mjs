@@ -755,7 +755,7 @@ async function createCdpClient(wsUrl, timeoutMs) {
   return { send, on, once, close };
 }
 
-async function launchChromeForCdp(chromeBin, profileDir, timeoutMs, trackedChildPids = []) {
+async function launchChromeForCdp(chromeBin, profileDir, timeoutMs, trackedChildPids = [], proxyServer = '') {
   const args = [
     '--headless=new',
     '--remote-debugging-port=0',
@@ -769,7 +769,18 @@ async function launchChromeForCdp(chromeBin, profileDir, timeoutMs, trackedChild
     '--mute-audio',
     '--hide-scrollbars',
     `--user-data-dir=${profileDir}`,
-    ...(process.platform === 'linux' ? ['--no-sandbox'] : []),
+    ...(proxyServer
+      ? [
+          `--proxy-server=http://${proxyServer}`,
+          '--proxy-bypass-list=<-loopback>',
+          '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
+          '--disable-quic',
+          '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        ]
+      : []),
+    ...(process.platform === 'linux' && process.env.ATHENA_CHROME_NO_SANDBOX === '1'
+      ? ['--no-sandbox', '--disable-setuid-sandbox']
+      : []),
     'about:blank',
   ];
 
@@ -878,12 +889,14 @@ async function captureViaNativeCdp({
   shiftsSource,
   timeoutMs,
   trackedChildPids,
+  proxyServer = '',
 }) {
   const { child, pageWsUrl } = await launchChromeForCdp(
     chromeBin,
     profileDir,
     timeoutMs,
     trackedChildPids,
+    proxyServer,
   );
 
   let cdp = null;
@@ -1038,11 +1051,19 @@ export async function capturePage(options) {
     url,
     outDir,
     milestoneLighthouse = false,
+    proxyServer = '',
     chromeBin: chromeOverride,
     agentBrowser: abOverride,
     cdmMcp: cdmOverride,
     timeoutMs = 30000,
   } = options;
+  const normalizedProxy = String(proxyServer || '').replace(/^http:\/\//i, '').trim();
+  if (normalizedProxy && !/^127\.0\.0\.1:\d{1,5}$/.test(normalizedProxy)) {
+    throw new Error(`Invalid --proxy-server (expected 127.0.0.1:<port>): ${proxyServer}`);
+  }
+  if (normalizedProxy && milestoneLighthouse) {
+    throw new Error('milestoneLighthouse is disabled when --proxy-server SSRF isolation is active');
+  }
 
   if (!url) {
     throw new Error('capturePage requires `url`');
@@ -1066,15 +1087,15 @@ export async function capturePage(options) {
 
   const shiftsSource = fs.readFileSync(new URL('./shifts.cjs', import.meta.url), 'utf8');
   const sessionId = `athena_qa_${process.pid}_${Date.now()}`;
-  const abProfileDir = path.join(os.tmpdir(), `athena-qa-prof-${sessionId}`);
-  const cdmProfileDir = path.join(os.tmpdir(), `athena-qa-cdm-prof-${sessionId}`);
-  fs.mkdirSync(abProfileDir, { recursive: true });
+  const abProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), `athena-qa-prof-${sessionId}-`));
+  let cdmProfileDir = '';
+  fs.chmodSync(abProfileDir, 0o700);
 
   const baselinePids = await listProcesses();
   const trackedChildPids = [];
   const startMs = Date.now();
 
-  const useAgentBrowser = Boolean(bins.agentBrowser);
+  const useAgentBrowser = Boolean(bins.agentBrowser) && !normalizedProxy;
   const runAb = async (args) => {
     const { stdout } = await execFileAsync(
       bins.agentBrowser,
@@ -1199,6 +1220,7 @@ export async function capturePage(options) {
         shiftsSource,
         timeoutMs,
         trackedChildPids,
+        proxyServer: normalizedProxy,
       });
       backend = cdpOut.backend;
       screenshots = cdpOut.screenshots;
@@ -1211,7 +1233,8 @@ export async function capturePage(options) {
     }
 
     if (milestoneLighthouse) {
-      fs.mkdirSync(cdmProfileDir, { recursive: true });
+      cdmProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), `athena-qa-cdm-prof-${sessionId}-`));
+      fs.chmodSync(cdmProfileDir, 0o700);
       lighthouse = await runMilestoneLighthouse({
         url,
         outDir: resolvedOutDir,
@@ -1237,7 +1260,7 @@ export async function capturePage(options) {
     }
     await sleep(250);
 
-    const markers = [sessionId, abProfileDir, cdmProfileDir];
+    const markers = [sessionId, abProfileDir, ...(cdmProfileDir ? [cdmProfileDir] : [])];
     let postCloseMap = await listProcesses();
     let spawnedRemaining = findSpawnedProcessIds(
       baselinePids,
@@ -1258,7 +1281,7 @@ export async function capturePage(options) {
     }
 
     fs.rmSync(abProfileDir, { recursive: true, force: true });
-    fs.rmSync(cdmProfileDir, { recursive: true, force: true });
+    if (cdmProfileDir) fs.rmSync(cdmProfileDir, { recursive: true, force: true });
 
     const elapsedMs = Date.now() - startMs;
 
@@ -1328,6 +1351,7 @@ function parseCliArgs(argv) {
     url: '',
     outDir: '',
     milestoneLighthouse: false,
+    proxyServer: '',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -1335,6 +1359,8 @@ function parseCliArgs(argv) {
       args.url = argv[++i];
     } else if ((arg === '--out' || arg === '--out-dir') && i + 1 < argv.length) {
       args.outDir = argv[++i];
+    } else if (arg === '--proxy-server' && i + 1 < argv.length) {
+      args.proxyServer = argv[++i];
     } else if (arg === '--milestone-lighthouse') {
       args.milestoneLighthouse = true;
     } else if (!arg.startsWith('--') && !args.url) {

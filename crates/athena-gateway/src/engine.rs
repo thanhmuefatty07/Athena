@@ -123,6 +123,10 @@ pub trait PageFetcher: Send + Sync {
     ) -> BoxFuture<'a, GatewayResult<FetchedPage>> {
         self.fetch_page(url, tenant, options.bypass_cache)
     }
+
+    fn acquirer(&self) -> Option<Arc<ZeroBypassAcquirer>> {
+        None
+    }
 }
 
 /// Production fetcher backed by `athena-legal::ZeroBypassAcquirer` + `athena-net::HardenedHttpTransport`.
@@ -173,6 +177,10 @@ impl AcquirerPageFetcher {
 }
 
 impl PageFetcher for AcquirerPageFetcher {
+    fn acquirer(&self) -> Option<Arc<ZeroBypassAcquirer>> {
+        Some(Arc::clone(&self.acquirer))
+    }
+
     fn resolve_dns<'a>(
         &'a self,
         host: &'a str,
@@ -715,6 +723,11 @@ impl GatewayEngine {
     #[must_use]
     pub fn ssrf_policy(&self) -> &SsrfPolicy {
         &self.ssrf_policy
+    }
+
+    #[must_use]
+    pub fn acquirer(&self) -> Option<Arc<ZeroBypassAcquirer>> {
+        self.fetcher.acquirer()
     }
 
     #[must_use]

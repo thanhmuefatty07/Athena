@@ -575,6 +575,31 @@ fn execute_local_uds(
     Err("IPC_UDS_UNSUPPORTED: Unix domain sockets are unavailable on this platform".to_owned())
 }
 
+/// Resolves the bearer token for a loopback IPC request, binding the `ATHENA_STUDIO_API_TOKEN`
+/// environment fallback strictly to the configured `ATHENA_GATEWAY_URL` (or `DEFAULT_GATEWAY_URL`).
+fn resolve_ipc_bearer_token(
+    request_token: Option<&str>,
+    target: &LoopbackTarget,
+    env_gateway_url: Option<&str>,
+    env_token: Option<&str>,
+) -> Option<String> {
+    if let Some(tok) = request_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(tok.to_owned());
+    }
+    let trusted_raw = env_gateway_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GATEWAY_URL);
+    let trusted_target = parse_loopback_gateway_target(trusted_raw).ok()?;
+    if trusted_target != *target {
+        return None;
+    }
+    env_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// Core fail-closed IPC request executor shared between `#[tauri::command]` and unit tests.
 pub fn execute_gateway_ipc_request(
     request: GatewayIpcRequest,
@@ -623,18 +648,14 @@ pub fn execute_gateway_ipc_request(
     )?;
     let mcp_sid = validate_optional_header("Mcp-Session-Id", request.mcp_session_id.as_deref())?;
 
-    let token = request
-        .bearer_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            std::env::var("ATHENA_STUDIO_API_TOKEN")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        });
+    let env_gateway_url = std::env::var("ATHENA_GATEWAY_URL").ok();
+    let env_token = std::env::var("ATHENA_STUDIO_API_TOKEN").ok();
+    let token = resolve_ipc_bearer_token(
+        request.bearer_token.as_deref(),
+        &target,
+        env_gateway_url.as_deref(),
+        env_token.as_deref(),
+    );
     if let Some(ref tok) = token
         && contains_ctl(tok)
     {
@@ -1027,5 +1048,63 @@ mod tests {
         let ej: serde_json::Value = serde_json::from_str(&e.body).unwrap();
         assert_eq!(ej["data"]["markdown"], serde_json::json!("# Ok"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave5c_studio_ipc_001_env_token_bound_strictly_to_trusted_gateway_target() {
+        let default_target =
+            parse_loopback_gateway_target(DEFAULT_GATEWAY_URL).expect("default target");
+        let localhost_default =
+            parse_loopback_gateway_target("http://localhost:8787").expect("localhost default");
+        let attacker_port =
+            parse_loopback_gateway_target("http://127.0.0.1:9999").expect("other port");
+        let ipv6_other = parse_loopback_gateway_target("http://[::1]:8787").expect("ipv6 target");
+        let secret = "athena-studio-secret-token-wave5c";
+
+        // Default trusted target receives env fallback
+        assert_eq!(
+            resolve_ipc_bearer_token(None, &default_target, None, Some(secret)).as_deref(),
+            Some(secret)
+        );
+        // Canonical alias `localhost:8787` resolves to identical `127.0.0.1:8787`
+        assert_eq!(
+            resolve_ipc_bearer_token(None, &localhost_default, None, Some(secret)).as_deref(),
+            Some(secret)
+        );
+        // Overridden loopback port or IPv6 host MUST NOT receive env fallback
+        assert_eq!(
+            resolve_ipc_bearer_token(None, &attacker_port, None, Some(secret)),
+            None
+        );
+        assert_eq!(
+            resolve_ipc_bearer_token(None, &ipv6_other, None, Some(secret)),
+            None
+        );
+        // When ATHENA_GATEWAY_URL points to custom port, ONLY that port gets the env token
+        assert_eq!(
+            resolve_ipc_bearer_token(
+                None,
+                &attacker_port,
+                Some("http://127.0.0.1:9999"),
+                Some(secret)
+            )
+            .as_deref(),
+            Some(secret)
+        );
+        assert_eq!(
+            resolve_ipc_bearer_token(
+                None,
+                &default_target,
+                Some("http://127.0.0.1:9999"),
+                Some(secret)
+            ),
+            None
+        );
+        // Explicit per-request bearer token still wins
+        assert_eq!(
+            resolve_ipc_bearer_token(Some("explicit"), &attacker_port, None, Some(secret))
+                .as_deref(),
+            Some("explicit")
+        );
     }
 }

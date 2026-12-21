@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::{Extension, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const A2UI_SPEC_VERSION: &str = "0.8";
@@ -38,10 +38,16 @@ pub const ALLOWED_A2UI_COMPONENTS: &[&str] = &[
     "Video",
 ];
 
+const MAX_A2UI_DEPTH: usize = 32;
+
 const FORBIDDEN_KEYS: &[&str] = &[
     "__proto__",
     "constructor",
     "prototype",
+    "__definegetter__",
+    "__definesetter__",
+    "__lookupgetter__",
+    "__lookupsetter__",
     "dangerouslysetinnerhtml",
     "innerhtml",
     "outerhtml",
@@ -132,8 +138,8 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
     let mut defined_ids: HashSet<String> = HashSet::new();
     let mut begin_roots: Vec<String> = Vec::new();
     let mut saw_surface_update = false;
-    let mut data_model = serde_json::Map::new();
-    let mut bound_components: Vec<(String, serde_json::Map<String, Value>)> = Vec::new();
+    let mut data_models: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
+    let mut bound_components: Vec<(String, String, serde_json::Map<String, Value>)> = Vec::new();
 
     for (idx, msg) in messages.iter().enumerate() {
         let Some(obj) = msg.as_object() else {
@@ -147,7 +153,7 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
             )));
         }
 
-        validate_value_safety(msg, false, false)?;
+        validate_value_safety(msg, false, false, 0)?;
 
         for (key, val) in obj {
             match key.as_str() {
@@ -217,7 +223,11 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
                                 )));
                             }
                             if let Some(props_obj) = comp_props.as_object() {
-                                bound_components.push((comp_type.clone(), props_obj.clone()));
+                                bound_components.push((
+                                    surface_id.to_owned(),
+                                    comp_type.clone(),
+                                    props_obj.clone(),
+                                ));
                             }
                         }
                     }
@@ -241,7 +251,8 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
                         ));
                     };
                     if let Some(entries) = contents_val.as_array() {
-                        apply_data_model_entries(&mut data_model, entries, 0);
+                        let dm_slot = data_models.entry(surface_id.to_owned()).or_default();
+                        apply_data_model_entries(dm_slot, entries, 0);
                     }
                 }
                 "beginRendering" | "BeginRendering" => {
@@ -298,8 +309,10 @@ pub fn validate_a2ui_messages(messages: &[Value]) -> GatewayResult<usize> {
         }
     }
 
-    for (comp_type, props) in &bound_components {
-        validate_component_bound_urls(comp_type, props, &data_model)?;
+    let empty_dm = serde_json::Map::new();
+    for (surf_id, comp_type, props) in &bound_components {
+        let dm = data_models.get(surf_id).unwrap_or(&empty_dm);
+        validate_component_bound_urls(comp_type, props, dm)?;
     }
 
     Ok(total_components)
@@ -352,21 +365,101 @@ fn has_inline_event_handler_attr(low: &str) -> bool {
     false
 }
 
+fn is_forbidden_event_or_proto_key(key: &str) -> bool {
+    let low = key.to_ascii_lowercase();
+    FORBIDDEN_KEYS.contains(&low.as_str())
+        || (low.starts_with("on") && low.len() > 2 && low.as_bytes()[2].is_ascii_alphabetic())
+}
+
+fn decode_basic_html_entities_once(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi_rel) = s[i + 1..].find(';').filter(|&r| r > 0 && r <= 10)
+        {
+            let ent = &s[i + 1..i + 1 + semi_rel];
+            let decoded_ch =
+                if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    match ent.to_ascii_lowercase().as_str() {
+                        "colon" => Some(':'),
+                        "tab" => Some('\t'),
+                        "newline" => Some('\n'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "amp" => Some('&'),
+                        _ => None,
+                    }
+                };
+            if let Some(ch) = decoded_ch {
+                out.push(ch);
+                i += semi_rel + 2;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_for_pattern_scan(s: &str) -> (String, String) {
+    let mut decoded = decode_basic_html_entities_once(s);
+    decoded = decode_basic_html_entities_once(&decoded);
+    let low = decoded.to_ascii_lowercase();
+    let compact: String = low
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    (low, compact)
+}
+
+fn is_safe_general_url(s: &str) -> bool {
+    let (_, compact) = normalize_for_pattern_scan(s);
+    if compact.is_empty()
+        || compact.starts_with('/')
+        || compact.starts_with('#')
+        || compact.starts_with('?')
+    {
+        return !compact.starts_with("//");
+    }
+    let delim_pos = compact.find(['/', '?', '#']).unwrap_or(compact.len());
+    if let Some(colon_pos) = compact[..delim_pos].find(':') {
+        let scheme = &compact[..colon_pos];
+        return matches!(scheme, "http" | "https");
+    }
+    true
+}
+
 fn validate_value_safety(
     value: &Value,
     in_data_model: bool,
     strict_field: bool,
+    depth: usize,
 ) -> GatewayResult<()> {
+    if depth > MAX_A2UI_DEPTH {
+        return Err(GatewayError::InvalidRequest(format!(
+            "A2UI payload nesting exceeds maximum depth ({MAX_A2UI_DEPTH})"
+        )));
+    }
     match value {
         Value::String(s) => {
-            let low = s.to_ascii_lowercase();
+            let (low, compact) = normalize_for_pattern_scan(s);
             let patterns = if in_data_model && !strict_field {
                 RAW_HTML_PATTERNS
             } else {
                 STRICT_PROP_PATTERNS
             };
             for pat in patterns {
-                if low.contains(pat) {
+                if low.contains(pat) || compact.contains(pat) {
                     return Err(GatewayError::Forbidden(format!(
                         "A2UI payload rejected due to forbidden HTML/script pattern `{pat}`"
                     )));
@@ -381,27 +474,31 @@ fn validate_value_safety(
         }
         Value::Array(arr) => {
             for item in arr {
-                validate_value_safety(item, in_data_model, strict_field)?;
+                validate_value_safety(item, in_data_model, strict_field, depth + 1)?;
             }
             Ok(())
         }
         Value::Object(map) => {
+            if in_data_model
+                && let Some(ek) = map.get("key").and_then(Value::as_str)
+                && is_forbidden_event_or_proto_key(ek)
+            {
+                return Err(GatewayError::Forbidden(format!(
+                    "A2UI dataModelUpdate rejected due to forbidden key `{ek}`"
+                )));
+            }
             let entry_key_is_url = in_data_model
                 && map
                     .get("key")
                     .and_then(Value::as_str)
                     .is_some_and(|ek| is_url_or_action_key(&ek.to_ascii_lowercase()));
             for (k, v) in map {
-                let low = k.to_ascii_lowercase();
-                if FORBIDDEN_KEYS.contains(&low.as_str())
-                    || (low.starts_with("on")
-                        && low.len() > 2
-                        && low.as_bytes()[2].is_ascii_alphabetic())
-                {
+                if is_forbidden_event_or_proto_key(k) {
                     return Err(GatewayError::Forbidden(format!(
                         "A2UI payload rejected due to forbidden key `{k}`"
                     )));
                 }
+                let low = k.to_ascii_lowercase();
                 let child_in_dm = in_data_model || low == "datamodelupdate";
                 let child_strict = if low == "surfaceupdate" {
                     true
@@ -415,7 +512,7 @@ fn validate_value_safety(
                 } else {
                     strict_field || is_url_or_action_key(&low)
                 };
-                validate_value_safety(v, child_in_dm, child_strict)?;
+                validate_value_safety(v, child_in_dm, child_strict, depth + 1)?;
             }
             Ok(())
         }
@@ -424,9 +521,9 @@ fn validate_value_safety(
 }
 
 fn validate_strict_string_safety(s: &str) -> GatewayResult<()> {
-    let low = s.to_ascii_lowercase();
+    let (low, compact) = normalize_for_pattern_scan(s);
     for pat in STRICT_PROP_PATTERNS {
-        if low.contains(pat) {
+        if low.contains(pat) || compact.contains(pat) {
             return Err(GatewayError::Forbidden(format!(
                 "A2UI bound URL/action rejected due to forbidden pattern `{pat}`"
             )));
@@ -478,7 +575,7 @@ fn apply_data_model_entries(
         let Some(key) = entry.get("key").and_then(Value::as_str) else {
             continue;
         };
-        if key.is_empty() || FORBIDDEN_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+        if key.is_empty() || is_forbidden_event_or_proto_key(key) {
             continue;
         }
         if let Some(s) = entry.get("valueString").and_then(Value::as_str) {
@@ -518,28 +615,87 @@ fn resolve_binding_value<'a>(
     cursor.as_str()
 }
 
+fn validate_bound_value_recursive(
+    comp_type: &str,
+    key_hint: &str,
+    val: &Value,
+    data_model: &serde_json::Map<String, Value>,
+    under_url_or_action: bool,
+    depth: usize,
+) -> GatewayResult<()> {
+    if depth > MAX_A2UI_DEPTH {
+        return Err(GatewayError::InvalidRequest(format!(
+            "A2UI component binding nesting exceeds maximum depth ({MAX_A2UI_DEPTH})"
+        )));
+    }
+    let key_low = key_hint.to_ascii_lowercase();
+    let is_url_ctx = under_url_or_action || is_url_or_action_key(&key_low);
+    if is_url_ctx && let Some(resolved) = resolve_binding_value(val, data_model) {
+        validate_strict_string_safety(resolved)?;
+        if comp_type == "Image" && matches!(key_low.as_str(), "url" | "src") {
+            let (_, compact) = normalize_for_pattern_scan(resolved);
+            if !is_safe_image_src(resolved) && !is_safe_image_src(&compact) {
+                return Err(GatewayError::Forbidden(
+                    "A2UI Image component resolved to an unsafe URL scheme".to_owned(),
+                ));
+            }
+        } else {
+            let is_strict_url_key = matches!(
+                key_low.as_str(),
+                "url" | "src" | "href" | "link" | "uri" | "endpoint" | "sourceurl" | "imageurl"
+            );
+            let (_, compact) = normalize_for_pattern_scan(resolved);
+            let starts_with_dangerous_scheme = [
+                "javascript:",
+                "vbscript:",
+                "data:",
+                "file:",
+                "blob:",
+                "filesystem:",
+                "ftp:",
+                "gopher:",
+                "jar:",
+            ]
+            .iter()
+            .any(|p| compact.starts_with(p));
+            if (is_strict_url_key && !is_safe_general_url(resolved)) || starts_with_dangerous_scheme
+            {
+                return Err(GatewayError::Forbidden(format!(
+                    "A2UI `{key_hint}` resolved to a disallowed URL scheme"
+                )));
+            }
+        }
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                validate_bound_value_recursive(comp_type, k, v, data_model, is_url_ctx, depth + 1)?;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                validate_bound_value_recursive(
+                    comp_type,
+                    key_hint,
+                    item,
+                    data_model,
+                    is_url_ctx,
+                    depth + 1,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_component_bound_urls(
     comp_type: &str,
     props: &serde_json::Map<String, Value>,
     data_model: &serde_json::Map<String, Value>,
 ) -> GatewayResult<()> {
     for (prop_k, prop_v) in props {
-        let low = prop_k.to_ascii_lowercase();
-        if !is_url_or_action_key(&low) {
-            continue;
-        }
-        if let Some(resolved) = resolve_binding_value(prop_v, data_model) {
-            validate_strict_string_safety(resolved)?;
-        }
-    }
-    if comp_type == "Image"
-        && let Some(raw_url_val) = props.get("url").or_else(|| props.get("src"))
-        && let Some(resolved) = resolve_binding_value(raw_url_val, data_model)
-        && !is_safe_image_src(resolved)
-    {
-        return Err(GatewayError::Forbidden(
-            "A2UI Image component resolved to an unsafe URL scheme".to_owned(),
-        ));
+        validate_bound_value_recursive(comp_type, prop_k, prop_v, data_model, false, 0)?;
     }
     Ok(())
 }
@@ -657,11 +813,38 @@ pub async fn handle_a2ui_surface(
     Extension(tenant): Extension<AuthenticatedTenant>,
     Json(req): Json<A2uiSurfaceRequest>,
 ) -> GatewayResult<Json<A2uiSurfaceResponse>> {
+    let explicit_surface_id = req.surface_id.is_some();
     let surface_id = req
         .surface_id
         .unwrap_or_else(|| "athena-surface-1".to_owned());
+    validate_identifier(&surface_id, "surfaceId")?;
 
     if let Some(messages) = req.messages {
+        if explicit_surface_id {
+            for msg in &messages {
+                if let Some(obj) = msg.as_object() {
+                    for (k, v) in obj {
+                        if matches!(
+                            k.as_str(),
+                            "surfaceUpdate"
+                                | "SurfaceUpdate"
+                                | "dataModelUpdate"
+                                | "DataModelUpdate"
+                                | "beginRendering"
+                                | "BeginRendering"
+                                | "deleteSurface"
+                                | "DeleteSurface"
+                        ) && let Some(msg_sid) = v.get("surfaceId").and_then(Value::as_str)
+                            && msg_sid != surface_id
+                        {
+                            return Err(GatewayError::InvalidRequest(format!(
+                                "A2UI message `{k}` surfaceId `{msg_sid}` does not match request surfaceId `{surface_id}`"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
         let count = validate_a2ui_messages(&messages)?;
         return Ok(Json(A2uiSurfaceResponse {
             success: true,

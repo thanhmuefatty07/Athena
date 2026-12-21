@@ -848,7 +848,7 @@ async fn cleanup_cdp_context(
 // Zero-TOCTOU Ephemeral Loopback SSRF-Pinning HTTP & HTTPS CONNECT Proxy
 // ---------------------------------------------------------------------------
 
-struct EphemeralSsrfProxy {
+pub(crate) struct EphemeralSsrfProxy {
     addr: SocketAddr,
     block_nonce: String,
     shutdown: athena_mcp::CancellationToken,
@@ -857,7 +857,7 @@ struct EphemeralSsrfProxy {
 
 impl EphemeralSsrfProxy {
     #[allow(clippy::too_many_arguments)]
-    async fn start(
+    pub(crate) async fn start(
         ssrf_policy: SsrfPolicy,
         blocked_ports: HashSet<u16>,
         gated_hosts: Option<Arc<ZeroBypassAcquirer>>,
@@ -929,7 +929,7 @@ impl EphemeralSsrfProxy {
         })
     }
 
-    fn addr(&self) -> SocketAddr {
+    pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
     }
 

@@ -566,6 +566,7 @@ async fn run_browser_driver_async(
     url: &str,
     out_dir: &Path,
     milestone_lighthouse: bool,
+    proxy_server: Option<std::net::SocketAddr>,
     timeout: Duration,
 ) -> GatewayResult<Value> {
     let out_owned = out_dir.to_path_buf();
@@ -585,6 +586,9 @@ async fn run_browser_driver_async(
         .kill_on_drop(true);
     if milestone_lighthouse {
         cmd.arg("--milestone-lighthouse");
+    }
+    if let Some(proxy_addr) = proxy_server {
+        cmd.arg("--proxy-server").arg(proxy_addr.to_string());
     }
     #[cfg(unix)]
     {
@@ -1132,14 +1136,35 @@ async fn execute_qa_run_for_tenant(
             }
             let lighthouse = req.milestone_lighthouse && iter_idx == max_iterations;
 
+            let ssrf_proxy = if let Some(gw_state) = state {
+                let proxy = crate::tier2_cdp::EphemeralSsrfProxy::start(
+                    gw_state.engine.ssrf_policy().clone(),
+                    std::collections::HashSet::new(),
+                    gw_state.engine.acquirer(),
+                    std::sync::Arc::new(athena_net::ip_policy::BoundedDnsCache::default()),
+                    std::sync::Arc::new(crate::tier2_cdp::Tier2ProxyTelemetry::default()),
+                    std::sync::Arc::new(crate::tier2_cdp::Tier2ProxyTelemetry::default()),
+                    gw_state.engine.budget().max_html_bytes.max(64 * 1024),
+                    tokio::time::Instant::now() + BROWSER_DRIVER_TIMEOUT + Duration::from_secs(5),
+                )
+                .await?;
+                Some(proxy)
+            } else {
+                None
+            };
+            let proxy_addr = ssrf_proxy.as_ref().map(|p| p.addr());
+
             let capture_val = run_browser_driver_async(
                 driver_path,
                 &target_url,
                 &iter_out,
                 lighthouse,
+                proxy_addr,
                 BROWSER_DRIVER_TIMEOUT,
             )
-            .await?;
+            .await;
+            drop(ssrf_proxy);
+            let capture_val = capture_val?;
 
             let axe_cs = capture_val
                 .pointer("/a11y/critical_serious_count")

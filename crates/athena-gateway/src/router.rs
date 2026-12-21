@@ -1613,6 +1613,10 @@ impl TieredAcquisitionRouter {
 }
 
 impl PageFetcher for TieredAcquisitionRouter {
+    fn acquirer(&self) -> Option<Arc<ZeroBypassAcquirer>> {
+        Some(Arc::clone(&self.acquirer))
+    }
+
     fn resolve_dns<'a>(
         &'a self,
         host: &'a str,

@@ -37,6 +37,7 @@ pub const MAX_CRAWL_CONCURRENCY: usize = 8;
 pub const DEFAULT_CRAWL_CONCURRENCY: usize = 4;
 
 pub const MAX_CRAWL_JOBS: usize = 256;
+pub const DEFAULT_MAX_CRAWL_JOBS_PER_TENANT: usize = 64;
 pub const DEFAULT_CRAWL_JOB_TTL_SECS: u64 = 3_600;
 pub const MAX_CRAWL_STORE_BYTES: usize = 128 * 1024 * 1024;
 
@@ -230,8 +231,10 @@ pub struct AsyncCrawlParams {
 pub struct CrawlJobStoreConfig {
     pub jobs_dir: Option<PathBuf>,
     pub max_jobs: usize,
+    pub max_jobs_per_tenant: Option<usize>,
     pub ttl: Duration,
     pub max_total_bytes: usize,
+    pub max_total_bytes_per_tenant: Option<usize>,
     pub webhook_ssrf_policy: SsrfPolicy,
     pub webhook_timeout: Duration,
     pub default_webhook_secret: Vec<u8>,
@@ -242,8 +245,13 @@ impl std::fmt::Debug for CrawlJobStoreConfig {
         f.debug_struct("CrawlJobStoreConfig")
             .field("jobs_dir", &self.jobs_dir)
             .field("max_jobs", &self.max_jobs)
+            .field("max_jobs_per_tenant", &self.max_jobs_per_tenant)
             .field("ttl", &self.ttl)
             .field("max_total_bytes", &self.max_total_bytes)
+            .field(
+                "max_total_bytes_per_tenant",
+                &self.max_total_bytes_per_tenant,
+            )
             .field("webhook_ssrf_policy", &self.webhook_ssrf_policy)
             .field("webhook_timeout", &self.webhook_timeout)
             .field(
@@ -261,8 +269,10 @@ impl Default for CrawlJobStoreConfig {
         Self {
             jobs_dir: None,
             max_jobs: MAX_CRAWL_JOBS,
+            max_jobs_per_tenant: None,
             ttl: Duration::from_secs(DEFAULT_CRAWL_JOB_TTL_SECS),
             max_total_bytes: MAX_CRAWL_STORE_BYTES,
+            max_total_bytes_per_tenant: None,
             webhook_ssrf_policy: SsrfPolicy::strict(),
             webhook_timeout: Duration::from_millis(DEFAULT_WEBHOOK_TIMEOUT_MS),
             default_webhook_secret: secret.to_vec(),
@@ -1071,6 +1081,29 @@ impl CrawlJobManager {
     }
 
     #[inline]
+    fn effective_max_jobs_per_tenant(&self) -> usize {
+        let max_jobs = self.config.max_jobs.max(1);
+        match self.config.max_jobs_per_tenant {
+            Some(v) => v.max(1).min(max_jobs),
+            None if max_jobs > 1 => max_jobs
+                .saturating_sub(1)
+                .clamp(1, DEFAULT_MAX_CRAWL_JOBS_PER_TENANT),
+            None => 1,
+        }
+    }
+
+    #[inline]
+    fn effective_max_bytes_per_tenant(&self) -> usize {
+        let max_bytes = self.effective_max_total_bytes();
+        let max_jobs = self.config.max_jobs.max(1);
+        match self.config.max_total_bytes_per_tenant {
+            Some(v) => v.max(1).min(max_bytes),
+            None if max_jobs > 1 => (max_bytes / 2).max(1),
+            None => max_bytes,
+        }
+    }
+
+    #[inline]
     fn effective_ttl_ms(&self) -> u64 {
         u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX)
     }
@@ -1240,10 +1273,55 @@ impl CrawlJobManager {
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let evicted = self.sweep_and_evict_locked(&mut guard, approx_bytes, None);
+            let mut evicted = self.sweep_and_evict_locked(&mut guard, approx_bytes, None);
             let max_jobs = self.config.max_jobs.max(1);
             let max_bytes = self.effective_max_total_bytes();
-            let res = if guard.jobs.len() >= max_jobs {
+            let max_tenant_jobs = self.effective_max_jobs_per_tenant();
+            let max_tenant_bytes = self.effective_max_bytes_per_tenant();
+
+            // Evict this tenant's oldest terminal jobs first if it would exceed per-tenant quota.
+            let tenant_usage = |g: &CrawlStoreInner| -> (usize, usize) {
+                g.jobs
+                    .values()
+                    .filter(|rec| rec.job.tenant_id == tenant_id)
+                    .fold((0usize, 0usize), |(c, b), rec| {
+                        (c + 1, b.saturating_add(rec.approx_bytes))
+                    })
+            };
+            loop {
+                let (tc, tb) = tenant_usage(&guard);
+                if tc < max_tenant_jobs && tb.saturating_add(approx_bytes) <= max_tenant_bytes {
+                    break;
+                }
+                let victim = guard
+                    .order
+                    .iter()
+                    .find(|vid| {
+                        guard.jobs.get(*vid).is_some_and(|rec| {
+                            rec.job.tenant_id == tenant_id && rec.job.status.is_terminal()
+                        })
+                    })
+                    .cloned();
+                let Some(vid) = victim else {
+                    break;
+                };
+                if let Some(removed) = guard.jobs.remove(&vid) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
+                    evicted.push(vid.clone());
+                }
+                guard.order.retain(|x| x != &vid);
+            }
+            let (tenant_jobs, tenant_bytes) = tenant_usage(&guard);
+
+            let res = if tenant_jobs >= max_tenant_jobs {
+                Err(GatewayError::PayloadTooLarge(format!(
+                    "crawl job per-tenant capacity ({max_tenant_jobs} jobs) reached"
+                )))
+            } else if tenant_bytes.saturating_add(approx_bytes) > max_tenant_bytes {
+                Err(GatewayError::PayloadTooLarge(format!(
+                    "crawl job per-tenant byte capacity ({max_tenant_bytes} bytes) exhausted"
+                )))
+            } else if guard.jobs.len() >= max_jobs {
                 Err(GatewayError::PayloadTooLarge(format!(
                     "crawl job store at capacity ({} active jobs)",
                     self.config.max_jobs
