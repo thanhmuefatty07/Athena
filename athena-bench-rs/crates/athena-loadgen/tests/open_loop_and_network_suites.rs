@@ -501,3 +501,44 @@ async fn singleflight_survival_probe_20x_multicore_no_lost_wakeup_deadlock() {
         assert_eq!(probe.candidate_survival_rate, 1.0);
     }
 }
+
+#[tokio::test]
+async fn wave1_a3_open_loop_pacer_accounts_all_scheduled_and_includes_queue_wait() {
+    use athena_loadgen::pacer::{ArrivalSchedule, OpenLoopPacer, RequestMeasurement};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Schedule 6 arrivals at 0, 5, 10, 15, 20, 25 ms with max_in_flight=1 and 30 ms service each.
+    // Request 0..5 MUST accumulate queue wait measured from scheduled arrival (NOT processing start!).
+    let sched = Arc::new(ArrivalSchedule {
+        process: ArrivalProcess::Poisson { rate_rps: 200.0 },
+        seed: 20261221,
+        stream: 1,
+        offsets: (0..6).map(|i| Duration::from_millis(i * 5)).collect(),
+        interarrival_cv: 0.0,
+    });
+    let report = OpenLoopPacer::run_schedule(sched, 1, |idx| async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        RequestMeasurement {
+            bytes_tx: 16,
+            bytes_rx: 32,
+            ok: idx != 4, // 1 intentional failure
+        }
+    })
+    .await
+    .expect("pacer run_schedule");
+
+    assert_eq!(report.total_requests, 6, "all scheduled requests accounted");
+    assert_eq!(report.error_count, 1, "failed request counted");
+    assert!(
+        report.max_queue_delay_us >= 100_000,
+        "last request must include queue wait >= 100ms from scheduled time, got {}us",
+        report.max_queue_delay_us
+    );
+    assert!(
+        report.total_p99_us >= report.service_p99_us + 90_000.0,
+        "coordinated-omission total_p99 ({:.1}us) must include queue wait above service_p99 ({:.1}us)",
+        report.total_p99_us,
+        report.service_p99_us
+    );
+}

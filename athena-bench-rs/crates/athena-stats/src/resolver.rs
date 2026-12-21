@@ -411,6 +411,7 @@ pub fn decision_owns_metric(item_id: &str, metric_id: &str) -> bool {
                 || m.contains("math")
                 || m.contains("cdm")
                 || m.contains("code_10lang")
+                || m == "code_zero_error_closure"
         }
         "H07" => {
             m.contains("network")
@@ -473,6 +474,15 @@ pub fn decision_owns_metric(item_id: &str, metric_id: &str) -> bool {
                 || m.contains("tco")
                 || m.contains("grounded_answer")
                 || m.contains("whole_path")
+        }
+        id if LANGUAGE_PANEL_IDS.contains(&id)
+            || INTERACTION_IDS.contains(&id)
+            || LIBRARY_EDGE_IDS.contains(&id) =>
+        {
+            let prefix = id.to_ascii_lowercase().replace('-', "_");
+            m == prefix
+                || m.starts_with(&format!("{prefix}_"))
+                || m.starts_with(&format!("{prefix}."))
         }
         _ => false,
     }
