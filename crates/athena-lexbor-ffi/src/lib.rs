@@ -164,7 +164,18 @@ mod native {
     ) -> CoreResult<LexborOwnedBytes> {
         let mut out_ptr: *mut u8 = ptr::null_mut();
         let mut out_len: usize = 0;
-        let (ct_ptr, ct_len) = match content_type {
+        let formatted_ct = content_type.map(|ct| {
+            let trimmed = ct.trim();
+            if trimmed
+                .get(..13)
+                .is_some_and(|p| p.eq_ignore_ascii_case("content-type:"))
+            {
+                format!("{trimmed}\r\n")
+            } else {
+                format!("Content-Type: {trimmed}\r\n")
+            }
+        });
+        let (ct_ptr, ct_len) = match formatted_ct.as_deref() {
             Some(ct) => (ct.as_ptr(), ct.len()),
             None => (ptr::null(), 0),
         };

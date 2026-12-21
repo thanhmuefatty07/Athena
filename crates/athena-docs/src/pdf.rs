@@ -135,7 +135,7 @@ fn tokenize_cmap(text: &str) -> Vec<String> {
             continue;
         }
         if b == b'%' {
-            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -1344,7 +1344,7 @@ fn extract_xref_section_dict(section: &[u8]) -> Option<&[u8]> {
                 if rest[cursor..].starts_with(b"%%EOF") {
                     return None;
                 }
-                while cursor < scan_end && rest[cursor] != b'\n' && rest[cursor] != b'\n' {
+                while cursor < scan_end && rest[cursor] != b'\n' && rest[cursor] != b'\r' {
                     cursor += 1;
                 }
                 continue;
@@ -1400,7 +1400,7 @@ fn extract_leading_pdf_dict(slice: &[u8]) -> Option<&[u8]> {
             continue;
         }
         if slice[i] == b'%' {
-            while i < limit && slice[i] != b'\n' && slice[i] != b'\n' {
+            while i < limit && slice[i] != b'\n' && slice[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -1429,7 +1429,7 @@ fn extract_leading_pdf_dict(slice: &[u8]) -> Option<&[u8]> {
             continue;
         }
         if b == b'%' {
-            while i < limit && slice[i] != b'\n' && slice[i] != b'\n' {
+            while i < limit && slice[i] != b'\n' && slice[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -1481,7 +1481,7 @@ fn find_top_level_pdf_dict_key<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8
             continue;
         }
         if b == b'%' {
-            while i < end && dict[i] != b'\n' && dict[i] != b'\n' {
+            while i < end && dict[i] != b'\n' && dict[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -1522,7 +1522,7 @@ fn parse_leading_usize(slice: &[u8]) -> Option<usize> {
             continue;
         }
         if slice[i] == b'%' {
-            while i < slice.len() && slice[i] != b'\n' && slice[i] != b'\n' {
+            while i < slice.len() && slice[i] != b'\n' && slice[i] != b'\r' {
                 i += 1;
             }
             continue;

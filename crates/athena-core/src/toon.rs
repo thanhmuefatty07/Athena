@@ -27,7 +27,17 @@ pub enum ToonValue {
 
 impl ToonValue {
     /// Converts a [`serde_json::Value`] into a [`ToonValue`].
+    pub const MAX_TOON_DEPTH: usize = 64;
+    pub const MAX_TOON_NODES: usize = 250_000;
+
     pub fn from_json(value: &JsonValue) -> Self {
+        Self::from_json_depth(value, 0)
+    }
+
+    fn from_json_depth(value: &JsonValue, depth: usize) -> Self {
+        if depth > Self::MAX_TOON_DEPTH {
+            return Self::Null;
+        }
         match value {
             JsonValue::Null => Self::Null,
             JsonValue::Bool(b) => Self::Bool(*b),
@@ -47,10 +57,14 @@ impl ToonValue {
                 }
             }
             JsonValue::String(s) => Self::String(s.clone()),
-            JsonValue::Array(arr) => Self::Array(arr.iter().map(Self::from_json).collect()),
+            JsonValue::Array(arr) => Self::Array(
+                arr.iter()
+                    .map(|v| Self::from_json_depth(v, depth + 1))
+                    .collect(),
+            ),
             JsonValue::Object(map) => Self::Object(
                 map.iter()
-                    .map(|(k, v)| (k.clone(), Self::from_json(v)))
+                    .map(|(k, v)| (k.clone(), Self::from_json_depth(v, depth + 1)))
                     .collect(),
             ),
         }
@@ -58,6 +72,13 @@ impl ToonValue {
 
     /// Converts a [`ToonValue`] back into a [`serde_json::Value`].
     pub fn to_json(&self) -> JsonValue {
+        self.to_json_depth(0)
+    }
+
+    fn to_json_depth(&self, depth: usize) -> JsonValue {
+        if depth > Self::MAX_TOON_DEPTH {
+            return JsonValue::Null;
+        }
         match self {
             Self::Null => JsonValue::Null,
             Self::Bool(b) => JsonValue::Bool(*b),
@@ -66,11 +87,13 @@ impl ToonValue {
                 .map(JsonValue::Number)
                 .unwrap_or(JsonValue::Null),
             Self::String(s) => JsonValue::String(s.clone()),
-            Self::Array(arr) => JsonValue::Array(arr.iter().map(Self::to_json).collect()),
+            Self::Array(arr) => {
+                JsonValue::Array(arr.iter().map(|v| v.to_json_depth(depth + 1)).collect())
+            }
             Self::Object(entries) => {
                 let mut map = JsonMap::with_capacity(entries.len());
                 for (k, v) in entries {
-                    map.insert(k.clone(), v.to_json());
+                    map.insert(k.clone(), v.to_json_depth(depth + 1));
                 }
                 JsonValue::Object(map)
             }
@@ -298,6 +321,17 @@ fn encode_root(value: &ToonValue, out: &mut String, max_bytes: usize) -> CoreRes
     }
 }
 
+fn check_toon_depth(depth: usize) -> CoreResult<()> {
+    if depth > ToonValue::MAX_TOON_DEPTH {
+        return Err(CoreError::BudgetExceeded {
+            resource: "toon_depth",
+            limit: ToonValue::MAX_TOON_DEPTH,
+            observed: depth,
+        });
+    }
+    Ok(())
+}
+
 fn encode_field(
     key: &str,
     value: &ToonValue,
@@ -305,6 +339,7 @@ fn encode_field(
     out: &mut String,
     max_bytes: usize,
 ) -> CoreResult<()> {
+    check_toon_depth(depth)?;
     match value {
         ToonValue::Array(items) => encode_array(Some(key), items, depth, out, max_bytes),
         ToonValue::Object(children) => {
@@ -334,6 +369,7 @@ fn encode_array(
     out: &mut String,
     max_bytes: usize,
 ) -> CoreResult<()> {
+    check_toon_depth(depth)?;
     push_newline(out, max_bytes)?;
     push_indent(out, depth, max_bytes)?;
     if let Some(k) = key {
@@ -395,6 +431,7 @@ fn encode_list_item(
     out: &mut String,
     max_bytes: usize,
 ) -> CoreResult<()> {
+    check_toon_depth(depth)?;
     match item {
         ToonValue::Object(fields) => {
             if fields.is_empty() {
@@ -534,9 +571,11 @@ pub fn decode_toon(input: &str) -> CoreResult<ToonValue> {
                 spaces
             )));
         }
+        let depth = spaces / 2;
+        check_toon_depth(depth)?;
         lines.push(Line {
             no: idx + 1,
-            depth: spaces / 2,
+            depth,
             text: raw_line[spaces..].trim_end(),
         });
     }
@@ -586,6 +625,7 @@ fn parse_object_block(
     pos: &mut usize,
     expected_depth: usize,
 ) -> CoreResult<Vec<(String, ToonValue)>> {
+    check_toon_depth(expected_depth)?;
     let mut entries = Vec::new();
     while *pos < lines.len() {
         let line = lines[*pos];
@@ -675,6 +715,7 @@ fn parse_header_or_field(
     pos: &mut usize,
     depth: usize,
 ) -> CoreResult<(Option<String>, ToonValue)> {
+    check_toon_depth(depth)?;
     let line = lines[*pos];
     *pos += 1;
     let (kind, rhs) = parse_header_prefix(line.text, line.no)?;
@@ -714,7 +755,13 @@ fn parse_array_body(
                 "tabular header at line {header_line_no} must not have inline values"
             )));
         }
-        let mut rows = Vec::with_capacity(count);
+        let remaining = lines.len().saturating_sub(*pos);
+        if count > remaining || count > ToonValue::MAX_TOON_NODES {
+            return Err(CoreError::ParseError(format!(
+                "tabular array at line {header_line_no} declared [{count}] rows, only {remaining} lines remain"
+            )));
+        }
+        let mut rows = Vec::with_capacity(count.min(4096));
         for row_idx in 0..count {
             if *pos >= lines.len() || lines[*pos].depth != depth + 1 {
                 return Err(CoreError::ParseError(format!(
@@ -753,14 +800,27 @@ fn parse_array_body(
                 parts.len()
             )));
         }
-        let mut items = Vec::with_capacity(count);
+        if count > ToonValue::MAX_TOON_NODES {
+            return Err(CoreError::BudgetExceeded {
+                resource: "toon_array_len",
+                limit: ToonValue::MAX_TOON_NODES,
+                observed: count,
+            });
+        }
+        let mut items = Vec::with_capacity(count.min(parts.len()).min(4096));
         for p in parts {
             items.push(parse_scalar_token(p.trim(), header_line_no)?);
         }
         return Ok(ToonValue::Array(items));
     }
 
-    let mut items = Vec::with_capacity(count);
+    let remaining = lines.len().saturating_sub(*pos);
+    if count > remaining || count > ToonValue::MAX_TOON_NODES {
+        return Err(CoreError::ParseError(format!(
+            "list array at line {header_line_no} declared [{count}] items, only {remaining} lines remain"
+        )));
+    }
+    let mut items = Vec::with_capacity(count.min(4096));
     for idx in 0..count {
         if *pos >= lines.len() || lines[*pos].depth != depth + 1 {
             return Err(CoreError::ParseError(format!(
@@ -780,6 +840,7 @@ fn parse_array_body(
 }
 
 fn parse_list_item(lines: &[Line<'_>], pos: &mut usize, depth: usize) -> CoreResult<ToonValue> {
+    check_toon_depth(depth)?;
     let line = lines[*pos];
     *pos += 1;
     if line.text == "-" {

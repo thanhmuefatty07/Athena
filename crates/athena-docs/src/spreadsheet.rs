@@ -599,7 +599,12 @@ fn prevalidate_ods_repeat_budget_and_hidden(
                     _ => {}
                 }
             }
-            Err(_) => break,
+            Err(e) => {
+                return Err(DocsError::MalformedDocument {
+                    format: "ods",
+                    detail: format!("ODS content.xml parse error: {e}"),
+                });
+            }
             _ => {}
         }
     }
@@ -629,7 +634,11 @@ fn collect_ods_table_styles(
             Ok(Event::Start(ref e)) => {
                 depth += 1;
                 if depth > budget.max_xml_depth {
-                    break;
+                    return Err(DocsError::BudgetExceeded {
+                        resource: "ods_style_xml_depth",
+                        limit: budget.max_xml_depth,
+                        observed: depth,
+                    });
                 }
                 match e.local_name().as_ref() {
                     "style" => {
@@ -675,7 +684,12 @@ fn collect_ods_table_styles(
                     cur_style = None;
                 }
             }
-            Err(_) => break,
+            Err(e) => {
+                return Err(DocsError::MalformedDocument {
+                    format: "ods",
+                    detail: format!("ODS styles.xml parse error: {e}"),
+                });
+            }
             _ => {}
         }
     }

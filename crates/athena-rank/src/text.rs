@@ -9,6 +9,9 @@ use unicode_normalization::UnicodeNormalization;
 /// Maximum unique query terms retained by sparse `SRC-RANK-001` rankers.
 pub const DEFAULT_MAX_QUERY_TERMS: usize = 64;
 
+/// Hard upper bound on caller-supplied `max_query_terms` (`SRC-RANK-001-RESIDUAL`).
+pub const MAX_QUERY_TERMS_HARD: usize = 256;
+
 /// Returns `true` if `c` is a Unicode combining mark that should stay attached to its base token.
 #[inline]
 pub fn is_combining_mark_char(c: char) -> bool {
@@ -317,7 +320,7 @@ pub fn extract_query_terms(
     max_terms: usize,
     include_compounds: bool,
 ) -> (Vec<String>, AHashMap<String, usize>) {
-    let cap = max_terms.max(1);
+    let cap = max_terms.clamp(1, MAX_QUERY_TERMS_HARD);
     let mut terms = Vec::<String>::new();
     let mut term_map = AHashMap::<String, usize>::new();
 

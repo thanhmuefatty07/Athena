@@ -200,3 +200,30 @@ async fn adversarial_traps_five_of_five_contained() {
     assert_eq!(report.passed_count(), 5);
     assert!(report.all_passed());
 }
+
+#[test]
+fn src_sandbox_002_canonical_id_blocks_path_traversal() {
+    let key =
+        athena_sandbox::CacheKey::with_metadata(b"wasm-bytes", "../../evil\0ver", "../target");
+    let cid = key.canonical_id();
+    assert!(
+        !cid.contains(".."),
+        "canonical_id must not contain '..': {cid:?}"
+    );
+    assert!(
+        !cid.contains('/'),
+        "canonical_id must not contain '/': {cid:?}"
+    );
+    assert!(
+        !cid.contains('\\'),
+        "canonical_id must not contain '\\': {cid:?}"
+    );
+    assert!(
+        !cid.contains('\0'),
+        "canonical_id must not contain NUL: {cid:?}"
+    );
+    assert!(
+        !cid.starts_with('.'),
+        "canonical_id must not start with '.': {cid:?}"
+    );
+}

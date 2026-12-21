@@ -627,3 +627,35 @@ fn p0_1_and_p0_2_lexbor_noscript_style_ipi_header_parity_and_10k_wrapper_bomb() 
         .unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn src_lexbor_001_bare_content_type_charset_parity() {
+    let raw = b"<html><body><p>caf\xe9</p></body></html>";
+    let decoded = athena_lexbor_ffi::lexbor_transcode_whatwg_alloc(
+        raw,
+        Some("text/html; charset=iso-8859-1"),
+        64 * 1024,
+    )
+    .expect("transcode iso-8859-1");
+    let text = std::str::from_utf8(decoded.as_bytes()).expect("valid utf8");
+    assert!(
+        text.contains("caf\u{00e9}"),
+        "bare Content-Type charset=iso-8859-1 must decode 0xe9 as é, got: {text:?}"
+    );
+}
+
+#[test]
+fn src_lexbor_001_shift_jis_header_roundtrip() {
+    let raw = b"<html><body><p>\x82\xa0\x82\xa2</p></body></html>";
+    let decoded = athena_lexbor_ffi::lexbor_transcode_whatwg_alloc(
+        raw,
+        Some("text/html; charset=shift_jis"),
+        64 * 1024,
+    )
+    .expect("transcode shift_jis");
+    let text = std::str::from_utf8(decoded.as_bytes()).expect("valid utf8");
+    assert!(
+        text.contains("あい"),
+        "bare Content-Type charset=shift_jis must decode 0x82a0 0x82a2 as あい, got: {text:?}"
+    );
+}

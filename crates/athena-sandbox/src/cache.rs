@@ -45,9 +45,29 @@ impl CacheKey {
 
     /// Stable filename/lookup identifier (`<blake3>_wt<ver>_<triple>`).
     pub fn canonical_id(&self) -> String {
-        let safe_ver = self.wasmtime_version.replace(['/', '\\', ' '], "_");
-        let safe_triple = self.target_triple.replace(['/', '\\', ' '], "_");
-        format!("{}_wt{}_{}", self.wasm_blake3_hex, safe_ver, safe_triple)
+        fn sanitize_segment(raw: &str) -> String {
+            let mut out = String::with_capacity(raw.len());
+            for ch in raw.chars() {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                    out.push(ch);
+                } else {
+                    out.push('_');
+                }
+            }
+            while out.contains("..") {
+                out = out.replace("..", "_");
+            }
+            let trimmed = out.trim_start_matches('.');
+            if trimmed.is_empty() {
+                "unknown".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        let safe_hash = sanitize_segment(&self.wasm_blake3_hex);
+        let safe_ver = sanitize_segment(&self.wasmtime_version);
+        let safe_triple = sanitize_segment(&self.target_triple);
+        format!("{safe_hash}_wt{safe_ver}_{safe_triple}")
     }
 
     /// Path for the `.cwasm` AOT precompiled artifact inside `cache_dir`.
@@ -179,15 +199,50 @@ impl<T: 'static> ComponentCache<T> {
             .precompile_component(wasm_bytes)
             .map_err(|e| SandboxError::Cache(format!("precompile_component: {e}")))?;
 
-        let tmp = dir.join(format!(
-            ".{}.tmp.{}",
-            key.canonical_id(),
-            std::process::id()
-        ));
-        std::fs::write(&tmp, &precompiled)
-            .map_err(|e| SandboxError::Cache(format!("write {}: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, &target)
-            .map_err(|e| SandboxError::Cache(format!("rename {}: {e}", target.display())))?;
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut attempt = 0u32;
+        let tmp = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!(
+                ".{}.tmp.{}.{}",
+                key.canonical_id(),
+                std::process::id(),
+                seq
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    if let Err(e) = f.write_all(&precompiled) {
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(SandboxError::Cache(format!(
+                            "write {}: {e}",
+                            candidate.display()
+                        )));
+                    }
+                    break candidate;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                }
+                Err(e) => {
+                    return Err(SandboxError::Cache(format!(
+                        "create temp {}: {e}",
+                        candidate.display()
+                    )));
+                }
+            }
+        };
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SandboxError::Cache(format!(
+                "rename {}: {e}",
+                target.display()
+            )));
+        }
         self.cwasm_written.fetch_add(1, Ordering::Relaxed);
         Ok(target)
     }

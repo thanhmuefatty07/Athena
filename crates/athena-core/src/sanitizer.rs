@@ -372,141 +372,151 @@ impl SanitizerContext {
         self.parse_css_block(&decoded);
     }
 
-    fn parse_css_block(&mut self, css: &str) {
-        let bytes = css.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let header_start = i;
-            let mut brace_pos = None;
-            let mut semi_pos = None;
-            let mut quote = 0u8;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if quote != 0 {
-                    if b == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
-                        continue;
-                    }
-                    if b == quote {
-                        quote = 0;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if b == b'"' || b == b'\'' {
-                    quote = b;
-                } else if b == b'{' {
-                    brace_pos = Some(i);
-                    break;
-                } else if b == b';' {
-                    semi_pos = Some(i);
-                    break;
-                }
-                i += 1;
-            }
-            if semi_pos.is_some() {
-                i += 1;
+    fn parse_css_block(&mut self, root_css: &str) {
+        const MAX_CSS_NESTING_DEPTH: usize = 16;
+        let mut work = vec![(root_css, 0usize)];
+        while let Some((css, nest_depth)) = work.pop() {
+            if nest_depth > MAX_CSS_NESTING_DEPTH {
                 continue;
             }
-            let Some(open_b) = brace_pos else {
-                break;
-            };
-            let header = css[header_start..open_b].trim();
-            let block_start = open_b + 1;
-            let mut depth = 1usize;
-            i = block_start;
-            quote = 0;
-            while i < bytes.len() && depth > 0 {
-                let b = bytes[i];
-                if quote != 0 {
-                    if b == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
+            let bytes = css.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                let header_start = i;
+                let mut brace_pos = None;
+                let mut semi_pos = None;
+                let mut quote = 0u8;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if quote != 0 {
+                        if b == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if b == quote {
+                            quote = 0;
+                        }
+                        i += 1;
                         continue;
                     }
-                    if b == quote {
-                        quote = 0;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if b == b'"' || b == b'\'' {
-                    quote = b;
-                } else if b == b'{' {
-                    depth += 1;
-                } else if b == b'}' {
-                    depth -= 1;
-                    if depth == 0 {
+                    if b == b'"' || b == b'\'' {
+                        quote = b;
+                    } else if b == b'{' {
+                        brace_pos = Some(i);
+                        break;
+                    } else if b == b';' {
+                        semi_pos = Some(i);
                         break;
                     }
+                    i += 1;
                 }
-                i += 1;
-            }
-            let block_end = i.min(bytes.len());
-            if i < bytes.len() && bytes[i] == b'}' {
-                i += 1;
-            }
-            let body = &css[block_start..block_end];
-
-            if header.starts_with('@') {
-                if let Some(rest) = header.strip_prefix("@media") {
-                    let cond = rest.trim();
-                    if cond.is_empty() || cond == "all" || cond == "screen" {
-                        self.parse_css_block(body);
-                    }
-                }
-                continue;
-            }
-
-            let mut eval = CssDeclEval::default();
-            eval.ingest_declarations(body);
-            let rule_is_hidden = eval.display_hidden == Some(true)
-                || eval.visibility_hidden == Some(true)
-                || eval.opacity_hidden == Some(true)
-                || eval.filter_hidden == Some(true)
-                || eval.font_size_hidden == Some(true)
-                || eval.clip_hidden == Some(true)
-                || eval.clip_path_hidden == Some(true)
-                || eval.transform_hidden == Some(true)
-                || eval.offscreen_hidden
-                || ((eval.width_small == Some(true) && eval.height_small == Some(true))
-                    || (eval.overflow_hidden == Some(true)
-                        && (eval.width_small == Some(true) || eval.height_small == Some(true))))
-                || eval.fg_color.is_some_and(|fg| {
-                    fg.a < 0.05
-                        || eval.bg_color.is_some_and(|bg| {
-                            bg.a > 0.0 && wcag_contrast_ratio(fg.composite_over(bg), bg) < 1.25
-                        })
-                });
-            let explicitly_visible = eval.display_hidden == Some(false)
-                || eval.visibility_hidden == Some(false)
-                || eval.opacity_hidden == Some(false);
-
-            for raw_sel in header.split(',') {
-                let Some(key) = parse_simple_selector(raw_sel.trim()) else {
+                if semi_pos.is_some() {
+                    i += 1;
                     continue;
-                };
-                if rule_is_hidden {
-                    self.rule_hidden.insert(key.clone(), true);
-                } else if explicitly_visible {
-                    self.rule_hidden.insert(key.clone(), false);
                 }
-                if let Some(bg) = eval.bg_color
-                    && bg.a > 0.0
-                {
-                    match key {
-                        StyleSelectorKey::Class(c) => {
-                            self.class_backgrounds.insert(c, bg);
+                let Some(open_b) = brace_pos else {
+                    break;
+                };
+                let header = css[header_start..open_b].trim();
+                let block_start = open_b + 1;
+                let mut depth = 1usize;
+                i = block_start;
+                quote = 0;
+                while i < bytes.len() && depth > 0 {
+                    let b = bytes[i];
+                    if quote != 0 {
+                        if b == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
                         }
-                        StyleSelectorKey::Id(id) => {
-                            self.id_backgrounds.insert(id, bg);
+                        if b == quote {
+                            quote = 0;
                         }
-                        _ => {}
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        quote = b;
+                    } else if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                let block_end = i.min(bytes.len());
+                if i < bytes.len() && bytes[i] == b'}' {
+                    i += 1;
+                }
+                let body = &css[block_start..block_end];
+
+                if header.starts_with('@') {
+                    if let Some(rest) = header.strip_prefix("@media") {
+                        let cond = rest.trim();
+                        if (cond.is_empty() || cond == "all" || cond == "screen")
+                            && nest_depth < MAX_CSS_NESTING_DEPTH
+                        {
+                            work.push((body, nest_depth + 1));
+                        }
+                    }
+                    continue;
+                }
+
+                let mut eval = CssDeclEval::default();
+                eval.ingest_declarations(body);
+                let rule_is_hidden = eval.display_hidden == Some(true)
+                    || eval.visibility_hidden == Some(true)
+                    || eval.opacity_hidden == Some(true)
+                    || eval.filter_hidden == Some(true)
+                    || eval.font_size_hidden == Some(true)
+                    || eval.clip_hidden == Some(true)
+                    || eval.clip_path_hidden == Some(true)
+                    || eval.transform_hidden == Some(true)
+                    || eval.offscreen_hidden
+                    || ((eval.width_small == Some(true) && eval.height_small == Some(true))
+                        || (eval.overflow_hidden == Some(true)
+                            && (eval.width_small == Some(true)
+                                || eval.height_small == Some(true))))
+                    || eval.fg_color.is_some_and(|fg| {
+                        fg.a < 0.05
+                            || eval.bg_color.is_some_and(|bg| {
+                                bg.a > 0.0 && wcag_contrast_ratio(fg.composite_over(bg), bg) < 1.25
+                            })
+                    });
+                let explicitly_visible = eval.display_hidden == Some(false)
+                    || eval.visibility_hidden == Some(false)
+                    || eval.opacity_hidden == Some(false);
+
+                for raw_sel in header.split(',') {
+                    let Some(key) = parse_simple_selector(raw_sel.trim()) else {
+                        continue;
+                    };
+                    if rule_is_hidden {
+                        self.rule_hidden.insert(key.clone(), true);
+                    } else if explicitly_visible {
+                        self.rule_hidden.insert(key.clone(), false);
+                    }
+                    if let Some(bg) = eval.bg_color
+                        && bg.a > 0.0
+                    {
+                        match key {
+                            StyleSelectorKey::Class(c) => {
+                                self.class_backgrounds.insert(c, bg);
+                            }
+                            StyleSelectorKey::Id(id) => {
+                                self.id_backgrounds.insert(id, bg);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -1365,17 +1375,25 @@ pub fn strip_invisible_unicode_ipi(text: &str) -> String {
 
     let mut after_bidi = String::with_capacity(text.len());
     let mut override_depth = 0usize;
+    let mut isolate_depth = 0usize;
     for c in text.chars() {
         let u = c as u32;
-        if u == 0x202E || u == 0x202D {
+        if matches!(u, 0x202A | 0x202B | 0x202D | 0x202E) {
             override_depth = override_depth.saturating_add(1);
             continue;
         }
-        if override_depth > 0 {
-            if u == 0x202C {
+        if matches!(u, 0x2066..=0x2068) {
+            isolate_depth = isolate_depth.saturating_add(1);
+            continue;
+        }
+        if override_depth > 0 || isolate_depth > 0 {
+            if u == 0x202C && override_depth > 0 {
                 override_depth -= 1;
+            } else if u == 0x2069 && isolate_depth > 0 {
+                isolate_depth -= 1;
             } else if c == '\n' || c == '\r' {
                 override_depth = 0;
+                isolate_depth = 0;
                 after_bidi.push(c);
             }
             continue;
@@ -1415,36 +1433,41 @@ pub fn strip_invisible_unicode_ipi(text: &str) -> String {
             continue;
         }
 
-        let mut has_non_ascii_content = false;
-        let mut ascii_zw_splits = 0usize;
         let chars: Vec<char> = raw_tok.chars().collect();
+        let mut ascii_zw_splits = 0usize;
+        let mut keep_joiner = vec![false; chars.len()];
         for (c_idx, &ch) in chars.iter().enumerate() {
             if is_zero_width_smuggling_char(ch) {
-                let prev_ascii = chars[..c_idx]
+                let prev_non_zw = chars[..c_idx]
                     .iter()
                     .rev()
                     .find(|&&p| !is_zero_width_smuggling_char(p))
-                    .is_some_and(|p| p.is_ascii_graphic());
-                let next_ascii = chars[c_idx + 1..]
+                    .copied();
+                let next_non_zw = chars[c_idx + 1..]
                     .iter()
                     .find(|&&n| !is_zero_width_smuggling_char(n))
-                    .is_some_and(|n| n.is_ascii_graphic());
+                    .copied();
+                let prev_ascii = prev_non_zw.is_some_and(|p| p.is_ascii_graphic());
+                let next_ascii = next_non_zw.is_some_and(|n| n.is_ascii_graphic());
                 if prev_ascii && next_ascii {
                     ascii_zw_splits += 1;
+                } else if matches!(ch as u32, 0x200C | 0x200D)
+                    && prev_non_zw.is_some_and(|p| !p.is_ascii())
+                    && next_non_zw.is_some_and(|n| !n.is_ascii())
+                {
+                    keep_joiner[c_idx] = true;
                 }
-            } else if !ch.is_ascii() {
-                has_non_ascii_content = true;
             }
         }
 
-        if ascii_zw_splits > 0 && !has_non_ascii_content {
+        // Drop any token containing ASCII-to-ASCII zero-width splitting even when prefixed/suffixed
+        // with a non-ASCII char (SRC-IPI-002).
+        if ascii_zw_splits > 0 {
             continue;
         }
 
-        for ch in raw_tok.chars() {
-            if !is_zero_width_smuggling_char(ch)
-                || (has_non_ascii_content && matches!(ch as u32, 0x200C | 0x200D))
-            {
+        for (c_idx, &ch) in chars.iter().enumerate() {
+            if !is_zero_width_smuggling_char(ch) || keep_joiner[c_idx] {
                 out.push(ch);
             }
         }
