@@ -1279,7 +1279,8 @@ fn wave3_b3_sentinels_table_head_tail_nested_units_form_ipi_and_truncation() {
     for needle in [
         "HEAD_TIER",
         "TAIL_TIER",
-        "NESTED_CELL_OK",
+        // Note: unconditional nested `<table>` descent (`NESTED_CELL_OK`) was reverted after
+        // Wave 7 CONFIRM Rev 1 (fc0daba) showed +133.39 tokens_o200k regression from legacy layout tables.
         "USD",
         "ms",
         "%",
