@@ -314,7 +314,7 @@ async fn wave5c_gw_qa_001_browser_mode_passes_ephemeral_ssrf_proxy() {
     std::fs::write(
         &driver,
         format!(
-            "import fs from 'node:fs';\nfs.writeFileSync({}, JSON.stringify(process.argv.slice(2)));\nconsole.log(JSON.stringify({{success:true,screenshot_count:0,screenshots:[],a11y:{{critical_serious_count:0,violations:[]}},shifts:{{cls:0,overflow_375px:{{overflowPx:0}}}},console_error_count:0,page_error_count:0,teardown:{{lingering_count:0}}}}));\n",
+            "import fs from 'node:fs';\nfs.writeFileSync({}, JSON.stringify(process.argv.slice(2)));\nconst shots=[];const mat=[];for(const vp of ['375x812','768x1024','1280x800','1440x900'])for(const theme of ['light','dark']){{shots.push({{viewport:vp,theme,dpr:2}});mat.push({{viewport:vp,theme,dpr:2,overflowPx:0,hasOverflow:false}});}}console.log(JSON.stringify({{success:true,screenshot_count:8,screenshots:shots,a11y:{{critical_serious_count:0,violations:[]}},shifts:{{cls:0,matrix:mat,overflow_375px:{{overflowPx:0}}}},console_error_count:0,page_error_count:0,teardown:{{lingering_count:0}}}}));\n",
             serde_json::to_string(&args_file.to_string_lossy().to_string()).unwrap()
         ),
     )
@@ -342,4 +342,66 @@ async fn wave5c_gw_qa_001_browser_mode_passes_ephemeral_ssrf_proxy() {
     );
     drop(listener);
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave6_qa_loop_rejects_incomplete_matrix_and_mobile_dark_overflow() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Missing 1280x800 pair / 1x DPR must fail closed
+    let d_inc = tmp.path().join("inc.mjs");
+    std::fs::write(
+        &d_inc,
+        "console.log(JSON.stringify({success:true,screenshot_count:2,screenshots:[{viewport:'375x812',theme:'light',dpr:1}],a11y:{critical_serious_count:0,violations:[]},shifts:{cls:0,matrix:[],overflow_375px:{overflowPx:0}},console_error_count:0,page_error_count:0,teardown:{lingering_count:0}}));
+",
+    )
+    .expect("write inc");
+    let r_inc = execute_qa_run_with_ledger(
+        None,
+        QaRunRequest {
+            url: Some("http://127.0.0.1:9/".to_owned()),
+            mode: QaRunMode::Browser,
+            driver_script: Some(d_inc.to_string_lossy().to_string()),
+            max_iterations: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("qa inc");
+    assert!(!r_inc.passed, "incomplete/1x viewport matrix must fail QA");
+    assert!(
+        r_inc
+            .blocking_reasons
+            .iter()
+            .any(|r| r.contains("viewport matrix incomplete")),
+        "expected viewport matrix reason, got {:?}",
+        r_inc.blocking_reasons
+    );
+
+    // 2. Overflow strictly in 375x812 dark mode (light=0) must fail closed
+    let d_dark = tmp.path().join("dark.mjs");
+    std::fs::write(
+        &d_dark,
+        "const shots=[];const mat=[];for(const vp of ['375x812','768x1024','1280x800','1440x900'])for(const theme of ['light','dark']){shots.push({viewport:vp,theme,dpr:2});mat.push({viewport:vp,theme,dpr:2,overflowPx:(vp==='375x812'&&theme==='dark')?145:0,hasOverflow:(vp==='375x812'&&theme==='dark')});}console.log(JSON.stringify({success:true,screenshot_count:8,screenshots:shots,a11y:{critical_serious_count:0,violations:[]},shifts:{cls:0,matrix:mat,overflow_375px:{overflowPx:0}},console_error_count:0,page_error_count:0,teardown:{lingering_count:0}}));
+",
+    )
+    .expect("write dark");
+    let r_dark = execute_qa_run_with_ledger(
+        None,
+        QaRunRequest {
+            url: Some("http://127.0.0.1:9/".to_owned()),
+            mode: QaRunMode::Browser,
+            driver_script: Some(d_dark.to_string_lossy().to_string()),
+            max_iterations: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("qa dark");
+    assert!(!r_dark.passed, "mobile-dark overflow must fail QA");
+    assert!(
+        r_dark.blocking_reasons.iter().any(|r| r.contains("145px")),
+        "expected 145px overflow reason, got {:?}",
+        r_dark.blocking_reasons
+    );
 }

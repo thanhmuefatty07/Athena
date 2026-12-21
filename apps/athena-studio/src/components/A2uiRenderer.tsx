@@ -230,6 +230,133 @@ function renderA2uiNode({
         </BaseTabs.Root>
       );
     }
+    case 'AudioPlayer': {
+      const rawUrl = resolveA2uiBinding(props.url ?? props.src, dm);
+      const safeUrl = /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : null;
+      const label = resolveA2uiBinding(props.label ?? props.text, dm) || 'Audio clip';
+      return (
+        <div key={id} className="space-y-1">
+          <span className="text-xs text-[var(--text-secondary)]">{label}</span>
+          {safeUrl ? (
+            <audio controls preload="none" src={safeUrl} className="w-full" aria-label={label} />
+          ) : (
+            <span className="text-xs font-mono text-[var(--text-muted-mono)]">{label}</span>
+          )}
+        </div>
+      );
+    }
+    case 'Video': {
+      const rawUrl = resolveA2uiBinding(props.url ?? props.src, dm);
+      const safeUrl = /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : null;
+      const label = resolveA2uiBinding(props.label ?? props.text, dm) || 'Video clip';
+      return (
+        <div key={id} className="space-y-1">
+          <span className="text-xs text-[var(--text-secondary)]">{label}</span>
+          {safeUrl ? (
+            <video controls preload="none" src={safeUrl} className="w-full rounded-sm border border-[var(--border-hairline)]" aria-label={label} />
+          ) : (
+            <span className="text-xs font-mono text-[var(--text-muted-mono)]">{label}</span>
+          )}
+        </div>
+      );
+    }
+    case 'CheckBox': {
+      const label = resolveA2uiBinding(props.label ?? props.text, dm) || 'Option';
+      const checked = fieldValues[id] === 'true' || props.checked === true || props.value === true;
+      return (
+        <label key={id} className="inline-flex items-center gap-2 text-sm text-[var(--text-primary)]">
+          <input
+            type="checkbox"
+            checked={checked}
+            onChange={(e) => onFieldChange(id, e.target.checked ? 'true' : 'false')}
+          />
+          <span>{label}</span>
+        </label>
+      );
+    }
+    case 'DateTimeInput': {
+      const label = resolveA2uiBinding(props.label ?? props.text, dm) || 'Date & Time';
+      const val = fieldValues[id] ?? resolveA2uiBinding(props.value, dm);
+      return (
+        <label key={id} className="flex flex-col gap-1 text-xs text-[var(--text-secondary)]">
+          <span>{label}</span>
+          <input
+            type="datetime-local"
+            value={val}
+            onChange={(e) => onFieldChange(id, e.target.value)}
+            className="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-input)] px-2.5 py-1.5 text-sm text-[var(--text-primary)]"
+          />
+        </label>
+      );
+    }
+    case 'Icon': {
+      const name = resolveA2uiBinding(props.name ?? props.text ?? props.label, dm) || 'icon';
+      return (
+        <span
+          key={id}
+          role="img"
+          aria-label={name}
+          className="inline-flex items-center justify-center rounded-sm border border-[var(--border-hairline)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
+        >
+          {name}
+        </span>
+      );
+    }
+    case 'Modal': {
+      const title = resolveA2uiBinding(props.title ?? props.label ?? props.text, dm) || 'Details';
+      const childIds = getChildIds(props);
+      return (
+        <div
+          key={id}
+          role="dialog"
+          aria-label={title}
+          className="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-card)] p-3 space-y-2"
+        >
+          <p className="m-0 text-xs font-semibold text-[var(--text-primary)]">{title}</p>
+          {childIds.map((cid) => renderChild(cid))}
+        </div>
+      );
+    }
+    case 'MultipleChoice': {
+      const label = resolveA2uiBinding(props.label ?? props.text, dm) || 'Select';
+      const rawOpts = Array.isArray(props.options) ? props.options : [];
+      const opts = rawOpts.map((o) => resolveA2uiBinding(o, dm)).filter(Boolean);
+      return (
+        <fieldset key={id} className="m-0 border border-[var(--border-hairline)] rounded-sm p-2 space-y-1">
+          <legend className="text-xs text-[var(--text-secondary)] px-1">{label}</legend>
+          {opts.map((opt, idx) => (
+            <label key={`${id}-opt-${idx}`} className="flex items-center gap-2 text-xs text-[var(--text-primary)]">
+              <input
+                type="radio"
+                name={id}
+                value={opt}
+                checked={(fieldValues[id] ?? '') === opt}
+                onChange={() => onFieldChange(id, opt)}
+              />
+              <span>{opt}</span>
+            </label>
+          ))}
+        </fieldset>
+      );
+    }
+    case 'Slider': {
+      const label = resolveA2uiBinding(props.label ?? props.text, dm) || 'Range';
+      const min = typeof props.min === 'number' ? props.min : 0;
+      const max = typeof props.max === 'number' ? props.max : 100;
+      const val = fieldValues[id] ?? String(typeof props.value === 'number' ? props.value : min);
+      return (
+        <label key={id} className="flex flex-col gap-1 text-xs text-[var(--text-secondary)]">
+          <span>{label}: {val}</span>
+          <input
+            type="range"
+            min={min}
+            max={max}
+            value={val}
+            onChange={(e) => onFieldChange(id, e.target.value)}
+          />
+        </label>
+      );
+    }
     default:
       return null;
   }

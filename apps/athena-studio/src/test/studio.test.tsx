@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { A2UI_PRESET_VALID, A2UI_PRESET_XSS_ATTACK } from '../lib/demo-data';
-import { validateA2uiSurfaceMessages } from '../lib/a2ui';
+import { ALLOWED_A2UI_COMPONENTS, validateA2uiSurfaceMessages } from '../lib/a2ui';
 import { A2uiRenderer } from '../components/A2uiRenderer';
 import { SkillsGateView } from '../components/views/SkillsGateView';
 import { ScrambleTelemetryTag } from '../components/craft/ScrambleTelemetryTag';
@@ -22,11 +22,13 @@ import {
 } from '../components/art/DotMatrixIcons';
 import { App } from '../App';
 import { VisualQaView } from '../components/views/VisualQaView';
+import { DesignTokensView } from '../components/views/DesignTokensView';
 import {
   createProbeDiffPair,
   fetchGatewayHealth,
   isTauriDesktopRuntime,
   runDesignDiff,
+  runQaStaticCheck,
 } from '../lib/gateway';
 
 describe('Athena Blueprint Studio', () => {
@@ -753,5 +755,139 @@ describe('Athena Blueprint Studio', () => {
     } finally {
       delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     }
+  });
+
+  it('wave6 honest QA failure: never fakes passed=true or demo ledger when /v2/qa/run fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockRejectedValue(new Error('ECONNREFUSED')),
+    );
+    const res = await runQaStaticCheck('<main><h1>Test</h1></main>');
+    expect(res.data.success).toBe(false);
+    expect(res.data.passed).toBe(false);
+    expect(res.data.gatewayOffline).toBe(true);
+    expect(res.data.ledgerEntry).toBeUndefined();
+    expect(res.data.blockingReasons?.length).toBeGreaterThan(0);
+  });
+
+  it('wave6 VisualQaView surfaces honest offline/error banner when audit succeeds but QA fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/v2/design/audit')) {
+          return {
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+              success: true,
+              summary: { error_count: 0, warning_count: 0, total_diagnostics: 0 },
+              scorecard: { composite_score: 98, categories: {} },
+              diagnostics: [],
+            }),
+          };
+        }
+        return {
+          ok: false,
+          status: 503,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ success: false, error: { code: 'UNAVAILABLE', message: 'qa down' } }),
+        };
+      }),
+    );
+    const modeSpy = vi.fn();
+    render(<VisualQaView theme="light" onModeDetected={modeSpy} />);
+    fireEvent.click(screen.getByRole('button', { name: /Run Audit \+ Critic/i }));
+    expect(await screen.findByText(/qa verification failed|gateway offline/i)).toBeInTheDocument();
+    expect(modeSpy).toHaveBeenCalledWith('demo');
+  });
+
+  it('wave6 DesignTokensView renders real backend SearchHit fields (record_index, subtitle, stack_name)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/v2/design/kb')) {
+          return {
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+              success: true,
+              phase: 'phase2',
+              query: 'telemetry',
+              counts: { styles: 1, palettes: 1, typography: 1, ui_reasoning: 1, ux_guidelines: 1, icons: 1, charts: 1, products: 1, landing_patterns: 1, stacks: 1, total_records: 10 },
+              hits: [
+                {
+                  category: 'styles',
+                  record_index: 42,
+                  title: 'Swiss Telemetry Grid',
+                  subtitle: 'High-contrast 1px hairline blueprint',
+                  stack_name: 'react-vite',
+                  score: 11.25,
+                },
+              ],
+              bundle: {
+                style_id: 'swiss',
+                style_name: 'Swiss Telemetry Grid',
+                palette_product: 'Infra',
+                font_pairing_name: 'IBM Plex Sans',
+                tokens_json: '{}',
+                tailwind_css: '',
+                design_md: '# Swiss',
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ success: false, gatewayOffline: true }),
+        };
+      }),
+    );
+    render(<DesignTokensView />);
+    fireEvent.click(screen.getByRole('button', { name: /query|search|synthesize/i }));
+    expect(await screen.findByText(/High-contrast 1px hairline blueprint/i)).toBeInTheDocument();
+    expect(screen.getByText(/react-vite/i)).toBeInTheDocument();
+  });
+
+  it('wave6 A2UI 20-widget parity accepts all 20 widgets and rejects legacy __defineGetter__', () => {
+    const twenty = [
+      'AudioPlayer', 'Badge', 'Button', 'Card', 'CheckBox', 'Code', 'Column',
+      'DateTimeInput', 'Divider', 'Icon', 'Image', 'List', 'Modal',
+      'MultipleChoice', 'Row', 'Slider', 'Tabs', 'Text', 'TextField', 'Video',
+    ];
+    expect(ALLOWED_A2UI_COMPONENTS.size).toBe(20);
+    for (const w of twenty) {
+      expect(ALLOWED_A2UI_COMPONENTS.has(w as never)).toBe(true);
+    }
+    const msgs = [
+      {
+        surfaceUpdate: {
+          surfaceId: 's-all',
+          components: [
+            { id: 'root', component: { Column: { children: { explicitList: twenty.slice(1).map((_, i) => `c${i}`) } } } },
+            ...twenty.slice(1).map((t, i) => ({
+              id: `c${i}`,
+              component: { [t]: t === 'Image' ? { url: 'https://example.org/a.png', alt: 'ok' } : { text: t, label: t } },
+            })),
+          ],
+        },
+      },
+      { beginRendering: { surfaceId: 's-all', root: 'root' } },
+    ];
+    const ok = validateA2uiSurfaceMessages(msgs);
+    expect(ok.valid).toBe(true);
+    expect(ok.rejections).toHaveLength(0);
+
+    const bad = validateA2uiSurfaceMessages([
+      {
+        dataModelUpdate: {
+          surfaceId: 's-bad',
+          contents: [{ key: '__defineGetter__', valueString: 'x' }],
+        },
+      },
+    ]);
+    expect(bad.valid).toBe(false);
   });
 });

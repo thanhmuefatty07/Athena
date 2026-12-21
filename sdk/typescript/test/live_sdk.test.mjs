@@ -333,4 +333,28 @@ describe('athena-js live E2E against compiled athenad', () => {
       (err) => err instanceof AthenaHttpError && err.statusCode === 501,
     );
   });
+
+  it('wave6 B1 Vietnamese Unicode NFC and multi-tier table extraction', async () => {
+    const client = new AthenaClient({ baseUrl, hmacSecret, tenantId: 'ts-b1-vi' });
+    const html =
+      '<html><body><h1>Báo cáo điện toán đám mây</h1>' +
+      '<p>Món phở Hà Nội: pho\u031b\u0309 và đie\u0323\u0302n toa\u0301n.</p>' +
+      '<table><thead>' +
+      '<tr><th rowspan="2">Khu vực</th><th colspan="2">Độ trễ</th></tr>' +
+      '<tr><th>p50</th><th>p95</th></tr>' +
+      '</thead><tbody>' +
+      '<tr><td>Hà Nội</td><td>12.5 ms</td><td>24.0 ms</td></tr>' +
+      '</tbody></table></body></html>';
+    const res = await client.extract({
+      html,
+      baseUrl: 'https://docs.example.org/vi-b1',
+      formats: ['markdown', 'toon'],
+      onlyMainContent: false,
+    });
+    assert.equal(res.success, true);
+    assert.ok(res.data.markdown.includes('điện toán'));
+    assert.ok(res.data.markdown.includes('phở'));
+    assert.ok(res.data.markdown.includes('Hà Nội'));
+    assert.ok(res.data.markdown.includes('12.5 ms'));
+  });
 });

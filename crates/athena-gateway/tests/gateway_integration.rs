@@ -1612,3 +1612,48 @@ async fn v2_map_rejects_cross_host_sitemap_redirect_port_pivot_404_fetch_amplifi
         "404 sitemaps bypassed MAX_SITEMAP_FETCHES"
     );
 }
+
+#[tokio::test]
+async fn wave6_get_ag_ui_stream_and_post_design_tokens_functional() {
+    let gw = start_test_http_gateway(Arc::new(GatewayEngine::new(Arc::new(
+        FixturePageFetcher::new(),
+    ))))
+    .await;
+    let tok = issue_hmac_bearer_token(TEST_SECRET, "wave6-tenant", current_unix_secs());
+
+    // 1. GET /v2/ag-ui/stream emits valid SSE frames
+    let raw_req = format!(
+        "GET /v2/ag-ui/stream?html=%3Ch1%3EHello%3C%2Fh1%3E&baseUrl=https%3A%2F%2Fdocs.example.org%2Fsse HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {tok}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+        gw.addr
+    );
+    let (st_sse, hdrs_sse, body_sse) = send_raw_http(gw.addr, &raw_req).await;
+    assert_eq!(st_sse, 200, "GET /v2/ag-ui/stream failed: {body_sse}");
+    assert!(
+        hdrs_sse.to_ascii_lowercase().contains("text/event-stream"),
+        "expected text/event-stream content-type, got: {hdrs_sse}"
+    );
+    assert!(
+        body_sse.contains("data:"),
+        "expected SSE data frames, got: {body_sse}"
+    );
+
+    // 2. POST /v2/design/tokens returns DTCG 2025 schema fields (no query/hits mismatch)
+    let (st_tok, _, body_tok) = http_json(
+        gw.addr,
+        "POST",
+        "/v2/design/tokens",
+        &tok,
+        &[],
+        Some(&json!({ "query": "blueprint dashboard", "projectName": "AthenaWave6" })),
+    )
+    .await;
+    assert_eq!(st_tok, 200, "POST /v2/design/tokens failed: {body_tok}");
+    let v: Value = body_tok;
+    assert_eq!(v["success"], json!(true));
+    assert_eq!(v["schema_version"], json!("dtcg-2025"));
+    assert!(v["counts"].is_object());
+    assert!(v["bundle"].is_object());
+    assert!(v["tokens"].is_object());
+
+    gw.shutdown().await;
+}

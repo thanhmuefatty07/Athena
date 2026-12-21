@@ -372,6 +372,9 @@ fn is_forbidden_event_or_proto_key(key: &str) -> bool {
 }
 
 fn decode_basic_html_entities_once(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -412,9 +415,15 @@ fn decode_basic_html_entities_once(s: &str) -> String {
 }
 
 fn normalize_for_pattern_scan(s: &str) -> (String, String) {
-    let mut decoded = decode_basic_html_entities_once(s);
-    decoded = decode_basic_html_entities_once(&decoded);
-    let low = decoded.to_ascii_lowercase();
+    let low = if s.contains('&') {
+        let mut decoded = decode_basic_html_entities_once(s);
+        if decoded.contains('&') {
+            decoded = decode_basic_html_entities_once(&decoded);
+        }
+        decoded.to_ascii_lowercase()
+    } else {
+        s.to_ascii_lowercase()
+    };
     let compact: String = low
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())

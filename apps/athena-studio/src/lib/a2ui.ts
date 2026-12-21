@@ -1,36 +1,56 @@
 export const ALLOWED_A2UI_COMPONENTS = new Set([
-  'Column',
-  'Row',
-  'Card',
-  'Text',
+  'AudioPlayer',
+  'Badge',
   'Button',
+  'Card',
+  'CheckBox',
+  'Code',
+  'Column',
+  'DateTimeInput',
+  'Divider',
+  'Icon',
   'Image',
   'List',
+  'Modal',
+  'MultipleChoice',
+  'Row',
+  'Slider',
   'Tabs',
+  'Text',
   'TextField',
-  'Badge',
-  'Code',
-  'Divider',
+  'Video',
 ] as const);
 
 export type AllowedA2uiComponentName =
-  | 'Column'
-  | 'Row'
-  | 'Card'
-  | 'Text'
+  | 'AudioPlayer'
+  | 'Badge'
   | 'Button'
+  | 'Card'
+  | 'CheckBox'
+  | 'Code'
+  | 'Column'
+  | 'DateTimeInput'
+  | 'Divider'
+  | 'Icon'
   | 'Image'
   | 'List'
+  | 'Modal'
+  | 'MultipleChoice'
+  | 'Row'
+  | 'Slider'
   | 'Tabs'
+  | 'Text'
   | 'TextField'
-  | 'Badge'
-  | 'Code'
-  | 'Divider';
+  | 'Video';
 
 const FORBIDDEN_KEYS = new Set([
   '__proto__',
   'constructor',
   'prototype',
+  '__definegetter__',
+  '__definesetter__',
+  '__lookupgetter__',
+  '__lookupsetter__',
   'dangerouslysetinnerhtml',
   'innerhtml',
   'outerhtml',
@@ -131,6 +151,16 @@ function scanValueForSecurity(
 
   if (value && typeof value === 'object') {
     const rec = value as Record<string, unknown>;
+    if (
+      inDataModel &&
+      typeof rec.key === 'string' &&
+      (FORBIDDEN_KEYS.has(rec.key.toLowerCase()) || /^on[a-z]+$/i.test(rec.key))
+    ) {
+      rejections.push({
+        code: 'A2UI_FORBIDDEN_KEY',
+        message: `Blocked forbidden dataModelUpdate key "${rec.key}" at ${path}.`,
+      });
+    }
     const entryKeyIsUrl =
       inDataModel &&
       typeof rec.key === 'string' &&

@@ -105,10 +105,11 @@ export interface DesignBundle {
 
 export interface DesignKbSearchHit {
   category: string;
-  id: string;
+  record_index: number;
   title: string;
+  subtitle: string;
+  stack_name?: string | null;
   score: number;
-  summary: string;
 }
 
 export interface DesignKbResponse {

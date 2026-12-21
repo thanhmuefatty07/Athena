@@ -280,7 +280,7 @@ export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
           <BlueprintPanel title="Top BM25 Matches" subtitle="Ranked records from athena-design-kb">
             <ul className="m-0 p-0 list-none divide-y divide-[var(--border-hairline)]">
               {hits.map((hit) => (
-                <li key={`${hit.category}-${hit.id}`} className="py-2.5 first:pt-0 last:pb-0">
+                <li key={`${hit.category}-${hit.record_index}`} className="py-2.5 first:pt-0 last:pb-0">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-medium text-sm text-[var(--text-primary)]">
                       {hit.title}
@@ -289,7 +289,10 @@ export function DesignTokensView({ onModeDetected }: DesignTokensViewProps) {
                       {hit.category} · {hit.score.toFixed(2)}
                     </span>
                   </div>
-                  <p className="m-0 mt-1 text-xs text-[var(--text-secondary)]">{hit.summary}</p>
+                  <p className="m-0 mt-1 text-xs text-[var(--text-secondary)]">
+                    {hit.subtitle}
+                    {hit.stack_name ? ` · ${hit.stack_name}` : ''}
+                  </p>
                 </li>
               ))}
             </ul>

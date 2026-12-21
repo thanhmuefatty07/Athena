@@ -63,10 +63,10 @@ export const DEFAULT_AGENT_BROWSER = '';
 export const DEFAULT_CDM_MCP = '';
 
 export const VIEWPORTS = [
-  { name: '375x812', cssWidth: 375, cssHeight: 812, dpr: 1, pixelWidth: 375, pixelHeight: 812 },
-  { name: '768x1024', cssWidth: 768, cssHeight: 1024, dpr: 1, pixelWidth: 768, pixelHeight: 1024 },
-  { name: '1440x900', cssWidth: 1440, cssHeight: 900, dpr: 1, pixelWidth: 1440, pixelHeight: 900 },
-  { name: '2880x1800', cssWidth: 1440, cssHeight: 900, dpr: 2, pixelWidth: 2880, pixelHeight: 1800 },
+  { name: '375x812', cssWidth: 375, cssHeight: 812, dpr: 2, pixelWidth: 750, pixelHeight: 1624 },
+  { name: '768x1024', cssWidth: 768, cssHeight: 1024, dpr: 2, pixelWidth: 1536, pixelHeight: 2048 },
+  { name: '1280x800', cssWidth: 1280, cssHeight: 800, dpr: 2, pixelWidth: 2560, pixelHeight: 1600 },
+  { name: '1440x900', cssWidth: 1440, cssHeight: 900, dpr: 2, pixelWidth: 2880, pixelHeight: 1800 },
 ];
 
 export const THEMES = ['light', 'dark'];
@@ -961,6 +961,7 @@ async function captureViaNativeCdp({
     });
     const shiftsDesktop = shiftsDesktopEval?.result?.value || null;
     let shifts375 = null;
+  let shiftsMatrix = [];
 
     for (const vp of VIEWPORTS) {
       for (const theme of THEMES) {
@@ -1000,13 +1001,29 @@ async function captureViaNativeCdp({
           path: filePath,
         });
 
-        if (vp.name === '375x812' && theme === 'light') {
-          const s375Eval = await cdp.send('Runtime.evaluate', {
-            expression: shiftsSource,
-            awaitPromise: true,
-            returnByValue: true,
+        const pairShiftEval = await cdp.send('Runtime.evaluate', {
+          expression: shiftsSource,
+          awaitPromise: true,
+          returnByValue: true,
+        });
+        const pairShift = pairShiftEval?.result?.value || null;
+        if (pairShift) {
+          shiftsMatrix.push({
+            viewport: vp.name,
+            theme,
+            dpr: vp.dpr,
+            cls: Number(pairShift.cls || 0),
+            clientWidth: Number(pairShift.clientWidth || vp.cssWidth),
+            scrollWidth: Number(pairShift.scrollWidth || vp.cssWidth),
+            overflowPx: Number(pairShift.overflowPx || 0),
+            hasOverflow: Boolean(pairShift.hasOverflow),
+            offenders: pairShift.offenders || [],
           });
-          shifts375 = s375Eval?.result?.value || null;
+          if (vp.name === '375x812') {
+            if (!shifts375 || Number(pairShift.overflowPx || 0) > Number(shifts375.overflowPx || 0)) {
+              shifts375 = pairShift;
+            }
+          }
         }
       }
     }
@@ -1022,6 +1039,7 @@ async function captureViaNativeCdp({
       a11y,
       shiftsDesktop,
       shifts375,
+      shiftsMatrix,
       consoleMessages,
       pageErrors,
       uidProjection,
@@ -1114,6 +1132,7 @@ export async function capturePage(options) {
   let a11y = null;
   let shiftsDesktop = null;
   let shifts375 = null;
+  let shiftsMatrix = [];
   let consoleMessages = [];
   let pageErrors = [];
   let uidProjection = null;
@@ -1196,9 +1215,25 @@ export async function capturePage(options) {
             path: filePath,
           });
 
-          if (vp.name === '375x812' && theme === 'light') {
-            const shifts375Raw = (await runAb(['eval', '--json', shiftsSource])).trim();
-            shifts375 = JSON.parse(shifts375Raw)?.data?.result || null;
+          const pairShiftRaw = (await runAb(['eval', '--json', shiftsSource])).trim();
+          const pairShift = JSON.parse(pairShiftRaw)?.data?.result || null;
+          if (pairShift) {
+            shiftsMatrix.push({
+              viewport: vp.name,
+              theme,
+              dpr: vp.dpr,
+              cls: Number(pairShift.cls || 0),
+              clientWidth: Number(pairShift.clientWidth || vp.cssWidth),
+              scrollWidth: Number(pairShift.scrollWidth || vp.cssWidth),
+              overflowPx: Number(pairShift.overflowPx || 0),
+              hasOverflow: Boolean(pairShift.hasOverflow),
+              offenders: pairShift.offenders || [],
+            });
+            if (vp.name === '375x812') {
+              if (!shifts375 || Number(pairShift.overflowPx || 0) > Number(shifts375.overflowPx || 0)) {
+                shifts375 = pairShift;
+              }
+            }
           }
         }
       }
@@ -1227,6 +1262,7 @@ export async function capturePage(options) {
       a11y = cdpOut.a11y;
       shiftsDesktop = cdpOut.shiftsDesktop;
       shifts375 = cdpOut.shifts375;
+      shiftsMatrix = cdpOut.shiftsMatrix || [];
       consoleMessages = cdpOut.consoleMessages;
       pageErrors = cdpOut.pageErrors;
       uidProjection = cdpOut.uidProjection;
@@ -1289,6 +1325,11 @@ export async function capturePage(options) {
       const clsMax = Math.max(
         Number(shiftsDesktop?.cls || 0),
         Number(shifts375?.cls || 0),
+        ...shiftsMatrix.map((m) => Number(m.cls || 0)),
+      );
+      const maxOverflowPx = Math.max(
+        Number(shifts375?.overflowPx || 0),
+        ...shiftsMatrix.map((m) => Number(m.overflowPx || 0)),
       );
       const report = {
         success: true,
@@ -1304,6 +1345,8 @@ export async function capturePage(options) {
           cls: Number(clsMax.toFixed(6)),
           cls_target: 0.05,
           cls_pass: clsMax <= 0.05,
+          max_overflow_px: maxOverflowPx,
+          matrix: shiftsMatrix,
           desktop: shiftsDesktop,
           mobile_375: shifts375,
           overflow_375px: shifts375

@@ -1174,10 +1174,48 @@ async fn execute_qa_run_for_tenant(
                 .pointer("/shifts/cls")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
-            let overflow_px = capture_val
+            let mut overflow_px = capture_val
                 .pointer("/shifts/overflow_375px/overflowPx")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            if let Some(matrix) = capture_val
+                .pointer("/shifts/matrix")
+                .and_then(Value::as_array)
+            {
+                for entry in matrix {
+                    let px = entry.get("overflowPx").and_then(Value::as_u64).unwrap_or(0);
+                    if px > overflow_px {
+                        overflow_px = px;
+                    }
+                }
+            }
+            if let Some(shots) = capture_val.get("screenshots").and_then(Value::as_array) {
+                let mut seen_pairs: u8 = 0;
+                for shot in shots {
+                    let vp = shot.get("viewport").and_then(Value::as_str).unwrap_or("");
+                    let th = shot.get("theme").and_then(Value::as_str).unwrap_or("");
+                    let dpr = shot.get("dpr").and_then(Value::as_f64).unwrap_or(0.0);
+                    if dpr >= 2.0 {
+                        let bit = match (vp, th) {
+                            ("375x812", "light") => 1u8 << 0,
+                            ("375x812", "dark") => 1u8 << 1,
+                            ("768x1024", "light") => 1u8 << 2,
+                            ("768x1024", "dark") => 1u8 << 3,
+                            ("1280x800", "light") => 1u8 << 4,
+                            ("1280x800", "dark") => 1u8 << 5,
+                            ("1440x900", "light") => 1u8 << 6,
+                            ("1440x900", "dark") => 1u8 << 7,
+                            _ => 0,
+                        };
+                        seen_pairs |= bit;
+                    }
+                }
+                if seen_pairs != 0xFF {
+                    blocking_reasons.push(format!(
+                        "viewport matrix incomplete or below 2x DPR (mask={seen_pairs:#04x}, expected=0xff)"
+                    ));
+                }
+            }
             let console_errs = capture_val
                 .get("console_error_count")
                 .and_then(Value::as_u64)

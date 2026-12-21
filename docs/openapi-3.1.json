@@ -788,7 +788,7 @@
           },
           "hits": {
             "items": {
-              "type": "object"
+              "$ref": "#/components/schemas/DesignKbSearchHit"
             },
             "type": "array"
           },
@@ -803,7 +803,46 @@
           }
         },
         "required": [
-          "success"
+          "success",
+          "phase",
+          "query",
+          "counts",
+          "hits",
+          "bundle"
+        ],
+        "type": "object"
+      },
+      "DesignKbSearchHit": {
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "record_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "score": {
+            "type": "number"
+          },
+          "stack_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subtitle": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "record_index",
+          "title",
+          "subtitle",
+          "score"
         ],
         "type": "object"
       },
@@ -816,6 +855,45 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "DesignTokensResponse": {
+        "properties": {
+          "bundle": {
+            "type": "object"
+          },
+          "counts": {
+            "type": "object"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "tokens": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "success",
+          "phase",
+          "status",
+          "endpoint",
+          "schema_version",
+          "counts",
+          "bundle",
+          "tokens"
+        ],
         "type": "object"
       },
       "ErrorResponse": {
@@ -1031,6 +1109,41 @@
           "uptime_ms",
           "parser_backend",
           "tls_backend"
+        ],
+        "type": "object"
+      },
+      "JsonRpcErrorResponse": {
+        "properties": {
+          "error": {
+            "properties": {
+              "code": {
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "id": {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ]
+          },
+          "jsonrpc": {
+            "const": "2.0",
+            "type": "string"
+          }
+        },
+        "required": [
+          "jsonrpc",
+          "error"
         ],
         "type": "object"
       },
@@ -1853,11 +1966,21 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/JsonRpcErrorResponse"
                 }
               }
             },
-            "description": "Unauthorized"
+            "description": "JSON-RPC -32002 unauthorized error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonRpcErrorResponse"
+                }
+              }
+            },
+            "description": "JSON-RPC -32001 Host/Origin error"
           },
           "503": {
             "content": {
@@ -1986,21 +2109,21 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/JsonRpcErrorResponse"
                 }
               }
             },
-            "description": "Unauthorized"
+            "description": "JSON-RPC -32002 unauthorized error"
           },
           "403": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/JsonRpcErrorResponse"
                 }
               }
             },
-            "description": "Host/Origin rejected"
+            "description": "JSON-RPC -32001 Host/Origin error"
           }
         },
         "summary": "Dual MCP (2026-07-28 + 2025-11-25) Streamable HTTP JSON-RPC endpoint",
@@ -2027,11 +2150,21 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/JsonRpcErrorResponse"
                 }
               }
             },
-            "description": "Unauthorized"
+            "description": "JSON-RPC -32002 unauthorized error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonRpcErrorResponse"
+                }
+              }
+            },
+            "description": "JSON-RPC -32001 Host/Origin error"
           }
         },
         "summary": "Retrieve MCP runtime diagnostics (connections, cache hits, drain status)",
@@ -2206,6 +2339,16 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin, allowlist, or injection policy denial"
           }
         },
         "summary": "Generate and validate a strict-allowlist Google A2UI v0.8 surface",
@@ -2441,6 +2584,16 @@
             },
             "description": "Unauthorized"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin rejected"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -2580,6 +2733,16 @@
             },
             "description": "Unauthorized"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin or SSRF denial"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -2640,6 +2803,16 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin rejected"
           }
         },
         "summary": "Compare baseline and candidate PNG snapshots via OKLab HyAB+AA perceptual diff and SSIM",
@@ -2691,6 +2864,16 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin rejected"
           }
         },
         "summary": "Compute OKLab HyAB+AA perceptual pixel diff, 8x8 SSIM, and DSU bounding boxes",
@@ -2742,6 +2925,16 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin or SSRF denial"
           }
         },
         "summary": "Extract CSS custom properties, colors, fonts, spacing, and radii from HTML or a URL",
@@ -2783,6 +2976,16 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin rejected"
           }
         },
         "summary": "Query the MIT BM25 Design KB and synthesize DTCG tokens, Tailwind v4 @theme, and DESIGN.md",
@@ -2799,7 +3002,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DesignKbResponse"
+                  "$ref": "#/components/schemas/DesignTokensResponse"
                 }
               }
             },
@@ -2814,6 +3017,16 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin rejected"
           }
         },
         "summary": "Retrieve default Blueprint design tokens and DTCG bundle",
@@ -2838,7 +3051,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DesignKbResponse"
+                  "$ref": "#/components/schemas/DesignTokensResponse"
                 }
               }
             },
@@ -2853,6 +3066,16 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin rejected"
           }
         },
         "summary": "Synthesize design tokens for a custom query and project name",
@@ -2961,11 +3184,21 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/JsonRpcErrorResponse"
                 }
               }
             },
-            "description": "Unauthorized"
+            "description": "JSON-RPC -32002 unauthorized error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonRpcErrorResponse"
+                }
+              }
+            },
+            "description": "JSON-RPC -32001 Host/Origin error"
           },
           "503": {
             "content": {
@@ -3069,6 +3302,16 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin rejected"
           }
         },
         "summary": "Retrieve tenant-isolated QA convergence ledger entries",
@@ -3252,6 +3495,16 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host/Origin or SSRF denial"
           },
           "501": {
             "content": {
