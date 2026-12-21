@@ -1189,3 +1189,196 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn wave3_b2_l05_trigram_sketch_nfc_nfd_equivalence_and_diacritic_discrimination() {
+    use athena_rank::sketch::{cosine_128, hashed_trigram_vector_128};
+
+    let nfc_o = "Ti\u{1ebf}ng_Vi\u{1ec7}t_\u{1ed1}"; // Tiếng_Việt_ố (NFC)
+    let nfd_o = "Tie\u{0302}\u{0301}ng_Vie\u{0323}\u{0302}t_o\u{0302}\u{0301}"; // same text (NFD)
+    let nfc_grave = "Ti\u{1ebf}ng_Vi\u{1ec7}t_\u{1ed3}"; // Tiếng_Việt_ồ (NFC)
+
+    let v_nfc = hashed_trigram_vector_128(nfc_o, &[]);
+    let v_nfd = hashed_trigram_vector_128(nfd_o, &[]);
+    let cos_equiv = cosine_128(&v_nfc, &v_nfd);
+    assert!(
+        (cos_equiv - 1.0).abs() < 1e-5,
+        "NFC and NFD vectors must be identical (cos=1.0), got {cos_equiv}"
+    );
+    assert_eq!(
+        v_nfc, v_nfd,
+        "NFC and NFD trigram vectors must match element-by-element"
+    );
+
+    // Hangul Jamo decomposed vs precomposed 한글
+    let hangul_nfc = "\u{d55c}\u{ae00}";
+    let hangul_nfd = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}";
+    assert_eq!(
+        hashed_trigram_vector_128(hangul_nfc, &[]),
+        hashed_trigram_vector_128(hangul_nfd, &[]),
+        "Hangul NFC and NFD Jamo vectors must match identically"
+    );
+
+    // L05 top-1 discrimination between Tiếng_Việt_ố and Tiếng_Việt_ồ across swapped orders & NFD query
+    let reranker = L05HybridReranker::default();
+    let chunks_ab = vec![
+        make_chunk(
+            0,
+            ChunkRole::Paragraph,
+            format!("tài liệu kỹ thuật {nfc_grave} phiên bản mẫu"),
+        ),
+        make_chunk(
+            1,
+            ChunkRole::Paragraph,
+            format!("tài liệu kỹ thuật {nfc_o} phiên bản mẫu"),
+        ),
+    ];
+    let res_nfd = reranker
+        .rerank(&RerankRequest {
+            query: nfd_o,
+            chunks: &chunks_ab,
+            top_k: 2,
+            mode: QueryMode::PassageRerank,
+        })
+        .expect("rerank nfd");
+    assert_eq!(
+        res_nfd[0].chunk_index, 1,
+        "NFD query Tiếng_Việt_ố must rank chunk 1 (ố) above chunk 0 (ồ)"
+    );
+    assert!(
+        res_nfd[0].score > res_nfd[1].score,
+        "ố score must strictly beat ồ score"
+    );
+
+    let chunks_ba = vec![chunks_ab[1].clone(), chunks_ab[0].clone()];
+    let res_ba = reranker
+        .rerank(&RerankRequest {
+            query: nfc_o,
+            chunks: &chunks_ba,
+            top_k: 2,
+            mode: QueryMode::PassageRerank,
+        })
+        .expect("rerank ba");
+    assert_eq!(
+        res_ba[0].chunk_index, 0,
+        "swapped order must still select Tiếng_Việt_ố top-1"
+    );
+    assert!(
+        (res_ba[0].score - res_nfd[0].score).abs() < 1e-6,
+        "NFC/NFD top-1 scores must match: {} vs {}",
+        res_ba[0].score,
+        res_nfd[0].score
+    );
+}
+
+#[test]
+fn wave3_b2_topk_dedup_ties_near_dups_and_numeric_rows() {
+    let reranker = L05HybridReranker::default();
+    let chunks = vec![
+        make_chunk(
+            0,
+            ChunkRole::Paragraph,
+            "Quarterly server latency report region US-East value 104 ms",
+        ),
+        make_chunk(
+            1,
+            ChunkRole::Paragraph,
+            "Quarterly server latency report region US-East value 105 ms",
+        ),
+        make_chunk(
+            2,
+            ChunkRole::Paragraph,
+            "Quarterly server latency report region US-East value 104 ms",
+        ),
+        make_chunk(
+            3,
+            ChunkRole::Paragraph,
+            "Exact match alpha beta gamma delta epsilon",
+        ),
+        make_chunk(
+            4,
+            ChunkRole::Paragraph,
+            "Exact match alpha beta gamma delta epsilon",
+        ),
+    ];
+    // Numeric rows differing by a single digit (104 vs 105) must stay distinguishable in top-k.
+    let res_num = reranker
+        .rerank(&RerankRequest {
+            query: "server latency 105 ms",
+            chunks: &chunks,
+            top_k: 3,
+            mode: QueryMode::PassageRerank,
+        })
+        .expect("rerank numeric");
+    assert_eq!(
+        res_num[0].chunk_index, 1,
+        "chunk 1 (105 ms) must outrank chunk 0 (104 ms)"
+    );
+
+    // Numeric rows differing by a single digit (104 vs 105) must both survive SimHash dedup,
+    // while exact duplicate 104 ms (chunk 2) is deduplicated.
+    assert!(
+        res_num.iter().any(|r| r.chunk_index == 1) && res_num.iter().any(|r| r.chunk_index == 0),
+        "both 105 ms and 104 ms rows must survive SimHash dedup: {res_num:?}"
+    );
+    assert_eq!(
+        res_num.len(),
+        2,
+        "duplicate 104 ms chunk must be deduplicated: {res_num:?}"
+    );
+
+    // Exact duplicates deduplicate to 1 when SimHash dedup is enabled, and preserve
+    // deterministic tie-break order with identical scores when dedup is disabled.
+    let res_dedup = reranker
+        .rerank(&RerankRequest {
+            query: "alpha beta gamma",
+            chunks: &chunks[3..5],
+            top_k: 2,
+            mode: QueryMode::PassageRerank,
+        })
+        .expect("rerank dedup");
+    assert_eq!(
+        res_dedup.len(),
+        1,
+        "exact duplicates must collapse to 1 when SimHash dedup enabled"
+    );
+
+    let no_dedup = L05HybridReranker::new(athena_rank::L05HybridConfig {
+        enable_simhash_dedup: false,
+        ..athena_rank::L05HybridConfig::default()
+    });
+    let res_tie_1 = no_dedup
+        .rerank(&RerankRequest {
+            query: "alpha beta gamma",
+            chunks: &chunks[3..5],
+            top_k: 2,
+            mode: QueryMode::PassageRerank,
+        })
+        .expect("rerank tie 1");
+    let res_tie_2 = no_dedup
+        .rerank(&RerankRequest {
+            query: "alpha beta gamma",
+            chunks: &chunks[3..5],
+            top_k: 2,
+            mode: QueryMode::PassageRerank,
+        })
+        .expect("rerank tie 2");
+    assert_eq!(res_tie_1.len(), 2);
+    assert_eq!(
+        res_tie_1.iter().map(|r| r.chunk_index).collect::<Vec<_>>(),
+        res_tie_2.iter().map(|r| r.chunk_index).collect::<Vec<_>>(),
+        "tied duplicate chunks must be deterministically ordered"
+    );
+    assert_eq!(
+        res_tie_1[0].score, res_tie_2[0].score,
+        "deterministic top-1 score"
+    );
+    assert_eq!(
+        res_tie_1[1].score, res_tie_2[1].score,
+        "deterministic top-2 score"
+    );
+    assert!(
+        res_tie_1[0].score >= res_tie_1[1].score,
+        "scores sorted descending"
+    );
+}

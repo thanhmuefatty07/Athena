@@ -1355,6 +1355,54 @@ fn project_dom_inner<D: DomAdapter>(
                                 }
                             }
                         }
+                        // Emit visible nested `<table>` descendants as subsequent tables rather
+                        // than silently dropping them when the outer table skips them (Wave 3 B3).
+                        let mut nested_tables = Vec::new();
+                        let mut tbl_scan = vec![(node_id, 0usize, cur_bg)];
+                        let mut scanned = 0usize;
+                        let scan_cap = budget.max_nodes.saturating_sub(visited_nodes);
+                        while let Some((cur, rel_depth, bg)) = tbl_scan.pop() {
+                            if scanned >= scan_cap || rel_depth >= max_depth.saturating_sub(depth) {
+                                continue;
+                            }
+                            let mut ch = dom.last_child(cur);
+                            while let Some(child) = ch {
+                                if dom.kind(child) == DomNodeKind::Element {
+                                    scanned += 1;
+                                    let cname = dom.element_name(child).unwrap_or("");
+                                    let next_bg = if strip_ipi {
+                                        let san = sanitizer.inspect_element(dom, child, bg);
+                                        if san.hidden {
+                                            ch = dom.prev_sibling(child);
+                                            continue;
+                                        }
+                                        san.child_bg
+                                    } else {
+                                        bg
+                                    };
+                                    if cname == "script" || is_skipped_subtree_tag(cname) {
+                                        ch = dom.prev_sibling(child);
+                                        continue;
+                                    }
+                                    if cname == "table" {
+                                        nested_tables.push((child, rel_depth, next_bg));
+                                    } else {
+                                        tbl_scan.push((child, rel_depth + 1, next_bg));
+                                    }
+                                }
+                                ch = dom.prev_sibling(child);
+                            }
+                        }
+                        for (child, rel_depth, tbl_bg) in nested_tables.into_iter().rev() {
+                            stack.push(WalkOp::VisitNode(
+                                child,
+                                cur_dom_id,
+                                now_in_main,
+                                now_in_bp,
+                                depth.saturating_add(rel_depth).saturating_add(1),
+                                tbl_bg,
+                            ));
+                        }
                         continue;
                     }
 
