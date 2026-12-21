@@ -357,6 +357,7 @@ describe('athena-js live E2E against compiled athenad', () => {
         },
         required: ['Khu vực'],
       },
+      extractionMode: 'deterministic',
       onlyMainContent: false,
     });
     assert.equal(res.success, true);
@@ -364,7 +365,9 @@ describe('athena-js live E2E against compiled athenad', () => {
     assert.ok(res.data.markdown.includes('phở'));
     assert.ok(res.data.markdown.includes('Hà Nội'));
     assert.ok(res.data.markdown.includes('12.5 ms'));
-    assert.ok(typeof res.data.toon === 'string' && res.data.toon.length > 0);
-    assert.ok(res.data.json !== undefined && res.data.json !== null);
+    assert.equal(res.data.schema_valid, true);
+    assert.equal(res.data.extracted['Khu vực'], 'Hà Nội');
+    assert.ok(String(res.data.extracted['Độ trễ > p50'] || '').includes('12.5 ms'));
+    assert.ok(typeof res.data.toon === 'string' && res.data.toon.includes('phở') && res.data.toon.includes('điện toán'));
   });
 });

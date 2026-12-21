@@ -127,19 +127,34 @@ async fn rev3_http_delete_mcp_session_vs_tenant_revocation() {
             init_body.len()
         )
     };
-    let mut s1 = tokio::net::TcpStream::connect(addr).await.expect("c1");
-    s1.write_all(post_init(&tok_a).as_bytes()).await.unwrap();
-    let mut b1 = Vec::new();
-    let _ = s1.read_to_end(&mut b1).await;
-    let r1 = String::from_utf8_lossy(&b1);
-    let sid1 = r1
-        .lines()
-        .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
-        .and_then(|l| l.split_once(':'))
-        .map(|(_, v)| v.trim().to_owned())
-        .expect("sid1");
+    async fn init_session(addr: std::net::SocketAddr, req: String) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.expect("init conn");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf)
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_owned())
+            .expect("mcp-session-id")
+    }
+    let sid1 = init_session(addr, post_init(&tok_a)).await;
+    let sid2 = init_session(addr, post_init(&tok_a)).await;
+    assert_ne!(sid1, sid2);
 
-    // 2. DELETE /mcp with Mcp-Session-Id terminates only that session, does NOT revoke bearer.
+    // 1b. Blank Mcp-Session-Id MUST return 400 and MUST NOT revoke the tenant.
+    let del_blank = format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok_a}\r\nMcp-Session-Id:    \r\nConnection: close\r\n\r\n"
+    );
+    let (st_blank, body_blank) = raw_req(addr, del_blank).await;
+    assert_eq!(st_blank, 400, "blank Mcp-Session-Id must 400: {body_blank}");
+    let v_blank: serde_json::Value = serde_json::from_str(&body_blank).expect("json blank");
+    assert_eq!(v_blank["revoked"], false);
+    let (st_still_ok, _) = raw_req(addr, post_init(&tok_a)).await;
+    assert_eq!(st_still_ok, 200, "blank DELETE must not revoke bearer");
+
+    // 2. DELETE /mcp with Mcp-Session-Id terminates only sid1; sid2 & bearer stay valid.
     let del_one = format!(
         "DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok_a}\r\nMcp-Session-Id: {sid1}\r\nConnection: close\r\n\r\n"
     );
@@ -148,6 +163,15 @@ async fn rev3_http_delete_mcp_session_vs_tenant_revocation() {
     let v_one: serde_json::Value = serde_json::from_str(&body_one).expect("json one");
     assert_eq!(v_one["revoked"], false);
     assert_eq!(v_one["terminated"], true);
+    let ping_body = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}).to_string();
+    let ping_sid = |sid: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok_a}\r\nMcp-Session-Id: {sid}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping_body}",
+            ping_body.len()
+        )
+    };
+    let (st_sid2, body_sid2) = raw_req(addr, ping_sid(&sid2)).await;
+    assert_eq!(st_sid2, 200, "sibling sid2 must remain active: {body_sid2}");
     let (st_after_one, _) = raw_req(addr, post_init(&tok_a)).await;
     assert_eq!(st_after_one, 200, "bearer must remain valid after single-session DELETE");
 
@@ -167,4 +191,26 @@ async fn rev3_http_delete_mcp_session_vs_tenant_revocation() {
         "revoked bearer must return 401 immediately, got {st_after_all}: {body_after_all}"
     );
     srv.abort();
+}
+
+#[test]
+fn rev3_rfc9111_freshness_rejects_past_expires_and_s_maxage_zero() {
+    let now_ms = current_unix_secs().saturating_mul(1_000);
+    let past = vec![("Expires".to_owned(), "Thu, 01 Jan 1970 00:00:00 GMT".to_owned())];
+    assert_eq!(
+        athena_net::cache::parse_rfc9111_freshness(&past, now_ms).ttl_override_ms,
+        Some(0),
+        "past Expires must be immediately stale"
+    );
+    let smax0 = vec![("Cache-Control".to_owned(), "public, s-maxage=0".to_owned())];
+    assert_eq!(
+        athena_net::cache::parse_rfc9111_freshness(&smax0, now_ms).ttl_override_ms,
+        Some(0),
+        "s-maxage=0 must be immediately stale"
+    );
+    let priv_hdr = vec![("Cache-Control".to_owned(), "private=\"Set-Cookie\"".to_owned())];
+    assert!(
+        !athena_net::cache::parse_rfc9111_freshness(&priv_hdr, now_ms).storeable,
+        "private directive must not be storeable"
+    );
 }

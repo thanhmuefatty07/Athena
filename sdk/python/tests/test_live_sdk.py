@@ -357,16 +357,23 @@ class TestAthenaPythonSdkLive(unittest.TestCase):
             base_url="https://docs.example.org/vi-b1",
             formats=["markdown", "toon"],
             schema=schema,
+            extraction_mode="deterministic",
             only_main_content=False,
         )
         self.assertTrue(res["success"])
-        md = res["data"]["markdown"]
+        data = res["data"]
+        md = data["markdown"]
         self.assertIn("điện toán", md)
         self.assertIn("phở", md)
         self.assertIn("Hà Nội", md)
         self.assertIn("12.5 ms", md)
-        self.assertTrue(res["data"].get("toon"), "expected non-empty toon output")
-        self.assertIsNotNone(res["data"].get("json"), "expected structured json extraction")
+        self.assertTrue(data.get("schema_valid"), f"schema_valid false: {data.get('validation_errors')}")
+        extracted = data.get("extracted") or {}
+        self.assertEqual(extracted.get("Khu vực"), "Hà Nội")
+        self.assertIn("12.5 ms", str(extracted.get("Độ trễ > p50", "")))
+        toon = data.get("toon") or ""
+        self.assertIn("phở", toon)
+        self.assertIn("điện toán", toon)
 
 
 if __name__ == "__main__":

@@ -703,39 +703,25 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                         }
                     };
 
+                    let hdr_pairs: Vec<(String, String)> = res
+                        .headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let freshness = athena_net::cache::parse_rfc9111_freshness(
+                        &hdr_pairs,
+                        current_unix_secs().saturating_mul(1_000),
+                    );
                     let cacheable = !raw_html_requested
                         && !bypass_or_revalidate
                         && res.cost_micro_usd == 0
-                        && !res.headers.iter().any(|(k, v)| {
-                            let kl = k.to_ascii_lowercase();
-                            matches!(
-                                kl.as_str(),
-                                "set-cookie" | "www-authenticate" | "x-rsl-receipt"
-                            ) || (kl == "vary" && v.split(',').any(|p| p.trim() == "*"))
-                                || (kl == "expires" && {
-                                    let vt = v.trim();
-                                    // Fail closed on Expires: 0, negative numbers, or unparseable/non-GMT values.
-                                    vt.is_empty()
-                                        || vt.parse::<i64>().is_ok_and(|n| n <= 0)
-                                        || (!vt.ends_with("GMT") && vt.parse::<i64>().is_err())
-                                })
-                                || (kl == "cache-control" && {
-                                    v.split(',').any(|raw| {
-                                        let dir = raw.trim().to_ascii_lowercase();
-                                        let name = dir
-                                            .split_once('=')
-                                            .map_or(dir.as_str(), |(k, _)| k.trim());
-                                        matches!(
-                                            name,
-                                            "private" | "no-store" | "no-cache" | "must-revalidate"
-                                        ) || (name == "max-age"
-                                            && dir.split_once('=').is_some_and(|(_, val)| {
-                                                val.trim().trim_matches('"').parse::<u64>().ok()
-                                                    == Some(0)
-                                            }))
-                                    })
-                                })
-                        });
+                        && freshness.storeable
+                        && !freshness.must_revalidate
+                        && freshness.ttl_override_ms != Some(0)
+                        && freshness
+                            .vary
+                            .as_deref()
+                            .is_none_or(|v| !v.split(',').any(|p| p.trim() == "*"));
                     Ok(ToolExecutionOutput {
                         status_code: 200,
                         payload: json!({
@@ -1312,12 +1298,16 @@ async fn handle_mcp_delete(
     axum::Extension(tenant): axum::Extension<AuthenticatedTenant>,
     headers: axum::http::HeaderMap,
 ) -> (StatusCode, Json<Value>) {
-    if let Some(sid) = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(raw_sid) = headers.get("mcp-session-id") {
+        let Some(sid) = raw_sid.to_str().ok().map(str::trim).filter(|s| !s.is_empty()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "revoked": false,
+                    "error": "invalid or empty Mcp-Session-Id header"
+                })),
+            );
+        };
         let removed = state.sessions.remove_session(sid, tenant.as_str());
         return (
             StatusCode::OK,
