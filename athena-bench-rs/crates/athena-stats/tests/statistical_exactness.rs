@@ -1816,3 +1816,175 @@ fn wave1_a2_non_core_ids_are_attributed_without_cross_broadcasting() {
         "missing security/stationarity evidence must keep non-core ID at HOLD"
     );
 }
+
+#[test]
+fn wave1_a1_parquet_shard_order_invariance() {
+    let prov = PlaneProvenance::new(
+        "wave1-shard-order",
+        "plane1_mac_m1_pro",
+        "arm64",
+        "5e72b0a65e7d1514938bde82cd242f273f3491d3",
+        "[MEASURE]",
+        "2026-12-21T12:00:00Z",
+    )
+    .expect("prov");
+
+    let mut shard1 = Vec::new();
+    let mut shard2 = Vec::new();
+    for i in 0..40usize {
+        let psu = format!("site_{i:02}.example");
+        let base = 0.72 + ((i % 7) as f64) * 0.01;
+        let cand = 0.88 + ((i % 5) as f64) * 0.01;
+        let target = if i < 20 { &mut shard1 } else { &mut shard2 };
+        for (cid, val) in [("arm_a", base), ("arm_b", cand)] {
+            target.push(OracleScoreRow {
+                provenance: prov.clone(),
+                doc_id: format!("ord_doc_{i:03}"),
+                corpus: "wcxb_clean".into(),
+                split: "dev".into(),
+                psu_etld1: psu.clone(),
+                script_family: "Latin".into(),
+                contender_id: cid.into(),
+                oracle_name: "uax29_lcs".into(),
+                metric_id: "wcxb_uax29_f1".into(),
+                numerator: val,
+                denominator: 1.0,
+                value: val,
+                tokens_o200k: 100,
+                boilerplate_tokens_o200k: 0,
+                bytes_out: 400,
+                status: "OK".into(),
+            });
+        }
+    }
+
+    let dir_a = tempfile::tempdir().expect("dir_a");
+    let dir_b = tempfile::tempdir().expect("dir_b");
+    let p_a = dir_a.path().join("plane1");
+    let p_b = dir_b.path().join("plane1");
+    std::fs::create_dir_all(&p_a).expect("mkdir p_a");
+    std::fs::create_dir_all(&p_b).expect("mkdir p_b");
+
+    let mut w = TelemetryWriter::create(p_a.join("01_oracle.parquet"), TableKind::OracleScoreRows)
+        .expect("w1a");
+    w.append_rows(&shard1).expect("append s1");
+    w.finish().expect("fin s1");
+    let mut w = TelemetryWriter::create(p_a.join("02_oracle.parquet"), TableKind::OracleScoreRows)
+        .expect("w2a");
+    w.append_rows(&shard2).expect("append s2");
+    w.finish().expect("fin s2");
+
+    let mut rev1 = shard2.clone();
+    rev1.reverse();
+    let mut rev2 = shard1.clone();
+    rev2.reverse();
+    let mut w = TelemetryWriter::create(p_b.join("aa_oracle.parquet"), TableKind::OracleScoreRows)
+        .expect("w1b");
+    w.append_rows(&rev1).expect("append r1");
+    w.finish().expect("fin r1");
+    let mut w = TelemetryWriter::create(p_b.join("zz_oracle.parquet"), TableKind::OracleScoreRows)
+        .expect("w2b");
+    w.append_rows(&rev2).expect("append r2");
+    w.finish().expect("fin r2");
+
+    let cfg_a = AnalyzeConfig {
+        telemetry_dir: dir_a.path().to_path_buf(),
+        out_dir: dir_a.path().join("out"),
+        baseline_id: "arm_a".into(),
+        core_decisions_template: None,
+        library_decisions_template: None,
+        b_draws: 2_000,
+        seed: 20261221,
+        alpha: 0.05,
+        m_family: 6,
+    };
+    let cfg_b = AnalyzeConfig {
+        telemetry_dir: dir_b.path().to_path_buf(),
+        out_dir: dir_b.path().join("out"),
+        ..cfg_a.clone()
+    };
+
+    let sa = analyze_telemetry_directory(&cfg_a).expect("analyze a");
+    let sb = analyze_telemetry_directory(&cfg_b).expect("analyze b");
+    let ma = &sa.confirmations_by_contender["arm_b"].metrics["wcxb_uax29_f1"];
+    let mb = &sb.confirmations_by_contender["arm_b"].metrics["wcxb_uax29_f1"];
+    assert_eq!(
+        ma.regret_delta.to_bits(),
+        mb.regret_delta.to_bits(),
+        "delta must be shard-order invariant"
+    );
+    assert_eq!(
+        ma.p_raw.to_bits(),
+        mb.p_raw.to_bits(),
+        "p_raw must be shard-order invariant"
+    );
+    assert_eq!(
+        ma.p_westfall_young.to_bits(),
+        mb.p_westfall_young.to_bits(),
+        "p_wy must be shard-order invariant"
+    );
+    assert_eq!(
+        ma.q_by_fdr.to_bits(),
+        mb.q_by_fdr.to_bits(),
+        "q_by_fdr must be shard-order invariant"
+    );
+    assert_eq!(
+        ma.decision, mb.decision,
+        "decision must be shard-order invariant"
+    );
+}
+
+#[test]
+fn wave1_resolver_fail_closed_security_and_primary_metric() {
+    let base = DecisionEvidence {
+        item_id: "H04".into(),
+        candidate_id: Some("cand".into()),
+        n_obs: 100,
+        planes_verified: BTreeSet::from(["plane1_mac_m1_pro".into()]),
+        ledger_clean: true,
+        stationary_ok: true,
+        primary_metric_passed: false,
+        has_any_metric_reject: false,
+        gated_host_packet_count: 0,
+        ssrf_egress_count: 0,
+        websec_leak_rate: Some(0.0),
+        rsm_cv_r2_adj: None,
+        p_westfall_young: Some(0.001),
+        q_by_fdr: Some(0.001),
+        regret_delta: Some(-0.05),
+        policy: athena_stats::resolver::default_policy_for_id("H04"),
+        notes: vec!["only secondary metrics passed".into()],
+    };
+    let sec_only = resolve_single_decision(&base);
+    assert_eq!(sec_only.status, DecisionStatus::Hold);
+    assert_eq!(sec_only.candidate_verdict, GateDecision::Hold);
+
+    let mut leak_high = base.clone();
+    leak_high.primary_metric_passed = true;
+    leak_high.websec_leak_rate = Some(0.005);
+    let rec_high = resolve_single_decision(&leak_high);
+    assert_eq!(rec_high.status, DecisionStatus::Hold);
+    assert_eq!(rec_high.candidate_verdict, GateDecision::Reject);
+
+    let mut leak_nan = base.clone();
+    leak_nan.primary_metric_passed = true;
+    leak_nan.websec_leak_rate = Some(f64::NAN);
+    let rec_nan = resolve_single_decision(&leak_nan);
+    assert_eq!(rec_nan.status, DecisionStatus::Hold);
+    assert_eq!(
+        rec_nan.candidate_verdict,
+        GateDecision::Reject,
+        "NaN websec_leak_rate must fail closed to Reject, not Hold"
+    );
+
+    let mut leak_neg = base;
+    leak_neg.primary_metric_passed = true;
+    leak_neg.websec_leak_rate = Some(-0.1);
+    let rec_neg = resolve_single_decision(&leak_neg);
+    assert_eq!(rec_neg.status, DecisionStatus::Hold);
+    assert_eq!(
+        rec_neg.candidate_verdict,
+        GateDecision::Reject,
+        "negative websec_leak_rate must fail closed to Reject"
+    );
+}

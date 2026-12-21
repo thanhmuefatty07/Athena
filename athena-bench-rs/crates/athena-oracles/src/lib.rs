@@ -417,12 +417,21 @@ fn score_single_pair(
     if let Some(short_answers) = meta.short_answers.as_ref()
         && !short_answers.is_empty()
     {
-        let blocks: Vec<&str> = out
-            .extracted_text
-            .split("\n\n")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut blocks: Vec<&str> = Vec::new();
+        for raw_block in out.extracted_text.split("\n\n") {
+            let trimmed = raw_block.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('\n') && text_lcs::tokenize_uniscript_uax29_v5(trimmed).len() > 512
+            {
+                for ln in trimmed.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                    blocks.push(ln);
+                }
+            } else {
+                blocks.push(trimmed);
+            }
+        }
         let sa_refs: Vec<&str> = short_answers.iter().map(String::as_str).collect();
         let sa_res = retrieval::compute_token_bounded_short_f1(
             &blocks,

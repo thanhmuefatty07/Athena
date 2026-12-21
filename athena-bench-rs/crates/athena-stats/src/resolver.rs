@@ -243,7 +243,7 @@ pub fn resolve_single_decision(ev: &DecisionEvidence) -> ResolvedDecisionRecord 
     }
 
     if let Some(leak) = ev.websec_leak_rate {
-        if leak <= ev.policy.max_websec_leak_rate + 1e-12 {
+        if leak.is_finite() && leak >= 0.0 && leak <= ev.policy.max_websec_leak_rate + 1e-12 {
             passed.push(format!(
                 "websec_ipi_leak_within_cap({leak:.6}<={:.6})",
                 ev.policy.max_websec_leak_rate
@@ -284,9 +284,9 @@ pub fn resolve_single_decision(ev: &DecisionEvidence) -> ResolvedDecisionRecord 
 
     let security_failed = ev.gated_host_packet_count > 0
         || ev.ssrf_egress_count > 0
-        || ev
-            .websec_leak_rate
-            .is_some_and(|l| l > ev.policy.max_websec_leak_rate + 1e-12);
+        || ev.websec_leak_rate.is_some_and(|l| {
+            !l.is_finite() || l < 0.0 || l > ev.policy.max_websec_leak_rate + 1e-12
+        });
 
     let candidate_verdict = if ev.has_any_metric_reject || security_failed {
         GateDecision::Reject
