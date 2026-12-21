@@ -170,13 +170,7 @@ impl SessionStore {
             },
         );
         guard.lru.push_back((sid.clone(), tick));
-        if guard.lru.len() > self.max_sessions.saturating_mul(4) {
-            let inner = &mut *guard;
-            let sessions = &inner.sessions;
-            inner
-                .lru
-                .retain(|(id, t)| sessions.get(id).is_some_and(|e| e.last_tick == *t));
-        }
+        compact_session_lru_if_needed(&mut guard, self.max_sessions);
         sid
     }
 
@@ -215,7 +209,33 @@ impl SessionStore {
             entry.protocol_version
         };
         guard.lru.push_back((session_id.to_owned(), tick));
+        compact_session_lru_if_needed(&mut guard, self.max_sessions);
         Some(proto)
+    }
+
+    fn revoke_tenant(&self, tenant_id: &str) -> usize {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.sessions.len();
+        guard.sessions.retain(|_, e| e.tenant_id != tenant_id);
+        let removed = before.saturating_sub(guard.sessions.len());
+        if removed > 0 {
+            let inner = &mut *guard;
+            let sessions = &inner.sessions;
+            inner.lru.retain(|(id, _)| sessions.contains_key(id));
+        }
+        removed
+    }
+}
+
+fn compact_session_lru_if_needed(inner: &mut SessionStoreInner, max_sessions: usize) {
+    if inner.lru.len() > max_sessions.saturating_mul(4) {
+        let sessions = &inner.sessions;
+        inner
+            .lru
+            .retain(|(id, t)| sessions.get(id).is_some_and(|e| e.last_tick == *t));
     }
 }
 
@@ -668,15 +688,21 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                     let cacheable = !raw_html_requested
                         && !bypass_or_revalidate
                         && res.cost_micro_usd == 0
-                        && !res
-                            .headers
-                            .keys()
-                            .any(|k| k.eq_ignore_ascii_case("set-cookie"))
-                        && !res.headers.iter().any(|(k, cc)| {
-                            k.eq_ignore_ascii_case("cache-control") && {
-                                let low = cc.to_ascii_lowercase();
-                                low.contains("private") || low.contains("no-store")
-                            }
+                        && !res.headers.iter().any(|(k, v)| {
+                            let kl = k.to_ascii_lowercase();
+                            matches!(
+                                kl.as_str(),
+                                "set-cookie" | "www-authenticate" | "x-rsl-receipt"
+                            ) || (kl == "vary" && v.split(',').any(|p| p.trim() == "*"))
+                                || (kl == "expires" && v.trim() == "0")
+                                || (kl == "cache-control" && {
+                                    let low = v.to_ascii_lowercase();
+                                    low.contains("private")
+                                        || low.contains("no-store")
+                                        || low.contains("no-cache")
+                                        || low.contains("must-revalidate")
+                                        || low.contains("max-age=0")
+                                })
                         });
                     Ok(ToolExecutionOutput {
                         status_code: 200,
@@ -1186,7 +1212,7 @@ pub fn build_router(state: Arc<McpRuntimeState>) -> Router {
     let auth_state = Arc::clone(&state);
 
     Router::new()
-        .route("/mcp", post(handle_mcp_rpc))
+        .route("/mcp", post(handle_mcp_rpc).delete(handle_mcp_delete))
         .route("/mcp/diagnostics", get(handle_diagnostics))
         .route("/healthz", get(handle_healthz))
         .with_state(state)
@@ -1247,6 +1273,22 @@ async fn authenticate_tenant_middleware(
                 .into_response()
         }
     }
+}
+
+async fn handle_mcp_delete(
+    State(state): State<Arc<McpRuntimeState>>,
+    axum::Extension(tenant): axum::Extension<AuthenticatedTenant>,
+) -> (StatusCode, Json<Value>) {
+    let sessions_removed = state.sessions.revoke_tenant(tenant.as_str());
+    let cache_removed = state.cache.invalidate_tenant(tenant.as_str());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "revoked": true,
+            "sessions_removed": sessions_removed,
+            "cache_entries_removed": cache_removed
+        })),
+    )
 }
 
 async fn handle_healthz(State(state): State<Arc<McpRuntimeState>>) -> (StatusCode, Json<Value>) {

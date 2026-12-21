@@ -386,6 +386,30 @@ impl HardenedHttpTransport {
                     limit: max_redirects,
                 });
             }
+            let same_origin = resp
+                .final_url
+                .scheme()
+                .eq_ignore_ascii_case(next_target.url.scheme())
+                && resp.final_url.host_str().map(|h| h.to_ascii_lowercase())
+                    == next_target.url.host_str().map(|h| h.to_ascii_lowercase())
+                && resp.final_url.port_or_known_default()
+                    == next_target.url.port_or_known_default();
+            if !same_origin {
+                req.headers.retain(|(k, _)| {
+                    !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "authorization"
+                            | "cookie"
+                            | "proxy-authorization"
+                            | "x-api-key"
+                            | "x-auth-token"
+                            | "signature"
+                            | "x-rsl-payment-token"
+                            | "if-none-match"
+                            | "if-modified-since"
+                    )
+                });
+            }
             if matches!(resp.status, 301..=303) && !req.method.eq_ignore_ascii_case("HEAD") {
                 req.method = "GET".to_owned();
             }

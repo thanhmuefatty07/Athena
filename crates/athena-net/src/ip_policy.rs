@@ -541,6 +541,19 @@ pub fn validate_redirect_target(
     {
         return Err(SsrfError::InvalidRedirect(location.to_owned()));
     }
+    let raw_cand = if trimmed.starts_with("//") {
+        Some(format!("{}:{}", current_url.scheme(), trimmed))
+    } else if trimmed.contains("://") {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    };
+    if let Some(ref raw_abs) = raw_cand {
+        let raw_host = extract_raw_authority_host(raw_abs)?;
+        if is_obscure_numeric_host(&raw_host) {
+            return Err(SsrfError::ObscureIpLiteral(raw_host));
+        }
+    }
     let resolved = current_url
         .join(trimmed)
         .map_err(|_| SsrfError::InvalidRedirect(trimmed.to_owned()))?;

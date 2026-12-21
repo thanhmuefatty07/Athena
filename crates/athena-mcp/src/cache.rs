@@ -155,6 +155,33 @@ impl ResponseCache {
         self.retained_bytes_atomic.load(Ordering::Acquire)
     }
 
+    /// Removes all cached entries owned by `tenant_id` (`OMEGA-MCP-001`).
+    pub fn invalidate_tenant(&self, tenant_id: &str) -> usize {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keys: Vec<(String, String)> = guard
+            .entries
+            .keys()
+            .filter(|(t, _)| t == tenant_id)
+            .cloned()
+            .collect();
+        let mut removed = 0usize;
+        for k in keys {
+            if let Some(prev) = guard.entries.remove(&k) {
+                guard.retained_bytes = guard.retained_bytes.saturating_sub(prev.approx_bytes);
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            guard.lru_queue.retain(|(k, _)| k.0 != tenant_id);
+            self.retained_bytes_atomic
+                .store(guard.retained_bytes, Ordering::Release);
+        }
+        removed
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> CacheAccountingSnapshot {
         let guard = self

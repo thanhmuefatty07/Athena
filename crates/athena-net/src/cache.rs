@@ -310,6 +310,7 @@ pub enum InsertOutcome {
 pub enum RevalidationOutcome {
     Refreshed { etag: String, observed_at_ms: u64 },
     InvalidatedEtagMismatch,
+    InvalidatedUnstoreable,
     MissingEntry,
     Disabled,
 }
@@ -615,6 +616,7 @@ impl FastBuildHasher {
 #[derive(Debug, Clone)]
 struct ShardSlot {
     source: CachedSource,
+    entry_gen: u64,
     cached_at_ms: u64,
     last_accessed_ms: u64,
     touch_seq: u64,
@@ -779,6 +781,7 @@ pub struct TrackedSourceCache {
     /// and lock multiple shards only in ascending index order `0..CACHE_SHARDS`.
     eviction_lock: Mutex<()>,
     touch_clock: AtomicU64,
+    entry_gen_clock: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -804,6 +807,7 @@ impl TrackedSourceCache {
             shards,
             eviction_lock: Mutex::new(()),
             touch_clock: AtomicU64::new(0),
+            entry_gen_clock: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -889,13 +893,16 @@ impl TrackedSourceCache {
         let is_lru = self.config.policy == CachePolicy::Lru;
 
         if let Some(slot) = shard.entries.get_mut(key) {
-            if let Some(req_hdrs) = req_headers
-                && !vary_headers_match(
+            if let Some(req_hdrs) = req_headers {
+                if !vary_headers_match(
                     slot.source.vary.as_deref(),
                     &slot.source.request_vary_headers,
                     req_hdrs,
-                )
-            {
+                ) {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return LookupResult::Miss;
+                }
+            } else if slot.source.vary.is_some() {
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 return LookupResult::Miss;
             }
@@ -1020,6 +1027,7 @@ impl TrackedSourceCache {
                 key,
                 ShardSlot {
                     source,
+                    entry_gen: self.entry_gen_clock.fetch_add(1, Ordering::Relaxed) + 1,
                     cached_at_ms: now_ms,
                     last_accessed_ms: now_ms,
                     touch_seq: seq,
@@ -1057,8 +1065,7 @@ impl TrackedSourceCache {
         }
         let shard_idx = self.shard_index(key);
 
-        // Fast path: check under single shard lock first.
-        let snapshot_for_build = {
+        let (snapshot_for_build, snap_gen) = {
             let mut shard = self.shards[shard_idx]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -1070,14 +1077,12 @@ impl TrackedSourceCache {
                 slot.touch_seq = self.touch_clock.fetch_add(1, Ordering::Relaxed) + 1;
                 return PreparedRankInitOutcome::AlreadyCached(Arc::clone(existing));
             }
-            slot.source.clone()
+            (slot.source.clone(), slot.entry_gen)
         };
 
-        // Compute PreparedRank outside locks to avoid blocking concurrent shard operations.
         let rank = Arc::new(build(&snapshot_for_build));
         let rank_bytes = rank.retained_payload_bytes();
 
-        // Commit accounting atomically under `eviction_lock` -> `shards[shard_idx]`.
         let _evict_guard = self
             .eviction_lock
             .lock()
@@ -1090,6 +1095,9 @@ impl TrackedSourceCache {
             let Some(slot) = shard.entries.get_mut(key) else {
                 return PreparedRankInitOutcome::MissingEntry;
             };
+            if slot.entry_gen != snap_gen {
+                return PreparedRankInitOutcome::MissingEntry;
+            }
             if let Some(existing) = &slot.source.prepared_rank {
                 // Idempotent under concurrent lazy-init races: never double-account!
                 return PreparedRankInitOutcome::AlreadyCached(Arc::clone(existing));
@@ -1192,9 +1200,27 @@ impl TrackedSourceCache {
             .expect("strong_etag_matches_for_304 verified Some");
         if !response_headers.is_empty() {
             let freshness = parse_rfc9111_freshness(response_headers, now_ms);
+            let vary_wildcard = freshness
+                .vary
+                .as_deref()
+                .is_some_and(|v| v.split(',').any(|p| p.trim() == "*"));
+            if !freshness.storeable || vary_wildcard {
+                let removed = shard.entries.remove(key).expect("verified present");
+                shard.remove_from_queues(key);
+                self.entries.fetch_sub(1, Ordering::AcqRel);
+                self.retained_bytes
+                    .fetch_sub(removed.source.total_bytes(), Ordering::AcqRel);
+                self.prepared_rank_bytes
+                    .fetch_sub(removed.source.prepared_rank_bytes, Ordering::AcqRel);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+                return RevalidationOutcome::InvalidatedUnstoreable;
+            }
             slot.source.must_revalidate = freshness.must_revalidate;
             if freshness.ttl_override_ms.is_some() {
                 slot.source.ttl_override_ms = freshness.ttl_override_ms;
+            }
+            if freshness.vary.is_some() {
+                slot.source.vary = freshness.vary;
             }
         }
         slot.source.observed_at_ms = now_ms;
@@ -1269,6 +1295,36 @@ impl TrackedSourceCache {
     }
 
     #[must_use]
+    pub fn invalidate_tenant(&self, tenant_id: &str) -> usize {
+        let _evict_guard = self
+            .eviction_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut removed_count = 0usize;
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys: Vec<SourceKey> = shard
+                .entries
+                .keys()
+                .filter(|k| k.tenant_partition == tenant_id)
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(removed) = shard.entries.remove(&k) {
+                    shard.remove_from_queues(&k);
+                    self.entries.fetch_sub(1, Ordering::AcqRel);
+                    self.retained_bytes
+                        .fetch_sub(removed.source.total_bytes(), Ordering::AcqRel);
+                    self.prepared_rank_bytes
+                        .fetch_sub(removed.source.prepared_rank_bytes, Ordering::AcqRel);
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                    removed_count += 1;
+                }
+            }
+        }
+        removed_count
+    }
+
     pub fn metrics(&self) -> CacheMetrics {
         CacheMetrics {
             hits: self.hits.load(Ordering::Relaxed),
@@ -1360,7 +1416,7 @@ pub fn parse_rfc9111_freshness(headers: &[(String, String)], now_unix_ms: u64) -
                     if d.is_empty() {
                         continue;
                     }
-                    if d == "no-store" || d == "private" {
+                    if d == "no-store" || d == "private" || d.starts_with("private=") {
                         storeable = false;
                     } else if d == "no-cache"
                         || d.starts_with("no-cache=")

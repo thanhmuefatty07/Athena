@@ -482,16 +482,16 @@ fn atomic_saturating_sub(target: &AtomicU64, delta: u64) {
 }
 
 fn is_cacheable_headers(headers: &HashMap<String, String>) -> bool {
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("cache-control")
-            && v.split(',')
-                .map(str::trim)
-                .any(|d| d.eq_ignore_ascii_case("no-store"))
-        {
-            return false;
-        }
+    let pairs: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !TrackedSourceCache::is_shared_cacheable_http(200, &pairs, false, false) {
+        return false;
     }
-    true
+    !headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("vary") && v.split(',').any(|p| p.trim() == "*"))
 }
 
 fn build_cached_headers(
@@ -986,7 +986,8 @@ impl TieredAcquisitionRouter {
 
         // 1. Tier-0 Cache lookup (skipped whenever `bypass_cache == true`).
         if !req.bypass_cache
-            && let LookupResult::FreshHit(cached) = self.cache.lookup(&source_key, now_ms)
+            && let LookupResult::FreshHit(cached) =
+                self.cache.lookup_rfc9111(&source_key, &[], now_ms)
             && let Some(rights_tag) = cached
                 .rights_tag
                 .filter(|t| !t.is_empty() && t != "R0DeniedOrProhibited" && t != "R0")
