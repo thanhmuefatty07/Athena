@@ -2256,6 +2256,23 @@ fn build_evidence(
                 structured_rows.push(row_cells);
             }
         }
+        if structured_rows.len() == 1 {
+            // Single-row tables unambiguously map unique column headers to top-level object keys
+            // (avoiding `[row_header | col_header]: value` prefix drift in `kv_pairs`).
+            let row = &structured_rows[0];
+            for cell in row {
+                let unique_leaf = row
+                    .iter()
+                    .filter(|c| c.leaf_header_key == cell.leaf_header_key)
+                    .count()
+                    == 1;
+                if unique_leaf && !cell.value.is_empty() {
+                    ev.kv_pairs
+                        .entry(cell.leaf_header_key.clone())
+                        .or_insert_with(|| cell.value.clone());
+                }
+            }
+        }
         if !structured_rows.is_empty() {
             ev.table_rows.push(structured_rows);
         }
