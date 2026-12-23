@@ -435,6 +435,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --manifest-path athena-bench-rs/Cargo.toml --locked -p athena-stats --bin athena-stats
+          export CARGO_BIN_EXE_athena-stats="${PWD}/athena-bench-rs/target/debug/athena-stats"
           # Exclude Mac-only ~/athena_venv Python SOTA IPC test (offloaded to Plane 1 Mac).
           cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast \
             -E 'not test(dual_clock_python_sota_ipc_parity_and_zero_fork)'
@@ -545,6 +547,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --manifest-path athena-bench-rs/Cargo.toml --locked -p athena-stats --bin athena-stats
+          export CARGO_BIN_EXE_athena-stats="${PWD}/athena-bench-rs/target/debug/athena-stats"
           # Exclude Mac-only ~/athena_venv Python SOTA IPC test (offloaded to Plane 1 Mac).
           cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast \
             -E 'not test(dual_clock_python_sota_ipc_parity_and_zero_fork)'
