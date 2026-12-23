@@ -8,6 +8,7 @@ use athena_core::{ChunkRole, ProjectedDocument};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Encoding, LoadOptions, Object, ObjectId, decode_text_string};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const MAX_FORM_XOBJECT_DEPTH: usize = 8;
 const MAX_FORM_CALLS_PER_PAGE: usize = 256;
@@ -16,6 +17,9 @@ const MAX_OPS_PER_STREAM: usize = 250_000;
 const MAX_TOTAL_PDF_SPANS: usize = 200_000;
 const MAX_XREF_CHAIN_HOPS: usize = 64;
 const MAX_TRAILER_DICT_SCAN_BYTES: usize = 64 * 1024;
+const MAX_CMAP_ENTRIES: usize = 16_384;
+const MAX_CMAP_DST_BYTES: usize = 64;
+const MAX_CMAP_TOTAL_BYTES: usize = 256 * 1024;
 
 #[derive(Debug)]
 pub struct PdfParseOutcome {
@@ -29,6 +33,7 @@ pub struct PdfParseOutcome {
 struct SimpleToUnicodeCMap {
     map_1: HashMap<u8, String>,
     map_2: HashMap<u16, String>,
+    total_dst_bytes: usize,
 }
 
 impl SimpleToUnicodeCMap {
@@ -37,15 +42,17 @@ impl SimpleToUnicodeCMap {
         let text = String::from_utf8_lossy(raw);
         let tokens = tokenize_cmap(&text);
         let mut i = 0usize;
-        while i < tokens.len() {
+        'parse: while i < tokens.len() {
             match tokens[i].as_str() {
                 "beginbfchar" => {
                     i += 1;
                     while i + 1 < tokens.len() && tokens[i] != "endbfchar" {
                         if let (Some(src), Some(dst)) =
                             (parse_cmap_hex(&tokens[i]), parse_cmap_hex(&tokens[i + 1]))
+                            && dst.len() <= MAX_CMAP_DST_BYTES * 2
+                            && !cmap.insert_mapping(&src, &decode_utf16be_bytes(&dst))
                         {
-                            cmap.insert_mapping(&src, &decode_utf16be_bytes(&dst));
+                            break 'parse;
                         }
                         i += 2;
                     }
@@ -70,10 +77,15 @@ impl SimpleToUnicodeCMap {
                             while i < tokens.len() && tokens[i] != "]" {
                                 if offset <= span
                                     && let Some(dst) = parse_cmap_hex(&tokens[i])
+                                    && dst.len() <= MAX_CMAP_DST_BYTES * 2
                                 {
                                     let code = lo + offset;
                                     let code_bytes = u32_to_len_bytes(code, lo_bytes.len());
-                                    cmap.insert_mapping(&code_bytes, &decode_utf16be_bytes(&dst));
+                                    if !cmap
+                                        .insert_mapping(&code_bytes, &decode_utf16be_bytes(&dst))
+                                    {
+                                        break 'parse;
+                                    }
                                 }
                                 offset = offset.saturating_add(1);
                                 i += 1;
@@ -82,14 +94,18 @@ impl SimpleToUnicodeCMap {
                                 i += 1;
                             }
                         } else {
-                            if let Some(dst_start) = parse_cmap_hex(&tokens[i + 2]) {
+                            if let Some(dst_start) = parse_cmap_hex(&tokens[i + 2])
+                                && dst_start.len() <= MAX_CMAP_DST_BYTES * 2
+                            {
                                 for off in 0..=span {
                                     let code_bytes = u32_to_len_bytes(lo + off, lo_bytes.len());
-                                    if let Some(dst_bytes) = increment_cmap_dst(&dst_start, off) {
-                                        cmap.insert_mapping(
+                                    if let Some(dst_bytes) = increment_cmap_dst(&dst_start, off)
+                                        && !cmap.insert_mapping(
                                             &code_bytes,
                                             &decode_utf16be_bytes(&dst_bytes),
-                                        );
+                                        )
+                                    {
+                                        break 'parse;
                                     }
                                 }
                             }
@@ -103,20 +119,66 @@ impl SimpleToUnicodeCMap {
         cmap
     }
 
-    fn insert_mapping(&mut self, src: &[u8], dst: &str) {
-        if dst.is_empty() {
-            return;
+    #[inline]
+    fn total_entries(&self) -> usize {
+        self.map_1.len().saturating_add(self.map_2.len())
+    }
+
+    /// Inserts a mapping if within `MAX_CMAP_DST_BYTES`, `MAX_CMAP_ENTRIES`, and
+    /// `MAX_CMAP_TOTAL_BYTES`. Returns `false` when the global entry or total-byte cap is hit.
+    fn insert_mapping(&mut self, src: &[u8], dst: &str) -> bool {
+        if dst.is_empty() || dst.len() > MAX_CMAP_DST_BYTES {
+            return true;
         }
         match src.len() {
             1 => {
+                if let Some(prev) = self.map_1.get(&src[0]) {
+                    let next_total = self
+                        .total_dst_bytes
+                        .saturating_sub(prev.len())
+                        .saturating_add(dst.len());
+                    if next_total > MAX_CMAP_TOTAL_BYTES {
+                        return false;
+                    }
+                    self.total_dst_bytes = next_total;
+                } else {
+                    if self.total_entries() >= MAX_CMAP_ENTRIES {
+                        return false;
+                    }
+                    let next_total = self.total_dst_bytes.saturating_add(dst.len());
+                    if next_total > MAX_CMAP_TOTAL_BYTES {
+                        return false;
+                    }
+                    self.total_dst_bytes = next_total;
+                }
                 self.map_1.insert(src[0], dst.to_owned());
             }
             2 => {
-                self.map_2
-                    .insert(u16::from_be_bytes([src[0], src[1]]), dst.to_owned());
+                let key = u16::from_be_bytes([src[0], src[1]]);
+                if let Some(prev) = self.map_2.get(&key) {
+                    let next_total = self
+                        .total_dst_bytes
+                        .saturating_sub(prev.len())
+                        .saturating_add(dst.len());
+                    if next_total > MAX_CMAP_TOTAL_BYTES {
+                        return false;
+                    }
+                    self.total_dst_bytes = next_total;
+                } else {
+                    if self.total_entries() >= MAX_CMAP_ENTRIES {
+                        return false;
+                    }
+                    let next_total = self.total_dst_bytes.saturating_add(dst.len());
+                    if next_total > MAX_CMAP_TOTAL_BYTES {
+                        return false;
+                    }
+                    self.total_dst_bytes = next_total;
+                }
+                self.map_2.insert(key, dst.to_owned());
             }
             _ => {}
         }
+        true
     }
 
     fn is_empty(&self) -> bool {
@@ -320,7 +382,7 @@ impl<'a> FontDecoder<'a> {
         })
     }
 
-    fn decode(&self, bytes: &[u8]) -> String {
+    fn decode_with_limit(&self, bytes: &[u8], max_bytes: usize) -> (String, bool) {
         if let Some(ref cmap) = self.to_unicode {
             let mut out = String::new();
             if (self.is_two_byte || (!cmap.map_2.is_empty() && cmap.map_1.is_empty()))
@@ -329,27 +391,51 @@ impl<'a> FontDecoder<'a> {
                 for pair in bytes.as_chunks::<2>().0 {
                     let code = u16::from_be_bytes(*pair);
                     if let Some(s) = cmap.map_2.get(&code) {
+                        if out.len().saturating_add(s.len()) > max_bytes {
+                            return (out, true);
+                        }
                         out.push_str(s);
                     } else if let Ok(s) = Document::decode_text(&self.base, pair) {
+                        if out.len().saturating_add(s.len()) > max_bytes {
+                            return (out, true);
+                        }
                         out.push_str(&s);
                     }
                 }
-                return out;
+                return (out, false);
             }
             for &b in bytes {
                 if let Some(s) = cmap.map_1.get(&b) {
+                    if out.len().saturating_add(s.len()) > max_bytes {
+                        return (out, true);
+                    }
                     out.push_str(s);
                 } else if let Ok(s) = Document::decode_text(&self.base, &[b]) {
+                    if out.len().saturating_add(s.len()) > max_bytes {
+                        return (out, true);
+                    }
                     out.push_str(&s);
                 }
             }
-            return out;
+            return (out, false);
         }
-        if let Ok(decoded) = Document::decode_text(&self.base, bytes) {
-            return decoded;
+        let cap_in = bytes.len().min(max_bytes.saturating_add(1));
+        let slice = &bytes[..cap_in];
+        let hit_cap = cap_in < bytes.len();
+        let decoded = if let Ok(decoded) = Document::decode_text(&self.base, slice) {
+            decoded
+        } else {
+            let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(slice);
+            cow.into_owned()
+        };
+        if decoded.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !decoded.is_char_boundary(end) {
+                end -= 1;
+            }
+            return (decoded[..end].to_owned(), true);
         }
-        let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
-        cow.into_owned()
+        (decoded, hit_cap)
     }
 }
 
@@ -411,6 +497,11 @@ pub fn parse_pdf(bytes: &[u8], budget: &DocsBudget) -> DocsResult<PdfParseOutcom
     }
 
     detect_cyclic_pdf_xref(bytes)?;
+    // Pre-scan literal indirect object headers before lopdf builds its BTreeMap<ObjectId, Object>.
+    // Residual: compressed `/Type /ObjStm` objects inside FlateDecode streams remain bounded by
+    // `max_decompressed_size` (`budget.max_pdf_stream_bytes`, default 4 MiB) because upstream
+    // `lopdf 0.47.0` `LoadOptions` lacks a `max_objects` field (lockfile-gated for mid-parse cap).
+    precheck_pdf_object_count(bytes, budget.max_pdf_objects)?;
 
     let load_opts = LoadOptions {
         password: None,
@@ -482,6 +573,7 @@ pub fn parse_pdf(bytes: &[u8], budget: &DocsBudget) -> DocsResult<PdfParseOutcom
     }
 
     let mut remaining_stream_budget = budget.max_pdf_total_decompressed_bytes;
+    let mut font_cache: HashMap<ObjectId, Arc<FontDecoder<'_>>> = HashMap::new();
     let mut per_page_spans: Vec<Vec<TextSpan>> = Vec::with_capacity(page_count);
     let mut all_font_sizes: Vec<f32> = Vec::new();
     let mut total_visible_alnum = 0usize;
@@ -500,13 +592,13 @@ pub fn parse_pdf(bytes: &[u8], budget: &DocsBudget) -> DocsResult<PdfParseOutcom
         if span_budget.truncated {
             break;
         }
-        let fonts = doc.get_page_fonts(page_id).unwrap_or_default();
-        let mut encodings: HashMap<Vec<u8>, FontDecoder<'_>> = HashMap::with_capacity(fonts.len());
-        for (name, font_dict) in fonts {
-            let dec =
-                FontDecoder::from_font_dict(&doc, font_dict, &mut remaining_stream_budget, budget)?;
-            encodings.insert(name, dec);
-        }
+        let encodings = collect_page_fonts(
+            &doc,
+            page_id,
+            &mut font_cache,
+            &mut remaining_stream_budget,
+            budget,
+        )?;
 
         let (image_xobjs, form_xobjs) = collect_page_xobjects(&doc, page_id);
         let stream_cap = remaining_stream_budget.min(budget.max_pdf_stream_bytes);
@@ -534,6 +626,7 @@ pub fn parse_pdf(bytes: &[u8], budget: &DocsBudget) -> DocsResult<PdfParseOutcom
                 &doc,
                 &content.operations,
                 &encodings,
+                &mut font_cache,
                 &image_xobjs,
                 &form_xobjs,
                 &mut active_forms,
@@ -605,10 +698,11 @@ pub fn parse_pdf(bytes: &[u8], budget: &DocsBudget) -> DocsResult<PdfParseOutcom
 }
 
 #[allow(clippy::too_many_arguments)]
-fn interpret_operations(
-    doc: &Document,
+fn interpret_operations<'a>(
+    doc: &'a Document,
     ops: &[Operation],
-    encodings: &HashMap<Vec<u8>, FontDecoder<'_>>,
+    encodings: &HashMap<Vec<u8>, Arc<FontDecoder<'a>>>,
+    font_cache: &mut HashMap<ObjectId, Arc<FontDecoder<'a>>>,
     image_xobjs: &HashSet<Vec<u8>>,
     form_xobjs: &HashMap<Vec<u8>, ObjectId>,
     active_forms: &mut HashSet<ObjectId>,
@@ -741,7 +835,9 @@ fn interpret_operations(
                 let scale_y = rm[2].hypot(rm[3]);
                 let eff_font_size = (font_size * scale_y.max(scale_x)).max(0.0);
 
-                if gstate.text_rendering_mode == 3
+                // Block Tr 3 (invisible) and Tr 7 (clip-only path without fill/stroke).
+                // Fill-color cloaking (e.g. white text) remains deferred pending background rect tracking.
+                if matches!(gstate.text_rendering_mode, 3 | 7)
                     || !eff_font_size.is_finite()
                     || eff_font_size <= 0.5
                 {
@@ -749,25 +845,36 @@ fn interpret_operations(
                     continue;
                 }
 
-                let enc = cur_font.as_ref().and_then(|f| encodings.get(f));
-                let decoded = match op.operator.as_str() {
+                let enc = cur_font
+                    .as_deref()
+                    .and_then(|f| encodings.get(f))
+                    .map(Arc::as_ref);
+                let rem_text_bytes = span_budget
+                    .max_text_bytes
+                    .saturating_sub(span_budget.total_text_bytes);
+                let (decoded, hit_cap) = match op.operator.as_str() {
                     "Tj" | "'" => op
                         .operands
                         .first()
-                        .map(|o| decode_pdf_operand(o, enc))
+                        .map(|o| decode_pdf_operand(o, enc, rem_text_bytes))
                         .unwrap_or_default(),
                     "\"" => op
                         .operands
                         .get(2)
-                        .map(|o| decode_pdf_operand(o, enc))
+                        .map(|o| decode_pdf_operand(o, enc, rem_text_bytes))
                         .unwrap_or_default(),
                     "TJ" => op
                         .operands
                         .first()
-                        .map(|o| decode_pdf_tj_array(o, enc))
+                        .map(|o| decode_pdf_tj_array(o, enc, rem_text_bytes))
                         .unwrap_or_default(),
-                    _ => String::new(),
+                    _ => (String::new(), false),
                 };
+
+                if hit_cap {
+                    span_budget.truncated = true;
+                    break;
+                }
 
                 if !decoded.is_empty() {
                     if span_budget.total_spans >= MAX_TOTAL_PDF_SPANS
@@ -826,6 +933,7 @@ fn interpret_operations(
                                 let sub_fonts = collect_dict_fonts(
                                     doc,
                                     &stream.dict,
+                                    font_cache,
                                     remaining_stream_budget,
                                     budget,
                                 )?;
@@ -855,6 +963,7 @@ fn interpret_operations(
                                     doc,
                                     &form_content.operations,
                                     effective_fonts,
+                                    font_cache,
                                     if sub_imgs.is_empty() {
                                         image_xobjs
                                     } else {
@@ -890,51 +999,107 @@ fn interpret_operations(
     }
     Ok(())
 }
-fn decode_pdf_operand(obj: &Object, enc: Option<&FontDecoder<'_>>) -> String {
+fn decode_pdf_operand(
+    obj: &Object,
+    enc: Option<&FontDecoder<'_>>,
+    max_bytes: usize,
+) -> (String, bool) {
     match obj {
-        Object::String(bytes, _) => decode_pdf_bytes(bytes, enc),
-        _ => String::new(),
+        Object::String(bytes, _) => decode_pdf_bytes_with_limit(bytes, enc, max_bytes),
+        _ => (String::new(), false),
     }
 }
 
-fn decode_pdf_tj_array(obj: &Object, enc: Option<&FontDecoder<'_>>) -> String {
+fn decode_pdf_tj_array(
+    obj: &Object,
+    enc: Option<&FontDecoder<'_>>,
+    max_bytes: usize,
+) -> (String, bool) {
     let Ok(items) = obj.as_array() else {
-        return decode_pdf_operand(obj, enc);
+        return decode_pdf_operand(obj, enc, max_bytes);
     };
     let mut out = String::new();
     for item in items {
         match item {
-            Object::String(bytes, _) => out.push_str(&decode_pdf_bytes(bytes, enc)),
+            Object::String(bytes, _) => {
+                let rem = max_bytes.saturating_sub(out.len());
+                let (part, hit_cap) = decode_pdf_bytes_with_limit(bytes, enc, rem);
+                if hit_cap {
+                    return (out, true);
+                }
+                if out.len().saturating_add(part.len()) > max_bytes {
+                    return (out, true);
+                }
+                out.push_str(&part);
+            }
             Object::Integer(n) if *n <= -120 && !out.ends_with(' ') && !out.is_empty() => {
+                if out.len() >= max_bytes {
+                    return (out, true);
+                }
                 out.push(' ');
             }
             Object::Real(r) if *r <= -120.0 && !out.ends_with(' ') && !out.is_empty() => {
+                if out.len() >= max_bytes {
+                    return (out, true);
+                }
                 out.push(' ');
             }
             _ => {}
         }
     }
-    out
+    (out, false)
 }
 
-fn decode_pdf_bytes(bytes: &[u8], enc: Option<&FontDecoder<'_>>) -> String {
+fn decode_pdf_bytes_with_limit(
+    bytes: &[u8],
+    enc: Option<&FontDecoder<'_>>,
+    max_bytes: usize,
+) -> (String, bool) {
     if bytes.is_empty() {
-        return String::new();
+        return (String::new(), false);
+    }
+    if max_bytes == 0 {
+        return (String::new(), true);
     }
     if let Some(encoding) = enc {
-        return encoding.decode(bytes);
+        return encoding.decode_with_limit(bytes, max_bytes);
     }
     if bytes.starts_with(b"\xFE\xFF") {
-        let units: Vec<u16> = bytes[2..]
+        let mut out = String::new();
+        let body = &bytes[2..];
+        let mut hit_cap = false;
+        let units: Vec<u16> = body
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .take(max_bytes.saturating_add(1))
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
-        return String::from_utf16_lossy(&units);
+        if units.len() < body.len() / 2 {
+            hit_cap = true;
+        }
+        let decoded = String::from_utf16_lossy(&units);
+        if decoded.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !decoded.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&decoded[..end]);
+            return (out, true);
+        }
+        return (decoded, hit_cap);
     }
-    let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
-    cow.into_owned()
+    let cap_in = bytes.len().min(max_bytes.saturating_add(1));
+    let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(&bytes[..cap_in]);
+    let hit_cap = cap_in < bytes.len();
+    if cow.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !cow.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (cow[..end].to_owned(), true);
+    }
+    (cow.into_owned(), hit_cap)
 }
 
 fn collect_page_xobjects(
@@ -1021,12 +1186,49 @@ fn collect_resources_xobjects(
     (imgs, forms)
 }
 
+fn collect_page_fonts<'a>(
+    doc: &'a Document,
+    page_id: ObjectId,
+    font_cache: &mut HashMap<ObjectId, Arc<FontDecoder<'a>>>,
+    remaining_stream_budget: &mut usize,
+    budget: &DocsBudget,
+) -> DocsResult<HashMap<Vec<u8>, Arc<FontDecoder<'a>>>> {
+    let mut out = HashMap::new();
+    let Ok((res_opt, res_ids)) = doc.get_page_resources(page_id) else {
+        return Ok(out);
+    };
+    if let Some(res_dict) = res_opt {
+        collect_resources_fonts(
+            doc,
+            res_dict,
+            font_cache,
+            remaining_stream_budget,
+            budget,
+            &mut out,
+        )?;
+    }
+    for rid in res_ids {
+        if let Ok(res_dict) = doc.get_dictionary(rid) {
+            collect_resources_fonts(
+                doc,
+                res_dict,
+                font_cache,
+                remaining_stream_budget,
+                budget,
+                &mut out,
+            )?;
+        }
+    }
+    Ok(out)
+}
+
 fn collect_dict_fonts<'a>(
     doc: &'a Document,
     dict: &'a Dictionary,
+    font_cache: &mut HashMap<ObjectId, Arc<FontDecoder<'a>>>,
     remaining_stream_budget: &mut usize,
     budget: &DocsBudget,
-) -> DocsResult<HashMap<Vec<u8>, FontDecoder<'a>>> {
+) -> DocsResult<HashMap<Vec<u8>, Arc<FontDecoder<'a>>>> {
     let mut out = HashMap::new();
     let Ok(res_obj) = dict.get(b"Resources") else {
         return Ok(out);
@@ -1036,11 +1238,29 @@ fn collect_dict_fonts<'a>(
         Object::Reference(id) => doc.get_dictionary(*id).ok(),
         _ => None,
     };
-    let Some(res_dict) = res_dict else {
-        return Ok(out);
-    };
+    if let Some(res_dict) = res_dict {
+        collect_resources_fonts(
+            doc,
+            res_dict,
+            font_cache,
+            remaining_stream_budget,
+            budget,
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
+fn collect_resources_fonts<'a>(
+    doc: &'a Document,
+    res_dict: &'a Dictionary,
+    font_cache: &mut HashMap<ObjectId, Arc<FontDecoder<'a>>>,
+    remaining_stream_budget: &mut usize,
+    budget: &DocsBudget,
+    out: &mut HashMap<Vec<u8>, Arc<FontDecoder<'a>>>,
+) -> DocsResult<()> {
     let Ok(font_obj) = res_dict.get(b"Font") else {
-        return Ok(out);
+        return Ok(());
     };
     let font_dict = match font_obj {
         Object::Dictionary(d) => Some(d),
@@ -1048,20 +1268,37 @@ fn collect_dict_fonts<'a>(
         _ => None,
     };
     let Some(font_dict) = font_dict else {
-        return Ok(out);
+        return Ok(());
     };
     for (name, val) in font_dict.iter() {
-        let fdict = match val {
-            Object::Reference(id) => doc.get_dictionary(*id).ok(),
-            Object::Dictionary(d) => Some(d),
-            _ => None,
-        };
-        if let Some(fd) = fdict {
-            let enc = FontDecoder::from_font_dict(doc, fd, remaining_stream_budget, budget)?;
-            out.insert(name.clone(), enc);
+        match val {
+            Object::Reference(id) => {
+                if let Some(cached) = font_cache.get(id) {
+                    out.insert(name.clone(), Arc::clone(cached));
+                } else if let Ok(fd) = doc.get_dictionary(*id) {
+                    let enc = Arc::new(FontDecoder::from_font_dict(
+                        doc,
+                        fd,
+                        remaining_stream_budget,
+                        budget,
+                    )?);
+                    font_cache.insert(*id, Arc::clone(&enc));
+                    out.insert(name.clone(), enc);
+                }
+            }
+            Object::Dictionary(fd) => {
+                let enc = Arc::new(FontDecoder::from_font_dict(
+                    doc,
+                    fd,
+                    remaining_stream_budget,
+                    budget,
+                )?);
+                out.insert(name.clone(), enc);
+            }
+            _ => {}
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1537,4 +1774,307 @@ fn parse_leading_usize(slice: &[u8]) -> Option<usize> {
         return None;
     }
     std::str::from_utf8(&slice[start..i]).ok()?.parse().ok()
+}
+
+/// Linear O(N) pre-scan counting literal indirect object definitions (`<num> <gen> obj`) outside
+/// `%` comments, `(...)` string literals, and `stream..endstream` payloads.
+/// Sparse `/Size` values (e.g. `/Size 200000` with 800 actual objects) are NOT falsely rejected.
+fn precheck_pdf_object_count(bytes: &[u8], max_objects: usize) -> DocsResult<()> {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if b == b'%' {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            let mut paren_depth = 1usize;
+            i += 1;
+            while i < len && paren_depth > 0 {
+                match bytes[i] {
+                    b'\\' => i = (i + 2).min(len),
+                    b'(' => {
+                        paren_depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        paren_depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        if b == b's' && is_pdf_keyword_at(bytes, i, b"stream") && (i == 0 || bytes[i - 1] != b'/') {
+            let mut after = i + 6;
+            while after < len && matches!(bytes[after], b' ' | b'\t') {
+                after += 1;
+            }
+            if after < len && matches!(bytes[after], b'\r' | b'\n') {
+                i = after;
+                let mut found_end = false;
+                while i + 9 <= len {
+                    if is_pdf_keyword_at(bytes, i, b"endstream") {
+                        i += 9;
+                        found_end = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found_end {
+                    break;
+                }
+                continue;
+            }
+        }
+        if b.is_ascii_digit() && (i == 0 || is_pdf_delimiter_or_ws(bytes[i - 1])) {
+            let mut d1 = i;
+            while d1 < len && bytes[d1].is_ascii_digit() {
+                d1 += 1;
+            }
+            let mut j = d1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > d1 && j < len && bytes[j].is_ascii_digit() {
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let d2_end = j;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j > d2_end
+                    && j + 3 <= len
+                    && &bytes[j..j + 3] == b"obj"
+                    && (j + 3 == len || is_pdf_delimiter_or_ws(bytes[j + 3]))
+                {
+                    count = count.saturating_add(1);
+                    if count > max_objects {
+                        return Err(DocsError::PayloadTooLarge {
+                            resource: "pdf_objects",
+                            limit: max_objects,
+                            observed: count,
+                        });
+                    }
+                    i = j + 3;
+                    continue;
+                }
+            }
+            i = d1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use lopdf::StringFormat;
+    use std::io::Write;
+
+    fn make_pdf(objects: &[(u32, Vec<u8>)], root_id: u32, size_override: Option<u32>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let max_id = objects.iter().map(|(id, _)| *id).max().unwrap_or(0);
+        let mut offsets: Vec<(u32, usize)> = Vec::with_capacity(objects.len());
+        for (id, body) in objects {
+            offsets.push((*id, out.len()));
+            writeln!(&mut out, "{id} 0 obj").unwrap();
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = out.len();
+        let size = size_override.unwrap_or(max_id + 1);
+        writeln!(&mut out, "xref").unwrap();
+        writeln!(&mut out, "0 1\n0000000000 65535 f ").unwrap();
+        for (id, off) in &offsets {
+            writeln!(&mut out, "{id} 1\n{off:010} 00000 n ").unwrap();
+        }
+        writeln!(
+            &mut out,
+            "trailer\n<< /Size {size} /Root {root_id} 0 R >>\nstartxref\n{xref_offset}\n%%EOF"
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn cmap_caps_entries_and_skips_oversized_dst() {
+        let good = b"beginbfchar\n<0001> <0041>\n<0002> <00C1>\nendbfchar\n";
+        let cmap_good = SimpleToUnicodeCMap::parse(good);
+        assert_eq!(cmap_good.map_2.get(&0x0001).map(String::as_str), Some("A"));
+        assert_eq!(cmap_good.map_2.get(&0x0002).map(String::as_str), Some("Á"));
+
+        let huge_hex = "0041".repeat(512);
+        let oversized = format!("beginbfchar\n<0001> <{huge_hex}>\n<0002> <0042>\nendbfchar\n");
+        let cmap_over = SimpleToUnicodeCMap::parse(oversized.as_bytes());
+        assert!(!cmap_over.map_2.contains_key(&0x0001));
+        assert_eq!(cmap_over.map_2.get(&0x0002).map(String::as_str), Some("B"));
+
+        let mut bomb = String::from("beginbfrange\n");
+        for chunk in 0..8u32 {
+            let lo = chunk * 4096;
+            let hi = lo + 4095;
+            let dst = "0041".repeat(16);
+            bomb.push_str(&format!("<{lo:04X}> <{hi:04X}> <{dst}>\n"));
+        }
+        bomb.push_str("endbfrange\n");
+        let cmap_bomb = SimpleToUnicodeCMap::parse(bomb.as_bytes());
+        assert!(cmap_bomb.total_entries() <= MAX_CMAP_ENTRIES);
+        assert!(cmap_bomb.total_dst_bytes <= MAX_CMAP_TOTAL_BYTES);
+    }
+
+    #[test]
+    fn tj_array_respects_max_bytes_cap() {
+        let small = Object::Array(vec![
+            Object::String(b"Hello".to_vec(), StringFormat::Literal),
+            Object::Integer(-200),
+            Object::String(b"World".to_vec(), StringFormat::Literal),
+        ]);
+        let (ok_txt, ok_cap) = decode_pdf_tj_array(&small, None, 64);
+        assert!(!ok_cap);
+        assert_eq!(ok_txt, "Hello World");
+
+        let large = Object::Array(vec![
+            Object::String(vec![b'A'; 100], StringFormat::Literal),
+            Object::String(vec![b'B'; 100], StringFormat::Literal),
+        ]);
+        let (_, hit_cap) = decode_pdf_tj_array(&large, None, 128);
+        assert!(hit_cap);
+    }
+
+    #[test]
+    fn precheck_pdf_object_count_sparse_size_passes_and_60k_rejected() {
+        let mut sparse = Vec::new();
+        sparse.extend_from_slice(b"%PDF-1.4\n");
+        for id in 1..=800u32 {
+            sparse.extend_from_slice(format!("{id} 0 obj\nnull\nendobj\n").as_bytes());
+        }
+        sparse.extend_from_slice(
+            b"801 0 obj\n<< /Length 20 >>\nstream\n1 0 obj\n2 0 obj\nendstream\nendobj\n",
+        );
+        sparse.extend_from_slice(b"802 0 obj\n(99 0 obj 100 0 obj)\nendobj\n");
+        sparse.extend_from_slice(b"trailer\n<< /Size 200000 >>\n%%EOF");
+        precheck_pdf_object_count(&sparse, 50_000).expect("sparse /Size 200000 must pass");
+
+        let mut bomb = Vec::with_capacity(60_000 * 18);
+        bomb.extend_from_slice(b"%PDF-1.4\n");
+        for id in 1..=60_000u32 {
+            bomb.extend_from_slice(format!("{id} 0 obj\nnull\nendobj\n").as_bytes());
+        }
+        let err = precheck_pdf_object_count(&bomb, 50_000).expect_err("60k objects must reject");
+        assert!(matches!(
+            err,
+            DocsError::PayloadTooLarge {
+                resource: "pdf_objects",
+                limit: 50_000,
+                observed: 50_001
+            }
+        ));
+    }
+
+    #[test]
+    fn shared_font_cache_and_tr7_clip_only_blocking() {
+        let cmap_plain = b"/CIDInit /ProcSet findresource begin\n12 dict begin begincmap\n1 beginbfchar\n<0001> <005A>\nendbfchar\nendcmap\n";
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(cmap_plain).unwrap();
+        let cmap_zlib = enc.finish().unwrap();
+
+        let mut form_invokes = String::new();
+        let mut xobj_entries = String::new();
+        let mut objs: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                4,
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /TestFont /Encoding /Identity-H /ToUnicode 5 0 R >>".to_vec(),
+            ),
+            (
+                5,
+                format!(
+                    "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                    cmap_zlib.len()
+                )
+                .into_bytes()
+                .into_iter()
+                .chain(cmap_zlib)
+                .chain(b"\nendstream".iter().copied())
+                .collect(),
+            ),
+        ];
+        for k in 0..40u32 {
+            let oid = 10 + k;
+            let body = b"BT /F1 12 Tf 72 720 Td <0001> Tj ET";
+            objs.push((
+                oid,
+                format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Length {} >>\nstream\n",
+                    body.len()
+                )
+                .into_bytes()
+                .into_iter()
+                .chain(body.iter().copied())
+                .chain(b"\nendstream".iter().copied())
+                .collect(),
+            ));
+            xobj_entries.push_str(&format!("/Fm{k} {oid} 0 R "));
+            form_invokes.push_str(&format!("/Fm{k} Do\n"));
+        }
+        let page_stream = format!(
+            "BT /F2 12 Tf 0 Tr 72 700 Td (VisibleTr0) Tj 7 Tr 72 680 Td (IPI_TR7_HIDDEN) Tj 0 Tr ET\n{form_invokes}"
+        );
+        objs.push((
+            6,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        ));
+        objs.push((
+            7,
+            format!(
+                "<< /Length {} >>\nstream\n{page_stream}\nendstream",
+                page_stream.len()
+            )
+            .into_bytes(),
+        ));
+        objs.push((
+            3,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F2 6 0 R >> /XObject << {xobj_entries} >> >> /Contents 7 0 R >>"
+            )
+            .into_bytes(),
+        ));
+        objs.sort_by_key(|(id, _)| *id);
+        let pdf = make_pdf(&objs, 1, None);
+
+        // Tight total decompressed budget: without font_cache, 40 * ~112B CMap + forms > 3000B.
+        let budget = DocsBudget {
+            max_pdf_total_decompressed_bytes: 3_000,
+            ..DocsBudget::default()
+        };
+        let out = parse_pdf(&pdf, &budget).expect("cached shared font fits tight budget");
+        let text: String = out
+            .document
+            .chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("VisibleTr0"), "got={text}");
+        assert!(
+            text.contains('Z'),
+            "expected decoded ToUnicode glyph 'Z', got={text}"
+        );
+        assert!(!text.contains("IPI_TR7_HIDDEN"), "Tr 7 leaked: {text}");
+        assert!(out.document.ipi_elements_blocked >= 1);
+    }
 }

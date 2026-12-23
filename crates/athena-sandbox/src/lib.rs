@@ -25,10 +25,10 @@ pub use config::{
     DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TABLE_ELEMENTS, DEFAULT_MAX_TABLES, ExecutionLimits,
     SandboxConfig,
 };
-pub use engine::{SandboxEngine, SandboxState, TrackedStoreLimits};
+pub use engine::{DEFAULT_MAX_WASM_BYTES, SandboxEngine, SandboxState, TrackedStoreLimits};
 pub use error::{SandboxError, SandboxResult};
 pub use toon_runtime::{
-    DocInput, TOON_FILTER_WASM, ToonFilterOptions, ToonFilterOutput, ToonFilterRuntime,
-    compute_token_reduction_pct, estimate_tokens_4char,
+    DocInput, MAX_TOON_BATCH_BYTES, MAX_TOON_BATCH_DOCS, TOON_FILTER_WASM, ToonFilterOptions,
+    ToonFilterOutput, ToonFilterRuntime, compute_token_reduction_pct, estimate_tokens_4char,
 };
 pub use traps::{TRAP_SUITE_WASM, TrapSuiteReport, TrapSuiteRunner};

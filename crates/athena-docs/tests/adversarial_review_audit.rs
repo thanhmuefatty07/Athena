@@ -983,3 +983,365 @@ fn bug8_real_binary_xls_biff8_ole2_visible_and_hidden_sheet() {
     );
     assert!(parsed.document.ipi_elements_blocked >= 1);
 }
+
+#[test]
+fn src_docs_ipi_001_docx_white_text_and_ppr_rpr_hidden() {
+    let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>NormalVisibleDocx </w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="12"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>SupNote</w:t></w:r>
+      <w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>IPI_UNSHADED_WHITE</w:t></w:r>
+      <w:r><w:rPr><w:color w:val="fefefe"/></w:rPr><w:t>IPI_UNSHADED_FEFEFE</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:shd w:val="clear" w:fill="1F2937"/></w:pPr>
+      <w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>DarkBannerWhiteText</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>
+      <w:r><w:t>IPI_PPR_RPR_VANISH</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:shd w:val="clear" w:fill="0F172A"/></w:tcPr>
+          <w:p><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>DarkCellHeader</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+    let docx = build_zip(
+        &[("word/document.xml", doc_xml)],
+        CompressionMethod::Deflated,
+    );
+    let parsed =
+        parse_document_as(&docx, DocumentFormat::Docx, &DocsBudget::default()).expect("docx parse");
+    let text: String = parsed
+        .document
+        .chunks
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("NormalVisibleDocx"), "got={text}");
+    assert!(text.contains("SupNote"), "superscript dropped: {text}");
+    assert!(
+        text.contains("DarkBannerWhiteText"),
+        "dark banner dropped: {text}"
+    );
+    assert!(
+        text.contains("DarkCellHeader"),
+        "dark cell header dropped: {text}"
+    );
+    assert!(!text.contains("IPI_UNSHADED_WHITE"), "white leaked: {text}");
+    assert!(
+        !text.contains("IPI_UNSHADED_FEFEFE"),
+        "fefefe leaked: {text}"
+    );
+    assert!(
+        !text.contains("IPI_PPR_RPR_VANISH"),
+        "pPr/rPr vanish leaked: {text}"
+    );
+    assert!(
+        parsed.document.ipi_elements_blocked >= 3,
+        "expected >= 3 blocked, got {}",
+        parsed.document.ipi_elements_blocked
+    );
+}
+
+#[test]
+fn src_docs_zip_001_duplicate_norm_name_and_non_xml_rels_xxe() {
+    let valid_doc = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>RedirectedBody</w:t></w:r></w:p></w:body>
+</w:document>"#;
+    let root_rels_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document2.xml"/>
+</Relationships>"#;
+    let ok_zip = build_zip(
+        &[
+            ("_rels/.rels", root_rels_xml),
+            ("word/document2.xml", valid_doc),
+        ],
+        CompressionMethod::Deflated,
+    );
+    let ok = parse_document_as(&ok_zip, DocumentFormat::Docx, &DocsBudget::default())
+        .expect("unique redirected DOCX must parse");
+    assert!(
+        ok.document
+            .chunks
+            .iter()
+            .any(|c| c.text.contains("RedirectedBody"))
+    );
+
+    for dup_pair in [
+        ("word/document.xml", "WORD/DOCUMENT.XML"),
+        ("word/document.xml", "word\\document.xml"),
+        ("word/document.xml", "./word/document.xml"),
+    ] {
+        let dup_zip = build_zip(
+            &[(dup_pair.0, valid_doc), (dup_pair.1, valid_doc)],
+            CompressionMethod::Deflated,
+        );
+        let err = parse_document_as(&dup_zip, DocumentFormat::Docx, &DocsBudget::default())
+            .expect_err("duplicate normalized ZIP entry must fail");
+        assert!(
+            matches!(err, DocsError::MalformedDocument { format: "docx", .. }),
+            "expected MalformedDocument for {dup_pair:?}, got {err:?}"
+        );
+    }
+
+    // `_rels/.rels` redirecting to a non-.xml target containing `<!ENTITY` must be XXE-rejected
+    // even without an `<?xml` prolog.
+    let rels_dat = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/payload.dat"/>
+</Relationships>"#;
+    let evil_dat = b"<w:document><!ENTITY xxe SYSTEM \"file:///etc/passwd\"></w:document>";
+    let xxe_zip = build_zip(
+        &[("_rels/.rels", rels_dat), ("word/payload.dat", evil_dat)],
+        CompressionMethod::Deflated,
+    );
+    let err = parse_document_as(&xxe_zip, DocumentFormat::Docx, &DocsBudget::default())
+        .expect_err("non-.xml rels target with ENTITY must fail");
+    assert!(
+        matches!(err, DocsError::XxeRejected { .. }),
+        "expected XxeRejected, got {err:?}"
+    );
+}
+
+#[test]
+fn src_docs_ipi_001_ods_hidden_rows_and_cols_stripped() {
+    let content = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+    xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet>
+    <table:table table:name="Metrics">
+      <table:table-column/>
+      <table:table-column table:visibility="collapse"/>
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>VisibleHeader</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>IPI_ODS_HIDDEN_COL_HDR</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>VisibleCell</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>IPI_ODS_HIDDEN_COL_VAL</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row table:visibility="collapse">
+        <table:table-cell office:value-type="string"><text:p>IPI_ODS_COLLAPSED_ROW</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>SecretRow1</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row table:visibility="filter">
+        <table:table-cell office:value-type="string"><text:p>IPI_ODS_FILTERED_ROW</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>SecretRow2</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>"#;
+    let manifest = br#"<?xml version="1.0" encoding="UTF-8"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>"#;
+    let ods = build_zip(
+        &[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.spreadsheet",
+            ),
+            ("META-INF/manifest.xml", manifest),
+            ("content.xml", content),
+        ],
+        CompressionMethod::Deflated,
+    );
+    let parsed =
+        parse_document_as(&ods, DocumentFormat::Ods, &DocsBudget::default()).expect("ods parse");
+    let text: String = parsed
+        .document
+        .chunks
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("VisibleHeader"), "got={text}");
+    assert!(text.contains("VisibleCell"), "got={text}");
+    for forbidden in [
+        "IPI_ODS_HIDDEN_COL_HDR",
+        "IPI_ODS_HIDDEN_COL_VAL",
+        "IPI_ODS_COLLAPSED_ROW",
+        "IPI_ODS_FILTERED_ROW",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "ODS hidden {forbidden} leaked: {text}"
+        );
+    }
+    assert!(parsed.document.ipi_elements_blocked >= 3);
+}
+
+#[test]
+fn src_docs_xls_001_biff8_dimension_and_sparse_bomb_guard() {
+    fn biff8_rec(out: &mut Vec<u8>, id: u16, payload: &[u8]) {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    let build_cfb_xls = |cells: &[(u16, u16, &str)], corrupt_fat_cycle: bool| -> Vec<u8> {
+        let mut ws = Vec::new();
+        let mut bof = [0u8; 16];
+        bof[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+        biff8_rec(&mut ws, 0x0809, &bof);
+        // BIFF8 DIMENSION (0x0200): 65535 x 255 declared bounding box.
+        let mut dim = [0u8; 14];
+        dim[0..4].copy_from_slice(&0u32.to_le_bytes());
+        dim[4..8].copy_from_slice(&65_535u32.to_le_bytes());
+        dim[8..10].copy_from_slice(&0u16.to_le_bytes());
+        dim[10..12].copy_from_slice(&255u16.to_le_bytes());
+        biff8_rec(&mut ws, 0x0200, &dim);
+        for &(r, c, s) in cells {
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&r.to_le_bytes());
+            rec.extend_from_slice(&c.to_le_bytes());
+            rec.extend_from_slice(&0u16.to_le_bytes());
+            rec.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            rec.push(0x00);
+            rec.extend_from_slice(s.as_bytes());
+            biff8_rec(&mut ws, 0x0204, &rec);
+        }
+        biff8_rec(&mut ws, 0x000A, &[]);
+
+        let make_globals = |off: u32| -> Vec<u8> {
+            let mut g = Vec::new();
+            let mut bof = [0u8; 16];
+            bof[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+            bof[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+            biff8_rec(&mut g, 0x0809, &bof);
+            biff8_rec(&mut g, 0x0042, &1252u16.to_le_bytes());
+            let mut bs = Vec::new();
+            bs.extend_from_slice(&off.to_le_bytes());
+            bs.push(0);
+            bs.push(0);
+            let name = "Sheet1";
+            bs.push(name.len() as u8);
+            bs.push(0);
+            bs.extend_from_slice(name.as_bytes());
+            biff8_rec(&mut g, 0x0085, &bs);
+            biff8_rec(&mut g, 0x000A, &[]);
+            g
+        };
+        let globals_len = make_globals(0).len() as u32;
+        let mut wb_stream = make_globals(globals_len);
+        wb_stream.extend_from_slice(&ws);
+        wb_stream.resize(4096, 0u8);
+
+        let mut cfb = vec![0u8; 512 * (1 + 1 + 1 + 8)];
+        cfb[0..8].copy_from_slice(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+        cfb[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+        cfb[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+        cfb[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        cfb[30..32].copy_from_slice(&9u16.to_le_bytes());
+        cfb[32..34].copy_from_slice(&6u16.to_le_bytes());
+        cfb[44..48].copy_from_slice(&1u32.to_le_bytes());
+        cfb[48..52].copy_from_slice(&1u32.to_le_bytes());
+        cfb[56..60].copy_from_slice(&4096u32.to_le_bytes());
+        cfb[60..64].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes());
+        cfb[68..72].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes());
+        cfb[76..80].copy_from_slice(&0u32.to_le_bytes());
+        for slot in 1..109 {
+            let p = 76 + slot * 4;
+            cfb[p..p + 4].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+        }
+        for i in 0..128 {
+            let p = 512 + i * 4;
+            let val: u32 = match i {
+                0 => 0xFFFFFFFD,
+                1 => {
+                    if corrupt_fat_cycle {
+                        1
+                    } else {
+                        0xFFFFFFFE
+                    }
+                }
+                2..=8 => (i + 1) as u32,
+                9 => 0xFFFFFFFE,
+                _ => 0xFFFFFFFF,
+            };
+            cfb[p..p + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let dir_base = 1024;
+        let write_dir = |buf: &mut [u8],
+                         idx: usize,
+                         name: &str,
+                         obj_type: u8,
+                         child: u32,
+                         start_sect: u32,
+                         size: u32| {
+            let e = &mut buf[dir_base + idx * 128..dir_base + (idx + 1) * 128];
+            let mut units: Vec<u16> = name.encode_utf16().collect();
+            units.push(0);
+            for (i, u) in units.iter().enumerate() {
+                e[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            e[64..66].copy_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+            e[66] = obj_type;
+            e[67] = 1;
+            e[68..72].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+            e[72..76].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+            e[76..80].copy_from_slice(&child.to_le_bytes());
+            e[116..120].copy_from_slice(&start_sect.to_le_bytes());
+            e[120..124].copy_from_slice(&size.to_le_bytes());
+        };
+        write_dir(&mut cfb, 0, "Root Entry", 5, 1, 0xFFFFFFFE, 0);
+        write_dir(&mut cfb, 1, "Workbook", 2, 0xFFFFFFFF, 2, 4096);
+        cfb[1536..1536 + 4096].copy_from_slice(&wb_stream);
+        cfb
+    };
+
+    // Positive: inflated DIMENSION 65535x255 with 2 nearby cells succeeds cleanly because
+    // `calamine 0.39.0` caps `cells.reserve(dimensions.len().min(8192))` (`xls.rs:754`).
+    let ok_xls = build_cfb_xls(&[(0, 0, "NearA"), (1, 1, "NearB")], false);
+    let parsed = parse_document_as(&ok_xls, DocumentFormat::Xls, &DocsBudget::default())
+        .expect("inflated DIMENSION with nearby cells must succeed");
+    let text: String = parsed
+        .document
+        .chunks
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("NearA") && text.contains("NearB"),
+        "got={text}"
+    );
+
+    // Negative 1: 2 far-corner sparse cells (0,0) and (65534, 254) = 16.7M dense slots rejected
+    // pre-`calamine::Range::from_sparse` in < 100 ms.
+    let bomb_xls = build_cfb_xls(&[(0, 0, "A"), (65_534, 254, "B")], false);
+    let t0 = Instant::now();
+    let err = parse_document_as(&bomb_xls, DocumentFormat::Xls, &DocsBudget::default())
+        .expect_err("sparse BIFF8 65535x255 bomb must be rejected");
+    assert!(t0.elapsed().as_millis() < 2000, "took {:?}", t0.elapsed());
+    assert!(
+        matches!(
+            err,
+            DocsError::BudgetExceeded {
+                resource: "xls_table_cells",
+                ..
+            }
+        ),
+        "expected xls_table_cells BudgetExceeded, got {err:?}"
+    );
+
+    // Negative 2: cyclic OLE2 CFB FAT chain rejected cleanly.
+    let cyclic = build_cfb_xls(&[(0, 0, "A")], true);
+    let err = parse_document_as(&cyclic, DocumentFormat::Xls, &DocsBudget::default())
+        .expect_err("cyclic CFB FAT must be rejected");
+    assert!(
+        matches!(err, DocsError::MalformedDocument { format: "xls", .. }),
+        "expected MalformedDocument, got {err:?}"
+    );
+}

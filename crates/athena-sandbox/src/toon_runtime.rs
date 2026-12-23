@@ -9,6 +9,12 @@ use wasmtime::component::InstancePre;
 /// Embedded prebuilt `wasm32-wasip2` TOON filter component compiled from `guests/toon-filter`.
 pub const TOON_FILTER_WASM: &[u8] = include_bytes!("../guests/prebuilt/toon_filter.wasm");
 
+/// Maximum documents permitted in a single `filter_batch` guest invocation.
+pub const MAX_TOON_BATCH_DOCS: usize = 1_024;
+
+/// Maximum cumulative input bytes permitted in a single `filter_batch` guest invocation (`16 MiB`).
+pub const MAX_TOON_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
 mod bindings {
     wasmtime::component::bindgen!({
         path: "wit",
@@ -260,12 +266,46 @@ impl ToonFilterRuntime {
     }
 
     /// Filters a batch of document records with explicit fuel/epoch/memory limits.
+    ///
+    /// Note (`SRC-SANDBOX-001`, `DEFERRED_TRACKED`): zero ambient WASI capabilities plus
+    /// deterministic fuel metering and epoch interruption (`epoch_deadline_trap`) already bound
+    /// guest execution without an outer `tokio::time::timeout` that could alter custom limits.
     pub async fn filter_batch_with_limits(
         &self,
         docs: &[DocInput],
         opts: ToonFilterOptions,
         limits: ExecutionLimits,
     ) -> SandboxResult<ToonFilterOutput> {
+        if docs.len() > MAX_TOON_BATCH_DOCS {
+            return Err(SandboxError::Config(format!(
+                "filter_batch doc count ({}) exceeds max {MAX_TOON_BATCH_DOCS}",
+                docs.len()
+            )));
+        }
+        let raw_bytes_total: u64 = docs.iter().try_fold(0u64, |acc, d| {
+            acc.checked_add(d.raw_bytes)
+                .ok_or_else(|| SandboxError::Config("filter_batch raw_bytes overflow".to_owned()))
+        })?;
+        if raw_bytes_total > MAX_TOON_BATCH_BYTES as u64 {
+            return Err(SandboxError::Config(format!(
+                "filter_batch total raw_bytes ({raw_bytes_total}) exceeds max {MAX_TOON_BATCH_BYTES}"
+            )));
+        }
+        let payload_bytes_total: usize = docs.iter().try_fold(0usize, |acc, d| {
+            let doc_bytes =
+                d.id.len()
+                    .saturating_add(d.title.len())
+                    .saturating_add(d.url.len())
+                    .saturating_add(d.text.len());
+            acc.checked_add(doc_bytes).ok_or_else(|| {
+                SandboxError::Config("filter_batch payload bytes overflow".to_owned())
+            })
+        })?;
+        if payload_bytes_total > MAX_TOON_BATCH_BYTES {
+            return Err(SandboxError::Config(format!(
+                "filter_batch total payload bytes ({payload_bytes_total}) exceeds max {MAX_TOON_BATCH_BYTES}"
+            )));
+        }
         let mut store = self.engine.new_store(limits)?;
         let instance = self
             .pre
@@ -283,7 +323,6 @@ impl ToonFilterRuntime {
 
         let remaining_fuel = store.get_fuel().unwrap_or(0);
         let fuel_consumed = limits.fuel.saturating_sub(remaining_fuel);
-        let raw_bytes_total: u64 = docs.iter().map(|d| d.raw_bytes).sum();
         let raw_tok = estimate_tokens_4char(raw_bytes_total as usize);
         let toon_tok = estimate_tokens_4char(toon.len());
         Ok(ToonFilterOutput {

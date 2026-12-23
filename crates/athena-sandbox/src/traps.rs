@@ -68,7 +68,7 @@ impl TrapSuiteRunner {
     pub async fn run_infinite_loop(&self, fuel_budget: u64) -> SandboxResult<String> {
         let limits = ExecutionLimits {
             fuel: fuel_budget,
-            epoch_ticks: 5_000,
+            epoch_ticks: 2_000,
             max_memory_bytes: self.engine.config().max_memory_bytes,
         };
         let mut store = self.engine.new_store(limits)?;
@@ -86,7 +86,7 @@ impl TrapSuiteRunner {
     /// Trap 2: Slow/blocking spin must fail deterministically with `SandboxError::EpochInterrupted`.
     pub async fn run_blocking_spin(&self, epoch_ticks: u64) -> SandboxResult<String> {
         let limits = ExecutionLimits {
-            fuel: u64::MAX / 4,
+            fuel: 500_000_000,
             epoch_ticks,
             max_memory_bytes: self.engine.config().max_memory_bytes,
         };

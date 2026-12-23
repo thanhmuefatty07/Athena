@@ -2,7 +2,7 @@
 
 use crate::budget::{DocsBudget, ParseDeadline};
 use crate::error::{DocsError, DocsResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 const RATIO_CHECK_MIN_UNCOMPRESSED_BYTES: usize = 64 * 1024;
@@ -96,6 +96,7 @@ fn validate_and_optionally_cache_zip(
     let mut scratch = [0u8; 16 * 1024];
     let archive_compressed_floor = bytes.len().max(1);
     let mut entry_names = Vec::with_capacity(entry_count);
+    let mut seen_norm_names: HashSet<String> = HashSet::with_capacity(entry_count);
     let mut xml_cache: HashMap<String, Vec<u8>> = HashMap::new();
 
     for idx in 0..entry_count {
@@ -115,6 +116,13 @@ fn validate_and_optionally_cache_zip(
                     detail: format!("invalid UTF-8 ZIP entry name #{idx}: {e}"),
                 })?;
         validate_zip_entry_name(&name)?;
+        let norm_key = normalize_zip_lookup_key(&name);
+        if !seen_norm_names.insert(norm_key.clone()) {
+            return Err(DocsError::MalformedDocument {
+                format,
+                detail: format!("duplicate normalized ZIP entry `{name}`"),
+            });
+        }
 
         let declared_size = entry.size();
         if declared_size > budget.max_zip_entry_bytes as u64 {
@@ -136,7 +144,8 @@ fn validate_and_optionally_cache_zip(
             .saturating_sub(total_uncompressed);
         let entry_limit = budget.max_zip_entry_bytes.min(rem_total);
         let is_xml = is_xml_entry_name(&name);
-        let scan_xxe = check_xml_xxe && is_xml;
+        let mut xml_sniffed = is_xml;
+        let mut scan_xxe = check_xml_xxe && is_xml;
         let retain_buf = cache_xml_entries && is_xml;
 
         let mut reader = entry.take(entry_limit as u64 + 1);
@@ -158,6 +167,12 @@ fn validate_and_optionally_cache_zip(
                 })?;
             if n == 0 {
                 break;
+            }
+            if !xml_sniffed {
+                xml_sniffed = true;
+                if check_xml_xxe && sniff_xml_bytes(&scratch[..n]) {
+                    scan_xxe = true;
+                }
             }
             entry_bytes = entry_bytes.saturating_add(n);
             total_uncompressed = total_uncompressed.saturating_add(n);
@@ -211,8 +226,7 @@ fn validate_and_optionally_cache_zip(
         }
 
         if retain_buf {
-            let key = normalize_zip_lookup_key(&name);
-            xml_cache.insert(key, retained);
+            xml_cache.insert(norm_key, retained);
         }
         entry_names.push(name);
     }
@@ -224,9 +238,44 @@ fn validate_and_optionally_cache_zip(
 }
 
 fn normalize_zip_lookup_key(name: &str) -> String {
-    name.trim_start_matches(['/', '\\'])
-        .replace('\\', "/")
-        .to_ascii_lowercase()
+    let replaced = name.replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.to_ascii_lowercase()
+}
+
+fn sniff_xml_bytes(head: &[u8]) -> bool {
+    if head.starts_with(b"\xFF\xFE") {
+        let mut rest = &head[2..];
+        while let [a, b, tail @ ..] = rest
+            && matches!((*a, *b), (b' ', 0) | (b'\t', 0) | (b'\r', 0) | (b'\n', 0))
+        {
+            rest = tail;
+        }
+        return rest.starts_with(b"<\0");
+    }
+    if head.starts_with(b"\xFE\xFF") {
+        let mut rest = &head[2..];
+        while let [a, b, tail @ ..] = rest
+            && matches!((*a, *b), (0, b' ') | (0, b'\t') | (0, b'\r') | (0, b'\n'))
+        {
+            rest = tail;
+        }
+        return rest.starts_with(b"\0<");
+    }
+    let stripped = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let trimmed = stripped.trim_ascii_start();
+    (trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"<?xml"))
+        || (trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(b"<!doctype"))
+        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(b"<!entity"))
 }
 
 /// Single-pass validated ZIP archive caching `.xml`/`.rels` payloads in memory (strictly bounded
@@ -293,7 +342,36 @@ impl<'a> SafeZipArchive<'a> {
         }
     }
 
+    /// Reads an XML entry using ASCII case-insensitive path matching, serving cached `.xml`/`.rels`
+    /// payloads directly and running streaming DTD/XXE inspection on non-cached targets (e.g.
+    /// custom-extension relationship targets such as `.dat`).
+    pub(crate) fn read_entry_xml_optional_ci(&mut self, name: &str) -> DocsResult<Option<Vec<u8>>> {
+        self.deadline.check(self.format)?;
+        validate_zip_entry_name(name)?;
+        let key = normalize_zip_lookup_key(name);
+        if let Some(cached) = self.xml_cache.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let exact_name = self
+            .entry_names
+            .iter()
+            .find(|n| normalize_zip_lookup_key(n) == key)
+            .cloned();
+        match exact_name {
+            Some(actual) => self.read_entry_optional_inner(&actual, true),
+            None => Ok(None),
+        }
+    }
+
     pub fn read_entry_optional(&mut self, name: &str) -> DocsResult<Option<Vec<u8>>> {
+        self.read_entry_optional_inner(name, false)
+    }
+
+    fn read_entry_optional_inner(
+        &mut self,
+        name: &str,
+        scan_xxe: bool,
+    ) -> DocsResult<Option<Vec<u8>>> {
         self.deadline.check(self.format)?;
         validate_zip_entry_name(name)?;
         let key = normalize_zip_lookup_key(name);
@@ -323,6 +401,7 @@ impl<'a> SafeZipArchive<'a> {
 
         let mut reader = entry.take(entry_limit as u64 + 1);
         let mut out = Vec::new();
+        let mut xxe_tail = Vec::<u8>::new();
         let mut chunk = [0u8; 16 * 1024];
 
         loop {
@@ -352,6 +431,9 @@ impl<'a> SafeZipArchive<'a> {
                         self.budget.max_zip_total_bytes
                     ),
                 });
+            }
+            if scan_xxe {
+                check_xxe_chunk(&mut xxe_tail, &chunk[..n], name)?;
             }
             out.extend_from_slice(&chunk[..n]);
             if out.len() >= RATIO_CHECK_MIN_UNCOMPRESSED_BYTES

@@ -11,6 +11,17 @@ use wasmtime::{
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+/// Default maximum WebAssembly component binary size accepted pre-compile (`16 MiB`).
+/// Mitigates compilation DoS because Wasmtime's synchronous Cranelift `Component::new` cannot
+/// be aborted mid-compile (upstream Wasmtime limitation).
+pub const DEFAULT_MAX_WASM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum per-call fuel floor when validating `ExecutionLimits::fuel`.
+const MAX_LIMITS_FUEL_FLOOR: u64 = 500_000_000;
+
+/// Maximum per-call epoch-tick floor when validating `ExecutionLimits::epoch_ticks`.
+const MAX_LIMITS_EPOCH_TICKS_FLOOR: u64 = 2_000;
+
 /// Resource limiter wrapper tracking deterministic `StoreLimits` memory rejections.
 pub struct TrackedStoreLimits {
     inner: StoreLimits,
@@ -253,10 +264,19 @@ impl SandboxEngine {
     }
 
     /// Compiles (or hits in-memory/disk AOT cache) and pre-links a WASI-P2 component.
+    ///
+    /// Rejects binaries larger than `DEFAULT_MAX_WASM_BYTES` (`16 MiB`) before invoking Cranelift.
+    /// Note: mid-compile abort of synchronous `Component::new` is not supported by Wasmtime 51.
     pub fn load_component(
         &self,
         wasm_bytes: &[u8],
     ) -> SandboxResult<Arc<CachedComponent<SandboxState>>> {
+        if wasm_bytes.len() > DEFAULT_MAX_WASM_BYTES {
+            return Err(SandboxError::Compilation(format!(
+                "wasm component size {} exceeds max {DEFAULT_MAX_WASM_BYTES} bytes",
+                wasm_bytes.len()
+            )));
+        }
         self.inner
             .cache
             .get_or_compile(&self.inner.engine, &self.inner.linker, wasm_bytes)
@@ -271,6 +291,24 @@ impl SandboxEngine {
             return Err(SandboxError::Config(format!(
                 "requested max_memory_bytes ({}) exceeds engine cap ({})",
                 limits.max_memory_bytes, self.inner.config.max_memory_bytes
+            )));
+        }
+        let max_fuel = self.inner.config.default_fuel.max(MAX_LIMITS_FUEL_FLOOR);
+        if limits.fuel == 0 || limits.fuel > max_fuel {
+            return Err(SandboxError::Config(format!(
+                "requested fuel ({}) must be in 1..={max_fuel}",
+                limits.fuel
+            )));
+        }
+        let max_epoch_ticks = self
+            .inner
+            .config
+            .default_epoch_deadline_ticks
+            .max(MAX_LIMITS_EPOCH_TICKS_FLOOR);
+        if limits.epoch_ticks == 0 || limits.epoch_ticks > max_epoch_ticks {
+            return Err(SandboxError::Config(format!(
+                "requested epoch_ticks ({}) must be in 1..={max_epoch_ticks}",
+                limits.epoch_ticks
             )));
         }
 
@@ -349,12 +387,10 @@ impl SandboxEngine {
                 epoch_ticks: limits.epoch_ticks,
                 detail: msg,
             }
-        } else if msg.contains("memory") || msg.contains("grow") {
-            SandboxError::MemoryLimitExceeded {
-                limit_bytes: limits.max_memory_bytes,
-                detail: msg,
-            }
         } else {
+            // Memory limit classification is restricted strictly to structured
+            // `store.data().memory_limit_exceeded()` and `Trap::MemoryOutOfBounds` /
+            // `Trap::AllocationTooLarge` above, never arbitrary guest trap substrings.
             SandboxError::GuestTrap(msg)
         }
     }
