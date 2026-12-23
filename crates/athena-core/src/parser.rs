@@ -11,6 +11,23 @@ use std::borrow::Cow;
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
+/// Worst-case valid BMP single-byte to UTF-8 expansion ratio (e.g. Shift_JIS half-width katakana).
+pub const MAX_POST_DECODE_EXPANSION_FACTOR: usize = 3;
+
+/// Validates post-decode / post-unwrap HTML length against `MAX_POST_DECODE_EXPANSION_FACTOR * max_html_bytes`.
+#[inline]
+pub fn check_decoded_html_budget(decoded_len: usize, max_html_bytes: usize) -> CoreResult<usize> {
+    let limit = max_html_bytes.saturating_mul(MAX_POST_DECODE_EXPANSION_FACTOR);
+    if decoded_len > limit {
+        return Err(CoreError::BudgetExceeded {
+            resource: "decoded_html_bytes",
+            limit,
+            observed: decoded_len,
+        });
+    }
+    Ok(max_html_bytes.max(decoded_len))
+}
+
 /// Raw structured output emitted by an [`HtmlParserBackend`] before rendering/ranking.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedDocument {
@@ -58,7 +75,8 @@ pub trait HtmlParserBackend: Send + Sync {
         }
         let (decoded, charset_label) = decode_html_bytes(bytes, content_type);
         let mut eff_budget = *budget;
-        eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(decoded.len());
+        eff_budget.max_html_bytes =
+            check_decoded_html_budget(decoded.len(), budget.max_html_bytes)?;
         let mut parsed = self.parse_html(&decoded, base_url, &eff_budget)?;
         parsed.detected_charset = Some(charset_label);
         Ok(parsed)
@@ -394,4 +412,35 @@ pub fn decode_html_whatwg(
 pub fn decode_html_bytes(bytes: &[u8], content_type: Option<&str>) -> (String, String) {
     let decoded = decode_html_whatwg(bytes, content_type, None);
     (decoded.text, decoded.resolved_charset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_html_budget_allows_valid_3x_expansion_and_rejects_excess() {
+        let sjis_halfwidth: Vec<u8> = vec![0xB1; 1024];
+        let decoded =
+            decode_html_whatwg(&sjis_halfwidth, Some("text/html; charset=shift_jis"), None);
+        assert_eq!(decoded.text.len(), 3072);
+        assert_eq!(
+            check_decoded_html_budget(decoded.text.len(), 1024).expect("3x allowed"),
+            3072
+        );
+
+        let vn_1258 = b"<html><body><p>Vi\xec\x74</p></body></html>";
+        let decoded_vn = decode_html_whatwg(vn_1258, Some("text/html; charset=windows-1258"), None);
+        assert!(check_decoded_html_budget(decoded_vn.text.len(), vn_1258.len()).is_ok());
+
+        let err = check_decoded_html_budget(3073, 1024).expect_err(">3x must fail closed");
+        assert!(matches!(
+            err,
+            CoreError::BudgetExceeded {
+                resource: "decoded_html_bytes",
+                limit: 3072,
+                observed: 3073,
+            }
+        ));
+    }
 }

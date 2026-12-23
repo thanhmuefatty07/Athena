@@ -82,7 +82,7 @@ pub fn render_projected_markdown_with_limit(
                 && let Some(tbl) = doc.tables.get(tid_idx)
             {
                 *slot = true;
-                let rendered = tbl.to_markdown();
+                let rendered = tbl.to_markdown_with_limit(max_bytes.saturating_sub(out.len()))?;
                 let trimmed = rendered.trim_end();
                 if !trimmed.is_empty() {
                     push_separator(&mut out, max_bytes)?;
@@ -162,7 +162,7 @@ pub fn render_parsed_markdown_with_limit(
             if emitted_tables.insert(tid)
                 && let Some(tbl) = doc.tables.get(tid as usize)
             {
-                let rendered = tbl.to_markdown();
+                let rendered = tbl.to_markdown_with_limit(max_bytes.saturating_sub(out.len()))?;
                 let trimmed = rendered.trim_end();
                 if !trimmed.is_empty() {
                     push_separator(&mut out, max_bytes)?;

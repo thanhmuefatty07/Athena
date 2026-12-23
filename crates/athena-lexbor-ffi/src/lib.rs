@@ -47,7 +47,8 @@ mod native {
     use super::{LexborAttrProfile, LexborDiagnostics, LexborHeapCounters, LexborTree};
     use athena_core::{
         CoreError, CoreResult, DomNodeKind, FlatDom, ParseBudget, ProjectedDocument,
-        ProjectionOptions, decode_html_whatwg, project_dom, unwrap_comments_stateful,
+        ProjectionOptions, decode_html_whatwg, parser::check_decoded_html_budget, project_dom,
+        unwrap_comments_stateful,
     };
     use std::collections::HashMap;
     use std::ffi::{c_int, c_void};
@@ -55,6 +56,10 @@ mod native {
     use std::{ptr, slice};
     use url::Url;
 
+    /// Callback invoked from C when Lexbor's per-thread heap grows.
+    ///
+    /// # Panic Safety
+    /// Implementations MUST NOT panic: unwinding across `extern "C"` aborts the process.
     pub type LexborGrowthHook = extern "C" fn(usize);
 
     type NodeCallback = unsafe extern "C" fn(
@@ -210,6 +215,17 @@ mod native {
         unsafe { athena_vnext_lxb_current_live_bytes() }
     }
 
+    /// Registers an optional growth callback invoked from C (`athena_lxb_record_growth`).
+    ///
+    /// # Panic Safety
+    /// `hook` MUST NOT panic; panicking across the `extern "C"` boundary aborts the process.
+    ///
+    /// # Thread-Safety Invariant (`SRC-LEXBOR-003`)
+    /// Pinned Lexbor is built with `LEXBOR_WITHOUT_THREADS=ON`, which only omits linking
+    /// `Threads`/`pthread` and does not disable runtime synchronization. `lexbor_memory_setup`
+    /// MUST only be called through `pthread_once` in `lexbor_shim.c`; the only other file-scope
+    /// static (`lxb_html_tree_active_formatting_marker_static` in `active_formatting.c`) is
+    /// used strictly as an address-only sentinel with zero writes.
     #[allow(unsafe_code)]
     pub fn lexbor_set_growth_hook(hook: Option<LexborGrowthHook>) {
         unsafe {
@@ -522,7 +538,8 @@ mod native {
         }
         let decoded = decode_html_whatwg(raw_bytes, None, None);
         let mut eff_budget = *budget;
-        eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(decoded.text.len());
+        eff_budget.max_html_bytes =
+            check_decoded_html_budget(decoded.text.len(), budget.max_html_bytes)?;
         parse_tree_str_with_profile(&decoded.text, &eff_budget, profile)
     }
 
@@ -540,7 +557,8 @@ mod native {
         }
         let html_cow = unwrap_comments_stateful(html, options.comment_unwrap);
         let mut eff_budget = options.budget;
-        eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(html_cow.len());
+        eff_budget.max_html_bytes =
+            check_decoded_html_budget(html_cow.len(), options.budget.max_html_bytes)?;
         let tree = parse_tree_str_with_profile(
             html_cow.as_ref(),
             &eff_budget,
@@ -569,7 +587,8 @@ mod native {
         }
         let decoded = decode_html_whatwg(raw, content_type, declared_charset);
         let mut eff_opts = options.clone();
-        eff_opts.budget.max_html_bytes = eff_opts.budget.max_html_bytes.max(decoded.text.len());
+        eff_opts.budget.max_html_bytes =
+            check_decoded_html_budget(decoded.text.len(), options.budget.max_html_bytes)?;
         let mut doc = parse_projected_native(&decoded.text, base_url, &eff_opts)?;
         doc.detected_charset = Some(decoded.resolved_charset);
         Ok(doc)

@@ -2,6 +2,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::projection::ProjectedDocument;
 use crate::table::CompactGroundedTable;
 use crate::types::ChunkRole;
+use ahash::AHashSet;
 use serde::Serialize;
 use std::io::{self, BufWriter, Write};
 use url::Url;
@@ -229,6 +230,7 @@ fn export_jsonl_to_writer_with_budget_hint<W: Write>(
             .copied()
             .chain((0..doc.chunks.len()).filter(|&i| !highlighted[i]));
         let mut remapped_buf: Vec<u32> = Vec::new();
+        let mut seen_remapped: AHashSet<u32> = AHashSet::new();
         for i in ordering {
             let chunk = &doc.chunks[i];
             let role_str = chunk.role.as_str();
@@ -239,12 +241,24 @@ fn export_jsonl_to_writer_with_budget_hint<W: Write>(
                 LinkMode::HighlightedOnly => {
                     if highlighted[i] && !chunk.links.is_empty() {
                         remapped_buf.clear();
-                        for &orig_id in &chunk.links {
-                            if let Some(&new_id) = link_remap.get(orig_id as usize)
-                                && new_id != u32::MAX
-                                && !remapped_buf.contains(&new_id)
-                            {
-                                remapped_buf.push(new_id);
+                        if chunk.links.len() >= 16 {
+                            seen_remapped.clear();
+                            for &orig_id in &chunk.links {
+                                if let Some(&new_id) = link_remap.get(orig_id as usize)
+                                    && new_id != u32::MAX
+                                    && seen_remapped.insert(new_id)
+                                {
+                                    remapped_buf.push(new_id);
+                                }
+                            }
+                        } else {
+                            for &orig_id in &chunk.links {
+                                if let Some(&new_id) = link_remap.get(orig_id as usize)
+                                    && new_id != u32::MAX
+                                    && !remapped_buf.contains(&new_id)
+                                {
+                                    remapped_buf.push(new_id);
+                                }
                             }
                         }
                         &remapped_buf

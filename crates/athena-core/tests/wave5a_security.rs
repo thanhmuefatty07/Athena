@@ -122,21 +122,47 @@ fn rev3_css_cascade_order_and_depth_gt_16_preserved() {
     // Case 1: @media visible followed by later display:none MUST stay hidden.
     let h1 = "<html><head><style>@media all { .x { display: block; } } .x { display: none; }</style></head><body><main><p>visible</p><div class=\"x\">INJECT_HIDDEN</div></main></body></html>";
     let d1 = projection::project_html(h1, &base, &opts).unwrap();
-    let t1: String = d1.chunks.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ");
+    let t1: String = d1
+        .chunks
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(t1.contains("visible"));
-    assert!(!t1.contains("INJECT_HIDDEN"), "cascade inversion leaked hidden text: {t1}");
+    assert!(
+        !t1.contains("INJECT_HIDDEN"),
+        "cascade inversion leaked hidden text: {t1}"
+    );
 
     // Case 2: @media hidden followed by later display:block MUST remain visible.
     let h2 = "<html><head><style>@media all { .x { display: none; } } .x { display: block; }</style></head><body><main><p>lead</p><div class=\"x\">KEEP_VISIBLE</div></main></body></html>";
     let d2 = projection::project_html(h2, &base, &opts).unwrap();
-    let t2: String = d2.chunks.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ");
-    assert!(t2.contains("KEEP_VISIBLE"), "cascade inversion hid visible text: {t2}");
+    let t2: String = d2
+        .chunks
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        t2.contains("KEEP_VISIBLE"),
+        "cascade inversion hid visible text: {t2}"
+    );
 
     // Case 3: 25 nested @media all blocks MUST still hide .deep.
     let open = "@media all { ".repeat(25);
     let close = " }".repeat(25);
-    let h3 = format!("<html><head><style>{open}.deep {{ display: none; }}{close}</style></head><body><main><p>ok</p><div class=\"deep\">NESTED_SECRET</div></main></body></html>");
+    let h3 = format!(
+        "<html><head><style>{open}.deep {{ display: none; }}{close}</style></head><body><main><p>ok</p><div class=\"deep\">NESTED_SECRET</div></main></body></html>"
+    );
     let d3 = projection::project_html(&h3, &base, &opts).unwrap();
-    let t3: String = d3.chunks.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ");
-    assert!(!t3.contains("NESTED_SECRET"), "depth-16 bypass leaked text: {t3}");
+    let t3: String = d3
+        .chunks
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !t3.contains("NESTED_SECRET"),
+        "depth-16 bypass leaked text: {t3}"
+    );
 }

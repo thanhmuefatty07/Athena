@@ -514,6 +514,14 @@ static const unsigned char *athena_skip_balanced_parens(
             }
             continue;
         }
+        if (ch == '/' && p < end && *p == '*') {
+            p++;
+            while ((end - p) >= 2 && !(p[0] == '*' && p[1] == '/')) {
+                p++;
+            }
+            p = ((end - p) >= 2) ? (p + 2) : end;
+            continue;
+        }
         if (ch == '\'' || ch == '"') {
             quote = ch;
         } else if (ch == '(') {
@@ -1647,7 +1655,7 @@ int athena_vnext_lexbor_parse_with_profile_bounded(
     }
 
     size_t next_check_offset = 0U;
-    const size_t chunk_step = (max_nodes > 0U && max_nodes <= 64U) ? 256U : ((max_nodes > 0U && max_nodes <= 256U) ? 1024U : 4096U);
+    const size_t chunk_step = (max_nodes > 0U && max_nodes < 16U) ? 32U : ((max_nodes > 0U && max_nodes <= 64U) ? 64U : ((max_nodes > 0U && max_nodes <= 256U) ? 256U : 4096U));
     size_t offset = 0U;
     while (offset < html_len) {
         size_t take = html_len - offset;

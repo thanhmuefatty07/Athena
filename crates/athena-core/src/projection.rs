@@ -1700,9 +1700,15 @@ fn project_dom_inner<D: DomAdapter>(
                                 let cid = next_dom_id;
                                 next_dom_id = next_dom_id.saturating_add(1);
                                 let mut remapped_links = Vec::new();
+                                let mut remapped_seen = None;
                                 for lid in fc.links {
                                     if let Some(href) = frag_doc.links.get(lid as usize) {
-                                        link_reg.register_href(href, cid, &mut remapped_links)?;
+                                        link_reg.register_href_dedup(
+                                            href,
+                                            cid,
+                                            &mut remapped_links,
+                                            &mut remapped_seen,
+                                        )?;
                                     }
                                 }
                                 let remapped_tbl =
@@ -2098,8 +2104,10 @@ pub fn project_bytes(
     }
     let decoded = decode_html_whatwg(raw, content_type, declared_charset);
     let mut effective_opts = options.clone();
-    effective_opts.budget.max_html_bytes =
-        effective_opts.budget.max_html_bytes.max(decoded.text.len());
+    effective_opts.budget.max_html_bytes = crate::parser::check_decoded_html_budget(
+        decoded.text.len(),
+        options.budget.max_html_bytes,
+    )?;
     let mut doc = project_html(&decoded.text, base_url, &effective_opts)?;
     doc.detected_charset = Some(decoded.resolved_charset);
     Ok(doc)
@@ -2351,6 +2359,19 @@ pub fn extract_annas_archive_records(doc: &ProjectedDocument) -> Vec<AnnasArchiv
     let chunk_starts: Vec<Option<usize>> = discovered.iter().map(|(_, cs, _)| *cs).collect();
     let mut records: Vec<AnnasArchiveRecord> = discovered.into_iter().map(|(_, _, r)| r).collect();
     let total_records = records.len();
+    // Single reverse O(R) pass storing next Some(start) so None gaps never trigger O(R^2) rescans.
+    let mut next_valid_start: Vec<Option<usize>> = vec![None; total_records];
+    let mut next_some_idx: Vec<usize> = vec![total_records; total_records];
+    let mut trailing_start: Option<usize> = None;
+    let mut trailing_idx = total_records;
+    for idx in (0..total_records).rev() {
+        next_valid_start[idx] = trailing_start;
+        next_some_idx[idx] = trailing_idx;
+        if let Some(s) = chunk_starts[idx] {
+            trailing_start = Some(s);
+            trailing_idx = idx;
+        }
+    }
 
     for (rec_idx, record) in records.iter_mut().enumerate() {
         let mut seen_links: AHashSet<String> = record.download_links.iter().cloned().collect();
@@ -2373,13 +2394,24 @@ pub fn extract_annas_archive_records(doc: &ProjectedDocument) -> Vec<AnnasArchiv
                 let slice_end = if total_records <= 1 {
                     doc.chunks.len()
                 } else {
-                    chunk_starts[rec_idx + 1..]
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .find(|&s| s >= slice_start)
-                        .unwrap_or(doc.chunks.len())
-                        .min(doc.chunks.len())
+                    let mut end = doc.chunks.len();
+                    if let Some(cand) = next_valid_start[rec_idx] {
+                        if cand >= slice_start {
+                            end = cand;
+                        } else {
+                            let mut j = next_some_idx[rec_idx];
+                            while j < total_records {
+                                if let Some(s) = chunk_starts[j]
+                                    && s >= slice_start
+                                {
+                                    end = s;
+                                    break;
+                                }
+                                j = next_some_idx[j];
+                            }
+                        }
+                    }
+                    end.min(doc.chunks.len())
                 };
                 &doc.chunks[slice_start..slice_end]
             }
@@ -2408,4 +2440,45 @@ pub fn extract_annas_archive_records(doc: &ProjectedDocument) -> Vec<AnnasArchiv
     }
 
     records
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_annas_archive_handles_10k_none_gaps_linearly() {
+        let mut unindexed = Vec::with_capacity(10_000);
+        for i in 0..10_000u32 {
+            unindexed.push((i, format!("https://example.org/md5/{i:032x}")));
+        }
+        let doc = ProjectedDocument {
+            title: None,
+            chunks: vec![ProjectedChunk {
+                node_id: 5_000,
+                role: ChunkRole::Paragraph,
+                text: "DOI: 10.1000/xyz".to_owned(),
+                links: Vec::new(),
+                heading_level: None,
+                heading_stack: Default::default(),
+                code_language: None,
+                table_index: None,
+                dom_path_slug: String::new(),
+                lead_in_text: None,
+                exact_hash64: 0,
+                simhash64: 0,
+            }],
+            links: Vec::new(),
+            tables: Vec::new(),
+            parse_warnings: 0,
+            detected_charset: None,
+            ipi_elements_blocked: 0,
+            depth_clipped_nodes: 0,
+            unindexed_bib_hrefs: unindexed,
+        };
+        let recs = extract_annas_archive_records(&doc);
+        assert_eq!(recs.len(), 10_000);
+        assert_eq!(recs[0].md5, format!("{:032x}", 0));
+        assert_eq!(recs[9_999].md5, format!("{:032x}", 9_999));
+    }
 }

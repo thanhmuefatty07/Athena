@@ -1999,7 +1999,15 @@ fn rev3_unknown_metric_orientation_marks_ledger_unclean_and_holds() {
     std::fs::create_dir_all(&p1).expect("mkdir");
     let scores_path = p1.join("oracle_scores.parquet");
     let mut w = TelemetryWriter::create(&scores_path, TableKind::OracleScoreRows).expect("writer");
-    let prov = PlaneProvenance::new("r1", "plane1_mac_m1_pro", "arm64", "15006f49824ae9c3d1ed863cdac5642469c37385", "[MEASURE]", "2026-12-21T00:00:00Z").expect("prov");
+    let prov = PlaneProvenance::new(
+        "r1",
+        "plane1_mac_m1_pro",
+        "arm64",
+        "15006f49824ae9c3d1ed863cdac5642469c37385",
+        "[MEASURE]",
+        "2026-12-21T00:00:00Z",
+    )
+    .expect("prov");
     let mut rows = Vec::new();
     for i in 0..8u64 {
         for (cid, val) in [("arm_a", 0.9), ("arm_b", 0.1)] {

@@ -35,7 +35,7 @@ use crate::{
 use scraper::{ElementRef, Html, Node as HtmlNode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -242,6 +242,9 @@ pub fn decode_css_escapes_and_strip_comments(raw: &str) -> String {
 #[must_use]
 pub fn is_cloaked_or_hidden_element(el: ElementRef<'_>) -> bool {
     let val = el.value();
+    if val.attrs().next().is_none() {
+        return false;
+    }
 
     // 1. Explicit HTML hidden / inert / aria-hidden attributes.
     if val.attr("hidden").is_some() || val.attr("inert").is_some() {
@@ -435,8 +438,22 @@ fn is_bidi_or_tag_char(c: char) -> bool {
 /// - Drops zero-width-interleaved ASCII smuggling tokens (`U+200B`/`U+200C`/`U+200D`/`U+2060`
 ///   inserted between ASCII graphic characters, `IPI-23`) while preserving legitimate non-ASCII
 ///   script joiners (`U+200C` ZWNJ / `U+200D` ZWJ between non-ASCII characters).
+#[inline]
+fn has_invisible_or_bidi_or_bom_utf8(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || crate::boilerplate::contains_invisible_or_bidi_utf8(bytes)
+}
+
 #[must_use]
+#[inline]
 pub fn strip_invisible_unicode_ipi(text: &str) -> String {
+    if !has_invisible_or_bidi_or_bom_utf8(text.as_bytes()) {
+        return text.to_owned();
+    }
+    strip_invisible_unicode_ipi_slow(text)
+}
+
+fn strip_invisible_unicode_ipi_slow(text: &str) -> String {
     // Pass 1: drop BiDi override spans (`LRO`/`RLO` .. `PDF`/EOL) and Tag/VS/BiDi controls.
     let mut after_bidi = String::with_capacity(text.len());
     let mut override_depth = 0usize;
@@ -541,26 +558,7 @@ pub fn strip_invisible_unicode_ipi(text: &str) -> String {
 /// Precompute navigation layout table classifications in ONE linear bottom-up pass (`O(N)`),
 /// replacing frozen `61a9cad`'s repeated `.descendants()` scans (`SRC-PROJ-002`).
 fn precompute_nav_tables_linear(doc: &Html, max_depth: usize) -> HashSet<ego_tree::NodeId> {
-    // 1. Collect elements in iterative pre-order, tracking nesting inside `<main>`/`<article>`.
-    let mut order: Vec<(ego_tree::NodeId, bool)> = Vec::new();
-    let mut stack = vec![(doc.tree.root(), false, 0usize)];
-    while let Some((node, in_main, depth)) = stack.pop() {
-        if depth > max_depth {
-            continue;
-        }
-        let next_in_main = if let HtmlNode::Element(el) = node.value() {
-            in_main || matches!(el.name(), "main" | "article")
-        } else {
-            in_main
-        };
-        order.push((node.id(), next_in_main));
-        for child in node.children().rev() {
-            stack.push((child, next_in_main, depth + 1));
-        }
-    }
-
-    // 2. Bottom-up DP over `order.rev()`: aggregate `(link_count, word_count)` per node once,
-    //    stopping at nested `<table>` boundaries.
+    // Single iterative post-order frame stack aggregating metrics without per-node HashMap/SipHash.
     #[derive(Clone, Copy, Default)]
     struct NodeStats {
         links: u32,
@@ -569,57 +567,116 @@ fn precompute_nav_tables_linear(doc: &Html, max_depth: usize) -> HashSet<ego_tre
         total_td: u32,
         single_link_td: u32,
     }
+    struct Frame<'a> {
+        node: ego_tree::NodeRef<'a, HtmlNode>,
+        parent_idx: usize,
+        in_main: bool,
+        depth: usize,
+        is_table: bool,
+        is_td: bool,
+        stats: NodeStats,
+        entered: bool,
+    }
 
-    let mut stats = HashMap::<ego_tree::NodeId, NodeStats>::with_capacity(order.len());
     let mut nav_tables = HashSet::<ego_tree::NodeId>::new();
+    let mut stack: Vec<Frame<'_>> = Vec::with_capacity(64);
+    stack.push(Frame {
+        node: doc.tree.root(),
+        parent_idx: usize::MAX,
+        in_main: false,
+        depth: 0,
+        is_table: false,
+        is_td: false,
+        stats: NodeStats::default(),
+        entered: false,
+    });
 
-    for &(nid, in_main) in order.iter().rev() {
-        let Some(node) = doc.tree.get(nid) else {
-            continue;
-        };
-        let mut cur = NodeStats::default();
-        match node.value() {
-            HtmlNode::Text(t) => {
-                cur.words = t.text.split_whitespace().count() as u32;
-            }
-            HtmlNode::Element(el) => {
+    while !stack.is_empty() {
+        let frame_idx = stack.len() - 1;
+        if !stack[frame_idx].entered {
+            let frame = &mut stack[frame_idx];
+            frame.entered = true;
+            let node = frame.node;
+            let child_depth = frame.depth + 1;
+            let mut next_in_main = frame.in_main;
+            if let HtmlNode::Element(el) = node.value() {
                 let name = el.name();
+                next_in_main = frame.in_main || matches!(name, "main" | "article");
+                frame.in_main = next_in_main;
                 if name == "a" {
-                    cur.links = 1;
+                    frame.stats.links = 1;
                 }
                 if name == "th" || name == "caption" {
-                    cur.has_th_or_caption = true;
+                    frame.stats.has_th_or_caption = true;
                 }
-                for child in node.children() {
-                    // Do not roll nested inner table metrics into an outer table.
-                    if let HtmlNode::Element(cel) = child.value()
-                        && cel.name() == "table"
-                    {
-                        continue;
-                    }
-                    if let Some(&cs) = stats.get(&child.id()) {
-                        cur.links = cur.links.saturating_add(cs.links);
-                        cur.words = cur.words.saturating_add(cs.words);
-                        cur.has_th_or_caption |= cs.has_th_or_caption;
-                        cur.total_td = cur.total_td.saturating_add(cs.total_td);
-                        cur.single_link_td = cur.single_link_td.saturating_add(cs.single_link_td);
+                frame.is_table = name == "table";
+                frame.is_td = name == "td";
+            }
+            if child_depth <= max_depth {
+                let mut direct_words = 0u32;
+                let mut pushed_child = false;
+                for child in node.children().rev() {
+                    match child.value() {
+                        HtmlNode::Text(t) => {
+                            direct_words = direct_words
+                                .saturating_add(t.text.split_whitespace().count() as u32);
+                        }
+                        HtmlNode::Element(_) => {
+                            stack.push(Frame {
+                                node: child,
+                                parent_idx: frame_idx,
+                                in_main: next_in_main,
+                                depth: child_depth,
+                                is_table: false,
+                                is_td: false,
+                                stats: NodeStats::default(),
+                                entered: false,
+                            });
+                            pushed_child = true;
+                        }
+                        _ => {}
                     }
                 }
-                if name == "td" {
-                    cur.total_td = 1;
-                    cur.single_link_td = u32::from(cur.links >= 1 && cur.words <= 4);
-                } else if name == "table"
-                    && !in_main
-                    && !cur.has_th_or_caption
-                    && cur.total_td > 0
-                    && cur.single_link_td == cur.total_td
-                {
-                    nav_tables.insert(nid);
+                if direct_words > 0 {
+                    stack[frame_idx].stats.words =
+                        stack[frame_idx].stats.words.saturating_add(direct_words);
+                }
+                if pushed_child {
+                    continue;
                 }
             }
-            _ => {}
         }
-        stats.insert(nid, cur);
+
+        let mut finished = stack.pop().expect("frame present");
+        if finished.is_td {
+            finished.stats.total_td = 1;
+            finished.stats.single_link_td =
+                u32::from(finished.stats.links >= 1 && finished.stats.words <= 4);
+        } else if finished.is_table
+            && !finished.in_main
+            && !finished.stats.has_th_or_caption
+            && finished.stats.total_td > 0
+            && finished.stats.single_link_td == finished.stats.total_td
+        {
+            nav_tables.insert(finished.node.id());
+        }
+        // Do not roll nested inner table metrics into an outer table.
+        if !finished.is_table
+            && finished.parent_idx != usize::MAX
+            && let Some(parent) = stack.get_mut(finished.parent_idx)
+        {
+            parent.stats.links = parent.stats.links.saturating_add(finished.stats.links);
+            parent.stats.words = parent.stats.words.saturating_add(finished.stats.words);
+            parent.stats.has_th_or_caption |= finished.stats.has_th_or_caption;
+            parent.stats.total_td = parent
+                .stats
+                .total_td
+                .saturating_add(finished.stats.total_td);
+            parent.stats.single_link_td = parent
+                .stats
+                .single_link_td
+                .saturating_add(finished.stats.single_link_td);
+        }
     }
 
     nav_tables
@@ -1360,23 +1417,39 @@ fn push_chunk(
     heading_level: Option<u8>,
     flags: CandidateV6Flags,
 ) {
-    let mut text = if flags.src_ipi_001_cloaked_ipi_sanitizer {
-        strip_invisible_unicode_ipi(&raw_text)
+    let mut owned_override: Option<String> = if flags.src_ipi_001_cloaked_ipi_sanitizer
+        && has_invisible_or_bidi_or_bom_utf8(raw_text.as_bytes())
+    {
+        Some(strip_invisible_unicode_ipi_slow(&raw_text))
     } else {
-        raw_text
+        None
     };
     if flags.d12_unicode_nfc {
-        text = normalize_nfc_full(&text).into_owned();
+        let src = owned_override.as_deref().unwrap_or(raw_text.as_str());
+        if !src.is_ascii()
+            && let std::borrow::Cow::Owned(nfc) = normalize_nfc_full(src)
+        {
+            owned_override = Some(nfc);
+        }
     }
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let final_text = trimmed.to_owned();
-    if total_bytes.saturating_add(final_text.len()) > max_bytes {
-        return;
-    }
-    *total_bytes = total_bytes.saturating_add(final_text.len());
+    let (trimmed_len, source_len) = {
+        let src = owned_override.as_deref().unwrap_or(raw_text.as_str());
+        let trimmed = src.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if total_bytes.saturating_add(trimmed.len()) > max_bytes {
+            return;
+        }
+        (trimmed.len(), src.len())
+    };
+    *total_bytes = total_bytes.saturating_add(trimmed_len);
+    let final_text = match owned_override {
+        Some(s) if trimmed_len == source_len => s,
+        Some(s) => s.trim().to_owned(),
+        None if trimmed_len == source_len => raw_text,
+        None => raw_text.trim().to_owned(),
+    };
     chunks.push(ArenaChunk {
         role: role.to_owned(),
         text: final_text,

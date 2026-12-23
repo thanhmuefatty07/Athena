@@ -2574,6 +2574,10 @@ fn parse_flat_dom_html5ever_with_opts(
 
 /// Parses HTML into a packed-slab [`SlabDom`] using the `memchr` fast-path scanner with automatic
 /// `html5ever::TreeSink` fallback for complex tree reconstruction quirks.
+///
+/// Both backends are strictly iterative and heap-backed (no recursive call-stack overflow even at
+/// extreme nesting depths); `max_nodes` bounds allocation while `_max_depth` is enforced downstream
+/// by `project_dom` (preserving trivial-wrapper collapse) and `audit_slab_dom` (`clipped_nodes`).
 pub fn parse_flat_dom_with_depth(
     html: &str,
     max_nodes: usize,

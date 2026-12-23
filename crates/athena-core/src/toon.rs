@@ -44,11 +44,7 @@ impl ToonValue {
         Self::try_from_json_inner(value, 0, &mut nodes)
     }
 
-    fn try_from_json_inner(
-        value: &JsonValue,
-        depth: usize,
-        nodes: &mut usize,
-    ) -> CoreResult<Self> {
+    fn try_from_json_inner(value: &JsonValue, depth: usize, nodes: &mut usize) -> CoreResult<Self> {
         if depth > Self::MAX_TOON_DEPTH {
             return Err(CoreError::BudgetExceeded {
                 resource: "toon_depth",
@@ -84,14 +80,28 @@ impl ToonValue {
             }
             JsonValue::String(s) => Ok(Self::String(s.clone())),
             JsonValue::Array(arr) => {
-                let mut out = Vec::with_capacity(arr.len());
+                if arr.len() > Self::MAX_TOON_NODES.saturating_sub(*nodes) {
+                    return Err(CoreError::BudgetExceeded {
+                        resource: "toon_nodes",
+                        observed: nodes.saturating_add(arr.len()),
+                        limit: Self::MAX_TOON_NODES,
+                    });
+                }
+                let mut out = Vec::with_capacity(arr.len().min(4096));
                 for v in arr {
                     out.push(Self::try_from_json_inner(v, depth + 1, nodes)?);
                 }
                 Ok(Self::Array(out))
             }
             JsonValue::Object(map) => {
-                let mut out = Vec::with_capacity(map.len());
+                if map.len() > Self::MAX_TOON_NODES.saturating_sub(*nodes) {
+                    return Err(CoreError::BudgetExceeded {
+                        resource: "toon_nodes",
+                        observed: nodes.saturating_add(map.len()),
+                        limit: Self::MAX_TOON_NODES,
+                    });
+                }
+                let mut out = Vec::with_capacity(map.len().min(4096));
                 for (k, v) in map {
                     out.push((k.clone(), Self::try_from_json_inner(v, depth + 1, nodes)?));
                 }
@@ -176,14 +186,28 @@ impl ToonValue {
                 .unwrap_or(JsonValue::Null)),
             Self::String(s) => Ok(JsonValue::String(s.clone())),
             Self::Array(arr) => {
-                let mut out = Vec::with_capacity(arr.len());
+                if arr.len() > Self::MAX_TOON_NODES.saturating_sub(*nodes) {
+                    return Err(CoreError::BudgetExceeded {
+                        resource: "toon_nodes",
+                        observed: nodes.saturating_add(arr.len()),
+                        limit: Self::MAX_TOON_NODES,
+                    });
+                }
+                let mut out = Vec::with_capacity(arr.len().min(4096));
                 for v in arr {
                     out.push(v.try_to_json_inner(depth + 1, nodes)?);
                 }
                 Ok(JsonValue::Array(out))
             }
             Self::Object(entries) => {
-                let mut map = JsonMap::with_capacity(entries.len());
+                if entries.len() > Self::MAX_TOON_NODES.saturating_sub(*nodes) {
+                    return Err(CoreError::BudgetExceeded {
+                        resource: "toon_nodes",
+                        observed: nodes.saturating_add(entries.len()),
+                        limit: Self::MAX_TOON_NODES,
+                    });
+                }
+                let mut map = JsonMap::with_capacity(entries.len().min(4096));
                 for (k, v) in entries {
                     map.insert(k.clone(), v.try_to_json_inner(depth + 1, nodes)?);
                 }
@@ -1507,5 +1531,36 @@ mod tests {
             let decoded = decode_toon(&encoded).map_err(|e| TestCaseError::fail(format!("{e}: {encoded}")))?;
             prop_assert_eq!(decoded, val);
         }
+    }
+    #[test]
+    fn try_json_roundtrip_and_node_cap_before_alloc() {
+        let arr: Vec<JsonValue> = (0..100).map(JsonValue::from).collect();
+        let json = JsonValue::Array(arr);
+        let tv = ToonValue::try_from_json(&json).expect("100-item array fits");
+        assert_eq!(tv.try_to_json().expect("round-trip"), json);
+
+        let over = JsonValue::Array(vec![JsonValue::Null; ToonValue::MAX_TOON_NODES + 1]);
+        let err = ToonValue::try_from_json(&over).expect_err("oversize JSON array rejected");
+        assert!(matches!(
+            err,
+            CoreError::BudgetExceeded {
+                resource: "toon_nodes",
+                limit: ToonValue::MAX_TOON_NODES,
+                ..
+            }
+        ));
+
+        let over_tv = ToonValue::Array(vec![ToonValue::Null; ToonValue::MAX_TOON_NODES + 1]);
+        let err2 = over_tv
+            .try_to_json()
+            .expect_err("oversize ToonValue array rejected");
+        assert!(matches!(
+            err2,
+            CoreError::BudgetExceeded {
+                resource: "toon_nodes",
+                limit: ToonValue::MAX_TOON_NODES,
+                ..
+            }
+        ));
     }
 }

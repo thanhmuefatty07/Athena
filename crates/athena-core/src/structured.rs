@@ -8,7 +8,7 @@ use crate::table::{
     Cell, CompactGroundedTable, GridError, Row, TableGroundingStats,
     expand_tolerant_with_slot_limit, ground_grid_cells_compact,
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use std::borrow::Cow;
 use url::Url;
 
@@ -159,6 +159,16 @@ impl<'a> LinkRegistry<'a> {
         owner_dom_id: u32,
         chunk_links: &mut Vec<u32>,
     ) -> CoreResult<()> {
+        self.register_href_dedup(href, owner_dom_id, chunk_links, &mut None)
+    }
+
+    pub(crate) fn register_href_dedup(
+        &mut self,
+        href: &str,
+        owner_dom_id: u32,
+        chunk_links: &mut Vec<u32>,
+        seen_links: &mut Option<AHashSet<u32>>,
+    ) -> CoreResult<()> {
         let trimmed = href.trim();
         if trimmed.is_empty() {
             return Ok(());
@@ -207,7 +217,17 @@ impl<'a> LinkRegistry<'a> {
             self.index.insert(owned, id);
             id
         };
-        if !chunk_links.contains(&id) {
+        if let Some(seen) = seen_links.as_mut() {
+            if seen.insert(id) {
+                chunk_links.push(id);
+            }
+        } else if chunk_links.len() >= 16 {
+            let mut seen: AHashSet<u32> = chunk_links.iter().copied().collect();
+            if seen.insert(id) {
+                chunk_links.push(id);
+            }
+            *seen_links = Some(seen);
+        } else if !chunk_links.contains(&id) {
             chunk_links.push(id);
         }
         Ok(())
@@ -432,34 +452,38 @@ pub fn convert_mathml_iterative_with_sanitizer<D: DomAdapter>(
     parent_bg: CssColor,
 ) -> String {
     enum Frame<N> {
-        Enter(N, usize),
+        Enter(N, usize, CssColor),
         Emit(&'static str),
         EmitOwned(String),
     }
 
     let mut out = String::new();
-    let mut stack: Vec<Frame<D::NodeId>> = vec![Frame::Enter(math_id, 0)];
+    let mut stack: Vec<Frame<D::NodeId>> = vec![Frame::Enter(math_id, 0, parent_bg)];
     let mut visited_nodes = 0usize;
 
     while let Some(frame) = stack.pop() {
         match frame {
             Frame::Emit(s) => out.push_str(s),
             Frame::EmitOwned(s) => out.push_str(&s),
-            Frame::Enter(node, depth) => {
+            Frame::Enter(node, depth, cur_bg) => {
                 if depth > max_depth || visited_nodes >= MAX_MATH_NODES {
                     continue;
                 }
                 visited_nodes += 1;
                 let tag = dom.element_name(node).unwrap_or("");
 
-                if strip_cloaked_ipi {
+                let next_bg = if strip_cloaked_ipi {
                     if tag == "script" || is_skipped_subtree_tag(tag) {
                         continue;
                     }
-                    if node != math_id && sanitizer.inspect_element(dom, node, parent_bg).hidden {
+                    let res = sanitizer.inspect_element(dom, node, cur_bg);
+                    if node != math_id && res.hidden {
                         continue;
                     }
-                }
+                    res.child_bg
+                } else {
+                    cur_bg
+                };
 
                 if tag == "semantics" && preserve_annotations {
                     let mut tex_ann: Option<String> = None;
@@ -478,7 +502,7 @@ pub fn convert_mathml_iterative_with_sanitizer<D: DomAdapter>(
                                     max_depth,
                                     strip_cloaked_ipi,
                                     sanitizer,
-                                    parent_bg,
+                                    next_bg,
                                 );
                                 let cleaned = if strip_cloaked_ipi {
                                     strip_invisible_unicode_ipi(&raw_txt)
@@ -519,7 +543,7 @@ pub fn convert_mathml_iterative_with_sanitizer<D: DomAdapter>(
                             max_depth,
                             strip_cloaked_ipi,
                             sanitizer,
-                            parent_bg,
+                            next_bg,
                         );
                         let cleaned = if strip_cloaked_ipi {
                             strip_invisible_unicode_ipi(&raw)
@@ -547,7 +571,7 @@ pub fn convert_mathml_iterative_with_sanitizer<D: DomAdapter>(
                             max_depth,
                             strip_cloaked_ipi,
                             sanitizer,
-                            parent_bg,
+                            next_bg,
                         );
                         let cleaned = if strip_cloaked_ipi {
                             strip_invisible_unicode_ipi(&raw)
@@ -569,50 +593,50 @@ pub fn convert_mathml_iterative_with_sanitizer<D: DomAdapter>(
                     "mspace" => out.push_str("\\;"),
                     "mfrac" if elem_children.len() >= 2 => {
                         stack.push(Frame::Emit("}"));
-                        stack.push(Frame::Enter(elem_children[1], depth + 1));
+                        stack.push(Frame::Enter(elem_children[1], depth + 1, next_bg));
                         stack.push(Frame::Emit("}{"));
-                        stack.push(Frame::Enter(elem_children[0], depth + 1));
+                        stack.push(Frame::Enter(elem_children[0], depth + 1, next_bg));
                         stack.push(Frame::Emit("\\frac{"));
                     }
                     "msup" | "mover" if elem_children.len() >= 2 => {
                         stack.push(Frame::Emit("}"));
-                        stack.push(Frame::Enter(elem_children[1], depth + 1));
+                        stack.push(Frame::Enter(elem_children[1], depth + 1, next_bg));
                         stack.push(Frame::Emit("^{"));
-                        stack.push(Frame::Enter(elem_children[0], depth + 1));
+                        stack.push(Frame::Enter(elem_children[0], depth + 1, next_bg));
                     }
                     "msub" | "munder" if elem_children.len() >= 2 => {
                         stack.push(Frame::Emit("}"));
-                        stack.push(Frame::Enter(elem_children[1], depth + 1));
+                        stack.push(Frame::Enter(elem_children[1], depth + 1, next_bg));
                         stack.push(Frame::Emit("_{"));
-                        stack.push(Frame::Enter(elem_children[0], depth + 1));
+                        stack.push(Frame::Enter(elem_children[0], depth + 1, next_bg));
                     }
                     "msubsup" | "munderover" if elem_children.len() >= 3 => {
                         stack.push(Frame::Emit("}"));
-                        stack.push(Frame::Enter(elem_children[2], depth + 1));
+                        stack.push(Frame::Enter(elem_children[2], depth + 1, next_bg));
                         stack.push(Frame::Emit("}^{"));
-                        stack.push(Frame::Enter(elem_children[1], depth + 1));
+                        stack.push(Frame::Enter(elem_children[1], depth + 1, next_bg));
                         stack.push(Frame::Emit("_{"));
-                        stack.push(Frame::Enter(elem_children[0], depth + 1));
+                        stack.push(Frame::Enter(elem_children[0], depth + 1, next_bg));
                     }
                     "msqrt" => {
                         stack.push(Frame::Emit("}"));
                         for child in elem_children.into_iter().rev() {
-                            stack.push(Frame::Enter(child, depth + 1));
+                            stack.push(Frame::Enter(child, depth + 1, next_bg));
                         }
                         stack.push(Frame::Emit("\\sqrt{"));
                     }
                     "mroot" if elem_children.len() >= 2 => {
                         stack.push(Frame::Emit("}"));
-                        stack.push(Frame::Enter(elem_children[0], depth + 1));
+                        stack.push(Frame::Enter(elem_children[0], depth + 1, next_bg));
                         stack.push(Frame::Emit("]{"));
-                        stack.push(Frame::Enter(elem_children[1], depth + 1));
+                        stack.push(Frame::Enter(elem_children[1], depth + 1, next_bg));
                         stack.push(Frame::Emit("\\sqrt["));
                     }
                     "mtable" => {
                         stack.push(Frame::Emit(" \\end{matrix}"));
                         let n = elem_children.len();
                         for (idx, child) in elem_children.into_iter().enumerate().rev() {
-                            stack.push(Frame::Enter(child, depth + 1));
+                            stack.push(Frame::Enter(child, depth + 1, next_bg));
                             if idx > 0 {
                                 stack.push(Frame::Emit(" \\\\ "));
                             }
@@ -623,7 +647,7 @@ pub fn convert_mathml_iterative_with_sanitizer<D: DomAdapter>(
                     }
                     "mtr" => {
                         for (idx, child) in elem_children.into_iter().enumerate().rev() {
-                            stack.push(Frame::Enter(child, depth + 1));
+                            stack.push(Frame::Enter(child, depth + 1, next_bg));
                             if idx > 0 {
                                 stack.push(Frame::Emit(" & "));
                             }
@@ -635,7 +659,7 @@ pub fn convert_mathml_iterative_with_sanitizer<D: DomAdapter>(
                         while let Some(child) = ch {
                             match dom.kind(child) {
                                 DomNodeKind::Element => {
-                                    stack.push(Frame::Enter(child, depth + 1));
+                                    stack.push(Frame::Enter(child, depth + 1, next_bg));
                                 }
                                 DomNodeKind::Text => {
                                     if let Some(t) = dom.text(child) {
@@ -973,6 +997,7 @@ pub fn extract_rich_inline_from_nodes_with_sanitizer<D: DomAdapter>(
     let mut out = String::new();
     let mut link_chars = 0usize;
     let mut ipi_blocked = 0usize;
+    let mut seen_chunk_links: Option<AHashSet<u32>> = None;
     let mut stack: Vec<(D::NodeId, usize, bool, CssColor)> =
         Vec::with_capacity(start_nodes.len() * 2);
 
@@ -1128,7 +1153,12 @@ pub fn extract_rich_inline_from_nodes_with_sanitizer<D: DomAdapter>(
                     && let Some(href) = dom.attr(node, "href")
                     && let Some((ref mut reg, ref mut chunk_links)) = link_reg
                 {
-                    reg.register_href(href, owner_dom_id, chunk_links)?;
+                    reg.register_href_dedup(
+                        href,
+                        owner_dom_id,
+                        chunk_links,
+                        &mut seen_chunk_links,
+                    )?;
                 }
 
                 if !opts.stop_at_blocks
@@ -1825,4 +1855,82 @@ fn detect_monotonic_code_gutter(lines: &[&str], has_code_hint: bool) -> Option<&
         return Some(delim);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::ScraperDom;
+    use scraper::Html;
+
+    fn first_math<D: DomAdapter>(dom: &D) -> D::NodeId {
+        let mut stack = vec![dom.root()];
+        while let Some(n) = stack.pop() {
+            if dom.element_name(n) == Some("math") {
+                return n;
+            }
+            let mut ch = dom.last_child(n);
+            while let Some(c) = ch {
+                stack.push(c);
+                ch = dom.prev_sibling(c);
+            }
+        }
+        panic!("no <math> node");
+    }
+
+    #[test]
+    fn mathml_propagates_child_bg_into_descendants() {
+        let san = SanitizerContext::default();
+        let vis_html = Html::parse_document(
+            r#"<html><body><math><mstyle><mi>x</mi></mstyle></math></body></html>"#,
+        );
+        let vis_dom = ScraperDom::new(&vis_html);
+        let vis = convert_mathml_iterative_with_sanitizer(
+            &vis_dom,
+            first_math(&vis_dom),
+            64,
+            true,
+            true,
+            &san,
+            CssColor::WHITE,
+        );
+        assert!(vis.contains('x'), "expected visible math x, got {vis}");
+
+        let hidden_html = Html::parse_document(
+            r#"<html><body><math style="background:#000"><mrow><mi style="color:#000">INJECT</mi><mi style="color:#fff">y</mi></mrow></math></body></html>"#,
+        );
+        let hidden_dom = ScraperDom::new(&hidden_html);
+        let hid = convert_mathml_iterative_with_sanitizer(
+            &hidden_dom,
+            first_math(&hidden_dom),
+            64,
+            true,
+            true,
+            &san,
+            CssColor::WHITE,
+        );
+        assert!(!hid.contains("INJECT"), "cloaked math leaked: {hid}");
+        assert!(
+            hid.contains('y'),
+            "visible high-contrast math dropped: {hid}"
+        );
+    }
+
+    #[test]
+    fn link_registry_dedup_handles_20k_unique_links_preserving_order() {
+        let base = Url::parse("https://example.org/").expect("url");
+        let mut reg = LinkRegistry::new(&base, true, 256, 4 * 1024 * 1024);
+        let mut chunk_links = Vec::new();
+        let mut seen = None;
+        for i in 0..20_000usize {
+            let href = format!("/item/{i}");
+            reg.register_href_dedup(&href, 1, &mut chunk_links, &mut seen)
+                .expect("register");
+        }
+        reg.register_href_dedup("/item/42", 1, &mut chunk_links, &mut seen)
+            .expect("dup");
+        assert_eq!(chunk_links.len(), 20_000);
+        assert_eq!(chunk_links[0], 0);
+        assert_eq!(chunk_links[19_999], 19_999);
+    }
 }

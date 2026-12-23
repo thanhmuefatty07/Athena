@@ -71,7 +71,7 @@ pub struct RouteDecision {
 /// The entire buffer up to this limit is scanned so late-body cloaking/IPI can never bypass Heavy-Path.
 pub const FAST_PATH_MAX_BYTES: usize = 256 * 1024;
 
-fn contains_invisible_or_bidi_utf8(raw: &[u8]) -> bool {
+pub(crate) fn contains_invisible_or_bidi_utf8(raw: &[u8]) -> bool {
     let len = raw.len();
     let mut i = 0usize;
     while i < len {
