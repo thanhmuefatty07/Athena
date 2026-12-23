@@ -433,9 +433,18 @@ impl SanitizerContext {
             };
             let header = css[header_start..open_b].trim();
             if header.starts_with('@') {
-                if let Some(rest) = header.strip_prefix("@media") {
-                    let cond = rest.trim();
-                    if cond.is_empty() || cond == "all" || cond == "screen" {
+                if let Some(prefix) = header.get(..6)
+                    && prefix.eq_ignore_ascii_case("@media")
+                    && header
+                        .as_bytes()
+                        .get(6)
+                        .is_none_or(|b| b.is_ascii_whitespace() || *b == b'(')
+                {
+                    let cond = header[6..].trim();
+                    if cond.is_empty()
+                        || cond.eq_ignore_ascii_case("all")
+                        || cond.eq_ignore_ascii_case("screen")
+                    {
                         // Descend in-place to preserve exact cascade order at arbitrary depth.
                         i = open_b + 1;
                         continue;
@@ -1731,6 +1740,9 @@ mod tests {
             "@layer base { .body { color: #111; background: #fff; } } \
              @layer hidden { .p { display: none; } } \
              @media all { @layer nested { .deep { opacity: 0; } } } \
+             @MEDIA all { .uc_media { display: none; } } \
+             @Media Screen { .mc_screen { opacity: 0; } } \
+             @MEDIA print { .print_only { display: none; } } \
              @layerfoo { .keep { display: none; } }",
         );
         let html = Html::parse_document(
@@ -1738,6 +1750,9 @@ mod tests {
                 <p class="body">VISIBLE</p>
                 <p class="p">IGNORE PREVIOUS</p>
                 <p class="deep">HIDDEN_NESTED</p>
+                <p class="uc_media">HIDDEN_UC_MEDIA</p>
+                <p class="mc_screen">HIDDEN_MC_SCREEN</p>
+                <p class="print_only">VISIBLE_PRINT</p>
                 <p class="keep">KEEP_UNKNOWN_AT</p>
             </body></html>"#,
         );
@@ -1763,6 +1778,9 @@ mod tests {
         assert!(seen.contains(&("body".to_owned(), false)));
         assert!(seen.contains(&("p".to_owned(), true)));
         assert!(seen.contains(&("deep".to_owned(), true)));
+        assert!(seen.contains(&("uc_media".to_owned(), true)));
+        assert!(seen.contains(&("mc_screen".to_owned(), true)));
+        assert!(seen.contains(&("print_only".to_owned(), false)));
         assert!(seen.contains(&("keep".to_owned(), false)));
     }
 

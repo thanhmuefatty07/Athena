@@ -1111,17 +1111,19 @@ fn collect_page_xobjects(
     };
     let mut imgs = HashSet::new();
     let mut forms = HashMap::new();
-    if let Some(res_dict) = res_opt {
-        let (i, f) = collect_resources_xobjects(doc, res_dict);
-        imgs.extend(i);
-        forms.extend(f);
-    }
-    for rid in res_ids {
+    // ISO 32000-1 §7.7.3.4: `get_page_resources` yields nearest ancestors first, so apply
+    // ancestors in reverse (farthest -> nearest) and page-local `/Resources` last so child wins.
+    for rid in res_ids.into_iter().rev() {
         if let Ok(res_dict) = doc.get_dictionary(rid) {
             let (i, f) = collect_resources_xobjects(doc, res_dict);
             imgs.extend(i);
             forms.extend(f);
         }
+    }
+    if let Some(res_dict) = res_opt {
+        let (i, f) = collect_resources_xobjects(doc, res_dict);
+        imgs.extend(i);
+        forms.extend(f);
     }
     (imgs, forms)
 }
@@ -1197,17 +1199,9 @@ fn collect_page_fonts<'a>(
     let Ok((res_opt, res_ids)) = doc.get_page_resources(page_id) else {
         return Ok(out);
     };
-    if let Some(res_dict) = res_opt {
-        collect_resources_fonts(
-            doc,
-            res_dict,
-            font_cache,
-            remaining_stream_budget,
-            budget,
-            &mut out,
-        )?;
-    }
-    for rid in res_ids {
+    // ISO 32000-1 §7.7.3.4: insert ancestors farthest -> nearest, then page-local `/Resources`
+    // so a page's own font entry always overrides an inherited `/Pages` entry of the same name.
+    for rid in res_ids.into_iter().rev() {
         if let Ok(res_dict) = doc.get_dictionary(rid) {
             collect_resources_fonts(
                 doc,
@@ -1218,6 +1212,16 @@ fn collect_page_fonts<'a>(
                 &mut out,
             )?;
         }
+    }
+    if let Some(res_dict) = res_opt {
+        collect_resources_fonts(
+            doc,
+            res_dict,
+            font_cache,
+            remaining_stream_budget,
+            budget,
+            &mut out,
+        )?;
     }
     Ok(out)
 }
@@ -1783,6 +1787,10 @@ fn precheck_pdf_object_count(bytes: &[u8], max_objects: usize) -> DocsResult<()>
     let mut count = 0usize;
     let mut i = 0usize;
     let len = bytes.len();
+    // Once an unmatched `(` or unterminated `stream` reaches EOF, disable skipping that construct
+    // and advance only 1 byte past it so stray tokens cannot blind the pre-scan (or cause O(N^2)).
+    let mut hit_unmatched_paren = false;
+    let mut hit_unterminated_stream = false;
     while i < len {
         let b = bytes[i];
         if b == b'%' {
@@ -1791,7 +1799,8 @@ fn precheck_pdf_object_count(bytes: &[u8], max_objects: usize) -> DocsResult<()>
             }
             continue;
         }
-        if b == b'(' {
+        if b == b'(' && !hit_unmatched_paren {
+            let paren_start = i;
             let mut paren_depth = 1usize;
             i += 1;
             while i < len && paren_depth > 0 {
@@ -1808,9 +1817,18 @@ fn precheck_pdf_object_count(bytes: &[u8], max_objects: usize) -> DocsResult<()>
                     _ => i += 1,
                 }
             }
+            if paren_depth > 0 {
+                hit_unmatched_paren = true;
+                i = paren_start + 1;
+            }
             continue;
         }
-        if b == b's' && is_pdf_keyword_at(bytes, i, b"stream") && (i == 0 || bytes[i - 1] != b'/') {
+        if b == b's'
+            && !hit_unterminated_stream
+            && is_pdf_keyword_at(bytes, i, b"stream")
+            && (i == 0 || bytes[i - 1] != b'/')
+        {
+            let stream_start = i;
             let mut after = i + 6;
             while after < len && matches!(bytes[after], b' ' | b'\t') {
                 after += 1;
@@ -1827,7 +1845,8 @@ fn precheck_pdf_object_count(bytes: &[u8], max_objects: usize) -> DocsResult<()>
                     i += 1;
                 }
                 if !found_end {
-                    break;
+                    hit_unterminated_stream = true;
+                    i = stream_start + 1;
                 }
                 continue;
             }
@@ -1981,6 +2000,92 @@ mod tests {
                 observed: 50_001
             }
         ));
+
+        // Stray unmatched `(` or unterminated `stream` after `%PDF-1.4` must NOT bypass scan.
+        for prefix in [b"(\n".as_slice(), b"stream\n".as_slice()] {
+            let mut bypassed = Vec::with_capacity(prefix.len() + bomb.len());
+            bypassed.extend_from_slice(b"%PDF-1.4\n");
+            bypassed.extend_from_slice(prefix);
+            bypassed.extend_from_slice(&bomb[b"%PDF-1.4\n".len()..]);
+            let err =
+                precheck_pdf_object_count(&bypassed, 50_000).expect_err("bypass must still reject");
+            assert!(matches!(
+                err,
+                DocsError::PayloadTooLarge {
+                    resource: "pdf_objects",
+                    limit: 50_000,
+                    observed: 50_001
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn page_resources_override_ancestor_pages_font() {
+        let cmap_parent = b"beginbfchar\n<0001> <0041>\nendbfchar\n";
+        let cmap_child = b"beginbfchar\n<0001> <0042>\nendbfchar\n";
+        let content = b"BT /F1 12 Tf 72 720 Td <0001> Tj ET";
+        let objs: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (
+                2,
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /Font << /F1 4 0 R >> >> >>"
+                    .to_vec(),
+            ),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents 8 0 R >>".to_vec(),
+            ),
+            (
+                4,
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /ParentFont /Encoding /Identity-H /ToUnicode 5 0 R >>".to_vec(),
+            ),
+            (
+                5,
+                format!("<< /Length {} >>\nstream\n", cmap_parent.len())
+                    .into_bytes()
+                    .into_iter()
+                    .chain(cmap_parent.iter().copied())
+                    .chain(b"\nendstream".iter().copied())
+                    .collect(),
+            ),
+            (
+                6,
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /ChildFont /Encoding /Identity-H /ToUnicode 7 0 R >>".to_vec(),
+            ),
+            (
+                7,
+                format!("<< /Length {} >>\nstream\n", cmap_child.len())
+                    .into_bytes()
+                    .into_iter()
+                    .chain(cmap_child.iter().copied())
+                    .chain(b"\nendstream".iter().copied())
+                    .collect(),
+            ),
+            (
+                8,
+                format!("<< /Length {} >>\nstream\n", content.len())
+                    .into_bytes()
+                    .into_iter()
+                    .chain(content.iter().copied())
+                    .chain(b"\nendstream".iter().copied())
+                    .collect(),
+            ),
+        ];
+        let pdf = make_pdf(&objs, 1, None);
+        let out = parse_pdf(&pdf, &DocsBudget::default()).expect("parse pdf");
+        let text: String = out
+            .document
+            .chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains('B'), "page-local /F1 must win, got={text}");
+        assert!(
+            !text.contains('A'),
+            "ancestor /Pages /F1 must not override page, got={text}"
+        );
     }
 
     #[test]

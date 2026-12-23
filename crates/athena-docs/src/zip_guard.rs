@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 const RATIO_CHECK_MIN_UNCOMPRESSED_BYTES: usize = 64 * 1024;
+const XML_SNIFF_HEAD_BYTES: usize = 64;
 
 /// Rejects zip-slip traversal paths (`..`, leading `/`/`\`, Windows drive prefixes, NUL/control).
 pub fn validate_zip_entry_name(name: &str) -> DocsResult<()> {
@@ -150,6 +151,7 @@ fn validate_and_optionally_cache_zip(
 
         let mut reader = entry.take(entry_limit as u64 + 1);
         let mut entry_bytes = 0usize;
+        let mut sniff_head = Vec::<u8>::new();
         let mut xxe_tail = Vec::<u8>::new();
         let mut retained = if retain_buf {
             Vec::with_capacity(usize::try_from(declared_size).unwrap_or(0).min(64 * 1024))
@@ -169,9 +171,20 @@ fn validate_and_optionally_cache_zip(
                 break;
             }
             if !xml_sniffed {
-                xml_sniffed = true;
-                if check_xml_xxe && sniff_xml_bytes(&scratch[..n]) {
+                let need = XML_SNIFF_HEAD_BYTES.saturating_sub(sniff_head.len());
+                let take = n.min(need);
+                let prior_len = sniff_head.len();
+                sniff_head.extend_from_slice(&scratch[..take]);
+                if check_xml_xxe && sniff_xml_bytes(&sniff_head) {
+                    xml_sniffed = true;
                     scan_xxe = true;
+                    if prior_len > 0 {
+                        check_xxe_chunk(&mut xxe_tail, &sniff_head[..prior_len], &name)?;
+                    }
+                    sniff_head.clear();
+                } else if sniff_head.len() >= XML_SNIFF_HEAD_BYTES {
+                    xml_sniffed = true;
+                    sniff_head.clear();
                 }
             }
             entry_bytes = entry_bytes.saturating_add(n);
@@ -238,18 +251,20 @@ fn validate_and_optionally_cache_zip(
 }
 
 fn normalize_zip_lookup_key(name: &str) -> String {
-    let replaced = name.replace('\\', "/");
-    let mut s = replaced.as_str();
-    loop {
-        if let Some(rest) = s.strip_prefix("./") {
-            s = rest;
-        } else if let Some(rest) = s.strip_prefix('/') {
-            s = rest;
-        } else {
-            break;
+    let mut out = String::with_capacity(name.len());
+    for seg in name.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&seg.to_ascii_lowercase());
     }
-    s.to_ascii_lowercase()
+    if !out.is_empty() && name.ends_with(['/', '\\']) {
+        out.push('/');
+    }
+    out
 }
 
 fn sniff_xml_bytes(head: &[u8]) -> bool {
@@ -572,4 +587,72 @@ fn extract_xml_encoding_hint(bytes: &[u8]) -> Option<String> {
     let rest = &after[1..];
     let end = rest.find(quote)?;
     Some(rest[..end].trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_zip_lookup_key_collapses_interior_dots_and_slashes() {
+        assert_eq!(
+            normalize_zip_lookup_key("word/document.xml"),
+            "word/document.xml"
+        );
+        assert_eq!(
+            normalize_zip_lookup_key("word/./document.xml"),
+            "word/document.xml"
+        );
+        assert_eq!(
+            normalize_zip_lookup_key("word//document.xml"),
+            "word/document.xml"
+        );
+        assert_eq!(
+            normalize_zip_lookup_key("./WORD\\./sub//a.XML"),
+            "word/sub/a.xml"
+        );
+        assert_eq!(normalize_zip_lookup_key("word/"), "word/");
+        assert_ne!(
+            normalize_zip_lookup_key("word/"),
+            normalize_zip_lookup_key("word")
+        );
+    }
+
+    #[test]
+    fn buffered_xml_sniff_detects_split_prefix_chunks() {
+        let chunks = [
+            b"<?".as_slice(),
+            b"xml version=\"1.0\"?><!ENTITY xxe SYSTEM \"file:///etc/passwd\">".as_slice(),
+        ];
+        let mut sniff_head = Vec::new();
+        let mut xxe_tail = Vec::new();
+        let mut xml_sniffed = false;
+        let mut scan_xxe = false;
+        let mut rejected = false;
+        for chunk in chunks {
+            if !xml_sniffed {
+                let need = XML_SNIFF_HEAD_BYTES.saturating_sub(sniff_head.len());
+                let prior_len = sniff_head.len();
+                sniff_head.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                if sniff_xml_bytes(&sniff_head) {
+                    xml_sniffed = true;
+                    scan_xxe = true;
+                    if prior_len > 0
+                        && check_xxe_chunk(&mut xxe_tail, &sniff_head[..prior_len], "blob.dat")
+                            .is_err()
+                    {
+                        rejected = true;
+                    }
+                    sniff_head.clear();
+                } else if sniff_head.len() >= XML_SNIFF_HEAD_BYTES {
+                    xml_sniffed = true;
+                    sniff_head.clear();
+                }
+            }
+            if scan_xxe && check_xxe_chunk(&mut xxe_tail, chunk, "blob.dat").is_err() {
+                rejected = true;
+            }
+        }
+        assert!(scan_xxe && rejected, "split XML prefix XXE must be caught");
+    }
 }

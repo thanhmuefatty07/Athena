@@ -34,13 +34,14 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_DOMAIN_BANDIT_ENTRIES: usize = 1_024;
 const MAX_TRACKED_TENANTS: usize = 1_024;
+const TENANT_BUDGET_IDLE_TTL: Duration = Duration::from_secs(3_600);
 const DEFAULT_BANDIT_GAMMA: f64 = 0.10;
 const DEFAULT_BANDIT_ALPHA_MIX: f64 = 0.02;
 const INTERNAL_FINAL_URL_HEADER: &str = "x-athena-internal-final-url";
@@ -309,11 +310,18 @@ pub struct RouterCostSnapshot {
     pub legal_denials_no_escalation: u64,
 }
 
+#[derive(Debug)]
+struct TenantBudgetEntry {
+    allocated: Arc<AtomicU64>,
+    in_flight: Arc<AtomicUsize>,
+    last_used: Instant,
+}
+
 #[derive(Debug, Default)]
 struct AtomicCostCounters {
     total_cost_usd_micro: AtomicU64,
     session_budget_allocated_usd_micro: AtomicU64,
-    tenant_session_budgets: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    tenant_session_budgets: Mutex<HashMap<String, TenantBudgetEntry>>,
     tier0_hits: AtomicU64,
     tier0_cost_usd_micro: AtomicU64,
     tier1_attempts: AtomicU64,
@@ -444,6 +452,8 @@ impl BoundedDomainBandits {
 struct SessionBudgetGuard<'a> {
     global_allocated: &'a AtomicU64,
     tenant_allocated: Option<Arc<AtomicU64>>,
+    tenant_in_flight: Option<Arc<AtomicUsize>>,
+    session_cap: Option<u64>,
     reserved: u64,
     active: bool,
 }
@@ -454,9 +464,16 @@ impl SessionBudgetGuard<'_> {
             if actual_cost >= self.reserved {
                 let extra = actual_cost - self.reserved;
                 if extra > 0 {
-                    self.global_allocated.fetch_add(extra, Ordering::AcqRel);
-                    if let Some(ref tenant) = self.tenant_allocated {
-                        tenant.fetch_add(extra, Ordering::AcqRel);
+                    let charged = match (self.tenant_allocated.as_deref(), self.session_cap) {
+                        (Some(tenant), Some(cap)) => atomic_add_capped(tenant, extra, cap),
+                        (Some(tenant), None) => {
+                            tenant.fetch_add(extra, Ordering::AcqRel);
+                            extra
+                        }
+                        (None, _) => extra,
+                    };
+                    if charged > 0 {
+                        self.global_allocated.fetch_add(charged, Ordering::AcqRel);
                     }
                 }
             } else {
@@ -466,6 +483,9 @@ impl SessionBudgetGuard<'_> {
                     atomic_saturating_sub(tenant, refund);
                 }
             }
+            if let Some(ref in_flight) = self.tenant_in_flight {
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
             self.active = false;
         }
     }
@@ -473,12 +493,32 @@ impl SessionBudgetGuard<'_> {
 
 impl Drop for SessionBudgetGuard<'_> {
     fn drop(&mut self) {
-        if self.active && self.reserved > 0 {
-            atomic_saturating_sub(self.global_allocated, self.reserved);
-            if let Some(ref tenant) = self.tenant_allocated {
-                atomic_saturating_sub(tenant, self.reserved);
+        if self.active {
+            if self.reserved > 0 {
+                atomic_saturating_sub(self.global_allocated, self.reserved);
+                if let Some(ref tenant) = self.tenant_allocated {
+                    atomic_saturating_sub(tenant, self.reserved);
+                }
+            }
+            if let Some(ref in_flight) = self.tenant_in_flight {
+                in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             self.active = false;
+        }
+    }
+}
+
+fn atomic_add_capped(target: &AtomicU64, delta: u64, cap: u64) -> u64 {
+    let mut cur = target.load(Ordering::Acquire);
+    loop {
+        if cur >= cap {
+            return 0;
+        }
+        let add = delta.min(cap - cur);
+        let next = cur + add;
+        match target.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return add,
+            Err(observed) => cur = observed,
         }
     }
 }
@@ -668,26 +708,59 @@ impl TieredAcquisitionRouter {
             return None;
         }
         if let Some(session_cap) = self.cost_policy.max_session_budget_usd_micro {
-            let tenant_bucket = {
+            let now = Instant::now();
+            let (tenant_bucket, tenant_in_flight) = {
                 let mut map = self
                     .counters
                     .tenant_session_budgets
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(existing) = map.get(tenant) {
-                    Arc::clone(existing)
-                } else if map.len() >= MAX_TRACKED_TENANTS {
-                    return None;
+                if let Some(existing) = map.get_mut(tenant) {
+                    existing.last_used = now;
+                    existing.in_flight.fetch_add(1, Ordering::AcqRel);
+                    (
+                        Arc::clone(&existing.allocated),
+                        Arc::clone(&existing.in_flight),
+                    )
                 } else {
+                    if map.len() >= MAX_TRACKED_TENANTS {
+                        // First pass: evict idle zero-spend entries without resetting active spend.
+                        map.retain(|_, e| {
+                            e.in_flight.load(Ordering::Acquire) > 0
+                                || e.allocated.load(Ordering::Acquire) > 0
+                        });
+                    }
+                    if map.len() >= MAX_TRACKED_TENANTS {
+                        // Second pass: evict idle entries past window TTL (never active in-flight).
+                        map.retain(|_, e| {
+                            e.in_flight.load(Ordering::Acquire) > 0
+                                || now.duration_since(e.last_used) < TENANT_BUDGET_IDLE_TTL
+                        });
+                    }
+                    if map.len() >= MAX_TRACKED_TENANTS {
+                        return None;
+                    }
                     let bucket = Arc::new(AtomicU64::new(0));
-                    map.insert(tenant.to_owned(), Arc::clone(&bucket));
-                    bucket
+                    let in_flight = Arc::new(AtomicUsize::new(1));
+                    map.insert(
+                        tenant.to_owned(),
+                        TenantBudgetEntry {
+                            allocated: Arc::clone(&bucket),
+                            in_flight: Arc::clone(&in_flight),
+                            last_used: now,
+                        },
+                    );
+                    (bucket, in_flight)
                 }
             };
             let mut cur = tenant_bucket.load(Ordering::Acquire);
             loop {
-                let next = cur.checked_add(estimated)?;
+                let Some(next) = cur.checked_add(estimated) else {
+                    tenant_in_flight.fetch_sub(1, Ordering::AcqRel);
+                    return None;
+                };
                 if next > session_cap {
+                    tenant_in_flight.fetch_sub(1, Ordering::AcqRel);
                     return None;
                 }
                 match tenant_bucket.compare_exchange_weak(
@@ -706,6 +779,8 @@ impl TieredAcquisitionRouter {
             Some(SessionBudgetGuard {
                 global_allocated: &self.counters.session_budget_allocated_usd_micro,
                 tenant_allocated: Some(tenant_bucket),
+                tenant_in_flight: Some(tenant_in_flight),
+                session_cap: Some(session_cap),
                 reserved: estimated,
                 active: true,
             })
@@ -713,6 +788,8 @@ impl TieredAcquisitionRouter {
             Some(SessionBudgetGuard {
                 global_allocated: &self.counters.session_budget_allocated_usd_micro,
                 tenant_allocated: None,
+                tenant_in_flight: None,
+                session_cap: None,
                 reserved: 0,
                 active: false,
             })
@@ -1297,7 +1374,10 @@ impl TieredAcquisitionRouter {
                     let elapsed = t_start.elapsed().as_millis() as u64;
                     match t2_res {
                         Ok(resp) => {
-                            let actual_cost = resp.cost_usd_micro.unwrap_or(est_cost);
+                            let max_reportable =
+                                self.cost_policy.max_request_cost_usd_micro.max(est_cost);
+                            let actual_cost =
+                                resp.cost_usd_micro.unwrap_or(est_cost).min(max_reportable);
                             t2_guard.settle(actual_cost);
                             request_spent = request_spent.saturating_add(actual_cost);
                             self.counters
@@ -2610,5 +2690,166 @@ mod tests {
             .expect("tenant-b must not be starved by tenant-a");
         assert!(res_b1.cost_usd_micro <= 10_010);
         assert_eq!(t3.calls.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn gw_router_001_tier2_clamps_u64_max_settle_caps_and_evicts_idle_tenants() {
+        struct OverreportingTier2;
+        impl Tier2BrowserProvider for OverreportingTier2 {
+            fn name(&self) -> &'static str {
+                "overreporting-tier2"
+            }
+            fn estimated_cost_usd_micro(&self) -> u64 {
+                1_000
+            }
+            fn fetch_rendered<'a>(
+                &'a self,
+                request: Tier2BrowserRequest,
+            ) -> BoxFuture<'a, GatewayResult<Tier2BrowserResponse>> {
+                Box::pin(async move {
+                    Ok(Tier2BrowserResponse {
+                        final_url: request.url,
+                        status_code: 200,
+                        content_type: "text/html; charset=utf-8".to_owned(),
+                        body:
+                            b"<html><body><main><h1>T2</h1><p>Hydrated ok.</p></main></body></html>"
+                                .to_vec(),
+                        headers: HashMap::new(),
+                        cost_usd_micro: Some(u64::MAX),
+                        provider_id: "overreporting-tier2".to_owned(),
+                    })
+                })
+            }
+        }
+
+        let transport = Arc::new(ScriptedTransport::new());
+        transport.insert(
+            "https://hard.example.org/robots.txt",
+            200,
+            vec![("content-type", "text/plain")],
+            b"User-agent: *\nAllow: /\n",
+        );
+        transport.insert(
+            "https://hard.example.org/app",
+            200,
+            vec![("content-type", "text/html; charset=utf-8")],
+            b"<html><body><div id=\"root\"></div></body></html>",
+        );
+
+        let router = TieredAcquisitionRouter::new(
+            make_acquirer(Arc::clone(&transport)),
+            SsrfPolicy::strict(),
+            CacheConfig::disabled(),
+            RouterCostPolicy {
+                max_request_cost_usd_micro: 10_000,
+                max_session_budget_usd_micro: Some(10_500),
+                ..RouterCostPolicy::default()
+            },
+        )
+        .with_tier2_browser(Arc::new(OverreportingTier2) as _);
+
+        let mut req = RoutedAcquisitionRequest::new("https://hard.example.org/app", "t2-tenant");
+        req.bypass_cache = true;
+        let res = router
+            .acquire(req)
+            .await
+            .expect("tier2 clamped call succeeds");
+        assert!(res.cost_usd_micro <= 10_010, "got {}", res.cost_usd_micro);
+
+        // SessionBudgetGuard::settle caps counter growth strictly at session_cap.
+        let global = AtomicU64::new(1_000);
+        let tenant = Arc::new(AtomicU64::new(1_000));
+        let in_flight = Arc::new(AtomicUsize::new(1));
+        let guard = SessionBudgetGuard {
+            global_allocated: &global,
+            tenant_allocated: Some(Arc::clone(&tenant)),
+            tenant_in_flight: Some(Arc::clone(&in_flight)),
+            session_cap: Some(2_000),
+            reserved: 1_000,
+            active: true,
+        };
+        guard.settle(5_000);
+        assert_eq!(tenant.load(Ordering::Acquire), 2_000);
+        assert_eq!(global.load(Ordering::Acquire), 2_000);
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+
+        // > 1_024 distinct tenants: idle zero-spend entries evicted first.
+        {
+            let mut map = router.counters.tenant_session_budgets.lock().unwrap();
+            map.clear();
+            let now = Instant::now();
+            for i in 0..MAX_TRACKED_TENANTS {
+                map.insert(
+                    format!("idle-{i}"),
+                    TenantBudgetEntry {
+                        allocated: Arc::new(AtomicU64::new(0)),
+                        in_flight: Arc::new(AtomicUsize::new(0)),
+                        last_used: now,
+                    },
+                );
+            }
+        }
+        let g_evict = router
+            .try_reserve_spend("tenant-1025", 0, 10_000, 10)
+            .expect("idle zero-spend entries must be evicted");
+        g_evict.settle(10);
+
+        // Expired idle spent entries (> TTL, in_flight==0) evicted, active in-flight preserved.
+        let expired_time = Instant::now() - (TENANT_BUDGET_IDLE_TTL + Duration::from_secs(5));
+        {
+            let mut map = router.counters.tenant_session_budgets.lock().unwrap();
+            map.clear();
+            map.insert(
+                "active-inflight".to_owned(),
+                TenantBudgetEntry {
+                    allocated: Arc::new(AtomicU64::new(500)),
+                    in_flight: Arc::new(AtomicUsize::new(1)),
+                    last_used: expired_time,
+                },
+            );
+            for i in 1..MAX_TRACKED_TENANTS {
+                map.insert(
+                    format!("expired-{i}"),
+                    TenantBudgetEntry {
+                        allocated: Arc::new(AtomicU64::new(500)),
+                        in_flight: Arc::new(AtomicUsize::new(0)),
+                        last_used: expired_time,
+                    },
+                );
+            }
+        }
+        let g_ttl = router
+            .try_reserve_spend("tenant-after-ttl", 0, 10_000, 10)
+            .expect("expired idle entries must be evicted");
+        g_ttl.settle(10);
+        {
+            let map = router.counters.tenant_session_budgets.lock().unwrap();
+            assert!(
+                map.contains_key("active-inflight"),
+                "active in-flight entry must NEVER be evicted"
+            );
+        }
+
+        // All MAX_TRACKED_TENANTS actively in-flight fails closed.
+        {
+            let mut map = router.counters.tenant_session_budgets.lock().unwrap();
+            map.clear();
+            let now = Instant::now();
+            for i in 0..MAX_TRACKED_TENANTS {
+                map.insert(
+                    format!("busy-{i}"),
+                    TenantBudgetEntry {
+                        allocated: Arc::new(AtomicU64::new(100)),
+                        in_flight: Arc::new(AtomicUsize::new(1)),
+                        last_used: now,
+                    },
+                );
+            }
+        }
+        assert!(
+            router
+                .try_reserve_spend("overflow-tenant", 0, 10_000, 10)
+                .is_none()
+        );
     }
 }

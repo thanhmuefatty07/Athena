@@ -978,8 +978,8 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                     let projected = self
                         .projection_flights
                         .call(flight_key, move || async move {
-                            let _permit = permit;
                             tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
                                 project_html_with_active_backend(
                                     &html,
                                     &base_url_for_flight,
@@ -1142,8 +1142,8 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                     let projected = self
                         .projection_flights
                         .call(flight_key, move || async move {
-                            let _permit = permit;
                             tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
                                 let decoded =
                                     decode_html_whatwg(&raw_bytes, Some(ct.as_str()), None);
                                 let mut effective_budget = budget;
@@ -1520,11 +1520,15 @@ fn load_auth_secret(
         });
     }
     if let Some(path) = auth_secret_file {
-        let raw = fs::read(&path).map_err(|e| {
-            CliError::InvalidArgument(format!(
-                "unable to read auth secret file `{}`: {e}",
+        let raw = read_file_bounded(&path, 64 * 1024).map_err(|e| match e {
+            CliError::OversizeInput { limit, observed } => CliError::InvalidArgument(format!(
+                "auth secret file `{}` exceeds {limit}-byte limit (observed >= {observed} bytes)",
                 path.display()
-            ))
+            )),
+            other => CliError::InvalidArgument(format!(
+                "unable to read auth secret file `{}`: {other}",
+                path.display()
+            )),
         })?;
         let text = String::from_utf8(raw).map_err(|_| {
             CliError::InvalidArgument("auth secret file must be valid UTF-8".to_owned())

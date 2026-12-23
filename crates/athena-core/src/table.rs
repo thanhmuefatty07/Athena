@@ -449,10 +449,14 @@ impl CompactGroundedTable {
         let mut escaped_bytes = 0usize;
         let escaped_cap = max_bytes.saturating_mul(4).max(64 * 1024);
         for (cell_idx, cell) in self.cells.iter().enumerate() {
-            let clean = escape_pipe_markdown_cell(&cell.text);
-            let trimmed_len = clean.trim().len();
-            escaped_bytes = escaped_bytes.saturating_add(trimmed_len);
-            if escaped_bytes > escaped_cap && escaped.len() > n_rows.saturating_mul(n_cols) {
+            let mut clean = escape_pipe_markdown_cell(&cell.text);
+            let trimmed_owned =
+                (clean.trim().len() != clean.len()).then(|| clean.trim().to_owned());
+            if let Some(trimmed) = trimmed_owned {
+                clean = trimmed;
+            }
+            escaped_bytes = escaped_bytes.saturating_add(clean.len());
+            if escaped_bytes > escaped_cap {
                 return Err(budget_err(escaped_bytes));
             }
             escaped.push(clean);
@@ -494,7 +498,7 @@ impl CompactGroundedTable {
             for &cid in &grid[row_off..row_off + n_cols] {
                 push_checked(&mut out, " ")?;
                 if cid != u32::MAX {
-                    let cell_txt = escaped[cid as usize].trim();
+                    let cell_txt = escaped[cid as usize].as_str();
                     push_checked(&mut out, cell_txt)?;
                 }
                 push_checked(&mut out, " |")?;
@@ -783,6 +787,63 @@ mod tests {
             .expect_err("forged 20_000x256 table must fail closed");
         assert!(matches!(
             err,
+            CoreError::BudgetExceeded {
+                resource: "table_markdown_bytes",
+                limit: 65_536,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn to_markdown_with_limit_caps_100x100_and_overlapping_whitespace_cells() {
+        let big = "A".repeat(100 * 1024);
+        let mut table = CompactGroundedTable::new(3, 100, 100);
+        for i in 0..10u32 {
+            table.cells.push(GroundedCell {
+                cell_id: i,
+                row: 0,
+                col: i as u16,
+                rowspan: 1,
+                colspan: 1,
+                is_header: false,
+                text: big.clone(),
+                col_header_ids: smallvec![],
+                row_header_ids: smallvec![],
+            });
+        }
+        let err = table
+            .to_markdown_with_limit(64 * 1024)
+            .expect_err("100x100 oversized cells must fail closed");
+        assert!(matches!(
+            err,
+            CoreError::BudgetExceeded {
+                resource: "table_markdown_bytes",
+                limit: 65_536,
+                ..
+            }
+        ));
+
+        let padded = format!("   {}   ", "B".repeat(100 * 1024));
+        let mut overlap = CompactGroundedTable::new(4, 2, 2);
+        for i in 0..4u32 {
+            overlap.cells.push(GroundedCell {
+                cell_id: i,
+                row: 0,
+                col: 0,
+                rowspan: 1,
+                colspan: 1,
+                is_header: false,
+                text: padded.clone(),
+                col_header_ids: smallvec![],
+                row_header_ids: smallvec![],
+            });
+        }
+        let err2 = overlap
+            .to_markdown_with_limit(64 * 1024)
+            .expect_err("overlapping whitespace-padded cells must fail closed");
+        assert!(matches!(
+            err2,
             CoreError::BudgetExceeded {
                 resource: "table_markdown_bytes",
                 limit: 65_536,

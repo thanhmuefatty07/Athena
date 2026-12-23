@@ -1944,35 +1944,64 @@ fn is_ooxml_bool_enabled(e: &BytesStart<'_>) -> bool {
     }
 }
 
+fn parse_hex_rgb_luma(raw: &str) -> Option<f64> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b))
+}
+
 fn is_near_white_ooxml_color(e: &BytesStart<'_>) -> bool {
     let Some(val) = attr_val_by_local(e, "val") else {
         return false;
     };
-    let hex = val.trim().trim_start_matches('#');
-    hex.eq_ignore_ascii_case("ffffff") || hex.eq_ignore_ascii_case("fefefe")
+    parse_hex_rgb_luma(&val).is_some_and(|luma| luma >= 245.0)
 }
 
 fn has_dark_ooxml_fill(e: &BytesStart<'_>) -> bool {
+    // Reject transparent or light-tint patterns (`nil`, `none`, `pct5`..`pct45`, stripes, etc.)
+    // so `w:shd w:val="nil" w:fill="000000"` cannot cloak white text on a white page.
+    if let Some(shd_val) = attr_val_by_local(e, "val") {
+        let lower = shd_val.trim().to_ascii_lowercase();
+        let allowed = matches!(
+            lower.as_str(),
+            "clear"
+                | "solid"
+                | "pct50"
+                | "pct55"
+                | "pct60"
+                | "pct62"
+                | "pct65"
+                | "pct70"
+                | "pct75"
+                | "pct80"
+                | "pct85"
+                | "pct87"
+                | "pct90"
+                | "pct95"
+        );
+        if !allowed {
+            return false;
+        }
+    }
     if let Some(fill) = attr_val_by_local(e, "fill") {
         let hex = fill.trim().trim_start_matches('#');
         if !hex.is_empty()
             && !hex.eq_ignore_ascii_case("auto")
             && !hex.eq_ignore_ascii_case("none")
             && !hex.eq_ignore_ascii_case("clear")
-            && hex.len() == 6
-            && let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            )
+            && let Some(luma) = parse_hex_rgb_luma(hex)
         {
-            let luma = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
-            return luma < 200.0;
+            return luma < 140.0;
         }
     }
     if let Some(theme) = attr_val_by_local(e, "themeFill") {
         let lower = theme.trim().to_ascii_lowercase();
-        return lower.starts_with("dark") || lower.starts_with("accent");
+        return lower.starts_with("dark");
     }
     false
 }
@@ -1983,19 +2012,7 @@ fn has_dark_ooxml_highlight(e: &BytesStart<'_>) -> bool {
     };
     matches!(
         val.trim().to_ascii_lowercase().as_str(),
-        "black"
-            | "blue"
-            | "cyan"
-            | "green"
-            | "magenta"
-            | "red"
-            | "darkblue"
-            | "darkcyan"
-            | "darkgreen"
-            | "darkmagenta"
-            | "darkred"
-            | "darkyellow"
-            | "darkgray"
+        "black" | "blue" | "darkblue" | "darkcyan" | "darkgreen" | "darkmagenta" | "darkred"
     )
 }
 

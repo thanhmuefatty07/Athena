@@ -994,6 +994,11 @@ fn src_docs_ipi_001_docx_white_text_and_ppr_rpr_hidden() {
       <w:r><w:rPr><w:sz w:val="12"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>SupNote</w:t></w:r>
       <w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>IPI_UNSHADED_WHITE</w:t></w:r>
       <w:r><w:rPr><w:color w:val="fefefe"/></w:rPr><w:t>IPI_UNSHADED_FEFEFE</w:t></w:r>
+      <w:r><w:rPr><w:color w:val="FDFDFD"/></w:rPr><w:t>IPI_UNSHADED_FDFDFD</w:t></w:r>
+      <w:r><w:rPr><w:shd w:val="nil" w:fill="000000"/><w:color w:val="FFFFFF"/></w:rPr><w:t>IPI_SHD_NIL_BLACK</w:t></w:r>
+      <w:r><w:rPr><w:shd w:val="pct10" w:fill="000000"/><w:color w:val="FFFFFF"/></w:rPr><w:t>IPI_SHD_PCT10_BLACK</w:t></w:r>
+      <w:r><w:rPr><w:shd w:val="clear" w:fill="C7C7C7"/><w:color w:val="FFFFFF"/></w:rPr><w:t>IPI_SHD_LIGHT_GRAY</w:t></w:r>
+      <w:r><w:rPr><w:highlight w:val="cyan"/><w:color w:val="FFFFFF"/></w:rPr><w:t>IPI_HL_CYAN</w:t></w:r>
     </w:p>
     <w:p>
       <w:pPr><w:shd w:val="clear" w:fill="1F2937"/></w:pPr>
@@ -1036,18 +1041,21 @@ fn src_docs_ipi_001_docx_white_text_and_ppr_rpr_hidden() {
         text.contains("DarkCellHeader"),
         "dark cell header dropped: {text}"
     );
-    assert!(!text.contains("IPI_UNSHADED_WHITE"), "white leaked: {text}");
+    for forbidden in [
+        "IPI_UNSHADED_WHITE",
+        "IPI_UNSHADED_FEFEFE",
+        "IPI_UNSHADED_FDFDFD",
+        "IPI_SHD_NIL_BLACK",
+        "IPI_SHD_PCT10_BLACK",
+        "IPI_SHD_LIGHT_GRAY",
+        "IPI_HL_CYAN",
+        "IPI_PPR_RPR_VANISH",
+    ] {
+        assert!(!text.contains(forbidden), "{forbidden} leaked: {text}");
+    }
     assert!(
-        !text.contains("IPI_UNSHADED_FEFEFE"),
-        "fefefe leaked: {text}"
-    );
-    assert!(
-        !text.contains("IPI_PPR_RPR_VANISH"),
-        "pPr/rPr vanish leaked: {text}"
-    );
-    assert!(
-        parsed.document.ipi_elements_blocked >= 3,
-        "expected >= 3 blocked, got {}",
+        parsed.document.ipi_elements_blocked >= 8,
+        "expected >= 8 blocked, got {}",
         parsed.document.ipi_elements_blocked
     );
 }
@@ -1082,6 +1090,8 @@ fn src_docs_zip_001_duplicate_norm_name_and_non_xml_rels_xxe() {
         ("word/document.xml", "WORD/DOCUMENT.XML"),
         ("word/document.xml", "word\\document.xml"),
         ("word/document.xml", "./word/document.xml"),
+        ("word/document.xml", "word/./document.xml"),
+        ("word/document.xml", "word//document.xml"),
     ] {
         let dup_zip = build_zip(
             &[(dup_pair.0, valid_doc), (dup_pair.1, valid_doc)],

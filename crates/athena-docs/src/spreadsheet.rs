@@ -21,6 +21,8 @@ const MAX_ODS_CALAMINE_DENSE_CELLS: usize = 400_000;
 /// but `Range::from_sparse` (`lib.rs:1123-1146`) allocates densely up to `MAX_CELLS = 100_000_000`
 /// from actual cell coordinates, so two far-corner cells would OOM inside `open_workbook_from_rs`.
 const MAX_XLS_CALAMINE_DENSE_CELLS: usize = 400_000;
+const MAX_ODS_HIDDEN_RANGES_PER_SHEET: usize = 16_384;
+const MAX_XLS_BOUNDSHEET_OFFSETS: usize = 1_024;
 const MAX_STREAM_CELL_EVENTS_PER_SHEET: usize = 250_000;
 
 #[derive(Debug)]
@@ -413,20 +415,26 @@ fn push_coalesced_range(
     sheet: &str,
     lo: usize,
     hi: usize,
-) {
+) -> DocsResult<()> {
     if lo >= hi {
-        return;
+        return Ok(());
     }
     let ranges = map.entry(sheet.to_owned()).or_default();
     if let Some(last) = ranges.last_mut()
         && lo <= last.1
     {
         last.1 = last.1.max(hi);
-        return;
+        return Ok(());
     }
-    if ranges.len() < 16_384 {
-        ranges.push((lo, hi));
+    if ranges.len() >= MAX_ODS_HIDDEN_RANGES_PER_SHEET {
+        return Err(DocsError::BudgetExceeded {
+            resource: "ods_hidden_ranges",
+            limit: MAX_ODS_HIDDEN_RANGES_PER_SHEET,
+            observed: ranges.len().saturating_add(1),
+        });
     }
+    ranges.push((lo, hi));
+    Ok(())
 }
 
 #[inline]
@@ -546,7 +554,7 @@ fn prevalidate_ods_repeat_budget_and_hidden(
                                 tname,
                                 col_cursor,
                                 col_cursor.saturating_add(rep),
-                            );
+                            )?;
                         }
                         col_cursor = col_cursor.saturating_add(rep);
                     }
@@ -563,7 +571,7 @@ fn prevalidate_ods_repeat_budget_and_hidden(
                                 tname,
                                 row_cursor,
                                 row_cursor.saturating_add(cur_row_repeats),
-                            );
+                            )?;
                         }
                         cur_row_col_cursor = 0;
                         cur_row_has_non_empty = false;
@@ -627,7 +635,7 @@ fn prevalidate_ods_repeat_budget_and_hidden(
                                 tname,
                                 col_cursor,
                                 col_cursor.saturating_add(rep),
-                            );
+                            )?;
                         }
                         col_cursor = col_cursor.saturating_add(rep);
                     }
@@ -644,7 +652,7 @@ fn prevalidate_ods_repeat_budget_and_hidden(
                                 tname,
                                 row_cursor,
                                 row_cursor.saturating_add(rep),
-                            );
+                            )?;
                         }
                         row_cursor = row_cursor.saturating_add(rep);
                     }
@@ -1314,11 +1322,20 @@ fn extract_ole2_workbook_stream(
         return Ok(Some(read_chain(wb_start, capped_size)?));
     }
 
+    if wb_size == 0 {
+        return Ok(Some(Vec::new()));
+    }
     let Some((root_start, root_size)) = root_entry else {
-        return Ok(None);
+        return Err(DocsError::MalformedDocument {
+            format: "xls",
+            detail: "OLE2 mini-stream Workbook missing Root Entry".to_owned(),
+        });
     };
     if first_minifat_sector > CFB_MAX_REG_SECT || num_minifat_sectors == 0 {
-        return Ok(None);
+        return Err(DocsError::MalformedDocument {
+            format: "xls",
+            detail: "OLE2 mini-stream Workbook missing MiniFAT".to_owned(),
+        });
     }
     let mini_stream_cap = usize::try_from(root_size)
         .unwrap_or(bytes.len())
@@ -1374,6 +1391,7 @@ fn scan_biff_sparse_bounds(
     let max_total_dense = max_dense.saturating_mul(4).max(65_536);
 
     let mut sheet_offsets: Vec<usize> = Vec::new();
+    let mut distinct_offsets: HashSet<usize> = HashSet::new();
     let mut cursor = 0usize;
     let mut rec_count = 0usize;
     while cursor + 4 <= stream.len() {
@@ -1391,7 +1409,17 @@ fn scan_biff_sparse_bounds(
         };
         if rec_id == 0x0085 {
             if let Some(pos) = le_u32(data, 0) {
-                sheet_offsets.push(pos as usize);
+                let off = pos as usize;
+                if distinct_offsets.insert(off)
+                    && distinct_offsets.len() > MAX_XLS_BOUNDSHEET_OFFSETS
+                {
+                    return Err(DocsError::BudgetExceeded {
+                        resource: "xls_boundsheet_offsets",
+                        limit: MAX_XLS_BOUNDSHEET_OFFSETS,
+                        observed: distinct_offsets.len(),
+                    });
+                }
+                sheet_offsets.push(off);
             }
         } else if rec_id == 0x000A {
             break;
@@ -1520,4 +1548,104 @@ fn scan_biff_sheet_bbox(
         return Ok(0);
     }
     Ok(((max_row - min_row) as usize + 1).saturating_mul((max_col - min_col) as usize + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ods_push_coalesced_range_fails_closed_at_limit() {
+        let mut map = HashMap::new();
+        for i in 0..MAX_ODS_HIDDEN_RANGES_PER_SHEET {
+            let start = i * 2;
+            push_coalesced_range(&mut map, "Sheet1", start, start + 1)
+                .expect("ranges up to limit must succeed");
+        }
+        let err = push_coalesced_range(&mut map, "Sheet1", 100_000, 100_001)
+            .expect_err("range past limit must fail closed");
+        assert!(matches!(
+            err,
+            DocsError::BudgetExceeded {
+                resource: "ods_hidden_ranges",
+                limit: MAX_ODS_HIDDEN_RANGES_PER_SHEET,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn xls_minifat_missing_fails_closed_and_boundsheet_offsets_capped() {
+        // Minimal OLE2 CFB declaring a 512-byte Workbook (< 4096 mini_cutoff) with no MiniFAT.
+        let mut cfb = vec![0u8; 512 * 3];
+        cfb[0..8].copy_from_slice(&OLE2_CFB_MAGIC);
+        cfb[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+        cfb[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+        cfb[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        cfb[30..32].copy_from_slice(&9u16.to_le_bytes());
+        cfb[32..34].copy_from_slice(&6u16.to_le_bytes());
+        cfb[44..48].copy_from_slice(&1u32.to_le_bytes());
+        cfb[48..52].copy_from_slice(&1u32.to_le_bytes());
+        cfb[56..60].copy_from_slice(&4096u32.to_le_bytes());
+        cfb[60..64].copy_from_slice(&CFB_ENDOFCHAIN.to_le_bytes());
+        cfb[64..68].copy_from_slice(&0u32.to_le_bytes());
+        cfb[68..72].copy_from_slice(&CFB_ENDOFCHAIN.to_le_bytes());
+        cfb[76..80].copy_from_slice(&0u32.to_le_bytes());
+        for slot in 1..109 {
+            let p = 76 + slot * 4;
+            cfb[p..p + 4].copy_from_slice(&CFB_FREESECT.to_le_bytes());
+        }
+        for i in 0..128 {
+            let p = 512 + i * 4;
+            let val: u32 = match i {
+                0 => 0xFFFF_FFFD,
+                1 => CFB_ENDOFCHAIN,
+                _ => CFB_FREESECT,
+            };
+            cfb[p..p + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let dir_base = 1024;
+        let write_dir = |buf: &mut [u8], idx: usize, name: &str, obj_type: u8, size: u32| {
+            let e = &mut buf[dir_base + idx * 128..dir_base + (idx + 1) * 128];
+            let mut units: Vec<u16> = name.encode_utf16().collect();
+            units.push(0);
+            for (i, u) in units.iter().enumerate() {
+                e[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            e[64..66].copy_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+            e[66] = obj_type;
+            e[116..120].copy_from_slice(&0u32.to_le_bytes());
+            e[120..124].copy_from_slice(&size.to_le_bytes());
+        };
+        write_dir(&mut cfb, 0, "Root Entry", 5, 0);
+        write_dir(&mut cfb, 1, "Workbook", 2, 512);
+
+        let budget = DocsBudget::default();
+        let err = prevalidate_xls_sparse_budget(&cfb, &budget, budget.deadline())
+            .expect_err("mini-stream Workbook without MiniFAT must fail closed");
+        assert!(matches!(
+            err,
+            DocsError::MalformedDocument { format: "xls", .. }
+        ));
+
+        // BIFF8 globals with 1_025 distinct BOUNDSHEET offsets rejected before sheet loop.
+        let mut stream = Vec::new();
+        for idx in 0..=(MAX_XLS_BOUNDSHEET_OFFSETS as u32) {
+            stream.extend_from_slice(&0x0085u16.to_le_bytes());
+            stream.extend_from_slice(&4u16.to_le_bytes());
+            stream.extend_from_slice(&(idx * 4).to_le_bytes());
+        }
+        stream.extend_from_slice(&0x000Au16.to_le_bytes());
+        stream.extend_from_slice(&0u16.to_le_bytes());
+        let err = scan_biff_sparse_bounds(&stream, &budget, budget.deadline())
+            .expect_err("1_025 distinct BOUNDSHEET offsets must reject");
+        assert!(matches!(
+            err,
+            DocsError::BudgetExceeded {
+                resource: "xls_boundsheet_offsets",
+                limit: MAX_XLS_BOUNDSHEET_OFFSETS,
+                ..
+            }
+        ));
+    }
 }

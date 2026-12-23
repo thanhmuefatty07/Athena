@@ -581,8 +581,25 @@ pub fn generate_tailwind_v4_css(selection: &DesignSelection<'_>) -> String {
     out
 }
 
+#[inline]
+fn is_invisible_or_bidi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 /// Sanitizes untrusted inline text interpolated into `DESIGN.md` (`DESIGN-KB-001`).
-/// Replaces ASCII control chars with spaces, neutralizes backticks and `<`/`>`, collapses
+/// Strips Unicode BiDi/zero-width/tag invisibles, replaces ASCII control chars with spaces,
+/// neutralizes backticks, `<`/`>`, and Markdown link/image syntax (`[`, `]`, `!`), collapses
 /// whitespace, and truncates to `max_chars` Unicode scalar values.
 fn sanitize_md_inline(raw: &str, max_chars: usize) -> String {
     let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
@@ -591,6 +608,9 @@ fn sanitize_md_inline(raw: &str, max_chars: usize) -> String {
     for ch in raw.chars() {
         if count >= max_chars {
             break;
+        }
+        if is_invisible_or_bidi_char(ch) {
+            continue;
         }
         if ch.is_ascii_control() || ch.is_whitespace() {
             if !prev_space {
@@ -612,6 +632,18 @@ fn sanitize_md_inline(raw: &str, max_chars: usize) -> String {
             }
             '>' => {
                 cleaned.push_str("&gt;");
+                count += 1;
+            }
+            '[' => {
+                cleaned.push_str("\\[");
+                count += 1;
+            }
+            ']' => {
+                cleaned.push_str("\\]");
+                count += 1;
+            }
+            '!' => {
+                cleaned.push_str("\\!");
                 count += 1;
             }
             _ => {
@@ -948,6 +980,15 @@ mod tests {
             2,
             "backticks must be neutralized: {query_line}"
         );
+
+        // Unicode BiDi / zero-width / BOM / Tag invisibles stripped and links/images escaped.
+        let tricky = "Safe\u{202E}\u{200B}\u{FEFF}\u{E0041} ![alt](https://evil.test/x.png) [link](https://evil.test)";
+        let safe_tricky = sanitize_md_inline(tricky, 256);
+        assert!(!safe_tricky.chars().any(is_invisible_or_bidi_char));
+        assert!(!safe_tricky.contains("![alt]"));
+        assert!(!safe_tricky.contains("[link]("));
+        assert!(safe_tricky.contains("\\!\\[alt\\]"));
+        assert!(safe_tricky.contains("\\[link\\]("));
 
         // Truncation bounds enforced.
         assert_eq!(sanitize_md_inline(&"a".repeat(300), 128).len(), 128);
