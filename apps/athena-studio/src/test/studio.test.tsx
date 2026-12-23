@@ -940,7 +940,6 @@ describe('Athena Blueprint Studio', () => {
       { beginRendering: { surfaceId: 's-cb', root: 'cb1' } },
     ];
     expect(validateA2uiSurfaceMessages(cbMessages).valid).toBe(true);
-    const { fireEvent } = await import('@testing-library/react');
     const { getByRole } = render(<A2uiRenderer messages={cbMessages} />);
     const cb = getByRole('checkbox', { name: 'Accept terms' }) as HTMLInputElement;
     expect(cb.checked).toBe(true);
@@ -948,5 +947,38 @@ describe('Athena Blueprint Studio', () => {
     expect(cb.checked).toBe(false);
     fireEvent.click(cb);
     expect(cb.checked).toBe(true);
+  });
+
+  it('hardens Tauri WebView CSP with strict navigation directives and loopback restricted to connect-src', () => {
+    const confPath = path.join(process.cwd(), 'src-tauri', 'tauri.conf.json');
+    const conf = JSON.parse(fs.readFileSync(confPath, 'utf8')) as {
+      app?: { security?: { csp?: string } };
+    };
+    const csp = conf.app?.security?.csp ?? '';
+    expect(csp.length).toBeGreaterThan(0);
+
+    const directives = new Map<string, string>();
+    for (const raw of csp.split(';')) {
+      const part = raw.trim();
+      if (!part) continue;
+      const spaceIdx = part.indexOf(' ');
+      const name = spaceIdx === -1 ? part : part.slice(0, spaceIdx);
+      const value = spaceIdx === -1 ? '' : part.slice(spaceIdx + 1).trim();
+      directives.set(name, value);
+    }
+
+    expect(directives.get('default-src')).toBe("'self'");
+    expect(directives.get('connect-src')).toContain('http://127.0.0.1:*');
+    expect(directives.get('connect-src')).toContain('ws://127.0.0.1:*');
+    expect(directives.get('script-src')).toBe("'self'");
+    expect(directives.get('object-src')).toBe("'none'");
+    expect(directives.get('base-uri')).toBe("'none'");
+    expect(directives.get('form-action')).toBe("'none'");
+    expect(directives.get('frame-ancestors')).toBe("'none'");
+
+    for (const restricted of ['default-src', 'script-src', 'frame-src', 'img-src', 'font-src']) {
+      expect(directives.get(restricted) ?? '').not.toContain('http://127.0.0.1:*');
+      expect(directives.get(restricted) ?? '').not.toContain('ws://127.0.0.1:*');
+    }
   });
 });
