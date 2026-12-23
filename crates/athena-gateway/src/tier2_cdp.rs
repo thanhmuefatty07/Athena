@@ -2051,7 +2051,7 @@ impl LocalChromeProcess {
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
         let startup_deadline =
-            (tokio::time::Instant::now() + Duration::from_secs(10)).min(deadline);
+            (tokio::time::Instant::now() + Duration::from_secs(20)).min(deadline);
         let mut ws_url: Option<Url> = None;
         let mut stderr_tail: std::collections::VecDeque<String> =
             std::collections::VecDeque::with_capacity(8);
