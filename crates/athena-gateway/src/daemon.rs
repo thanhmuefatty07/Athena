@@ -1022,13 +1022,29 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
         let listener = tokio::net::TcpListener::bind(&cfg.bind).await?;
         let bound_addr = listener.local_addr()?;
 
+        let raw_public_scheme = cfg.public_scheme.or_else(|| {
+            env::var("ATHENA_PUBLIC_SCHEME")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        });
+        let public_scheme = raw_public_scheme
+            .as_deref()
+            .map(validate_public_scheme)
+            .transpose()?;
+
         let host_entries = if cfg.allowed_hosts.is_empty() {
             vec![bound_addr.to_string()]
         } else {
             cfg.allowed_hosts
         };
-        let host_policy = HostAllowlistPolicy::new(host_entries)
+        let mut host_policy = HostAllowlistPolicy::new(host_entries)
             .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
+        if let Some(ref scheme) = public_scheme {
+            host_policy = host_policy
+                .with_scheme(scheme)
+                .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
+        }
 
         let shutdown_signal = ShutdownSignal::install();
         let shutdown_token = CancellationToken::new();
@@ -1069,16 +1085,7 @@ pub fn run_gateway_server(cfg: GatewayDaemonConfig) -> GatewayResult<()> {
                 .unwrap_or(false)
         };
         gw_cfg.public_discovery = cfg.public_discovery || env_bool("ATHENA_PUBLIC_DISCOVERY");
-        let raw_public_scheme = cfg.public_scheme.or_else(|| {
-            env::var("ATHENA_PUBLIC_SCHEME")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        });
-        gw_cfg.public_scheme = raw_public_scheme
-            .as_deref()
-            .map(validate_public_scheme)
-            .transpose()?;
+        gw_cfg.public_scheme = public_scheme;
         gw_cfg.trust_forwarded_proto =
             cfg.trust_forwarded_proto || env_bool("ATHENA_TRUST_FORWARDED_PROTO");
         gw_cfg.mcp_tools_profile = if let Some(explicit) = cfg.mcp_tools {

@@ -273,6 +273,12 @@ impl RightsLedger {
         &mut self.entries
     }
 
+    /// Computes the v1 pipe-delimited BLAKE3 chain hash for `entry`.
+    ///
+    /// Note (`OMEGA-LEGAL-001`): v1 framing is preserved verbatim so persisted v1 JSONL WALs
+    /// remain 100% verifiable. Length-prefixed WAL v2 framing is deferred to a versioned WAL
+    /// migration; delimiter collision attacks are blocked at [`Self::record`] by rejecting `|`
+    /// and ASCII control characters in `task_id` and `url`.
     #[must_use]
     pub fn compute_hash(entry: &RightsLedgerEntry) -> String {
         let payload = format!(
@@ -306,6 +312,16 @@ impl RightsLedger {
         usable_facts: usize,
         cost_micro_usd: u64,
     ) -> LegalResult<&RightsLedgerEntry> {
+        if task_id.contains('|') || task_id.bytes().any(|b| b.is_ascii_control()) {
+            return Err(LegalError::Ledger(
+                "task_id must not contain `|` delimiter or ASCII control characters".to_owned(),
+            ));
+        }
+        if url.contains('|') || url.bytes().any(|b| b.is_ascii_control()) {
+            return Err(LegalError::Ledger(
+                "url must not contain `|` delimiter or ASCII control characters".to_owned(),
+            ));
+        }
         if rights_state == RightsState::R0DeniedOrProhibited
             && (stored_bytes != 0 || usable_facts != 0)
         {
@@ -383,5 +399,65 @@ impl RightsLedger {
             expected_prev = e.entry_hash.clone();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omega_legal_001_rejects_delimiter_and_control_chars_and_preserves_v1_wal() {
+        let mut ledger = RightsLedger::new();
+        let entry = ledger
+            .record(
+                "task-ok-1",
+                "https://example.org/doc",
+                Purpose::Search,
+                RightsState::R2AiInputRagOnly,
+                AcquisitionStatus::Ok,
+                128,
+                3,
+                500,
+            )
+            .expect("valid entry must succeed")
+            .clone();
+        assert!(ledger.verify_integrity());
+
+        // Negative: delimiter `|` or ASCII control characters rejected in task_id and url.
+        for (bad_task, bad_url) in [
+            ("a|b", "https://example.org/c"),
+            ("a", "b|https://example.org/c"),
+            ("task\nbad", "https://example.org/c"),
+            ("task-ok", "https://example.org/c\r"),
+            ("task\x00", "https://example.org/c"),
+        ] {
+            let err = ledger
+                .record(
+                    bad_task,
+                    bad_url,
+                    Purpose::Search,
+                    RightsState::R1SearchLinkOnly,
+                    AcquisitionStatus::Ok,
+                    0,
+                    0,
+                    0,
+                )
+                .expect_err("delimiter/control char must be rejected");
+            assert!(matches!(err, LegalError::Ledger(_)));
+        }
+
+        // Positive: persisted v1 JSONL WAL entry verifies identically via open_wal.
+        let path = std::env::temp_dir().join(format!(
+            "athena-legal-wal-v1-compat-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let line = serde_json::to_string(&entry).expect("serialize v1 entry");
+        std::fs::write(&path, format!("{line}\n")).expect("write v1 wal");
+        let reopened = RightsLedger::open_wal(&path, 16, 1).expect("v1 wal must verify cleanly");
+        assert_eq!(reopened.total_recorded(), 1);
+        assert!(reopened.verify_integrity());
+        let _ = std::fs::remove_file(&path);
     }
 }

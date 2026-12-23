@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_DOMAIN_BANDIT_ENTRIES: usize = 1_024;
+const MAX_TRACKED_TENANTS: usize = 1_024;
 const DEFAULT_BANDIT_GAMMA: f64 = 0.10;
 const DEFAULT_BANDIT_ALPHA_MIX: f64 = 0.02;
 const INTERNAL_FINAL_URL_HEADER: &str = "x-athena-internal-final-url";
@@ -312,6 +313,7 @@ pub struct RouterCostSnapshot {
 struct AtomicCostCounters {
     total_cost_usd_micro: AtomicU64,
     session_budget_allocated_usd_micro: AtomicU64,
+    tenant_session_budgets: Mutex<HashMap<String, Arc<AtomicU64>>>,
     tier0_hits: AtomicU64,
     tier0_cost_usd_micro: AtomicU64,
     tier1_attempts: AtomicU64,
@@ -438,9 +440,10 @@ impl BoundedDomainBandits {
             .unwrap_or_else(|| unreachable!("inserted above"))
     }
 }
-/// RAII reservation guard preventing concurrent TOCTOU session budget overruns across `.await`.
+/// RAII reservation guard preventing concurrent TOCTOU per-tenant session budget overruns across `.await`.
 struct SessionBudgetGuard<'a> {
-    allocated: &'a AtomicU64,
+    global_allocated: &'a AtomicU64,
+    tenant_allocated: Option<Arc<AtomicU64>>,
     reserved: u64,
     active: bool,
 }
@@ -451,10 +454,17 @@ impl SessionBudgetGuard<'_> {
             if actual_cost >= self.reserved {
                 let extra = actual_cost - self.reserved;
                 if extra > 0 {
-                    self.allocated.fetch_add(extra, Ordering::AcqRel);
+                    self.global_allocated.fetch_add(extra, Ordering::AcqRel);
+                    if let Some(ref tenant) = self.tenant_allocated {
+                        tenant.fetch_add(extra, Ordering::AcqRel);
+                    }
                 }
             } else {
-                atomic_saturating_sub(self.allocated, self.reserved - actual_cost);
+                let refund = self.reserved - actual_cost;
+                atomic_saturating_sub(self.global_allocated, refund);
+                if let Some(ref tenant) = self.tenant_allocated {
+                    atomic_saturating_sub(tenant, refund);
+                }
             }
             self.active = false;
         }
@@ -464,7 +474,10 @@ impl SessionBudgetGuard<'_> {
 impl Drop for SessionBudgetGuard<'_> {
     fn drop(&mut self) {
         if self.active && self.reserved > 0 {
-            atomic_saturating_sub(self.allocated, self.reserved);
+            atomic_saturating_sub(self.global_allocated, self.reserved);
+            if let Some(ref tenant) = self.tenant_allocated {
+                atomic_saturating_sub(tenant, self.reserved);
+            }
             self.active = false;
         }
     }
@@ -646,6 +659,7 @@ impl TieredAcquisitionRouter {
 
     fn try_reserve_spend<'a>(
         &'a self,
+        tenant: &str,
         request_spent: u64,
         request_cap: u64,
         estimated: u64,
@@ -654,32 +668,51 @@ impl TieredAcquisitionRouter {
             return None;
         }
         if let Some(session_cap) = self.cost_policy.max_session_budget_usd_micro {
-            let mut cur = self
-                .counters
-                .session_budget_allocated_usd_micro
-                .load(Ordering::Acquire);
+            let tenant_bucket = {
+                let mut map = self
+                    .counters
+                    .tenant_session_budgets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = map.get(tenant) {
+                    Arc::clone(existing)
+                } else if map.len() >= MAX_TRACKED_TENANTS {
+                    return None;
+                } else {
+                    let bucket = Arc::new(AtomicU64::new(0));
+                    map.insert(tenant.to_owned(), Arc::clone(&bucket));
+                    bucket
+                }
+            };
+            let mut cur = tenant_bucket.load(Ordering::Acquire);
             loop {
                 let next = cur.checked_add(estimated)?;
                 if next > session_cap {
                     return None;
                 }
-                match self
-                    .counters
-                    .session_budget_allocated_usd_micro
-                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                {
+                match tenant_bucket.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
                     Ok(_) => break,
                     Err(observed) => cur = observed,
                 }
             }
+            self.counters
+                .session_budget_allocated_usd_micro
+                .fetch_add(estimated, Ordering::AcqRel);
             Some(SessionBudgetGuard {
-                allocated: &self.counters.session_budget_allocated_usd_micro,
+                global_allocated: &self.counters.session_budget_allocated_usd_micro,
+                tenant_allocated: Some(tenant_bucket),
                 reserved: estimated,
                 active: true,
             })
         } else {
             Some(SessionBudgetGuard {
-                allocated: &self.counters.session_budget_allocated_usd_micro,
+                global_allocated: &self.counters.session_budget_allocated_usd_micro,
+                tenant_allocated: None,
                 reserved: 0,
                 active: false,
             })
@@ -775,6 +808,10 @@ impl TieredAcquisitionRouter {
                 };
                 let res = tokio::task::spawn_blocking(move || {
                     let decoded = decode_html_whatwg(&body_owned, Some(ct_owned.as_str()), None);
+                    let max_decoded = budget.max_html_bytes.saturating_mul(3);
+                    if decoded.text.len() > max_decoded {
+                        return None;
+                    }
                     let mut eff_budget = budget;
                     eff_budget.max_html_bytes = eff_budget.max_html_bytes.max(decoded.text.len());
                     let mut doc = project_html_with_backend(
@@ -1053,7 +1090,9 @@ impl TieredAcquisitionRouter {
         // 2. Tier-1 Legal HTTP (`ZeroBypassAcquirer`): ALWAYS runs first as the mandatory
         //    SSRF + RFC-9309 robots + Rights/RSL zero-bypass compliance gate.
         let est_t1 = self.cost_policy.tier1_http_base_cost_usd_micro;
-        let Some(t1_guard) = self.try_reserve_spend(request_spent, request_cap, est_t1) else {
+        let Some(t1_guard) =
+            self.try_reserve_spend(&req.tenant, request_spent, request_cap, est_t1)
+        else {
             self.counters
                 .budget_rejections
                 .fetch_add(1, Ordering::AcqRel);
@@ -1230,7 +1269,7 @@ impl TieredAcquisitionRouter {
                         self.cost_policy.tier2_browser_default_cost_usd_micro
                     };
                     let Some(t2_guard) =
-                        self.try_reserve_spend(request_spent, request_cap, est_cost)
+                        self.try_reserve_spend(&req.tenant, request_spent, request_cap, est_cost)
                     else {
                         self.counters
                             .budget_rejections
@@ -1424,7 +1463,7 @@ impl TieredAcquisitionRouter {
                         self.cost_policy.tier3_external_default_cost_usd_micro
                     };
                     let Some(t3_guard) =
-                        self.try_reserve_spend(request_spent, request_cap, est_cost)
+                        self.try_reserve_spend(&req.tenant, request_spent, request_cap, est_cost)
                     else {
                         self.counters
                             .budget_rejections
@@ -1447,7 +1486,10 @@ impl TieredAcquisitionRouter {
                     let elapsed = t_start.elapsed().as_millis() as u64;
                     match t3_res {
                         Ok(resp) => {
-                            let actual_cost = resp.cost_usd_micro.unwrap_or(est_cost);
+                            let max_reportable =
+                                self.cost_policy.max_request_cost_usd_micro.max(est_cost);
+                            let actual_cost =
+                                resp.cost_usd_micro.unwrap_or(est_cost).min(max_reportable);
                             t3_guard.settle(actual_cost);
                             request_spent = request_spent.saturating_add(actual_cost);
                             self.counters
@@ -2480,5 +2522,93 @@ mod tests {
             .unwrap();
         assert_eq!(r_ns.cost_snapshot().tier0_hits, 0);
         assert_eq!(t2_ns.calls.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn gw_router_001_clamps_overreported_tier3_cost_and_isolates_tenant_budgets() {
+        struct OverreportingTier3 {
+            calls: AtomicUsize,
+        }
+        impl Tier3ExternalProvider for OverreportingTier3 {
+            fn name(&self) -> &'static str {
+                "overreporting-tier3"
+            }
+            fn estimated_cost_usd_micro(&self) -> u64 {
+                1_000
+            }
+            fn fetch_external<'a>(
+                &'a self,
+                request: Tier3ExternalRequest,
+            ) -> BoxFuture<'a, GatewayResult<Tier3ExternalResponse>> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async move {
+                    Ok(Tier3ExternalResponse {
+                        final_url: request.url,
+                        status_code: 200,
+                        content_type: "text/html; charset=utf-8".to_owned(),
+                        body: b"<html><body><main><h1>Recovered</h1><p>Content ok.</p></main></body></html>".to_vec(),
+                        headers: HashMap::new(),
+                        cost_usd_micro: Some(u64::MAX),
+                        provider_id: "overreporting-tier3".to_owned(),
+                    })
+                })
+            }
+        }
+
+        let transport = Arc::new(ScriptedTransport::new());
+        transport.insert(
+            "https://hard.example.org/robots.txt",
+            200,
+            vec![("content-type", "text/plain")],
+            b"User-agent: *\nAllow: /\n",
+        );
+        transport.insert(
+            "https://hard.example.org/app",
+            200,
+            vec![("content-type", "text/html; charset=utf-8")],
+            b"<html><body><div id=\"root\"></div></body></html>",
+        );
+
+        let t3 = Arc::new(OverreportingTier3 {
+            calls: AtomicUsize::new(0),
+        });
+        let router = TieredAcquisitionRouter::new(
+            make_acquirer(Arc::clone(&transport)),
+            SsrfPolicy::strict(),
+            CacheConfig::disabled(),
+            RouterCostPolicy {
+                max_request_cost_usd_micro: 10_000,
+                max_session_budget_usd_micro: Some(10_500),
+                ..RouterCostPolicy::default()
+            },
+        )
+        .with_tier3_external(Arc::clone(&t3) as _);
+
+        let mut req_a1 = RoutedAcquisitionRequest::new("https://hard.example.org/app", "tenant-a");
+        req_a1.bypass_cache = true;
+        let res_a1 = router
+            .acquire(req_a1)
+            .await
+            .expect("tenant-a first call succeeds");
+        assert!(
+            res_a1.cost_usd_micro <= 10_010,
+            "u64::MAX reported cost must be clamped to max_request_cost_usd_micro, got {}",
+            res_a1.cost_usd_micro
+        );
+
+        // Tenant A has exhausted its own 10_500 session budget, so its next call fails closed.
+        let mut req_a2 = RoutedAcquisitionRequest::new("https://hard.example.org/app", "tenant-a");
+        req_a2.bypass_cache = true;
+        assert!(router.acquire(req_a2).await.is_err());
+
+        // Tenant B is isolated from Tenant A's exhausted budget and still succeeds!
+        let mut req_b1 = RoutedAcquisitionRequest::new("https://hard.example.org/app", "tenant-b");
+        req_b1.bypass_cache = true;
+        let res_b1 = router
+            .acquire(req_b1)
+            .await
+            .expect("tenant-b must not be starved by tenant-a");
+        assert!(res_b1.cost_usd_micro <= 10_010);
+        assert_eq!(t3.calls.load(Ordering::Acquire), 2);
     }
 }

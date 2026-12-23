@@ -645,7 +645,9 @@ impl GatewayEngine {
             max_output_bytes: DEFAULT_MAX_AAE_BYTES,
             request_timeout_ms: 10_000,
             blocking_sem: Arc::new(Semaphore::new(16)),
-            projection_flights: Arc::new(DetachedSingleFlight::new()),
+            projection_flights: Arc::new(
+                DetachedSingleFlight::new().with_default_timeout(Duration::from_secs(30)),
+            ),
             docs_flights: Arc::new(DetachedSingleFlight::new()),
             extract_cache: BoundedExtractCache::new(
                 DEFAULT_EXTRACT_CACHE_MAX,

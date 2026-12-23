@@ -1299,6 +1299,12 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxySharedSt
             return;
         }
         if key.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                state.record_blocked(raw_target);
+                write_proxy_forbidden(&mut client, "duplicate Host headers", &state.block_nonce)
+                    .await;
+                return;
+            }
             host_header = Some(val.to_owned());
             continue;
         }
@@ -1928,7 +1934,12 @@ impl EphemeralDirGuard {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                let _ = fs::remove_dir_all(&dir);
+                GatewayError::Internal(format!(
+                    "failed setting 0700 permissions on ephemeral Chrome dir: {e}"
+                ))
+            })?;
         }
         Ok(Self(Some(dir)))
     }
@@ -2010,6 +2021,9 @@ impl LocalChromeProcess {
         cmd.arg("--proxy-bypass-list=<-loopback>");
         cmd.arg("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1");
         if std::env::var("ATHENA_CHROME_NO_SANDBOX").is_ok_and(|v| v == "1") {
+            tracing::warn!(
+                "ATHENA_CHROME_NO_SANDBOX=1: launching headless Chromium with OS sandbox disabled (--no-sandbox --disable-setuid-sandbox)"
+            );
             cmd.arg("--no-sandbox");
             cmd.arg("--disable-setuid-sandbox");
         }
@@ -3521,6 +3535,54 @@ mod tests {
         {
             assert_eq!(kill_args, vec!["-KILL", "-4242"]);
             assert_eq!(probe_args, vec!["-0", "-4242"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn gw_cdp_001_rejects_duplicate_host_header_and_creates_0700_profile_dir() {
+        let mut policy = SsrfPolicy::strict();
+        policy.https_only = false;
+        policy.allow_loopback_only = true;
+        policy.allow_ip_literals = true;
+        let dns_cache = Arc::new(BoundedDnsCache::default());
+        let tel = Arc::new(Tier2ProxyTelemetry::default());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let proxy = EphemeralSsrfProxy::start(
+            policy,
+            HashSet::new(),
+            None,
+            dns_cache,
+            Arc::clone(&tel),
+            Arc::new(Tier2ProxyTelemetry::default()),
+            1024 * 1024,
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        let dup_req =
+            "GET http://127.0.0.1:80/ HTTP/1.1\r\nHost: 127.0.0.1:80\r\nHost: evil.example\r\n\r\n";
+        let resp = send_proxy_raw(proxy.addr(), dup_req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden")
+                && resp.contains("duplicate Host headers")
+                && resp.contains(PROXY_BLOCKED_HEADER),
+            "duplicate Host must return 403, got: {resp:?}"
+        );
+        let (allowed, blocked, _) = tel.snapshot();
+        assert_eq!(allowed, 0);
+        assert_eq!(blocked, 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let guard = EphemeralDirGuard::create_private("athena-cdp-0700-test").unwrap();
+            let mode = fs::metadata(guard.path()).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "ephemeral profile dir must be 0700, got {mode:o}"
+            );
         }
     }
 }

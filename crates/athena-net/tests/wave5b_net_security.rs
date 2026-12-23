@@ -223,8 +223,14 @@ async fn rev3_cross_origin_redirect_strips_signature_headers() {
         method: "GET".to_owned(),
         headers: vec![
             ("signature".to_owned(), "sig1=:AAAA:".to_owned()),
-            ("signature-input".to_owned(), "sig1=(\"@authority\")".to_owned()),
-            ("signature-agent".to_owned(), "\"https://agent.example\"".to_owned()),
+            (
+                "signature-input".to_owned(),
+                "sig1=(\"@authority\")".to_owned(),
+            ),
+            (
+                "signature-agent".to_owned(),
+                "\"https://agent.example\"".to_owned(),
+            ),
             ("x-safe-header".to_owned(), "keep-me".to_owned()),
         ],
         conditional_etag: None,
@@ -234,12 +240,24 @@ async fn rev3_cross_origin_redirect_strips_signature_headers() {
         max_body_bytes: 1024,
         tenant_partition: "rev3-test".to_owned(),
     };
-    let resp = transport.fetch_http_with_redirects(req, 3).await.expect("redirect fetch ok");
+    let resp = transport
+        .fetch_http_with_redirects(req, 3)
+        .await
+        .expect("redirect fetch ok");
     assert_eq!(resp.status, 200);
     let _ = tokio::join!(t1, t2);
     let hdrs = captured.lock().await;
     assert!(!hdrs.contains("\nsignature:"), "signature leaked: {hdrs}");
-    assert!(!hdrs.contains("\nsignature-input:"), "signature-input leaked: {hdrs}");
-    assert!(!hdrs.contains("\nsignature-agent:"), "signature-agent leaked: {hdrs}");
-    assert!(hdrs.contains("x-safe-header: keep-me"), "benign header lost: {hdrs}");
+    assert!(
+        !hdrs.contains("\nsignature-input:"),
+        "signature-input leaked: {hdrs}"
+    );
+    assert!(
+        !hdrs.contains("\nsignature-agent:"),
+        "signature-agent leaked: {hdrs}"
+    );
+    assert!(
+        hdrs.contains("x-safe-header: keep-me"),
+        "benign header lost: {hdrs}"
+    );
 }

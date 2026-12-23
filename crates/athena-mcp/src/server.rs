@@ -1299,7 +1299,12 @@ async fn handle_mcp_delete(
     headers: axum::http::HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     if let Some(raw_sid) = headers.get("mcp-session-id") {
-        let Some(sid) = raw_sid.to_str().ok().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(sid) = raw_sid
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({

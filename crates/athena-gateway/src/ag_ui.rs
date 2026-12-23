@@ -393,5 +393,16 @@ pub async fn handle_ag_ui_stream_get(
     Extension(tenant): Extension<AuthenticatedTenant>,
     Query(req): Query<AgUiStreamRequest>,
 ) -> GatewayResult<Response> {
-    start_ag_ui_stream(state, tenant.as_str().to_owned(), req).await
+    tracing::warn!(
+        tenant = %tenant.as_str(),
+        "deprecated GET /v2/ag-ui/stream invoked; migrate callers to POST /v2/ag-ui/stream"
+    );
+    let mut resp = start_ag_ui_stream(state, tenant.as_str().to_owned(), req).await?;
+    let hdrs = resp.headers_mut();
+    hdrs.insert("deprecation", HeaderValue::from_static("true"));
+    hdrs.insert(
+        "sunset",
+        HeaderValue::from_static("Wed, 30 Jun 2027 23:59:59 GMT"),
+    );
+    Ok(resp)
 }

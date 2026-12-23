@@ -190,10 +190,12 @@ fn extract_final_url_from_headers(raw_headers: &[(String, String)], fallback: &U
 }
 
 fn extract_cost_header(raw_headers: &[(String, String)], default_cost: u64) -> u64 {
+    let max_cost = default_cost.saturating_mul(10).max(100_000);
     raw_headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("x-brd-cost-micro-usd"))
         .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .map(|parsed| parsed.min(max_cost))
         .unwrap_or(default_cost)
 }
 
@@ -884,5 +886,31 @@ mod tests {
                 "http-proxy must fail fast on {bad}"
             );
         }
+    }
+
+    #[test]
+    fn gw_router_001_extract_cost_header_clamps_u64_max() {
+        assert_eq!(
+            extract_cost_header(
+                &[("x-brd-cost-micro-usd".to_owned(), "5000".to_owned())],
+                5_000
+            ),
+            5_000
+        );
+        assert_eq!(extract_cost_header(&[], 5_000), 5_000);
+        assert_eq!(
+            extract_cost_header(
+                &[("X-BRD-COST-MICRO-USD".to_owned(), u64::MAX.to_string())],
+                5_000
+            ),
+            100_000
+        );
+        assert_eq!(
+            extract_cost_header(
+                &[("x-brd-cost-micro-usd".to_owned(), u64::MAX.to_string())],
+                20_000
+            ),
+            200_000
+        );
     }
 }

@@ -408,7 +408,11 @@ async fn wave6_qa_loop_rejects_incomplete_matrix_and_mobile_dark_overflow() {
 
 #[test]
 fn rev3_a2ui_rejects_backslash_protocol_relative_urls() {
-    for bad_url in ["/\\evil.example/x", "\\\\evil.example/x", "\\evil.example/x"] {
+    for bad_url in [
+        "/\\evil.example/x",
+        "\\\\evil.example/x",
+        "\\evil.example/x",
+    ] {
         let msgs = vec![
             json!({
                 "surfaceUpdate": {

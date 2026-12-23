@@ -622,9 +622,10 @@ pub fn validate_target_with_dns(
 struct DnsCacheEntry {
     addrs: Vec<SocketAddr>,
     expires_at: Instant,
+    last_tick: u64,
 }
 
-/// Bounded LRU + TTL cache for raw async DNS results (`ATH-35`).
+/// Bounded tick-stamped LRU + TTL cache for raw async DNS results (`ATH-35`, `OMEGA-NET-005`).
 ///
 /// Every cached lookup is still validated against the caller's active [`SsrfPolicy`] before use.
 #[cfg(not(loom))]
@@ -639,7 +640,58 @@ pub struct BoundedDnsCache {
 #[derive(Debug)]
 struct DnsCacheInner {
     entries: HashMap<(String, u16), DnsCacheEntry>,
-    order: VecDeque<(String, u16)>,
+    order: VecDeque<((String, u16), u64)>,
+    tick: u64,
+}
+
+#[cfg(not(loom))]
+impl DnsCacheInner {
+    fn next_tick(&mut self) -> u64 {
+        if self.tick == u64::MAX {
+            let mut live: Vec<(u64, (String, u16))> = self
+                .entries
+                .iter()
+                .map(|(k, v)| (v.last_tick, k.clone()))
+                .collect();
+            live.sort_unstable_by_key(|(tk, _)| *tk);
+            self.order.clear();
+            let mut renum = 0u64;
+            for (_, key) in live {
+                renum += 1;
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.last_tick = renum;
+                }
+                self.order.push_back((key, renum));
+            }
+            self.tick = renum;
+        }
+        self.tick += 1;
+        self.tick
+    }
+
+    fn evict_to_capacity(&mut self, max_entries: usize) {
+        while self.entries.len() > max_entries {
+            let Some((old_key, old_tick)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_key)
+                .is_some_and(|e| e.last_tick == old_tick)
+            {
+                self.entries.remove(&old_key);
+            }
+        }
+    }
+
+    fn compact_if_needed(&mut self, max_entries: usize) {
+        let threshold = max_entries.saturating_mul(4).max(16);
+        if self.order.len() > threshold {
+            let entries = &self.entries;
+            self.order
+                .retain(|(k, t)| entries.get(k).is_some_and(|e| e.last_tick == *t));
+        }
+    }
 }
 
 #[cfg(not(loom))]
@@ -659,6 +711,7 @@ impl BoundedDnsCache {
             inner: Mutex::new(DnsCacheInner {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
+                tick: 0,
             }),
         }
     }
@@ -667,13 +720,24 @@ impl BoundedDnsCache {
     pub fn get(&self, host: &str, port: u16, now: Instant) -> Option<Vec<SocketAddr>> {
         let key = (host.to_owned(), port);
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = guard.entries.get(&key) {
-            if now < entry.expires_at {
-                return Some(entry.addrs.clone());
-            }
+        let expired = now >= guard.entries.get(&key)?.expires_at;
+        if expired {
             guard.entries.remove(&key);
+            guard.compact_if_needed(self.max_entries);
+            return None;
         }
-        None
+        let tick = guard.next_tick();
+        let addrs = {
+            let entry = guard
+                .entries
+                .get_mut(&key)
+                .expect("entry verified present above");
+            entry.last_tick = tick;
+            entry.addrs.clone()
+        };
+        guard.order.push_back((key, tick));
+        guard.compact_if_needed(self.max_entries);
+        Some(addrs)
     }
 
     pub fn put(&self, host: &str, port: u16, addrs: Vec<SocketAddr>, now: Instant) {
@@ -682,23 +746,28 @@ impl BoundedDnsCache {
         }
         let key = (host.to_owned(), port);
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if !guard.entries.contains_key(&key) {
-            while guard.entries.len() >= self.max_entries {
-                if let Some(old) = guard.order.pop_front() {
-                    guard.entries.remove(&old);
-                } else {
-                    break;
-                }
-            }
-            guard.order.push_back(key.clone());
-        }
+        let tick = guard.next_tick();
         guard.entries.insert(
-            key,
+            key.clone(),
             DnsCacheEntry {
                 addrs,
                 expires_at: now + self.ttl,
+                last_tick: tick,
             },
         );
+        guard.order.push_back((key, tick));
+        guard.evict_to_capacity(self.max_entries);
+        guard.compact_if_needed(self.max_entries);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn order_queue_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .order
+            .len()
     }
 
     #[must_use]
@@ -1031,6 +1100,87 @@ mod tests {
             validate_target_with_dns("https://rebind.example.org/", &[rebind_ip], &policy),
             Err(SsrfError::DeniedIpAddress(_))
         ));
+    }
+
+    #[test]
+    fn omega_net_005_bounded_dns_cache_true_lru_ttl_and_order_compaction() {
+        let addr_a: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let addr_b: SocketAddr = "93.184.216.35:443".parse().unwrap();
+        let addr_c: SocketAddr = "93.184.216.36:443".parse().unwrap();
+        let t0 = Instant::now();
+
+        // Positive: true LRU refreshes "a" on get() so inserting "c" evicts "b".
+        let lru = BoundedDnsCache::new(2, Duration::from_secs(30));
+        lru.put("a.example", 443, vec![addr_a], t0);
+        lru.put("b.example", 443, vec![addr_b], t0);
+        assert_eq!(
+            lru.get("a.example", 443, t0 + Duration::from_secs(1)),
+            Some(vec![addr_a])
+        );
+        lru.put("c.example", 443, vec![addr_c], t0 + Duration::from_secs(2));
+        assert!(
+            lru.get("a.example", 443, t0 + Duration::from_secs(3))
+                .is_some()
+        );
+        assert!(
+            lru.get("b.example", 443, t0 + Duration::from_secs(3))
+                .is_none()
+        );
+        assert!(
+            lru.get("c.example", 443, t0 + Duration::from_secs(3))
+                .is_some()
+        );
+
+        // Positive: expired key re-insertion is NOT prematurely evicted by stale queue slot.
+        let ttl = BoundedDnsCache::new(2, Duration::from_secs(10));
+        ttl.put("a.example", 443, vec![addr_a], t0);
+        assert_eq!(
+            ttl.get("a.example", 443, t0 + Duration::from_secs(11)),
+            None
+        );
+        ttl.put("b.example", 443, vec![addr_b], t0 + Duration::from_secs(11));
+        ttl.put("a.example", 443, vec![addr_a], t0 + Duration::from_secs(12));
+        ttl.put("c.example", 443, vec![addr_c], t0 + Duration::from_secs(13));
+        assert_eq!(ttl.len(), 2);
+        assert!(
+            ttl.get("a.example", 443, t0 + Duration::from_secs(14))
+                .is_some()
+        );
+        assert!(
+            ttl.get("b.example", 443, t0 + Duration::from_secs(14))
+                .is_none()
+        );
+        assert!(
+            ttl.get("c.example", 443, t0 + Duration::from_secs(14))
+                .is_some()
+        );
+
+        // Negative: 10,000 expiry/reinsert cycles keep order queue bounded <= 16.
+        let churn = BoundedDnsCache::new(2, Duration::from_secs(5));
+        let mut now = t0;
+        for _ in 0..10_000 {
+            churn.put("hot.example", 443, vec![addr_a], now);
+            now += Duration::from_secs(6);
+            assert_eq!(churn.get("hot.example", 443, now), None);
+        }
+        assert_eq!(churn.len(), 0);
+        assert!(
+            churn.order_queue_len() <= 16,
+            "order queue leaked after expiry cycles: {}",
+            churn.order_queue_len()
+        );
+
+        // Negative: 10,000 hits on one live entry keep order queue bounded <= 16.
+        churn.put("live.example", 443, vec![addr_b], now);
+        for _ in 0..10_000 {
+            assert_eq!(churn.get("live.example", 443, now), Some(vec![addr_b]));
+        }
+        assert_eq!(churn.len(), 1);
+        assert!(
+            churn.order_queue_len() <= 16,
+            "order queue leaked after hit cycles: {}",
+            churn.order_queue_len()
+        );
     }
 
     proptest::proptest! {

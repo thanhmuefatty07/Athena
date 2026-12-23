@@ -137,6 +137,59 @@ mod loom_proofs {
     }
 
     #[test]
+    fn loom_singleflight_timeout_removes_key_restores_permit_and_wakes_waiters() {
+        loom::model(|| {
+            let pool = LoomPermitPool::new(1);
+            let sf = Arc::new(LoomSingleFlight::<u32, u64, u32>::new(pool));
+
+            let (leader_rx, leader_guard) = match sf.join_or_start(11, loom_oneshot) {
+                JoinOrStart::Leader { rx, guard } => (rx, guard),
+                _ => panic!("first caller must be leader"),
+            };
+
+            let sf_w = Arc::clone(&sf);
+            let t_worker = thread::spawn(move || {
+                sf_w.record_timeout();
+                leader_guard.complete(Err(FlightError::TimedOut));
+            });
+
+            let sf_f = Arc::clone(&sf);
+            let t_follower = thread::spawn(move || match sf_f.join_or_start(11, loom_oneshot) {
+                JoinOrStart::FollowerReady(r) => {
+                    assert_eq!(r, Err(FlightError::TimedOut));
+                }
+                JoinOrStart::FollowerWait(rx) => {
+                    assert_eq!(rx.recv(), Err(FlightError::TimedOut));
+                }
+                JoinOrStart::Leader { rx, guard } => {
+                    guard.complete(Ok(1111));
+                    assert_eq!(rx.recv(), Ok(1111));
+                }
+                JoinOrStart::Overloaded => {
+                    panic!("must not hit Overloaded after timeout restored permit");
+                }
+            });
+
+            assert_eq!(leader_rx.recv(), Err(FlightError::TimedOut));
+            t_worker.join().expect("worker joined");
+            t_follower.join().expect("follower joined");
+
+            match sf.join_or_start(11, loom_oneshot) {
+                JoinOrStart::Leader { rx, guard } => {
+                    guard.complete(Ok(2222));
+                    assert_eq!(rx.recv(), Ok(2222));
+                }
+                _ => panic!("fresh wave after timeout must start as leader"),
+            }
+
+            let stats = sf.stats();
+            assert_eq!(stats.timed_out_flights, 1);
+            assert_eq!(stats.active_flights, 0);
+            assert_eq!(stats.available_permits, 1);
+        });
+    }
+
+    #[test]
     fn loom_singleflight_remove_before_broadcast_zero_stale_coalescing() {
         loom::model(|| {
             let pool = LoomPermitPool::new(2);

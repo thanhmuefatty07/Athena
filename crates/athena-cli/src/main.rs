@@ -69,6 +69,8 @@ use thiserror::Error;
 const DEFAULT_MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Hard ceiling for `--max-bytes` (`4 MiB`) enforcing bounded CLI memory (`SRC-MAIN-001`).
 const HARD_MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLI_DESIGN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_POST_DECODE_EXPANSION_FACTOR: usize = 3;
 /// Default number of query-focused top passages returned in Markdown query mode.
 const DEFAULT_QUERY_TOP_K: usize = 5;
 
@@ -625,10 +627,34 @@ fn read_bytes_bounded(reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, Cl
     Ok(bytes)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn read_utf8_bounded(reader: impl Read, max_bytes: usize) -> Result<String, CliError> {
     let bytes = read_bytes_bounded(reader, max_bytes)?;
     String::from_utf8(bytes).map_err(|e| CliError::InvalidUtf8(e.to_string()))
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, CliError> {
+    let file = fs::File::open(path).map_err(|e| CliError::Io(e.to_string()))?;
+    read_bytes_bounded(file, max_bytes)
+}
+
+fn read_file_utf8_bounded(path: &Path, max_bytes: usize) -> Result<String, CliError> {
+    let file = fs::File::open(path).map_err(|e| CliError::Io(e.to_string()))?;
+    read_utf8_bounded(file, max_bytes)
+}
+
+fn read_stdin_utf8_bounded(max_bytes: usize) -> Result<String, CliError> {
+    let stdin = io::stdin();
+    read_utf8_bounded(stdin.lock(), max_bytes)
+}
+
+#[inline]
+fn bounded_decoded_html_limit(raw_limit: usize, decoded_len: usize) -> Result<usize, usize> {
+    let ceiling = raw_limit.saturating_mul(MAX_POST_DECODE_EXPANSION_FACTOR);
+    if decoded_len > ceiling {
+        Err(ceiling)
+    } else {
+        Ok(raw_limit.max(decoded_len))
+    }
 }
 
 fn map_core_error(err: CoreError) -> CliError {
@@ -885,7 +911,9 @@ impl ProductionMcpToolExecutor {
     fn new(acquirer: Arc<ZeroBypassAcquirer>, budget: ParseBudget, allow_raw_html: bool) -> Self {
         Self {
             acquirer,
-            projection_flights: Arc::new(DetachedSingleFlight::new()),
+            projection_flights: Arc::new(
+                DetachedSingleFlight::new().with_default_timeout(Duration::from_secs(30)),
+            ),
             budget,
             allow_raw_html,
             max_raw_html_bytes: DEFAULT_MAX_RAW_HTML_BYTES,
@@ -1119,8 +1147,15 @@ impl McpToolExecutor for ProductionMcpToolExecutor {
                                 let decoded =
                                     decode_html_whatwg(&raw_bytes, Some(ct.as_str()), None);
                                 let mut effective_budget = budget;
-                                effective_budget.max_html_bytes =
-                                    effective_budget.max_html_bytes.max(decoded.text.len());
+                                effective_budget.max_html_bytes = bounded_decoded_html_limit(
+                                    effective_budget.max_html_bytes,
+                                    decoded.text.len(),
+                                )
+                                .map_err(|limit| CoreError::BudgetExceeded {
+                                    resource: "decoded_html_bytes",
+                                    limit,
+                                    observed: decoded.text.len(),
+                                })?;
                                 let mut doc = project_html_with_active_backend(
                                     &decoded.text,
                                     &base_url_for_flight,
@@ -1324,8 +1359,16 @@ fn run_extract(
         }
     }
 
+    let eff_max_html_bytes =
+        bounded_decoded_html_limit(max_bytes, html.len()).map_err(|limit| {
+            CliError::BudgetOverrun {
+                resource: "decoded_html_bytes",
+                limit,
+                observed: html.len(),
+            }
+        })?;
     let budget = ParseBudget {
-        max_html_bytes: max_bytes.max(html.len()),
+        max_html_bytes: eff_max_html_bytes,
         ..ParseBudget::default()
     };
     let mut projected = project_html_with_active_backend(&html, parsed_url.as_str(), &budget)
@@ -2183,13 +2226,13 @@ fn run_design_kb(
 }
 
 fn run_design_diff(
-    expected: &PathBuf,
-    actual: &PathBuf,
+    expected: &Path,
+    actual: &Path,
     threshold: f64,
     diff_out: Option<PathBuf>,
 ) -> Result<(), CliError> {
-    let exp = fs::read(expected).map_err(|e| CliError::Io(e.to_string()))?;
-    let act = fs::read(actual).map_err(|e| CliError::Io(e.to_string()))?;
+    let exp = read_file_bounded(expected, MAX_CLI_DESIGN_BYTES)?;
+    let act = read_file_bounded(actual, MAX_CLI_DESIGN_BYTES)?;
     let cfg = athena_visual_diff::VisualDiffConfig {
         threshold,
         emit_diff_rgba: diff_out.is_some(),
@@ -2214,13 +2257,9 @@ fn run_design_diff(
 
 fn run_design_audit(input: &str, sarif: bool) -> Result<(), CliError> {
     let html = if input == "-" {
-        let mut buf = String::new();
-        io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| CliError::Io(e.to_string()))?;
-        buf
+        read_stdin_utf8_bounded(MAX_CLI_DESIGN_BYTES)?
     } else {
-        fs::read_to_string(input).map_err(|e| CliError::Io(e.to_string()))?
+        read_file_utf8_bounded(Path::new(input), MAX_CLI_DESIGN_BYTES)?
     };
     let report = audit_html(&html).map_err(|e| CliError::Server(e.to_string()))?;
     if sarif {
@@ -2258,25 +2297,24 @@ fn run_qa_run(
 ) -> Result<(), CliError> {
     let html_content = match html {
         Some(ref path_or_dash) if path_or_dash == "-" => {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| CliError::Io(e.to_string()))?;
-            Some(buf)
+            Some(read_stdin_utf8_bounded(MAX_CLI_DESIGN_BYTES)?)
         }
-        Some(ref path) => Some(fs::read_to_string(path).map_err(|e| CliError::Io(e.to_string()))?),
+        Some(ref path) => Some(read_file_utf8_bounded(
+            Path::new(path),
+            MAX_CLI_DESIGN_BYTES,
+        )?),
         None => None,
     };
     let expected_png_base64 = match expected_png {
         Some(ref path) => {
-            let bytes = fs::read(path).map_err(|e| CliError::Io(e.to_string()))?;
+            let bytes = read_file_bounded(path, MAX_CLI_DESIGN_BYTES)?;
             Some(base64_encode_std(&bytes))
         }
         None => None,
     };
     let actual_png_base64 = match actual_png {
         Some(ref path) => {
-            let bytes = fs::read(path).map_err(|e| CliError::Io(e.to_string()))?;
+            let bytes = read_file_bounded(path, MAX_CLI_DESIGN_BYTES)?;
             Some(base64_encode_std(&bytes))
         }
         None => None,
@@ -2639,5 +2677,21 @@ mod tests {
         ));
         assert!(!proc_stat_indicates_terminated("malformed-no-parens"));
         assert!(!is_pid_alive(0));
+    }
+
+    #[test]
+    fn cli_dos_001_bounded_file_reader_and_post_decode_ceiling() {
+        let path =
+            std::env::temp_dir().join(format!("athena-cli-dos-test-{}.bin", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, vec![b'A'; 128]).expect("write test file");
+
+        assert_eq!(read_file_bounded(&path, 128).unwrap().len(), 128);
+        let err = read_file_bounded(&path, 64).expect_err("oversized file must fail");
+        assert_eq!(err.exit_code(), CliExitCode::OversizeInput);
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(bounded_decoded_html_limit(1_024, 3_072), Ok(3_072));
+        assert_eq!(bounded_decoded_html_limit(1_024, 3_073), Err(3_072));
     }
 }
