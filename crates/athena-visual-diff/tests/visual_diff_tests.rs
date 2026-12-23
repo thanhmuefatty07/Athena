@@ -362,3 +362,36 @@ fn pixelmatch_v8_synthetic_parity_matches_exact_counts() {
     let r_lay = eng.compare_rgba(&lay_a, &lay_b, 400, 300).unwrap();
     assert_eq!(r_lay.diff_pixels, 2040);
 }
+
+#[test]
+fn wave6_exact_32x32_8x8_rect_at_4_6_reports_6_25_percent_and_exact_bbox() {
+    let a = solid_rgba(32, 32, [249, 249, 249, 255]);
+    let mut b = a.clone();
+    fill_rect(&mut b, 32, 4, 6, 8, 8, [10, 10, 10, 255]);
+
+    let engine = VisualDiff::new(VisualDiffConfig {
+        include_aa: true,
+        ..VisualDiffConfig::default()
+    });
+    let report = engine.compare_rgba(&a, &b, 32, 32).expect("compare");
+    assert_eq!(
+        report.diff_pixels, 64,
+        "8x8 rect must change exactly 64 pixels"
+    );
+    assert!(
+        (report.mismatch_percent - 6.25).abs() < 1e-9,
+        "64/1024 must be exactly 6.25%, got {}",
+        report.mismatch_percent
+    );
+    assert_eq!(report.bounding_boxes.len(), 1);
+    assert_eq!(
+        report.bounding_boxes[0],
+        DiffBoundingBox {
+            x: 4,
+            y: 6,
+            width: 8,
+            height: 8,
+            changed_pixels: 64,
+        }
+    );
+}

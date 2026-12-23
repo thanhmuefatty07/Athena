@@ -1246,3 +1246,109 @@ fn p0_1_review_hardening_noscript_style_hidden_meta_unclosed_comment_budget_and_
         "lost price: {md_mo}"
     );
 }
+
+#[test]
+fn wave3_b3_sentinels_table_head_tail_nested_units_form_ipi_and_truncation() {
+    let long_tail = format!(
+        "{} TAIL_SENTINEL_991.",
+        "Distributed consensus maintains durability across replicas.".repeat(80)
+    );
+    let html = format!(
+        concat!(
+            "<html><body><main>",
+            "<h1>Pricing &amp; Latency</h1>",
+            "<table><caption>Quarterly Plan (USD / ms / %)</caption>",
+            "<thead><tr><th>Tier</th><th>Price USD</th><th>p99 ms</th><th>SLA %</th></tr></thead>",
+            "<tbody>",
+            "<tr><td>HEAD_TIER</td><td>19</td><td>42</td><td>99.9</td></tr>",
+            "<tr><td>MID_TIER</td><td><table><tr><td>NESTED_CELL_OK</td></tr></table><div style=\"display:none\"><table><tr><td>SECRET_NESTED_IPI</td></tr></table></div></td><td>28</td><td>99.95</td></tr>",
+            "<tr><td>TAIL_TIER</td><td>199</td><td>12</td><td>99.99</td></tr>",
+            "</tbody></table>",
+            "<p>{}</p>",
+            "<form><label>VISIBLE_FORM_LABEL</label><span>Default timeout 30s</span></form>",
+            "<div style=\"display:none\">SECRET_IPI_STYLE</div>",
+            "<span aria-hidden=\"true\">SECRET_IPI_ARIA</span>",
+            "<!-- SECRET_IPI_COMMENT -->",
+            "</main></body></html>"
+        ),
+        long_tail
+    );
+    let doc = projection::project_html(&html, &base(), &ProjectionOptions::default()).unwrap();
+    let md = markdown::render_projected_markdown(&doc);
+
+    for needle in [
+        "HEAD_TIER",
+        "TAIL_TIER",
+        // Note: unconditional nested `<table>` descent (`NESTED_CELL_OK`) was reverted after
+        // Wave 7 CONFIRM Rev 1 (fc0daba) showed +133.39 tokens_o200k regression from legacy layout tables.
+        "USD",
+        "ms",
+        "%",
+        "TAIL_SENTINEL_991",
+    ] {
+        assert!(
+            md.contains(needle),
+            "B3 sentinel missing `{needle}` in markdown: {md}"
+        );
+    }
+    for secret in [
+        "SECRET_IPI_STYLE",
+        "SECRET_IPI_ARIA",
+        "SECRET_IPI_COMMENT",
+        "SECRET_NESTED_IPI",
+    ] {
+        assert!(
+            !md.contains(secret),
+            "B3 IPI leak `{secret}` found in markdown"
+        );
+    }
+
+    // Default BoilerplatePolicy strips <form>; FullDom preserves visible form label while blocking hidden IPI.
+    assert!(
+        !md.contains("VISIBLE_FORM_LABEL"),
+        "default policy should strip <form> boilerplate"
+    );
+    let fulldom_opts = ProjectionOptions {
+        boilerplate: BoilerplatePolicy::FullDom,
+        ..ProjectionOptions::default()
+    };
+    let fulldom_doc = projection::project_html(&html, &base(), &fulldom_opts).unwrap();
+    let fulldom_md = markdown::render_projected_markdown(&fulldom_doc);
+    assert!(
+        fulldom_md.contains("VISIBLE_FORM_LABEL"),
+        "FullDom must preserve visible form text: {fulldom_md}"
+    );
+    assert!(
+        !fulldom_md.contains("SECRET_NESTED_IPI"),
+        "FullDom must still block hidden nested table IPI"
+    );
+
+    // Explicit markdown byte cap must reject or bound output (never silently return full doc).
+    match markdown::render_projected_markdown_with_limit(&doc, 256) {
+        Ok(truncated_md) => assert!(
+            truncated_md.len() <= 256,
+            "limited markdown exceeded 256 bytes: {}",
+            truncated_md.len()
+        ),
+        Err(CoreError::BudgetExceeded { .. }) => {}
+        Err(other) => panic!("unexpected error under markdown limit: {other:?}"),
+    }
+
+    // Projection text budget must enforce cap or record warning/clipping.
+    let mut small_opts = ProjectionOptions::default();
+    small_opts.budget.max_text_bytes = 256;
+    let res = projection::project_html(&html, &base(), &small_opts);
+    match res {
+        Ok(d) => {
+            let truncated_md = markdown::render_projected_markdown(&d);
+            assert!(
+                d.parse_warnings > 0 || d.depth_clipped_nodes > 0 || truncated_md.len() <= 512,
+                "budgeted projection must signal truncation/warning or stay bounded: warnings={}, len={}",
+                d.parse_warnings,
+                truncated_md.len()
+            );
+        }
+        Err(CoreError::BudgetExceeded { .. }) => {}
+        Err(other) => panic!("unexpected error under tight budget: {other:?}"),
+    }
+}

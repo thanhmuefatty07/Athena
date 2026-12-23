@@ -5,6 +5,7 @@
 //! - Zero-heap-allocation 128-D hashed char-trigram + word-token cosine vector for `L05`
 
 use crate::text::{is_common_web_stopword, lowercase_into, words};
+use unicode_normalization::UnicodeNormalization;
 
 /// 64-bit FNV-1a hash over raw bytes.
 #[inline]
@@ -179,23 +180,34 @@ pub fn minhash_128_similarity(a: [u64; 2], b: [u64; 2]) -> f64 {
 #[inline]
 fn accumulate_hashed_features(text: &str, weight_scale: f32, vec: &mut [f32; 128]) {
     // Stream char 3-grams directly on the stack (zero String / Vec<char> allocation).
+    // Keep zero-overhead ASCII fast path; NFC-normalize non-ASCII inputs so NFC/NFD inputs
+    // hash identically (Wave 3 B2 / L05).
     let mut c0: Option<char> = None;
     let mut c1: Option<char> = None;
-    for raw_c in text.chars() {
-        for c in raw_c.to_lowercase() {
-            if let (Some(a), Some(b)) = (c0, c1) {
-                let mut h = 0x811c_9dc5u32;
-                for ch in [a, b, c] {
-                    h ^= ch as u32;
-                    h = h.wrapping_mul(0x0100_0193);
-                }
-                h ^= h >> 16;
-                let bucket = (h as usize) & 127;
-                let sign = if (h >> 31) == 0 { 1.0f32 } else { -1.0f32 };
-                vec[bucket] += sign * weight_scale;
+    let mut push_char = |c: char| {
+        if let (Some(a), Some(b)) = (c0, c1) {
+            let mut h = 0x811c_9dc5u32;
+            for ch in [a, b, c] {
+                h ^= ch as u32;
+                h = h.wrapping_mul(0x0100_0193);
             }
-            c0 = c1;
-            c1 = Some(c);
+            h ^= h >> 16;
+            let bucket = (h as usize) & 127;
+            let sign = if (h >> 31) == 0 { 1.0f32 } else { -1.0f32 };
+            vec[bucket] += sign * weight_scale;
+        }
+        c0 = c1;
+        c1 = Some(c);
+    };
+    if text.is_ascii() {
+        for b in text.bytes() {
+            push_char(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        for raw_c in text.nfc() {
+            for c in raw_c.to_lowercase() {
+                push_char(c);
+            }
         }
     }
 

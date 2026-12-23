@@ -431,6 +431,8 @@ fn build_auto_lexbor(
             "-DLEXBOR_BUILD_STATIC=ON",
             "-DLEXBOR_BUILD_TESTS=OFF",
             "-DLEXBOR_BUILD_EXAMPLES=OFF",
+            // Only omits linking Threads/pthread; active_formatting_marker_static is address-only
+            // and lexbor_memory_setup is strictly guarded by pthread_once in lexbor_shim.c.
             "-DLEXBOR_WITHOUT_THREADS=ON",
         ]);
         if sanitizer != SanitizerMode::None {

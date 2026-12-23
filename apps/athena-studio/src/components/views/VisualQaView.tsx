@@ -74,6 +74,7 @@ export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: Vis
   );
   const [critic, setCritic] = useState<CriticVerdict>(DEMO_CRITIC_VERDICT);
   const [running, setRunning] = useState(false);
+  const [qaError, setQaError] = useState<string | null>(null);
 
   const echartsRef = useRef<HTMLDivElement | null>(null);
   const isJsdom =
@@ -203,8 +204,17 @@ export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: Vis
         runDesignAudit(auditHtml),
         runQaStaticCheck(auditHtml),
       ]);
-      onModeDetected?.(audit.mode);
+      const effectiveMode = audit.mode === 'live' && qa.mode === 'live' ? 'live' : 'demo';
+      onModeDetected?.(effectiveMode);
       setAuditRes(audit.data);
+      if (!qa.data.success || qa.data.gatewayOffline) {
+        setQaError(
+          qa.data.blockingReasons?.[0] ||
+            'QA verification failed — gateway offline or /v2/qa/run unavailable',
+        );
+      } else {
+        setQaError(null);
+      }
       const firstIter = qa.data.iterations?.[0];
       if (firstIter?.criticVerdict) {
         setCritic(firstIter.criticVerdict);
@@ -273,6 +283,15 @@ export function VisualQaView({ theme, studioTheme = theme, onModeDetected }: Vis
                   <span>{running ? 'Evaluating...' : 'Run Audit + Critic'}</span>
                 </BlueprintButton>
               </div>
+              {qaError ? (
+                <div
+                  role="alert"
+                  data-testid="qa-offline-alert"
+                  className="rounded-sm border border-[var(--status-err-ink)] bg-[var(--status-err-bg)] px-3 py-2 text-xs font-mono text-[var(--status-err-ink)]"
+                >
+                  {qaError}
+                </div>
+              ) : null}
             </form>
 
             <div className="mt-4 border-t border-[var(--border-hairline)] pt-3 space-y-2">

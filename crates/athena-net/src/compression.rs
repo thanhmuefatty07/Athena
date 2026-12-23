@@ -183,37 +183,58 @@ struct CumulativeInflateState {
     members: usize,
 }
 
+#[inline]
+fn effective_ratio_cap(wire_len: usize, budget: DecompressionBudget) -> usize {
+    wire_len
+        .max(64)
+        .saturating_mul(budget.max_expansion_ratio)
+        .min(budget.max_output_bytes)
+}
+
 struct BoundedOutput {
     buf: Vec<u8>,
     max_bytes: usize,
+    ratio_cap: usize,
+    codec: &'static str,
 }
 
 impl BoundedOutput {
-    fn new(max_bytes: usize) -> Self {
+    fn new(wire_len: usize, budget: DecompressionBudget, codec: &'static str) -> Self {
         Self {
             buf: Vec::new(),
-            max_bytes,
+            max_bytes: budget.max_output_bytes,
+            ratio_cap: effective_ratio_cap(wire_len, budget),
+            codec,
         }
     }
 
     #[inline]
-    fn push_byte(&mut self, b: u8) -> Result<(), CompressionError> {
-        if self.buf.len() >= self.max_bytes {
+    fn check_capacity(&self, additional: usize) -> Result<(), CompressionError> {
+        let next_len = self.buf.len().saturating_add(additional);
+        if next_len > self.max_bytes {
             return Err(CompressionError::OutputLimitExceeded {
                 limit: self.max_bytes,
             });
         }
+        if next_len > self.ratio_cap {
+            return Err(CompressionError::BudgetExceeded(format!(
+                "{} decompression expansion bomb rejected: {next_len} > ratio_cap={}",
+                self.codec, self.ratio_cap
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) -> Result<(), CompressionError> {
+        self.check_capacity(1)?;
         self.buf.push(b);
         Ok(())
     }
 
     #[inline]
     fn push_slice(&mut self, slice: &[u8]) -> Result<(), CompressionError> {
-        if self.buf.len().saturating_add(slice.len()) > self.max_bytes {
-            return Err(CompressionError::OutputLimitExceeded {
-                limit: self.max_bytes,
-            });
-        }
+        self.check_capacity(slice.len())?;
         self.buf.extend_from_slice(slice);
         Ok(())
     }
@@ -225,11 +246,7 @@ impl BoundedOutput {
                 "invalid LZ77 back-reference distance".to_owned(),
             ));
         }
-        if self.buf.len().saturating_add(len) > self.max_bytes {
-            return Err(CompressionError::OutputLimitExceeded {
-                limit: self.max_bytes,
-            });
-        }
+        self.check_capacity(len)?;
         self.buf.reserve(len);
         if dist == 1 {
             let b = self.buf[self.buf.len() - 1];
@@ -704,7 +721,7 @@ fn decode_zlib_strict(
         ));
     }
     let mut reader = BitReader::new(&wire[2..]);
-    let mut out = BoundedOutput::new(budget.max_output_bytes);
+    let mut out = BoundedOutput::new(wire.len(), budget, "zlib");
     let mut state = CumulativeInflateState::default();
     inflate_raw_cumulative(&mut reader, &mut out, budget, &mut state)?;
     let trailer_pos = 2 + reader.aligned_pos();
@@ -732,7 +749,7 @@ fn decode_raw_deflate(
     budget: DecompressionBudget,
 ) -> Result<Vec<u8>, CompressionError> {
     let mut reader = BitReader::new(wire);
-    let mut out = BoundedOutput::new(budget.max_output_bytes);
+    let mut out = BoundedOutput::new(wire.len(), budget, "deflate");
     let mut state = CumulativeInflateState::default();
     inflate_raw_cumulative(&mut reader, &mut out, budget, &mut state)?;
     Ok(out.buf)
@@ -769,7 +786,7 @@ fn decode_gzip_cumulative(
             "empty GZIP stream".to_owned(),
         ));
     }
-    let mut out = BoundedOutput::new(budget.max_output_bytes);
+    let mut out = BoundedOutput::new(wire.len(), budget, "gzip");
     let mut offset = 0usize;
     let mut cumulative = CumulativeInflateState::default();
 
@@ -841,10 +858,7 @@ fn read_bounded_stream<R: Read>(
 ) -> Result<Vec<u8>, CompressionError> {
     let mut out = Vec::new();
     let mut chunk = [0u8; 8_192];
-    let ratio_cap = wire_len
-        .max(64)
-        .saturating_mul(budget.max_expansion_ratio)
-        .min(budget.max_output_bytes);
+    let ratio_cap = effective_ratio_cap(wire_len, budget);
     loop {
         let n = reader
             .read(&mut chunk)
@@ -1083,5 +1097,109 @@ mod tests {
         assert!(decompress_body(&br_bomb, ContentEncoding::Brotli, tight).is_err());
         let zstd_bomb = encode_zstd(&zeros).unwrap();
         assert!(decompress_body(&zstd_bomb, ContentEncoding::Zstd, tight).is_err());
+    }
+
+    #[test]
+    fn omega_net_004_enforces_ratio_cap_on_gzip_zlib_deflate_and_multimember() {
+        let default_budget = DecompressionBudget::default();
+
+        // Positive: small <64B wire payload expanding <= 64 * 128 = 8192 bytes passes.
+        let small = vec![b'Z'; 4_096];
+        let small_gz = encode_gzip(&small).unwrap();
+        assert!(small_gz.len() < 64);
+        assert_eq!(
+            decompress_body(&small_gz, ContentEncoding::Gzip, default_budget).unwrap(),
+            small
+        );
+
+        // Positive: realistic repetitive HTML/JSON well below 128x ratio passes all 3 codecs.
+        let html: String = (0..300)
+            .map(|i| format!("<div><span>Athena benchmark payload row {i:04}</span></div>"))
+            .collect();
+        assert_eq!(
+            decompress_body(
+                &encode_gzip(html.as_bytes()).unwrap(),
+                ContentEncoding::Gzip,
+                default_budget
+            )
+            .unwrap(),
+            html.as_bytes()
+        );
+        assert_eq!(
+            decompress_body(
+                &encode_zlib(html.as_bytes()).unwrap(),
+                ContentEncoding::Deflate,
+                default_budget
+            )
+            .unwrap(),
+            html.as_bytes()
+        );
+        assert_eq!(
+            decompress_body(
+                &encode_raw_deflate(html.as_bytes()).unwrap(),
+                ContentEncoding::Deflate,
+                default_budget
+            )
+            .unwrap(),
+            html.as_bytes()
+        );
+
+        // Negative: 256 KiB of b'A' rejected by ratio_cap (BudgetExceeded) even when max_output_bytes=16 MiB.
+        let bomb = vec![b'A'; 256 * 1024];
+        for (enc, wire) in [
+            (ContentEncoding::Gzip, encode_gzip(&bomb).unwrap()),
+            (ContentEncoding::Deflate, encode_zlib(&bomb).unwrap()),
+            (ContentEncoding::Deflate, encode_raw_deflate(&bomb).unwrap()),
+        ] {
+            let err = decompress_body(&wire, enc, default_budget)
+                .expect_err("256 KiB b'A' bomb must fail ratio cap");
+            assert!(
+                matches!(err, CompressionError::BudgetExceeded(_)),
+                "expected BudgetExceeded for {enc:?}, got {err:?}"
+            );
+        }
+
+        // Negative: cumulative multi-member GZIP ratio cap cannot be bypassed by resetting output per member.
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        let mut m1_payload = Vec::with_capacity(20_256);
+        for _ in 0..256 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            m1_payload.push((x & 0xFF) as u8);
+        }
+        m1_payload.extend(std::iter::repeat_n(b'A', 20_000));
+        let m2_payload = vec![b'B'; 45_000];
+        let m1_wire = encode_gzip(&m1_payload).unwrap();
+        let m2_wire = encode_gzip(&m2_payload).unwrap();
+        let mut combined = Vec::with_capacity(m1_wire.len() + m2_wire.len());
+        combined.extend_from_slice(&m1_wire);
+        combined.extend_from_slice(&m2_wire);
+        let total_cap = effective_ratio_cap(combined.len(), default_budget);
+        let m1_cap = effective_ratio_cap(m1_wire.len(), default_budget);
+        assert!(
+            m1_payload.len() <= m1_cap,
+            "member 1 alone must stay within 128x"
+        );
+        assert!(
+            m2_payload.len() <= total_cap,
+            "member 2 alone must fit total_cap to test cumulative accounting"
+        );
+        assert!(
+            m1_payload.len() + m2_payload.len() > total_cap,
+            "combined output must exceed cumulative total_cap"
+        );
+        let err = decompress_body(&combined, ContentEncoding::Gzip, default_budget)
+            .expect_err("cumulative multi-member GZIP expansion must fail");
+        assert!(matches!(err, CompressionError::BudgetExceeded(_)));
+
+        // Negative: mod-31 0x78 0x01 raw-deflate bomb must reject with BudgetExceeded (no fallback bypass).
+        let mut mod31_bomb = Vec::with_capacity(bomb.len() + 16);
+        mod31_bomb.extend_from_slice(&[0x78, 0x01, 0x00, 0xFE, 0xFF, bomb[0]]);
+        mod31_bomb.extend_from_slice(&encode_raw_deflate(&bomb[1..]).unwrap());
+        assert!(looks_like_zlib_header(&mod31_bomb));
+        let err = decompress_body(&mod31_bomb, ContentEncoding::Deflate, default_budget)
+            .expect_err("mod-31 raw-deflate bomb must reject");
+        assert!(matches!(err, CompressionError::BudgetExceeded(_)));
     }
 }

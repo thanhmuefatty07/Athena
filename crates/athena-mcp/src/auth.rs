@@ -32,6 +32,7 @@ pub struct AuthConfig {
     pub max_token_age_secs: u64,
     /// Optional validated static bearer token (`>= MIN_AUTH_SECRET_BYTES`), constant-time verified.
     static_bearer_token: Option<String>,
+    revoked_tenants: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, u64>>>,
 }
 
 impl AuthConfig {
@@ -47,6 +48,9 @@ impl AuthConfig {
             secret,
             max_token_age_secs,
             static_bearer_token: None,
+            revoked_tenants: std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
         })
     }
 
@@ -74,6 +78,30 @@ impl AuthConfig {
     #[must_use]
     pub fn static_bearer_token(&self) -> Option<&str> {
         self.static_bearer_token.as_deref()
+    }
+
+    /// Marks `tenant_id` revoked at `revoked_at_unix_s` across all clones (`OMEGA-MCP-001`).
+    pub fn revoke_tenant(&self, tenant_id: impl Into<String>, revoked_at_unix_s: u64) {
+        self.revoked_tenants
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tenant_id.into(), revoked_at_unix_s);
+    }
+
+    /// Returns `true` iff `tenant_id` has been revoked.
+    #[must_use]
+    pub fn is_tenant_revoked(&self, tenant_id: &str) -> bool {
+        self.revoked_tenants
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(tenant_id)
+    }
+
+    /// Non-breaking v2 timestamped tenant-header HMAC helper (`OMEGA-MCP-001`).
+    #[must_use]
+    pub fn sign_tenant_header_timestamped(&self, tenant_id: &str, timestamp_unix_s: u64) -> String {
+        let payload = format!("x-athena-tenant:{tenant_id}:ts:{timestamp_unix_s}");
+        hex_encode(&hmac_sha256(&self.secret, payload.as_bytes()))
     }
 }
 
@@ -236,10 +264,29 @@ pub fn verify_transport_credentials(
                     "Bearer token tenant conflicts with x-athena-tenant header".to_owned(),
                 ));
             }
+            if auth.is_tenant_revoked(&b) {
+                return Err(McpError::Unauthorized(
+                    "tenant credentials revoked".to_owned(),
+                ));
+            }
             Ok(AuthenticatedTenant(b))
         }
-        (Some(b), None) => Ok(AuthenticatedTenant(b)),
-        (None, Some(h)) => Ok(AuthenticatedTenant(h)),
+        (Some(b), None) => {
+            if auth.is_tenant_revoked(&b) {
+                return Err(McpError::Unauthorized(
+                    "tenant credentials revoked".to_owned(),
+                ));
+            }
+            Ok(AuthenticatedTenant(b))
+        }
+        (None, Some(h)) => {
+            if auth.is_tenant_revoked(&h) {
+                return Err(McpError::Unauthorized(
+                    "tenant credentials revoked".to_owned(),
+                ));
+            }
+            Ok(AuthenticatedTenant(h))
+        }
         (None, None) => Err(McpError::Unauthorized(
             "missing transport authentication credentials".to_owned(),
         )),

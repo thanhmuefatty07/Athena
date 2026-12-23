@@ -566,6 +566,7 @@ async fn run_browser_driver_async(
     url: &str,
     out_dir: &Path,
     milestone_lighthouse: bool,
+    proxy_server: Option<std::net::SocketAddr>,
     timeout: Duration,
 ) -> GatewayResult<Value> {
     let out_owned = out_dir.to_path_buf();
@@ -585,6 +586,9 @@ async fn run_browser_driver_async(
         .kill_on_drop(true);
     if milestone_lighthouse {
         cmd.arg("--milestone-lighthouse");
+    }
+    if let Some(proxy_addr) = proxy_server {
+        cmd.arg("--proxy-server").arg(proxy_addr.to_string());
     }
     #[cfg(unix)]
     {
@@ -1131,15 +1135,42 @@ async fn execute_qa_run_for_tenant(
                 iter_temp_dir_guard = EphemeralDirGuard::new(Some(base_out));
             }
             let lighthouse = req.milestone_lighthouse && iter_idx == max_iterations;
+            if req.milestone_lighthouse && state.is_some() {
+                return Err(GatewayError::InvalidRequest(
+                    "milestoneLighthouse is unsupported on live gateway runs while SSRF proxy isolation is active"
+                        .to_owned(),
+                ));
+            }
+
+            let ssrf_proxy = if let Some(gw_state) = state {
+                let proxy = crate::tier2_cdp::EphemeralSsrfProxy::start(
+                    gw_state.engine.ssrf_policy().clone(),
+                    std::collections::HashSet::new(),
+                    gw_state.engine.acquirer(),
+                    std::sync::Arc::new(athena_net::ip_policy::BoundedDnsCache::default()),
+                    std::sync::Arc::new(crate::tier2_cdp::Tier2ProxyTelemetry::default()),
+                    std::sync::Arc::new(crate::tier2_cdp::Tier2ProxyTelemetry::default()),
+                    gw_state.engine.budget().max_html_bytes.max(64 * 1024),
+                    tokio::time::Instant::now() + BROWSER_DRIVER_TIMEOUT + Duration::from_secs(5),
+                )
+                .await?;
+                Some(proxy)
+            } else {
+                None
+            };
+            let proxy_addr = ssrf_proxy.as_ref().map(|p| p.addr());
 
             let capture_val = run_browser_driver_async(
                 driver_path,
                 &target_url,
                 &iter_out,
                 lighthouse,
+                proxy_addr,
                 BROWSER_DRIVER_TIMEOUT,
             )
-            .await?;
+            .await;
+            drop(ssrf_proxy);
+            let capture_val = capture_val?;
 
             let axe_cs = capture_val
                 .pointer("/a11y/critical_serious_count")
@@ -1149,10 +1180,53 @@ async fn execute_qa_run_for_tenant(
                 .pointer("/shifts/cls")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
-            let overflow_px = capture_val
+            let mut overflow_px = capture_val
                 .pointer("/shifts/overflow_375px/overflowPx")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            if let Some(matrix) = capture_val
+                .pointer("/shifts/matrix")
+                .and_then(Value::as_array)
+            {
+                for entry in matrix {
+                    let px = entry.get("overflowPx").and_then(Value::as_u64).unwrap_or(0);
+                    if px > overflow_px {
+                        overflow_px = px;
+                    }
+                }
+            }
+            if let Some(shots) = capture_val.get("screenshots").and_then(Value::as_array) {
+                let mut seen_pairs: u8 = 0;
+                for shot in shots {
+                    let vp = shot.get("viewport").and_then(Value::as_str).unwrap_or("");
+                    let th = shot.get("theme").and_then(Value::as_str).unwrap_or("");
+                    let dpr = shot.get("dpr").and_then(Value::as_f64).unwrap_or(0.0);
+                    if dpr >= 2.0 {
+                        let bit = match (vp, th) {
+                            ("375x812", "light") => 1u8 << 0,
+                            ("375x812", "dark") => 1u8 << 1,
+                            ("768x1024", "light") => 1u8 << 2,
+                            ("768x1024", "dark") => 1u8 << 3,
+                            ("1280x800", "light") => 1u8 << 4,
+                            ("1280x800", "dark") => 1u8 << 5,
+                            ("1440x900", "light") => 1u8 << 6,
+                            ("1440x900", "dark") => 1u8 << 7,
+                            _ => 0,
+                        };
+                        seen_pairs |= bit;
+                    }
+                }
+                if seen_pairs != 0xFF {
+                    blocking_reasons.push(format!(
+                        "viewport matrix incomplete or below 2x DPR (mask={seen_pairs:#04x}, expected=0xff)"
+                    ));
+                }
+            } else {
+                blocking_reasons.push(
+                    "browser capture missing required screenshots array for 4x2@2x viewport matrix"
+                        .to_owned(),
+                );
+            }
             let console_errs = capture_val
                 .get("console_error_count")
                 .and_then(Value::as_u64)

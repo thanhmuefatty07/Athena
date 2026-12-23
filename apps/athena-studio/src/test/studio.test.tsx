@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { A2UI_PRESET_VALID, A2UI_PRESET_XSS_ATTACK } from '../lib/demo-data';
-import { validateA2uiSurfaceMessages } from '../lib/a2ui';
+import { ALLOWED_A2UI_COMPONENTS, validateA2uiSurfaceMessages } from '../lib/a2ui';
 import { A2uiRenderer } from '../components/A2uiRenderer';
 import { SkillsGateView } from '../components/views/SkillsGateView';
 import { ScrambleTelemetryTag } from '../components/craft/ScrambleTelemetryTag';
@@ -22,11 +22,13 @@ import {
 } from '../components/art/DotMatrixIcons';
 import { App } from '../App';
 import { VisualQaView } from '../components/views/VisualQaView';
+import { DesignTokensView } from '../components/views/DesignTokensView';
 import {
   createProbeDiffPair,
   fetchGatewayHealth,
   isTauriDesktopRuntime,
   runDesignDiff,
+  runQaStaticCheck,
 } from '../lib/gateway';
 
 describe('Athena Blueprint Studio', () => {
@@ -752,6 +754,231 @@ describe('Athena Blueprint Studio', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
+  });
+
+  it('wave6 honest QA failure: never fakes passed=true or demo ledger when /v2/qa/run fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockRejectedValue(new Error('ECONNREFUSED')),
+    );
+    const res = await runQaStaticCheck('<main><h1>Test</h1></main>');
+    expect(res.data.success).toBe(false);
+    expect(res.data.passed).toBe(false);
+    expect(res.data.gatewayOffline).toBe(true);
+    expect(res.data.ledgerEntry).toBeUndefined();
+    expect(res.data.blockingReasons?.length).toBeGreaterThan(0);
+  });
+
+  it('wave6 VisualQaView surfaces honest offline/error banner when audit succeeds but QA fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/v2/design/audit')) {
+          return {
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+              success: true,
+              summary: { error_count: 0, warning_count: 0, total_diagnostics: 0 },
+              scorecard: { composite_score: 98, categories: {} },
+              diagnostics: [],
+            }),
+          };
+        }
+        return {
+          ok: false,
+          status: 503,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ success: false, error: { code: 'UNAVAILABLE', message: 'qa down' } }),
+        };
+      }),
+    );
+    const modeSpy = vi.fn();
+    render(<VisualQaView theme="light" onModeDetected={modeSpy} />);
+    fireEvent.click(screen.getByRole('button', { name: /Run Audit \+ Critic/i }));
+    expect(await screen.findByText(/qa verification failed|gateway offline/i)).toBeInTheDocument();
+    expect(modeSpy).toHaveBeenCalledWith('demo');
+  });
+
+  it('wave6 DesignTokensView renders real backend SearchHit fields (record_index, subtitle, stack_name)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/v2/design/kb')) {
+          return {
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+              success: true,
+              phase: 'phase2',
+              query: 'telemetry',
+              counts: { styles: 1, palettes: 1, typography: 1, ui_reasoning: 1, ux_guidelines: 1, icons: 1, charts: 1, products: 1, landing_patterns: 1, stacks: 1, total_records: 10 },
+              hits: [
+                {
+                  category: 'styles',
+                  record_index: 42,
+                  title: 'Swiss Telemetry Grid',
+                  subtitle: 'High-contrast 1px hairline blueprint',
+                  stack_name: 'react-vite',
+                  score: 11.25,
+                },
+              ],
+              bundle: {
+                style_id: 'swiss',
+                style_name: 'Swiss Telemetry Grid',
+                palette_product: 'Infra',
+                font_pairing_name: 'IBM Plex Sans',
+                tokens_json: '{}',
+                tailwind_css: '',
+                design_md: '# Swiss',
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ success: false, gatewayOffline: true }),
+        };
+      }),
+    );
+    render(<DesignTokensView />);
+    fireEvent.click(screen.getByRole('button', { name: /query|search|synthesize/i }));
+    expect(await screen.findByText(/High-contrast 1px hairline blueprint/i)).toBeInTheDocument();
+    expect(screen.getByText(/react-vite/i)).toBeInTheDocument();
+  });
+
+  it('wave6 A2UI 20-widget parity accepts all 20 widgets and rejects legacy __defineGetter__', () => {
+    const twenty = [
+      'AudioPlayer', 'Badge', 'Button', 'Card', 'CheckBox', 'Code', 'Column',
+      'DateTimeInput', 'Divider', 'Icon', 'Image', 'List', 'Modal',
+      'MultipleChoice', 'Row', 'Slider', 'Tabs', 'Text', 'TextField', 'Video',
+    ];
+    expect(ALLOWED_A2UI_COMPONENTS.size).toBe(20);
+    for (const w of twenty) {
+      expect(ALLOWED_A2UI_COMPONENTS.has(w as never)).toBe(true);
+    }
+    const msgs = [
+      {
+        surfaceUpdate: {
+          surfaceId: 's-all',
+          components: [
+            { id: 'root', component: { Column: { children: { explicitList: twenty.map((_, i) => `c${i}`) } } } },
+            ...twenty.map((t, i) => ({
+              id: `c${i}`,
+              component: { [t]: t === 'Image' ? { url: 'https://example.org/a.png', alt: 'ok' } : { text: t, label: t } },
+            })),
+          ],
+        },
+      },
+      { beginRendering: { surfaceId: 's-all', root: 'root' } },
+    ];
+    const ok = validateA2uiSurfaceMessages(msgs);
+    expect(ok.valid).toBe(true);
+    expect(ok.rejections).toHaveLength(0);
+
+    const bad = validateA2uiSurfaceMessages([
+      {
+        dataModelUpdate: {
+          surfaceId: 's-bad',
+          contents: [{ key: '__defineGetter__', valueString: 'x' }],
+        },
+      },
+    ]);
+    expect(bad.valid).toBe(false);
+  });
+
+  it('rev3 blocks backslash URLs, onClick2, and allows unchecking pre-checked CheckBox', async () => {
+    const bs = validateA2uiSurfaceMessages([
+      {
+        surfaceUpdate: {
+          surfaceId: 's-bs',
+          components: [
+            { id: 'root', component: { Button: { label: 'go', url: '/\\evil.example/x' } } },
+          ],
+        },
+      },
+      { beginRendering: { surfaceId: 's-bs', root: 'root' } },
+    ]);
+    expect(bs.valid).toBe(false);
+
+    const bs2 = validateA2uiSurfaceMessages([
+      {
+        surfaceUpdate: {
+          surfaceId: 's-bs2',
+          components: [
+            { id: 'root', component: { Button: { label: 'go', url: '\\\\evil.example/x' } } },
+          ],
+        },
+      },
+      { beginRendering: { surfaceId: 's-bs2', root: 'root' } },
+    ]);
+    expect(bs2.valid).toBe(false);
+
+    const oc2 = validateA2uiSurfaceMessages([
+      {
+        dataModelUpdate: {
+          surfaceId: 's-oc2',
+          contents: [{ key: 'onClick2', valueString: 'alert(1)' }],
+        },
+      },
+    ]);
+    expect(oc2.valid).toBe(false);
+
+    const cbMessages = [
+      {
+        surfaceUpdate: {
+          surfaceId: 's-cb',
+          components: [
+            { id: 'cb1', component: { CheckBox: { label: 'Accept terms', checked: true } } },
+          ],
+        },
+      },
+      { beginRendering: { surfaceId: 's-cb', root: 'cb1' } },
+    ];
+    expect(validateA2uiSurfaceMessages(cbMessages).valid).toBe(true);
+    const { getByRole } = render(<A2uiRenderer messages={cbMessages} />);
+    const cb = getByRole('checkbox', { name: 'Accept terms' }) as HTMLInputElement;
+    expect(cb.checked).toBe(true);
+    fireEvent.click(cb);
+    expect(cb.checked).toBe(false);
+    fireEvent.click(cb);
+    expect(cb.checked).toBe(true);
+  });
+
+  it('hardens Tauri WebView CSP with strict navigation directives and loopback restricted to connect-src', () => {
+    const confPath = path.join(process.cwd(), 'src-tauri', 'tauri.conf.json');
+    const conf = JSON.parse(fs.readFileSync(confPath, 'utf8')) as {
+      app?: { security?: { csp?: string } };
+    };
+    const csp = conf.app?.security?.csp ?? '';
+    expect(csp.length).toBeGreaterThan(0);
+
+    const directives = new Map<string, string>();
+    for (const raw of csp.split(';')) {
+      const part = raw.trim();
+      if (!part) continue;
+      const spaceIdx = part.indexOf(' ');
+      const name = spaceIdx === -1 ? part : part.slice(0, spaceIdx);
+      const value = spaceIdx === -1 ? '' : part.slice(spaceIdx + 1).trim();
+      directives.set(name, value);
+    }
+
+    expect(directives.get('default-src')).toBe("'self'");
+    expect(directives.get('connect-src')).toContain('http://127.0.0.1:*');
+    expect(directives.get('connect-src')).toContain('ws://127.0.0.1:*');
+    expect(directives.get('script-src')).toBe("'self'");
+    expect(directives.get('object-src')).toBe("'none'");
+    expect(directives.get('base-uri')).toBe("'none'");
+    expect(directives.get('form-action')).toBe("'none'");
+    expect(directives.get('frame-ancestors')).toBe("'none'");
+
+    for (const restricted of ['default-src', 'script-src', 'frame-src', 'img-src', 'font-src']) {
+      expect(directives.get(restricted) ?? '').not.toContain('http://127.0.0.1:*');
+      expect(directives.get(restricted) ?? '').not.toContain('ws://127.0.0.1:*');
     }
   });
 });

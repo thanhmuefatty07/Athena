@@ -200,3 +200,120 @@ async fn adversarial_traps_five_of_five_contained() {
     assert_eq!(report.passed_count(), 5);
     assert!(report.all_passed());
 }
+
+#[test]
+fn src_sandbox_002_canonical_id_blocks_path_traversal() {
+    let key =
+        athena_sandbox::CacheKey::with_metadata(b"wasm-bytes", "../../evil\0ver", "../target");
+    let cid = key.canonical_id();
+    assert!(
+        !cid.contains(".."),
+        "canonical_id must not contain '..': {cid:?}"
+    );
+    assert!(
+        !cid.contains('/'),
+        "canonical_id must not contain '/': {cid:?}"
+    );
+    assert!(
+        !cid.contains('\\'),
+        "canonical_id must not contain '\\': {cid:?}"
+    );
+    assert!(
+        !cid.contains('\0'),
+        "canonical_id must not contain NUL: {cid:?}"
+    );
+    assert!(
+        !cid.starts_with('.'),
+        "canonical_id must not start with '.': {cid:?}"
+    );
+}
+
+#[test]
+fn src_sandbox_003_rejects_oversized_wasm_pre_compile() {
+    let engine = SandboxEngine::new(SandboxConfig::default()).expect("engine");
+    let oversized = vec![0u8; athena_sandbox::DEFAULT_MAX_WASM_BYTES + 1];
+    let err = match engine.load_component(&oversized) {
+        Ok(_) => panic!("oversized wasm (>16 MiB) must be rejected pre-compile"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, athena_sandbox::SandboxError::Compilation(_)),
+        "expected Compilation error, got {err:?}"
+    );
+}
+
+#[test]
+fn src_sandbox_003_rejects_invalid_fuel_and_epoch_limits() {
+    let engine = SandboxEngine::new(SandboxConfig::default()).expect("engine");
+    let base = athena_sandbox::ExecutionLimits::from(engine.config());
+    assert!(engine.new_store(base).is_ok());
+
+    for bad in [
+        athena_sandbox::ExecutionLimits { fuel: 0, ..base },
+        athena_sandbox::ExecutionLimits {
+            fuel: u64::MAX,
+            ..base
+        },
+        athena_sandbox::ExecutionLimits {
+            epoch_ticks: 0,
+            ..base
+        },
+        athena_sandbox::ExecutionLimits {
+            epoch_ticks: u64::MAX,
+            ..base
+        },
+    ] {
+        let err = match engine.new_store(bad) {
+            Ok(_) => panic!("invalid limits {bad:?} must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, athena_sandbox::SandboxError::Config(_)),
+            "expected Config error for {bad:?}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn src_sandbox_003_rejects_oversized_batch_docs_and_bytes() {
+    let engine = SandboxEngine::new(SandboxConfig::default()).expect("engine");
+    let runtime = ToonFilterRuntime::new(engine).expect("runtime");
+    let tiny = DocInput {
+        id: "d".to_owned(),
+        title: "t".to_owned(),
+        url: "https://example.org".to_owned(),
+        raw_bytes: 16,
+        score: 0.9,
+        text: "hello".to_owned(),
+    };
+
+    let many: Vec<DocInput> = std::iter::repeat_n(tiny.clone(), 10_000).collect();
+    let err = runtime
+        .filter_batch(&many, ToonFilterOptions::default())
+        .await
+        .expect_err("10_000-doc batch must be rejected");
+    assert!(matches!(err, athena_sandbox::SandboxError::Config(_)));
+
+    let huge_raw = DocInput {
+        raw_bytes: (athena_sandbox::MAX_TOON_BATCH_BYTES as u64) + 1,
+        ..tiny
+    };
+    let err = runtime
+        .filter_batch(&[huge_raw], ToonFilterOptions::default())
+        .await
+        .expect_err("oversized raw_bytes batch must be rejected");
+    assert!(matches!(err, athena_sandbox::SandboxError::Config(_)));
+}
+
+#[test]
+fn src_sandbox_003_trap_message_with_memory_word_returns_guest_trap() {
+    let engine = SandboxEngine::new(SandboxConfig::default()).expect("engine");
+    let limits = athena_sandbox::ExecutionLimits::from(engine.config());
+    let store = engine.new_store(limits).expect("store");
+    let fake_err = wasmtime::format_err!("out of memory joke in guest panic");
+    let classified = SandboxEngine::classify_error(fake_err, &store, limits);
+    assert!(
+        matches!(classified, athena_sandbox::SandboxError::GuestTrap(_)),
+        "arbitrary 'memory' text must classify as GuestTrap, got {classified:?}"
+    );
+}

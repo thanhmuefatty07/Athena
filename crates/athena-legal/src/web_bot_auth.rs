@@ -153,9 +153,14 @@ pub fn sign_rfc9421_web_bot_auth(
     nonce: &str,
 ) -> Vec<(String, String)> {
     let expires = created.saturating_add(ttl_s);
+    let safe_nonce: String = nonce
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+' | '/'))
+        .take(128)
+        .collect();
     let keyid = jwk_thumbprint_ed25519(&signing_key.verifying_key());
     let sig_params = format!(
-        "(\"@authority\" \"@target-uri\" \"signature-agent\");created={created};expires={expires};keyid=\"{keyid}\";nonce=\"{nonce}\";tag=\"web-bot-auth\""
+        "(\"@authority\" \"@target-uri\" \"signature-agent\");created={created};expires={expires};keyid=\"{keyid}\";nonce=\"{safe_nonce}\";tag=\"web-bot-auth\""
     );
     let sig_base = format!(
         "\"@authority\": {authority}\n\"@target-uri\": {target_uri}\n\"signature-agent\": \"{signature_agent_url}\"\n\"@signature-params\": {sig_params}"

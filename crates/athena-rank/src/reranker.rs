@@ -271,8 +271,13 @@ impl L05HybridReranker {
             return Vec::new();
         }
 
-        let (q_terms, q_map) =
-            extract_query_terms(request.query, self.config.max_query_terms, false);
+        let (q_terms, q_map) = extract_query_terms(
+            request.query,
+            self.config
+                .max_query_terms
+                .min(crate::text::MAX_QUERY_TERMS_HARD),
+            false,
+        );
         if q_terms.is_empty() {
             return Vec::new();
         }

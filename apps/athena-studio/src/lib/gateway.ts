@@ -205,7 +205,7 @@ export async function runAgUiStream(
     return 'demo';
   }
 
-  const endpoints = ['/v2/ag-ui/stream', '/v2/ag-ui/run'];
+  const endpoints = ['/v2/ag-ui/stream'];
   for (const endpoint of endpoints) {
     try {
       const probe = await fetch(endpoint, {
@@ -497,12 +497,11 @@ export async function runQaStaticCheck(html: string): Promise<{ mode: GatewayMod
   return {
     mode: 'demo',
     data: {
-      success: true,
+      success: false,
       gatewayOffline: true,
-      passed: true,
-      iterationsRun: 1,
-      blockingReasons: [],
-      ledgerEntry: DEMO_QA_LEDGER.entries?.[3],
+      passed: false,
+      iterationsRun: 0,
+      blockingReasons: ['QA verification failed — gateway offline or /v2/qa/run unavailable'],
     },
   };
 }

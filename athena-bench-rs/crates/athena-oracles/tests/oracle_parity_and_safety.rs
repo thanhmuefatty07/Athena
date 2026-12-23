@@ -771,3 +771,264 @@ fn end_to_end_parquet_parallel_scoring_roundtrip_passes_ledger_verification() {
     );
     assert_eq!(ledger.files_scanned, 3);
 }
+
+#[test]
+fn wave1_a2_nq_blank_line_formatting_sensitivity() {
+    let prov = PlaneProvenance::new(
+        "wave1-nq-lines",
+        "plane1_mac_m1_pro",
+        "arm64",
+        "5e72b0a65e7d1514938bde82cd242f273f3491d3",
+        "[MEASURE]",
+        "2026-12-21T12:00:00Z",
+    )
+    .expect("prov");
+
+    let meta = serde_json::json!({
+        "question": "What is the capital of France?",
+        "short_answers": ["Paris"],
+    });
+    let raw = b"<html><p>Paris is the capital.</p></html>".to_vec();
+    let doc = DocRecord {
+        provenance: prov.clone(),
+        doc_id: "nq_blank_001".into(),
+        corpus: "nq_full".into(),
+        split: "dev".into(),
+        psu_etld1: "wiki.example".into(),
+        url: "https://wiki.example/france".into(),
+        script_family: "Latin".into(),
+        declared_charset: "utf-8".into(),
+        detected_charset: "utf-8".into(),
+        blake3_hex: blake3::hash(&raw).to_hex().to_string(),
+        minhash_band_sig: 7,
+        raw_byte_len: raw.len() as u64,
+        truncated: false,
+        raw_html_bytes: raw,
+        gold_text: None,
+        metadata_json: meta.to_string(),
+    };
+
+    let mut lines = vec!["Paris is the capital city of France in Western Europe.".to_owned()];
+    for i in 0..40usize {
+        lines.push(format!(
+            "Background paragraph {i} describes historical geography trade routes rivers bridges museums parks and civic institutions across northern provinces."
+        ));
+    }
+    let double_nl = lines.join("\n\n");
+    let single_nl = lines.join("\n");
+
+    let mk_out = |cid: &str, txt: String| ContenderOutput {
+        provenance: prov.clone(),
+        doc_id: doc.doc_id.clone(),
+        corpus: doc.corpus.clone(),
+        split: doc.split.clone(),
+        psu_etld1: doc.psu_etld1.clone(),
+        subsystem: "extraction".into(),
+        contender_id: cid.into(),
+        runtime_kind: "rust_inproc".into(),
+        status: "OK".into(),
+        output_blake3_hex: blake3::hash(txt.as_bytes()).to_hex().to_string(),
+        bytes_in: doc.raw_byte_len,
+        bytes_out: txt.len() as u64,
+        tokens_o200k: 650,
+        worker_cpu_us: 10.0,
+        wall_us: 10.0,
+        peak_rss_bytes: 1_048_576,
+        extracted_text: txt,
+        error_detail: None,
+    };
+
+    let rows = athena_oracles::score_contender_outputs_parallel(
+        std::slice::from_ref(&doc),
+        &[
+            mk_out("double_nl", double_nl),
+            mk_out("single_nl", single_nl),
+        ],
+        &ScoreConfig::default(),
+    )
+    .expect("score nq variants");
+
+    let hit = |cid: &str| {
+        rows.iter()
+            .find(|r| r.contender_id == cid && r.metric_id == "nq_token_bounded_hit_at_5")
+            .expect("hit row")
+            .value
+    };
+    let f1 = |cid: &str| {
+        rows.iter()
+            .find(|r| r.contender_id == cid && r.metric_id == "nq_short_f1_at_5")
+            .expect("f1 row")
+            .value
+    };
+
+    assert_close(hit("double_nl"), 1.0, "double_nl.hit");
+    assert!(f1("double_nl") > 0.0, "double_nl.f1 must be > 0");
+    assert_close(
+        hit("single_nl"),
+        1.0,
+        "single_nl.hit must not collapse to 0.0 when blank lines are single newlines",
+    );
+    assert!(
+        f1("single_nl") > 0.0,
+        "single_nl.f1 must not collapse to 0.0 when blank lines are single newlines"
+    );
+}
+
+#[test]
+fn wave1_a1_code_treesitter_oracle_parquet_stats_roundtrip() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let plane_dir = tmp.path().join("plane1");
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&plane_dir).expect("mkdir plane1");
+
+    let prov = PlaneProvenance::new(
+        "wave1-code-rt",
+        "plane1_mac_m1_pro",
+        "arm64",
+        "5e72b0a65e7d1514938bde82cd242f273f3491d3",
+        "[MEASURE]",
+        "2026-12-21T12:00:00Z",
+    )
+    .expect("prov");
+
+    let mut docs = Vec::new();
+    let mut outputs = Vec::new();
+    for i in 0..20usize {
+        let doc_id = format!("code_py_{i:02}");
+        let psu = format!("repo_{i:02}.example");
+        let raw = format!("def fn_{i}(x):\n    return x + {i}\n").into_bytes();
+        docs.push(DocRecord {
+            provenance: prov.clone(),
+            doc_id: doc_id.clone(),
+            corpus: "wmb_code_full".into(),
+            split: "dev".into(),
+            psu_etld1: psu.clone(),
+            url: format!("https://repo_{i:02}.example/file.py"),
+            script_family: "Latin".into(),
+            declared_charset: "utf-8".into(),
+            detected_charset: "utf-8".into(),
+            blake3_hex: blake3::hash(&raw).to_hex().to_string(),
+            minhash_band_sig: i as u64,
+            raw_byte_len: raw.len() as u64,
+            truncated: false,
+            raw_html_bytes: raw,
+            gold_text: None,
+            metadata_json: serde_json::json!({ "lang": "python" }).to_string(),
+        });
+        let good = format!("def fn_{i}(x):\n    return x + {i}\n");
+        let bad = if i < 16 {
+            format!("def fn_{i}(x:\n    return x +\n")
+        } else {
+            good.clone()
+        };
+        for (cid, txt) in [("arm_a_broken", bad), ("arm_b_valid", good)] {
+            outputs.push(ContenderOutput {
+                provenance: prov.clone(),
+                doc_id: doc_id.clone(),
+                corpus: "wmb_code_full".into(),
+                split: "dev".into(),
+                psu_etld1: psu.clone(),
+                subsystem: "extraction".into(),
+                contender_id: cid.into(),
+                runtime_kind: "rust_inproc".into(),
+                status: "OK".into(),
+                output_blake3_hex: blake3::hash(txt.as_bytes()).to_hex().to_string(),
+                bytes_in: 32,
+                bytes_out: txt.len() as u64,
+                tokens_o200k: 12,
+                worker_cpu_us: 10.0,
+                wall_us: 10.0,
+                peak_rss_bytes: 1_048_576,
+                extracted_text: txt,
+                error_detail: None,
+            });
+        }
+    }
+
+    let docs_path = tmp.path().join("docs.parquet");
+    let mut dw = TelemetryWriter::create(&docs_path, TableKind::DocRecords).expect("dw");
+    dw.append_rows(&docs).expect("append docs");
+    dw.finish().expect("finish docs");
+
+    let outs_path = tmp.path().join("outputs.parquet");
+    let mut ow = TelemetryWriter::create(&outs_path, TableKind::ContenderOutputs).expect("ow");
+    ow.append_rows(&outputs).expect("append outputs");
+    ow.finish().expect("finish outputs");
+
+    let scores_path = plane_dir.join("oracle_scores.parquet");
+    let receipt = score_parquet_shards(
+        &[docs_path],
+        &[outs_path],
+        &scores_path,
+        &ScoreConfig::default(),
+    )
+    .expect("score code shards");
+    assert_eq!(receipt.rows_emitted, 40);
+
+    let exe_name = if cfg!(windows) {
+        "athena-stats.exe"
+    } else {
+        "athena-stats"
+    };
+    let stats_bin = std::env::var_os("CARGO_BIN_EXE_athena-stats")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent()?.parent().map(|d| d.join(exe_name)))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| {
+            let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
+            Path::new(&target_dir).join("debug").join(exe_name)
+        });
+    assert!(
+        stats_bin.is_file(),
+        "expected built athena-stats binary at {}",
+        stats_bin.display()
+    );
+
+    let telemetry_only = tmp.path().join("telemetry");
+    std::fs::create_dir_all(telemetry_only.join("plane1")).expect("mkdir telemetry/plane1");
+    std::fs::copy(
+        &scores_path,
+        telemetry_only.join("plane1/oracle_scores.parquet"),
+    )
+    .expect("copy scores");
+
+    let status = std::process::Command::new(&stats_bin)
+        .args([
+            "analyze",
+            "--telemetry-dir",
+            telemetry_only.to_str().expect("utf8"),
+            "--out-dir",
+            out_dir.to_str().expect("utf8"),
+            "--baseline",
+            "arm_a_broken",
+            "--draws",
+            "2000",
+            "--seed",
+            "20261221",
+        ])
+        .status()
+        .expect("run athena-stats analyze");
+    assert!(status.success(), "athena-stats analyze failed");
+
+    let summary_text =
+        std::fs::read_to_string(out_dir.join("stats_summary_v6.json")).expect("read summary.json");
+    let summary: serde_json::Value =
+        serde_json::from_str(&summary_text).expect("parse summary.json");
+    let metric =
+        &summary["confirmations_by_contender"]["arm_b_valid"]["metrics"]["code_zero_error_closure"];
+    let delta = metric["regret_delta"].as_f64().expect("regret_delta");
+    let decision = metric["decision"].as_str().expect("decision");
+    assert!(
+        delta < -0.5,
+        "higher zero-error closure (1.0 vs 0.2) must yield favorable negative oriented delta, got {delta}"
+    );
+    assert_ne!(
+        decision, "REJECT",
+        "valid code improving zero-error closure must never REJECT"
+    );
+    assert_eq!(metric["orientation_sign"].as_i64(), Some(-1));
+}

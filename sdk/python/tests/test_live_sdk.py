@@ -329,6 +329,52 @@ class TestAthenaPythonSdkLive(unittest.TestCase):
             client.search("athena omega")
         self.assertEqual(search_err.exception.status_code, 501)
 
+    def test_wave6_b1_vietnamese_unicode_and_multitier_table(self) -> None:
+        client = AthenaClient(
+            self.base_url, hmac_secret=self.hmac_secret, tenant_id="py-b1-vi"
+        )
+        # Decomposed NFD Vietnamese ("phở", "điện toán") + multi-tier table
+        html = (
+            "<html><body><h1>Báo cáo điện toán đám mây</h1>"
+            "<p>Món phở Hà Nội chuẩn vị: pho\u031b\u0309 và đie\u0323\u0302n toa\u0301n.</p>"
+            "<table><thead>"
+            "<tr><th rowspan='2'>Khu vực</th><th colspan='2'>Độ trễ</th></tr>"
+            "<tr><th>p50</th><th>p95</th></tr>"
+            "</thead><tbody>"
+            "<tr><td>Hà Nội</td><td>12.5 ms</td><td>24.0 ms</td></tr>"
+            "</tbody></table></body></html>"
+        )
+        schema = {
+            "type": "object",
+            "properties": {
+                "Khu vực": {"type": "string"},
+                "Độ trễ > p50": {"type": "string"},
+            },
+            "required": ["Khu vực"],
+        }
+        res = client.extract(
+            html=html,
+            base_url="https://docs.example.org/vi-b1",
+            formats=["markdown", "toon"],
+            schema=schema,
+            extraction_mode="deterministic",
+            only_main_content=False,
+        )
+        self.assertTrue(res["success"])
+        data = res["data"]
+        md = data["markdown"]
+        self.assertIn("điện toán", md)
+        self.assertIn("phở", md)
+        self.assertIn("Hà Nội", md)
+        self.assertIn("12.5 ms", md)
+        self.assertTrue(data.get("schema_valid"), f"schema_valid false: {data.get('validation_errors')}")
+        extracted = data.get("extracted") or {}
+        self.assertEqual(extracted.get("Khu vực"), "Hà Nội")
+        self.assertIn("12.5 ms", str(extracted.get("Độ trễ > p50", "")))
+        toon = data.get("toon") or ""
+        self.assertIn("phở", toon)
+        self.assertIn("điện toán", toon)
+
 
 if __name__ == "__main__":
     unittest.main()

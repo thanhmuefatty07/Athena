@@ -2,10 +2,11 @@
 
 use crate::budget::{DocsBudget, ParseDeadline};
 use crate::error::{DocsError, DocsResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 const RATIO_CHECK_MIN_UNCOMPRESSED_BYTES: usize = 64 * 1024;
+const XML_SNIFF_HEAD_BYTES: usize = 64;
 
 /// Rejects zip-slip traversal paths (`..`, leading `/`/`\`, Windows drive prefixes, NUL/control).
 pub fn validate_zip_entry_name(name: &str) -> DocsResult<()> {
@@ -96,6 +97,7 @@ fn validate_and_optionally_cache_zip(
     let mut scratch = [0u8; 16 * 1024];
     let archive_compressed_floor = bytes.len().max(1);
     let mut entry_names = Vec::with_capacity(entry_count);
+    let mut seen_norm_names: HashSet<String> = HashSet::with_capacity(entry_count);
     let mut xml_cache: HashMap<String, Vec<u8>> = HashMap::new();
 
     for idx in 0..entry_count {
@@ -115,6 +117,13 @@ fn validate_and_optionally_cache_zip(
                     detail: format!("invalid UTF-8 ZIP entry name #{idx}: {e}"),
                 })?;
         validate_zip_entry_name(&name)?;
+        let norm_key = normalize_zip_lookup_key(&name);
+        if !seen_norm_names.insert(norm_key.clone()) {
+            return Err(DocsError::MalformedDocument {
+                format,
+                detail: format!("duplicate normalized ZIP entry `{name}`"),
+            });
+        }
 
         let declared_size = entry.size();
         if declared_size > budget.max_zip_entry_bytes as u64 {
@@ -136,11 +145,13 @@ fn validate_and_optionally_cache_zip(
             .saturating_sub(total_uncompressed);
         let entry_limit = budget.max_zip_entry_bytes.min(rem_total);
         let is_xml = is_xml_entry_name(&name);
-        let scan_xxe = check_xml_xxe && is_xml;
+        let mut xml_sniffed = is_xml;
+        let mut scan_xxe = check_xml_xxe && is_xml;
         let retain_buf = cache_xml_entries && is_xml;
 
         let mut reader = entry.take(entry_limit as u64 + 1);
         let mut entry_bytes = 0usize;
+        let mut sniff_head = Vec::<u8>::new();
         let mut xxe_tail = Vec::<u8>::new();
         let mut retained = if retain_buf {
             Vec::with_capacity(usize::try_from(declared_size).unwrap_or(0).min(64 * 1024))
@@ -158,6 +169,23 @@ fn validate_and_optionally_cache_zip(
                 })?;
             if n == 0 {
                 break;
+            }
+            if !xml_sniffed {
+                let need = XML_SNIFF_HEAD_BYTES.saturating_sub(sniff_head.len());
+                let take = n.min(need);
+                let prior_len = sniff_head.len();
+                sniff_head.extend_from_slice(&scratch[..take]);
+                if check_xml_xxe && sniff_xml_bytes(&sniff_head) {
+                    xml_sniffed = true;
+                    scan_xxe = true;
+                    if prior_len > 0 {
+                        check_xxe_chunk(&mut xxe_tail, &sniff_head[..prior_len], &name)?;
+                    }
+                    sniff_head.clear();
+                } else if sniff_head.len() >= XML_SNIFF_HEAD_BYTES {
+                    xml_sniffed = true;
+                    sniff_head.clear();
+                }
             }
             entry_bytes = entry_bytes.saturating_add(n);
             total_uncompressed = total_uncompressed.saturating_add(n);
@@ -211,8 +239,7 @@ fn validate_and_optionally_cache_zip(
         }
 
         if retain_buf {
-            let key = normalize_zip_lookup_key(&name);
-            xml_cache.insert(key, retained);
+            xml_cache.insert(norm_key, retained);
         }
         entry_names.push(name);
     }
@@ -224,9 +251,46 @@ fn validate_and_optionally_cache_zip(
 }
 
 fn normalize_zip_lookup_key(name: &str) -> String {
-    name.trim_start_matches(['/', '\\'])
-        .replace('\\', "/")
-        .to_ascii_lowercase()
+    let mut out = String::with_capacity(name.len());
+    for seg in name.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&seg.to_ascii_lowercase());
+    }
+    if !out.is_empty() && name.ends_with(['/', '\\']) {
+        out.push('/');
+    }
+    out
+}
+
+fn sniff_xml_bytes(head: &[u8]) -> bool {
+    if head.starts_with(b"\xFF\xFE") {
+        let mut rest = &head[2..];
+        while let [a, b, tail @ ..] = rest
+            && matches!((*a, *b), (b' ', 0) | (b'\t', 0) | (b'\r', 0) | (b'\n', 0))
+        {
+            rest = tail;
+        }
+        return rest.starts_with(b"<\0");
+    }
+    if head.starts_with(b"\xFE\xFF") {
+        let mut rest = &head[2..];
+        while let [a, b, tail @ ..] = rest
+            && matches!((*a, *b), (0, b' ') | (0, b'\t') | (0, b'\r') | (0, b'\n'))
+        {
+            rest = tail;
+        }
+        return rest.starts_with(b"\0<");
+    }
+    let stripped = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let trimmed = stripped.trim_ascii_start();
+    (trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"<?xml"))
+        || (trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(b"<!doctype"))
+        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(b"<!entity"))
 }
 
 /// Single-pass validated ZIP archive caching `.xml`/`.rels` payloads in memory (strictly bounded
@@ -293,7 +357,36 @@ impl<'a> SafeZipArchive<'a> {
         }
     }
 
+    /// Reads an XML entry using ASCII case-insensitive path matching, serving cached `.xml`/`.rels`
+    /// payloads directly and running streaming DTD/XXE inspection on non-cached targets (e.g.
+    /// custom-extension relationship targets such as `.dat`).
+    pub(crate) fn read_entry_xml_optional_ci(&mut self, name: &str) -> DocsResult<Option<Vec<u8>>> {
+        self.deadline.check(self.format)?;
+        validate_zip_entry_name(name)?;
+        let key = normalize_zip_lookup_key(name);
+        if let Some(cached) = self.xml_cache.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let exact_name = self
+            .entry_names
+            .iter()
+            .find(|n| normalize_zip_lookup_key(n) == key)
+            .cloned();
+        match exact_name {
+            Some(actual) => self.read_entry_optional_inner(&actual, true),
+            None => Ok(None),
+        }
+    }
+
     pub fn read_entry_optional(&mut self, name: &str) -> DocsResult<Option<Vec<u8>>> {
+        self.read_entry_optional_inner(name, false)
+    }
+
+    fn read_entry_optional_inner(
+        &mut self,
+        name: &str,
+        scan_xxe: bool,
+    ) -> DocsResult<Option<Vec<u8>>> {
         self.deadline.check(self.format)?;
         validate_zip_entry_name(name)?;
         let key = normalize_zip_lookup_key(name);
@@ -323,6 +416,7 @@ impl<'a> SafeZipArchive<'a> {
 
         let mut reader = entry.take(entry_limit as u64 + 1);
         let mut out = Vec::new();
+        let mut xxe_tail = Vec::<u8>::new();
         let mut chunk = [0u8; 16 * 1024];
 
         loop {
@@ -352,6 +446,9 @@ impl<'a> SafeZipArchive<'a> {
                         self.budget.max_zip_total_bytes
                     ),
                 });
+            }
+            if scan_xxe {
+                check_xxe_chunk(&mut xxe_tail, &chunk[..n], name)?;
             }
             out.extend_from_slice(&chunk[..n]);
             if out.len() >= RATIO_CHECK_MIN_UNCOMPRESSED_BYTES
@@ -490,4 +587,72 @@ fn extract_xml_encoding_hint(bytes: &[u8]) -> Option<String> {
     let rest = &after[1..];
     let end = rest.find(quote)?;
     Some(rest[..end].trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_zip_lookup_key_collapses_interior_dots_and_slashes() {
+        assert_eq!(
+            normalize_zip_lookup_key("word/document.xml"),
+            "word/document.xml"
+        );
+        assert_eq!(
+            normalize_zip_lookup_key("word/./document.xml"),
+            "word/document.xml"
+        );
+        assert_eq!(
+            normalize_zip_lookup_key("word//document.xml"),
+            "word/document.xml"
+        );
+        assert_eq!(
+            normalize_zip_lookup_key("./WORD\\./sub//a.XML"),
+            "word/sub/a.xml"
+        );
+        assert_eq!(normalize_zip_lookup_key("word/"), "word/");
+        assert_ne!(
+            normalize_zip_lookup_key("word/"),
+            normalize_zip_lookup_key("word")
+        );
+    }
+
+    #[test]
+    fn buffered_xml_sniff_detects_split_prefix_chunks() {
+        let chunks = [
+            b"<?".as_slice(),
+            b"xml version=\"1.0\"?><!ENTITY xxe SYSTEM \"file:///etc/passwd\">".as_slice(),
+        ];
+        let mut sniff_head = Vec::new();
+        let mut xxe_tail = Vec::new();
+        let mut xml_sniffed = false;
+        let mut scan_xxe = false;
+        let mut rejected = false;
+        for chunk in chunks {
+            if !xml_sniffed {
+                let need = XML_SNIFF_HEAD_BYTES.saturating_sub(sniff_head.len());
+                let prior_len = sniff_head.len();
+                sniff_head.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                if sniff_xml_bytes(&sniff_head) {
+                    xml_sniffed = true;
+                    scan_xxe = true;
+                    if prior_len > 0
+                        && check_xxe_chunk(&mut xxe_tail, &sniff_head[..prior_len], "blob.dat")
+                            .is_err()
+                    {
+                        rejected = true;
+                    }
+                    sniff_head.clear();
+                } else if sniff_head.len() >= XML_SNIFF_HEAD_BYTES {
+                    xml_sniffed = true;
+                    sniff_head.clear();
+                }
+            }
+            if scan_xxe && check_xxe_chunk(&mut xxe_tail, chunk, "blob.dat").is_err() {
+                rejected = true;
+            }
+        }
+        assert!(scan_xxe && rejected, "split XML prefix XXE must be caught");
+    }
 }

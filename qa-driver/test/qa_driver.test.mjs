@@ -171,12 +171,21 @@ test('live loopback 4x2 browser capture detects low contrast + 375px overflow wi
     assert.equal(report.screenshot_count, 8);
     assert.equal(report.screenshots.length, 8);
 
-    const retinaLight = report.screenshots.find(
-      (s) => s.viewport === '2880x1800' && s.theme === 'light',
-    );
-    assert.ok(retinaLight, 'missing 2880x1800 light screenshot');
-    assert.equal(retinaLight.pixel_width, 2880);
-    assert.equal(retinaLight.pixel_height, 1800);
+    for (const [name, pw, ph] of [
+      ['375x812', 750, 1624],
+      ['768x1024', 1536, 2048],
+      ['1280x800', 2560, 1600],
+      ['1440x900', 2880, 1800],
+    ]) {
+      for (const theme of ['light', 'dark']) {
+        const shot = report.screenshots.find((s) => s.viewport === name && s.theme === theme);
+        assert.ok(shot, `missing ${name} ${theme} screenshot`);
+        assert.equal(shot.dpr, 2);
+        assert.equal(shot.pixel_width, pw);
+        assert.equal(shot.pixel_height, ph);
+      }
+    }
+    assert.equal(report.shifts.matrix.length, 8);
 
     for (const shot of report.screenshots) {
       assert.ok(fs.existsSync(shot.path), `missing PNG ${shot.path}`);
@@ -199,6 +208,54 @@ test('live loopback 4x2 browser capture detects low contrast + 375px overflow wi
 
     // Must leave 0 lingering spawned Chrome/agent-browser processes
     assert.deepEqual(report.teardown.lingering_spawned_pids, []);
+    assert.equal(report.teardown.lingering_count, 0);
+  } finally {
+    srv.closeAllConnections?.();
+    srv.close();
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('capturePage rejects non-loopback proxyServer before launching browser', async () => {
+  await assert.rejects(
+    () => capturePage({ url: 'http://127.0.0.1:9/', proxyServer: 'evil.example.com:8080' }),
+    /Invalid --proxy-server/i,
+  );
+  await assert.rejects(
+    () => capturePage({ url: 'http://127.0.0.1:9/', proxyServer: '127.0.0.1:0' }),
+    /Invalid --proxy-server/i,
+  );
+  await assert.rejects(
+    () => capturePage({ url: 'http://127.0.0.1:9/', proxyServer: '127.0.0.1:70000' }),
+    /Invalid --proxy-server/i,
+  );
+});
+
+test('capturePage catches horizontal overflow occurring ONLY in 375x812 dark mode', async () => {
+  const darkOnlyOverflowHtml = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Dark Overflow</title>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  .box { width: 100%; }
+  @media (prefers-color-scheme: dark) {
+    .box { width: 520px; }
+  }
+</style></head>
+<body><main><div class="box">Mobile dark overflow probe</div></main></body></html>`;
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
+    res.end(darkOnlyOverflowHtml);
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'athena-qa-dark-'));
+  try {
+    const report = await capturePage({ url: `http://127.0.0.1:${srv.address().port}/`, outDir });
+    const dark375 = report.shifts.matrix.find((m) => m.viewport === '375x812' && m.theme === 'dark');
+    const light375 = report.shifts.matrix.find((m) => m.viewport === '375x812' && m.theme === 'light');
+    assert.equal(light375.hasOverflow, false);
+    assert.equal(dark375.hasOverflow, true);
+    assert.ok(report.shifts.overflow_375px.overflowPx >= 100);
+    assert.ok(report.shifts.max_overflow_px >= 100);
     assert.equal(report.teardown.lingering_count, 0);
   } finally {
     srv.closeAllConnections?.();

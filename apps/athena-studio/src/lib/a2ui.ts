@@ -1,36 +1,56 @@
 export const ALLOWED_A2UI_COMPONENTS = new Set([
-  'Column',
-  'Row',
-  'Card',
-  'Text',
+  'AudioPlayer',
+  'Badge',
   'Button',
+  'Card',
+  'CheckBox',
+  'Code',
+  'Column',
+  'DateTimeInput',
+  'Divider',
+  'Icon',
   'Image',
   'List',
+  'Modal',
+  'MultipleChoice',
+  'Row',
+  'Slider',
   'Tabs',
+  'Text',
   'TextField',
-  'Badge',
-  'Code',
-  'Divider',
+  'Video',
 ] as const);
 
 export type AllowedA2uiComponentName =
-  | 'Column'
-  | 'Row'
-  | 'Card'
-  | 'Text'
+  | 'AudioPlayer'
+  | 'Badge'
   | 'Button'
+  | 'Card'
+  | 'CheckBox'
+  | 'Code'
+  | 'Column'
+  | 'DateTimeInput'
+  | 'Divider'
+  | 'Icon'
   | 'Image'
   | 'List'
+  | 'Modal'
+  | 'MultipleChoice'
+  | 'Row'
+  | 'Slider'
   | 'Tabs'
+  | 'Text'
   | 'TextField'
-  | 'Badge'
-  | 'Code'
-  | 'Divider';
+  | 'Video';
 
 const FORBIDDEN_KEYS = new Set([
   '__proto__',
   'constructor',
   'prototype',
+  '__definegetter__',
+  '__definesetter__',
+  '__lookupgetter__',
+  '__lookupsetter__',
   'dangerouslysetinnerhtml',
   'innerhtml',
   'outerhtml',
@@ -131,13 +151,23 @@ function scanValueForSecurity(
 
   if (value && typeof value === 'object') {
     const rec = value as Record<string, unknown>;
+    if (
+      inDataModel &&
+      typeof rec.key === 'string' &&
+      (FORBIDDEN_KEYS.has(rec.key.toLowerCase()) || /^on[a-z]/i.test(rec.key))
+    ) {
+      rejections.push({
+        code: 'A2UI_FORBIDDEN_KEY',
+        message: `Blocked forbidden dataModelUpdate key "${rec.key}" at ${path}.`,
+      });
+    }
     const entryKeyIsUrl =
       inDataModel &&
       typeof rec.key === 'string' &&
       isUrlOrActionKey(rec.key.toLowerCase());
     for (const key of Object.keys(rec)) {
       const low = key.toLowerCase();
-      if (FORBIDDEN_KEYS.has(low) || /^on[a-z]+$/.test(low)) {
+      if (FORBIDDEN_KEYS.has(low) || /^on[a-z]/.test(low)) {
         rejections.push({
           code: 'A2UI_FORBIDDEN_KEY',
           message: `Blocked forbidden property key "${key}" at ${path}.`,
@@ -157,6 +187,24 @@ function scanValueForSecurity(
       }
     }
   }
+}
+
+function isSafeGeneralUrl(raw: string): boolean {
+  const compact = raw.toLowerCase().replace(/[\s\x00-\x1f\x7f]+/g, '');
+  if (compact.startsWith('\\') || compact.startsWith('/\\') || compact.startsWith('//')) {
+    return false;
+  }
+  if (!compact || compact.startsWith('/') || compact.startsWith('#') || compact.startsWith('?')) {
+    return true;
+  }
+  const delimMatch = compact.search(/[\/\\?#]/);
+  const head = delimMatch === -1 ? compact : compact.slice(0, delimMatch);
+  const colonIdx = head.indexOf(':');
+  if (colonIdx !== -1) {
+    const scheme = head.slice(0, colonIdx);
+    return scheme === 'http' || scheme === 'https';
+  }
+  return true;
 }
 
 export function sanitizeImageSrc(raw: string): string | null {
@@ -322,7 +370,12 @@ export function validateA2uiSurfaceMessages(messages: unknown): A2uiValidationRe
     for (const [propKey, propVal] of Object.entries(comp.props)) {
       if (!isUrlOrActionKey(propKey.toLowerCase())) continue;
       const resolved = resolveA2uiBinding(propVal, dataModel);
-      if (resolved && XSS_PATTERNS.some((pat) => pat.test(resolved))) {
+      const lowKey = propKey.toLowerCase();
+      const isImageSrc = comp.type === 'Image' && (lowKey === 'url' || lowKey === 'src');
+      if (
+        resolved &&
+        (XSS_PATTERNS.some((pat) => pat.test(resolved)) || (!isImageSrc && !isSafeGeneralUrl(resolved)))
+      ) {
         components.delete(id);
         rejections.push({
           code: 'A2UI_XSS_PAYLOAD_REJECTED',

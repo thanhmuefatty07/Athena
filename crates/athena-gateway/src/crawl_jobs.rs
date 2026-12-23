@@ -37,6 +37,7 @@ pub const MAX_CRAWL_CONCURRENCY: usize = 8;
 pub const DEFAULT_CRAWL_CONCURRENCY: usize = 4;
 
 pub const MAX_CRAWL_JOBS: usize = 256;
+pub const DEFAULT_MAX_CRAWL_JOBS_PER_TENANT: usize = 64;
 pub const DEFAULT_CRAWL_JOB_TTL_SECS: u64 = 3_600;
 pub const MAX_CRAWL_STORE_BYTES: usize = 128 * 1024 * 1024;
 
@@ -230,8 +231,10 @@ pub struct AsyncCrawlParams {
 pub struct CrawlJobStoreConfig {
     pub jobs_dir: Option<PathBuf>,
     pub max_jobs: usize,
+    pub max_jobs_per_tenant: Option<usize>,
     pub ttl: Duration,
     pub max_total_bytes: usize,
+    pub max_total_bytes_per_tenant: Option<usize>,
     pub webhook_ssrf_policy: SsrfPolicy,
     pub webhook_timeout: Duration,
     pub default_webhook_secret: Vec<u8>,
@@ -242,8 +245,13 @@ impl std::fmt::Debug for CrawlJobStoreConfig {
         f.debug_struct("CrawlJobStoreConfig")
             .field("jobs_dir", &self.jobs_dir)
             .field("max_jobs", &self.max_jobs)
+            .field("max_jobs_per_tenant", &self.max_jobs_per_tenant)
             .field("ttl", &self.ttl)
             .field("max_total_bytes", &self.max_total_bytes)
+            .field(
+                "max_total_bytes_per_tenant",
+                &self.max_total_bytes_per_tenant,
+            )
             .field("webhook_ssrf_policy", &self.webhook_ssrf_policy)
             .field("webhook_timeout", &self.webhook_timeout)
             .field(
@@ -261,8 +269,10 @@ impl Default for CrawlJobStoreConfig {
         Self {
             jobs_dir: None,
             max_jobs: MAX_CRAWL_JOBS,
+            max_jobs_per_tenant: None,
             ttl: Duration::from_secs(DEFAULT_CRAWL_JOB_TTL_SECS),
             max_total_bytes: MAX_CRAWL_STORE_BYTES,
+            max_total_bytes_per_tenant: None,
             webhook_ssrf_policy: SsrfPolicy::strict(),
             webhook_timeout: Duration::from_millis(DEFAULT_WEBHOOK_TIMEOUT_MS),
             default_webhook_secret: secret.to_vec(),
@@ -375,11 +385,21 @@ pub fn verify_webhook_signature(
 ) -> bool {
     let mut ts: Option<u64> = None;
     let mut sig_v1: Option<&str> = None;
+    let mut saw_t = false;
+    let mut saw_v1 = false;
     for part in header_value.split(',') {
         let trimmed = part.trim();
         if let Some(raw_t) = trimmed.strip_prefix("t=") {
+            if saw_t {
+                return false;
+            }
+            saw_t = true;
             ts = raw_t.parse::<u64>().ok();
         } else if let Some(raw_v1) = trimmed.strip_prefix("v1=") {
+            if saw_v1 {
+                return false;
+            }
+            saw_v1 = true;
             sig_v1 = Some(raw_v1);
         }
     }
@@ -1071,6 +1091,29 @@ impl CrawlJobManager {
     }
 
     #[inline]
+    fn effective_max_jobs_per_tenant(&self) -> usize {
+        let max_jobs = self.config.max_jobs.max(1);
+        match self.config.max_jobs_per_tenant {
+            Some(v) => v.max(1).min(max_jobs),
+            None if max_jobs > 1 => max_jobs
+                .saturating_sub(1)
+                .clamp(1, DEFAULT_MAX_CRAWL_JOBS_PER_TENANT),
+            None => 1,
+        }
+    }
+
+    #[inline]
+    fn effective_max_bytes_per_tenant(&self) -> usize {
+        let max_bytes = self.effective_max_total_bytes();
+        let max_jobs = self.config.max_jobs.max(1);
+        match self.config.max_total_bytes_per_tenant {
+            Some(v) => v.max(1).min(max_bytes),
+            None if max_jobs > 1 => (max_bytes / 2).max(1),
+            None => max_bytes,
+        }
+    }
+
+    #[inline]
     fn effective_ttl_ms(&self) -> u64 {
         u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX)
     }
@@ -1240,10 +1283,70 @@ impl CrawlJobManager {
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let evicted = self.sweep_and_evict_locked(&mut guard, approx_bytes, None);
             let max_jobs = self.config.max_jobs.max(1);
             let max_bytes = self.effective_max_total_bytes();
-            let res = if guard.jobs.len() >= max_jobs {
+            let max_tenant_jobs = self.effective_max_jobs_per_tenant();
+            let max_tenant_bytes = self.effective_max_bytes_per_tenant();
+            let mut evicted = Vec::new();
+
+            // Check & evict ONLY the calling tenant's terminal jobs first in O(N) so a
+            // quota-exceeded tenant cannot evict other tenants' jobs before receiving 413.
+            let (mut tenant_jobs, mut tenant_bytes) = guard
+                .jobs
+                .values()
+                .filter(|rec| rec.job.tenant_id == tenant_id)
+                .fold((0usize, 0usize), |(c, b), rec| {
+                    (c + 1, b.saturating_add(rec.approx_bytes))
+                });
+            if tenant_jobs >= max_tenant_jobs
+                || tenant_bytes.saturating_add(approx_bytes) > max_tenant_bytes
+            {
+                let mut tenant_victims = Vec::new();
+                for vid in &guard.order {
+                    if tenant_jobs < max_tenant_jobs
+                        && tenant_bytes.saturating_add(approx_bytes) <= max_tenant_bytes
+                    {
+                        break;
+                    }
+                    if let Some(rec) = guard.jobs.get(vid)
+                        && rec.job.tenant_id == tenant_id
+                        && rec.job.status.is_terminal()
+                    {
+                        tenant_jobs = tenant_jobs.saturating_sub(1);
+                        tenant_bytes = tenant_bytes.saturating_sub(rec.approx_bytes);
+                        tenant_victims.push(vid.clone());
+                    }
+                }
+                if !tenant_victims.is_empty() {
+                    let victim_set: std::collections::HashSet<String> =
+                        tenant_victims.iter().cloned().collect();
+                    for vid in tenant_victims {
+                        if let Some(removed) = guard.jobs.remove(&vid) {
+                            guard.total_bytes =
+                                guard.total_bytes.saturating_sub(removed.approx_bytes);
+                            evicted.push(vid);
+                        }
+                    }
+                    guard.order.retain(|x| !victim_set.contains(x));
+                }
+            }
+
+            let res = if tenant_jobs >= max_tenant_jobs {
+                Err(GatewayError::PayloadTooLarge(format!(
+                    "crawl job per-tenant capacity ({max_tenant_jobs} jobs) reached"
+                )))
+            } else if tenant_bytes.saturating_add(approx_bytes) > max_tenant_bytes {
+                Err(GatewayError::PayloadTooLarge(format!(
+                    "crawl job per-tenant byte capacity ({max_tenant_bytes} bytes) exhausted"
+                )))
+            } else {
+                evicted.extend(self.sweep_and_evict_locked(&mut guard, approx_bytes, None));
+                Ok(())
+            };
+
+            let res = if let Err(e) = res {
+                Err(e)
+            } else if guard.jobs.len() >= max_jobs {
                 Err(GatewayError::PayloadTooLarge(format!(
                     "crawl job store at capacity ({} active jobs)",
                     self.config.max_jobs
@@ -1589,23 +1692,36 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_and_normalize_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
+fn percent_decode_once_bytes(input: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(input.len());
+    let mut changed = false;
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+    while i < input.len() {
+        if input[i] == b'%'
+            && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(input[i + 1]), hex_nibble(input[i + 2]))
         {
-            decoded.push((hi << 4) | lo);
+            out.push((hi << 4) | lo);
             i += 3;
+            changed = true;
             continue;
         }
-        decoded.push(bytes[i]);
+        out.push(input[i]);
         i += 1;
     }
-    let decoded_str = String::from_utf8_lossy(&decoded);
+    (out, changed)
+}
+
+fn percent_decode_and_normalize_path(raw: &str) -> String {
+    let mut decoded = raw.as_bytes().to_vec();
+    for _ in 0..3 {
+        let (next, changed) = percent_decode_once_bytes(&decoded);
+        decoded = next;
+        if !changed {
+            break;
+        }
+    }
+    let decoded_str = String::from_utf8_lossy(&decoded).replace('\\', "/");
     let mut stack: Vec<&str> = Vec::new();
     for seg in decoded_str.split('/') {
         match seg {
@@ -1624,20 +1740,55 @@ fn percent_decode_and_normalize_path(raw: &str) -> String {
 }
 
 /// Fail-closed `excludePaths` matcher: blocks if EITHER the raw URL path OR its
-/// percent-decoded, dot-segment-normalized path matches `filter` (preventing `/%61dmin`
-/// or `/%2e%2e/admin` bypasses).
+/// iteratively percent-decoded (up to 3 passes), backslash- and dot-segment-normalized path
+/// matches `filter` (preventing `/%2561dmin`, `/%252e%252e/admin`, `/%5cadmin`, or `/\admin`).
 #[must_use]
 pub(crate) fn path_matches_exclude(raw_path: &str, filter: &str) -> bool {
     if raw_path.starts_with(filter) {
         return true;
     }
-    if raw_path.contains('%') || raw_path.contains("//") || raw_path.contains("/.") {
+    if raw_path.contains('%')
+        || raw_path.contains("//")
+        || raw_path.contains("/.")
+        || raw_path.contains('\\')
+    {
         let normalized = percent_decode_and_normalize_path(raw_path);
         if normalized.starts_with(filter) {
             return true;
         }
     }
     false
+}
+
+/// Aligns root `robots.txt` prefetch error handling with `v2.rs` (`GW-CRAWL-002`):
+/// only `GatewayError::NotFound` maps to allow-all `404`; cross-origin redirects and other
+/// non-SSRF/Forbidden errors fail closed with `503`.
+fn resolve_robots_prefetch_outcome(
+    res: GatewayResult<crate::engine::FetchedPage>,
+    root_url: &Url,
+    root_host: &str,
+) -> Result<RobotsTxtPolicy, String> {
+    match res {
+        Ok(page) => {
+            let same_origin = Url::parse(&page.final_url)
+                .ok()
+                .is_some_and(|u| is_same_host_safe_port(&u, root_url, root_host));
+            if same_origin {
+                let bounded = &page.body[..page.body.len().min(MAX_ROBOTS_BYTES)];
+                Ok(RobotsTxtPolicy::from_http_response(
+                    page.status_code,
+                    bounded,
+                ))
+            } else {
+                Ok(RobotsTxtPolicy::from_http_response(503, b""))
+            }
+        }
+        Err(err @ (GatewayError::SsrfDenied(_) | GatewayError::Forbidden(_))) => {
+            Err(format!("robots.txt fetch denied: {err}"))
+        }
+        Err(GatewayError::NotFound(_)) => Ok(RobotsTxtPolicy::from_http_response(404, b"")),
+        Err(_) => Ok(RobotsTxtPolicy::from_http_response(503, b"")),
+    }
 }
 
 struct RatePermitGuard {
@@ -1778,23 +1929,7 @@ async fn run_async_crawl_job(
             _ = cancel_token.cancelled() => None,
             _ = shutdown_token.cancelled() => None,
             res = engine.fetch_page_raw(robots_url.as_str(), &tenant_id, false) => {
-                match res {
-                    Ok(page) => {
-                        let same_origin = Url::parse(&page.final_url)
-                            .ok()
-                            .is_some_and(|u| is_same_host_safe_port(&u, &root_url, &root_host));
-                        if same_origin {
-                            let bounded = &page.body[..page.body.len().min(MAX_ROBOTS_BYTES)];
-                            Some(Ok(RobotsTxtPolicy::from_http_response(page.status_code, bounded)))
-                        } else {
-                            Some(Ok(RobotsTxtPolicy::from_http_response(404, b"")))
-                        }
-                    }
-                    Err(err @ (GatewayError::SsrfDenied(_) | GatewayError::Forbidden(_))) => {
-                        Some(Err(format!("robots.txt fetch denied: {err}")))
-                    }
-                    Err(_) => Some(Ok(RobotsTxtPolicy::from_http_response(404, b""))),
-                }
+                Some(resolve_robots_prefetch_outcome(res, &root_url, &root_host))
             }
         }
     };
@@ -2279,6 +2414,31 @@ mod tests {
             now + 600,
             300
         ));
+        // GW-WEBHOOK-001: duplicate t= or v1= keys must be rejected fail-closed.
+        let v1_part = sig.split_once(',').expect("comma in signature").1;
+        assert!(!verify_webhook_signature(
+            secret,
+            &format!("t=1,{sig}"),
+            body,
+            now,
+            300
+        ));
+        assert!(!verify_webhook_signature(
+            secret,
+            &format!(
+                "t={now},v1=0000000000000000000000000000000000000000000000000000000000000000,{v1_part}"
+            ),
+            body,
+            now,
+            300
+        ));
+        assert!(!verify_webhook_signature(
+            secret,
+            &format!("{sig},{v1_part}"),
+            body,
+            now,
+            300
+        ));
     }
 
     #[test]
@@ -2584,7 +2744,63 @@ mod tests {
             "/admin"
         ));
         assert!(path_matches_exclude("//admin/secret", "/admin"));
+        // GW-CRAWL-003: multi-pass percent decoding and backslash normalization.
+        assert!(path_matches_exclude("/%2561dmin/secret", "/admin"));
+        assert!(path_matches_exclude("/%252561dmin/secret", "/admin"));
+        assert!(path_matches_exclude("/%252e%252e/admin/x", "/admin"));
+        assert!(path_matches_exclude("/%5cadmin/x", "/admin"));
+        assert!(path_matches_exclude("/\\admin/x", "/admin"));
         assert!(!path_matches_exclude("/public/docs", "/admin"));
+        assert!(!path_matches_exclude("/public/100%25-guide", "/admin"));
+    }
+
+    #[test]
+    fn gw_crawl_002_robots_prefetch_fails_closed_except_not_found() {
+        let root = Url::parse("https://docs.example.org/").unwrap();
+        let host = "docs.example.org";
+
+        let not_found = resolve_robots_prefetch_outcome(
+            Err(GatewayError::NotFound("missing".to_owned())),
+            &root,
+            host,
+        )
+        .expect("404 allows");
+        assert!(not_found.is_allowed("/public"));
+
+        let timeout_err = resolve_robots_prefetch_outcome(
+            Err(GatewayError::Timeout("timed out".to_owned())),
+            &root,
+            host,
+        )
+        .expect("timeout maps to fail-closed 503");
+        assert!(!timeout_err.is_allowed("/public"));
+
+        let cross_origin_page = crate::engine::FetchedPage {
+            final_url: "https://other.example.net/robots.txt".to_owned(),
+            status_code: 200,
+            content_type: "text/plain".to_owned(),
+            body: b"User-agent: *\nAllow: /\n".to_vec(),
+            headers: HashMap::new(),
+            rights_state: "R2_AI_INPUT_RAG_ONLY".to_owned(),
+            from_cache: false,
+            cost_micro_usd: 0,
+            receipt_signed: false,
+            selected_tier: None,
+            provider_id: None,
+            pre_projected: None,
+        };
+        let cross_origin = resolve_robots_prefetch_outcome(Ok(cross_origin_page), &root, host)
+            .expect("cross-origin redirect maps to fail-closed 503");
+        assert!(!cross_origin.is_allowed("/public"));
+
+        assert!(
+            resolve_robots_prefetch_outcome(
+                Err(GatewayError::Forbidden("blocked".to_owned())),
+                &root,
+                host,
+            )
+            .is_err()
+        );
     }
 
     #[test]

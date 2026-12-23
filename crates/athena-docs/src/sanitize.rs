@@ -401,8 +401,16 @@ impl DocumentBuilder {
             return true;
         }
 
+        let md_cost = match compact.to_markdown_with_limit(grounded_budget) {
+            Ok(md) => md.len(),
+            Err(_) => {
+                self.truncated = true;
+                self.record_warning();
+                self.total_output_bytes = self.total_output_bytes.saturating_add(grounded_budget);
+                return false;
+            }
+        };
         self.total_table_cells = self.total_table_cells.saturating_add(compact.cells.len());
-        let md_cost = compact.to_markdown().len();
         self.total_output_bytes = self.total_output_bytes.saturating_add(md_cost);
 
         let mut emitted_any = false;

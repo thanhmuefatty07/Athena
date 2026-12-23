@@ -127,7 +127,13 @@ pub(crate) fn score_bm25f_sparse_raw(
         return Vec::new();
     }
 
-    let (exact_terms, exact_map) = extract_query_terms(query, config.max_query_terms, true);
+    let (exact_terms, exact_map) = extract_query_terms(
+        query,
+        config
+            .max_query_terms
+            .min(crate::text::MAX_QUERY_TERMS_HARD),
+        true,
+    );
     let q_len = exact_terms.len();
     if q_len == 0 {
         return vec![0.0; n_chunks];

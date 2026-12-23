@@ -135,32 +135,99 @@ pub struct AnalyzeSummary {
     pub decision_bundle: ResolvedDecisionBundle,
 }
 
+/// Explicit canonical orientation lookup (`+1` lower-is-better, `-1` higher-is-better).
+/// Returns `None` for unregistered metric IDs so unknown metrics never silently receive a
+/// favorable higher-is-better sign.
+#[must_use]
+pub fn explicit_metric_orientation(metric_id: &str) -> Option<i8> {
+    let lower = metric_id.to_ascii_lowercase();
+    match lower.as_str() {
+        // Higher-is-better quality / closure / retrieval / stability / survival metrics.
+        "code_zero_error_closure"
+        | "code_10lang"
+        | "math_tier1_valid"
+        | "math_tier2_ast_sim"
+        | "teds"
+        | "s_teds"
+        | "grits_top"
+        | "grits_cont"
+        | "merkle_unchanged_block_stability"
+        | "nq_short_f1_at_5"
+        | "nq_token_bounded_hit_at_5"
+        | "full_token_recall"
+        | "uax29_f1"
+        | "wcxb_uax29_f1"
+        | "uax29_precision"
+        | "uax29_recall"
+        | "follower_survival_rate"
+        | "survival_rate"
+        | "hit_at_1"
+        | "hit_at_5"
+        | "ndcg_at_5"
+        | "ndcg_at_10"
+        | "mrr_at_5"
+        | "mrr_at_10"
+        | "recall_at_5"
+        | "recall_at_10"
+        | "i_html_table_cell_f1" => Some(-1),
+        // Lower-is-better cost / latency / memory / leak / bloat / error metrics.
+        "tokens_o200k"
+        | "excess_boilerplate_tokens_o200k"
+        | "boilerplate_tokens_o200k"
+        | "websec_ipi_leak"
+        | "websec_ipi_leak_rate"
+        | "cost_usd_per_task"
+        | "cost_usd_per_1k"
+        | "cpu_us_per_kib"
+        | "peak_rss_bytes"
+        | "peak_heap_bytes"
+        | "bytes_out" => Some(1),
+        _ => {
+            if lower.contains("latency")
+                || lower.contains("us_per_kib")
+                || lower.contains("cpu")
+                || lower.contains("rss")
+                || lower.contains("heap")
+                || lower.contains("memory")
+                || lower.contains("faf")
+                || lower.contains("cost")
+                || lower.contains("usd")
+                || lower.contains("leak")
+                || lower.contains("error")
+                || lower.contains("ece")
+                || lower.contains("loss")
+                || lower.contains("oom")
+                || lower.contains("boilerplate")
+                || lower.contains("excess_token")
+            {
+                Some(1)
+            } else if lower.contains("autuc")
+                || lower.contains("recall")
+                || lower.contains("precision")
+                || lower.contains("f1")
+                || lower.contains("ndcg")
+                || lower.contains("mrr")
+                || lower.contains("teds")
+                || lower.contains("grits")
+                || lower.contains("stability")
+                || lower.contains("survival")
+                || lower.contains("hit_at")
+            {
+                Some(-1)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Infer canonical metric orientation (`+1` lower-is-better, `-1` higher-is-better).
+/// Unknown unregistered metric IDs return `+1` as a fallback only for ad-hoc callers;
+/// [`analyze_telemetry_directory`] uses [`explicit_metric_orientation`] directly so
+/// unregistered metrics mark `ledger_clean = false` and fail closed to `HOLD`.
 #[must_use]
 pub fn infer_metric_orientation(metric_id: &str) -> i8 {
-    let lower = metric_id.to_ascii_lowercase();
-    if lower.contains("latency")
-        || lower.contains("us_per_kib")
-        || lower.contains("cpu")
-        || lower.contains("rss")
-        || lower.contains("heap")
-        || lower.contains("memory")
-        || lower.contains("faf")
-        || lower.contains("cost")
-        || lower.contains("usd")
-        || lower.contains("leak")
-        || lower.contains("error")
-        || lower.contains("ece")
-        || lower.contains("loss")
-        || lower.contains("oom")
-        || lower.contains("boilerplate")
-        || lower == "tokens_o200k"
-        || lower.contains("excess_token")
-    {
-        1
-    } else {
-        -1
-    }
+    explicit_metric_orientation(metric_id).unwrap_or(1)
 }
 
 fn is_security_metric(metric_id: &str) -> bool {
@@ -178,7 +245,7 @@ fn is_adversarial_ipi_corpus(corpus: &str) -> bool {
 /// evidence-driven decision resolution (`core_decisions.json` & `library_decisions.json`).
 pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSummary, StatsError> {
     let ledger_report = verify_cross_plane_ledger(&config.telemetry_dir)?;
-    let ledger_clean = ledger_report.is_clean();
+    let mut ledger_clean = ledger_report.is_clean();
 
     let mut oracle_rows: Vec<OracleScoreRow> = Vec::new();
     let mut timing_rows: Vec<TimingSample> = Vec::new();
@@ -208,15 +275,23 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
     }
 
     // Group OracleScoreRows by contender_id -> (metric_id, doc_id) -> row
+    // Duplicate (contender_id, metric_id, doc_id) keys MUST fail ledger integrity (never silently overwrite).
     let mut contenders_set = BTreeSet::new();
     let mut oracle_by_contender: BTreeMap<String, BTreeMap<(String, String), &OracleScoreRow>> =
         BTreeMap::new();
+    let mut duplicate_oracle_keys = 0usize;
     for row in &oracle_rows {
         contenders_set.insert(row.contender_id.clone());
-        oracle_by_contender
+        let entry = oracle_by_contender
             .entry(row.contender_id.clone())
-            .or_default()
-            .insert((row.metric_id.clone(), row.doc_id.clone()), row);
+            .or_default();
+        let key = (row.metric_id.clone(), row.doc_id.clone());
+        if let std::collections::btree_map::Entry::Vacant(e) = entry.entry(key) {
+            e.insert(row);
+        } else {
+            duplicate_oracle_keys += 1;
+            ledger_clean = false;
+        }
     }
     for row in &timing_rows {
         contenders_set.insert(row.contender_id.clone());
@@ -243,11 +318,22 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
             if cand_id == &config.baseline_id {
                 continue;
             }
+            for key in cand_entries.keys() {
+                if !base_entries.contains_key(key) {
+                    ledger_clean = false;
+                }
+            }
             let mut paired_inputs = Vec::new();
             let mut cart_rows_cand = Vec::new();
 
             for (m_idx, mid) in metrics_set.iter().enumerate() {
-                let sign = infer_metric_orientation(mid);
+                let sign = match explicit_metric_orientation(mid) {
+                    Some(s) => s,
+                    None => {
+                        ledger_clean = false;
+                        1
+                    }
+                };
                 let mut bn = Vec::with_capacity(ordered_docs.len());
                 let mut bd = Vec::with_capacity(ordered_docs.len());
                 let mut cn = Vec::with_capacity(ordered_docs.len());
@@ -255,8 +341,16 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
                 let mut any_pair = false;
 
                 let sec_metric = is_security_metric(mid);
+                let mut unpaired_count = 0usize;
                 for doc_id in &ordered_docs {
                     let key = (mid.clone(), doc_id.clone());
+                    match (base_entries.get(&key), cand_entries.get(&key)) {
+                        (Some(_), None) | (None, Some(_)) => {
+                            unpaired_count += 1;
+                            ledger_clean = false;
+                        }
+                        _ => {}
+                    }
                     if let (Some(br), Some(cr)) = (base_entries.get(&key), cand_entries.get(&key)) {
                         if !sec_metric && is_adversarial_ipi_corpus(&br.corpus) {
                             bn.push(0.0);
@@ -301,6 +395,9 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
                         cn.push(0.0);
                         cd.push(0.0);
                     }
+                }
+                if duplicate_oracle_keys > 0 || unpaired_count > 0 {
+                    ledger_clean = false;
                 }
                 if any_pair {
                     paired_inputs.push(PairedMetricInput {
@@ -347,14 +444,31 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
     // Macroblock analysis over paired TimingSamples grouped by (contender_id, cohort_id)
     let mut timing_base_by_cohort_block: BTreeMap<(String, u64), &TimingSample> = BTreeMap::new();
     let mut timing_cand_groups: BTreeMap<(String, String), Vec<&TimingSample>> = BTreeMap::new();
+    let mut seen_cand_timing_blocks: BTreeSet<(String, String, u64)> = BTreeSet::new();
     for row in &timing_rows {
         if row.contender_id == config.baseline_id {
-            timing_base_by_cohort_block.insert((row.cohort_id.clone(), row.block_idx), row);
+            let tk = (row.cohort_id.clone(), row.block_idx);
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                timing_base_by_cohort_block.entry(tk)
+            {
+                e.insert(row);
+            } else {
+                ledger_clean = false;
+            }
         } else {
-            timing_cand_groups
-                .entry((row.contender_id.clone(), row.cohort_id.clone()))
-                .or_default()
-                .push(row);
+            let ck = (
+                row.contender_id.clone(),
+                row.cohort_id.clone(),
+                row.block_idx,
+            );
+            if !seen_cand_timing_blocks.insert(ck) {
+                ledger_clean = false;
+            } else {
+                timing_cand_groups
+                    .entry((row.contender_id.clone(), row.cohort_id.clone()))
+                    .or_default()
+                    .push(row);
+            }
         }
     }
 
@@ -545,7 +659,13 @@ pub fn analyze_telemetry_directory(config: &AnalyzeConfig) -> Result<AnalyzeSumm
     // - Never broadcast unrelated metrics onto unmeasured decisions (unmeasured stays HOLD!).
     type CandidateRankKey = (u8, u8, u8, usize, i64);
     let mut evidence_by_id = BTreeMap::new();
-    for id in CORE_DECISION_IDS {
+    let all_decision_ids = CORE_DECISION_IDS
+        .iter()
+        .chain(LANGUAGE_PANEL_IDS.iter())
+        .chain(INTERACTION_IDS.iter())
+        .chain(LIBRARY_EDGE_IDS.iter())
+        .copied();
+    for id in all_decision_ids {
         let policy = default_policy_for_id(id);
         let mut best_choice: Option<(CandidateRankKey, DecisionEvidence)> = None;
 

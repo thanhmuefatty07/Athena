@@ -7,6 +7,7 @@ use std::time::Duration;
 
 const DEFAULT_GATEWAY_URL: &str = "http://127.0.0.1:8787";
 const MAX_PATH_BYTES: usize = 2_048;
+const MAX_BEARER_TOKEN_BYTES: usize = 4_096;
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -65,6 +66,48 @@ fn validate_ipc_method(raw: &str) -> Result<&'static str, String> {
     }
 }
 
+fn is_allowed_ipc_namespace(path_only: &str) -> bool {
+    path_only.starts_with("/v2/")
+        || path_only == "/mcp"
+        || path_only.starts_with("/mcp/")
+        || path_only.starts_with("/utcp/")
+        || path_only.starts_with("/.well-known/")
+        || path_only == "/openapi.json"
+        || path_only == "/llms.txt"
+        || path_only == "/auth.md"
+        || path_only == "/healthz"
+}
+
+fn hex_digit_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(input: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < input.len() {
+        if input[i] == b'%'
+            && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) =
+                (hex_digit_value(input[i + 1]), hex_digit_value(input[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            changed = true;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    (out, changed)
+}
+
 fn validate_ipc_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -81,19 +124,38 @@ fn validate_ipc_path(raw: &str) -> Result<String, String> {
         return Err("IPC_PATH_FORBIDDEN: invalid gateway request path".to_owned());
     }
     let path_only = trimmed.split('?').next().unwrap_or(trimmed);
-    let allowed = path_only.starts_with("/v2/")
-        || path_only == "/mcp"
-        || path_only.starts_with("/mcp/")
-        || path_only.starts_with("/utcp/")
-        || path_only.starts_with("/.well-known/")
-        || path_only == "/openapi.json"
-        || path_only == "/llms.txt"
-        || path_only == "/auth.md"
-        || path_only == "/healthz";
-    if !allowed {
+    if !is_allowed_ipc_namespace(path_only) {
         return Err(format!(
             "IPC_PATH_FORBIDDEN: path `{path_only}` is outside Athena gateway namespace"
         ));
+    }
+    let mut decoded = path_only.to_owned();
+    for _ in 0..3 {
+        let (next_bytes, changed) = percent_decode_once(decoded.as_bytes());
+        if !changed {
+            break;
+        }
+        if next_bytes.iter().any(|b| b.is_ascii_control()) {
+            return Err(
+                "IPC_PATH_FORBIDDEN: percent-decoded path contains control characters".to_owned(),
+            );
+        }
+        let next_str = String::from_utf8(next_bytes).map_err(|_| {
+            "IPC_PATH_FORBIDDEN: percent-decoded path contains invalid UTF-8".to_owned()
+        })?;
+        if next_str.starts_with("//")
+            || next_str.contains('\\')
+            || next_str.contains("..")
+            || next_str.contains('#')
+        {
+            return Err("IPC_PATH_FORBIDDEN: invalid percent-decoded gateway path".to_owned());
+        }
+        if !is_allowed_ipc_namespace(&next_str) {
+            return Err(format!(
+                "IPC_PATH_FORBIDDEN: decoded path `{next_str}` is outside Athena gateway namespace"
+            ));
+        }
+        decoded = next_str;
     }
     Ok(trimmed.to_owned())
 }
@@ -425,13 +487,41 @@ fn normalize_uds_params(params: &mut serde_json::Value) {
 }
 
 #[cfg(unix)]
+fn validate_uds_socket_meta(meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(
+            "IPC_UDS_FORBIDDEN: target must be a non-symlink Unix domain socket".to_owned(),
+        );
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(
+            "IPC_UDS_FORBIDDEN: socket permissions must disallow group/other access".to_owned(),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let my_uid = std::fs::metadata("/proc/self")
+            .map_err(|e| format!("IPC_UDS_FORBIDDEN: cannot determine process UID: {e}"))?
+            .uid();
+        if meta.uid() != my_uid {
+            return Err("IPC_UDS_FORBIDDEN: socket owner UID mismatch".to_owned());
+        }
+    }
+    // Non-Linux (macOS) `euid` check is deferred to PR 2 (requires `rustix` dep because
+    // `unsafe_code = "forbid"` forbids `libc::geteuid()` and Cargo.lock is frozen).
+    // The 0600 mode check above applies on all Unix platforms.
+    Ok(())
+}
+
+#[cfg(unix)]
 fn execute_local_uds(
     socket_path: &str,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> Result<GatewayIpcResponse, String> {
-    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
     use std::path::{Component, Path};
 
@@ -452,11 +542,7 @@ fn execute_local_uds(
     verify_no_symlink_ancestors(p)?;
     let meta = std::fs::symlink_metadata(p)
         .map_err(|e| format!("IPC_UDS_UNAVAILABLE: cannot stat socket: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
-        return Err(
-            "IPC_UDS_FORBIDDEN: target must be a non-symlink Unix domain socket".to_owned(),
-        );
-    }
+    validate_uds_socket_meta(&meta)?;
 
     let uds_method = match (method, path.split('?').next().unwrap_or(path)) {
         ("GET", "/v2/health" | "/healthz") => "health",
@@ -575,6 +661,43 @@ fn execute_local_uds(
     Err("IPC_UDS_UNSUPPORTED: Unix domain sockets are unavailable on this platform".to_owned())
 }
 
+fn validate_bearer_token(token: &str) -> Result<(), String> {
+    if contains_ctl(token) {
+        return Err("IPC_AUTH_FORBIDDEN: bearer token contains control characters".to_owned());
+    }
+    if token.len() > MAX_BEARER_TOKEN_BYTES {
+        return Err(format!(
+            "IPC_AUTH_FORBIDDEN: bearer token exceeded {MAX_BEARER_TOKEN_BYTES} byte limit"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the bearer token for a loopback IPC request, binding the `ATHENA_STUDIO_API_TOKEN`
+/// environment fallback strictly to the configured `ATHENA_GATEWAY_URL` (or `DEFAULT_GATEWAY_URL`).
+fn resolve_ipc_bearer_token(
+    request_token: Option<&str>,
+    target: &LoopbackTarget,
+    env_gateway_url: Option<&str>,
+    env_token: Option<&str>,
+) -> Option<String> {
+    if let Some(tok) = request_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(tok.to_owned());
+    }
+    let trusted_raw = env_gateway_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GATEWAY_URL);
+    let trusted_target = parse_loopback_gateway_target(trusted_raw).ok()?;
+    if trusted_target != *target {
+        return None;
+    }
+    env_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// Core fail-closed IPC request executor shared between `#[tauri::command]` and unit tests.
 pub fn execute_gateway_ipc_request(
     request: GatewayIpcRequest,
@@ -623,22 +746,16 @@ pub fn execute_gateway_ipc_request(
     )?;
     let mcp_sid = validate_optional_header("Mcp-Session-Id", request.mcp_session_id.as_deref())?;
 
-    let token = request
-        .bearer_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            std::env::var("ATHENA_STUDIO_API_TOKEN")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        });
-    if let Some(ref tok) = token
-        && contains_ctl(tok)
-    {
-        return Err("IPC_AUTH_FORBIDDEN: bearer token contains control characters".to_owned());
+    let env_gateway_url = std::env::var("ATHENA_GATEWAY_URL").ok();
+    let env_token = std::env::var("ATHENA_STUDIO_API_TOKEN").ok();
+    let token = resolve_ipc_bearer_token(
+        request.bearer_token.as_deref(),
+        &target,
+        env_gateway_url.as_deref(),
+        env_token.as_deref(),
+    );
+    if let Some(ref tok) = token {
+        validate_bearer_token(tok)?;
     }
 
     execute_loopback_http(
@@ -681,10 +798,15 @@ mod tests {
     fn tauri_config_embeds_hardened_csp() {
         let conf: &str = include_str!("../tauri.conf.json");
         assert!(conf.contains("dev.athena.omega.studio"));
+        assert!(conf.contains("default-src 'self';"));
+        assert!(conf.contains("connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*;"));
         assert!(conf.contains("object-src 'none'"));
         assert!(conf.contains("script-src 'self'"));
         assert!(conf.contains("img-src 'self' data: blob:"));
         assert!(conf.contains("style-src 'self' 'unsafe-inline'"));
+        assert!(conf.contains("base-uri 'none'"));
+        assert!(conf.contains("form-action 'none'"));
+        assert!(conf.contains("frame-ancestors 'none'"));
     }
 
     #[test]
@@ -809,6 +931,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_socket_ipc_roundtrip_and_symlink_rejection() {
+        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         let dir = std::env::temp_dir().join(format!("athena-tauri-uds-{}", std::process::id()));
@@ -818,6 +941,8 @@ mod tests {
         let symlink_path = dir.join("link.sock");
 
         let listener = UnixListener::bind(&sock_path).expect("bind uds");
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod uds 0600");
         std::os::unix::fs::symlink(&sock_path, &symlink_path).expect("symlink");
 
         // Symlink MUST be rejected fail-closed
@@ -936,6 +1061,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn uds_rejects_symlink_parent_dir_and_normalizes_camel_case_and_enriches_health() {
+        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         let dir = std::env::temp_dir().join(format!("athena-tauri-uds-adv-{}", std::process::id()));
@@ -946,6 +1072,8 @@ mod tests {
         let sym_dir = dir.join("link_dir");
 
         let listener = UnixListener::bind(&sock_path).expect("bind uds");
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod uds 0600");
         std::os::unix::fs::symlink(&real_sub, &sym_dir).expect("symlink dir");
 
         let blocked = execute_gateway_ipc_request(GatewayIpcRequest {
@@ -1026,6 +1154,159 @@ mod tests {
         srv.join().expect("srv");
         let ej: serde_json::Value = serde_json::from_str(&e.body).unwrap();
         assert_eq!(ej["data"]["markdown"], serde_json::json!("# Ok"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave5c_studio_ipc_001_env_token_bound_strictly_to_trusted_gateway_target() {
+        let default_target =
+            parse_loopback_gateway_target(DEFAULT_GATEWAY_URL).expect("default target");
+        let localhost_default =
+            parse_loopback_gateway_target("http://localhost:8787").expect("localhost default");
+        let attacker_port =
+            parse_loopback_gateway_target("http://127.0.0.1:9999").expect("other port");
+        let ipv6_other = parse_loopback_gateway_target("http://[::1]:8787").expect("ipv6 target");
+        let secret = "athena-studio-secret-token-wave5c";
+
+        // Default trusted target receives env fallback
+        assert_eq!(
+            resolve_ipc_bearer_token(None, &default_target, None, Some(secret)).as_deref(),
+            Some(secret)
+        );
+        // Canonical alias `localhost:8787` resolves to identical `127.0.0.1:8787`
+        assert_eq!(
+            resolve_ipc_bearer_token(None, &localhost_default, None, Some(secret)).as_deref(),
+            Some(secret)
+        );
+        // Overridden loopback port or IPv6 host MUST NOT receive env fallback
+        assert_eq!(
+            resolve_ipc_bearer_token(None, &attacker_port, None, Some(secret)),
+            None
+        );
+        assert_eq!(
+            resolve_ipc_bearer_token(None, &ipv6_other, None, Some(secret)),
+            None
+        );
+        // When ATHENA_GATEWAY_URL points to custom port, ONLY that port gets the env token
+        assert_eq!(
+            resolve_ipc_bearer_token(
+                None,
+                &attacker_port,
+                Some("http://127.0.0.1:9999"),
+                Some(secret)
+            )
+            .as_deref(),
+            Some(secret)
+        );
+        assert_eq!(
+            resolve_ipc_bearer_token(
+                None,
+                &default_target,
+                Some("http://127.0.0.1:9999"),
+                Some(secret)
+            ),
+            None
+        );
+        // Explicit per-request bearer token still wins
+        assert_eq!(
+            resolve_ipc_bearer_token(Some("explicit"), &attacker_port, None, Some(secret))
+                .as_deref(),
+            Some("explicit")
+        );
+    }
+
+    #[test]
+    fn studio_ipc_002_percent_decode_and_bearer_cap() {
+        assert!(validate_ipc_path("/v2/extract").is_ok());
+        assert!(validate_ipc_path("/v2/items/100%25").is_ok());
+        assert!(validate_ipc_path("/v2/%ZZ/ok").is_ok());
+        assert!(validate_ipc_path("/v2/%2").is_ok());
+
+        for bad in [
+            "/v2/%2e%2e/admin",
+            "/v2/%2E%2E/admin",
+            "/v2/%252e%252e/admin",
+            "/v2/%25252e%25252e/admin",
+            "/v2/%5cfoo",
+            "/v2/%255cfoo",
+            "/v2/%00foo",
+            "/v2/%0d%0afoo",
+            "/v2/%23frag",
+        ] {
+            let err = validate_ipc_path(bad).expect_err("encoded traversal/ctl must be rejected");
+            assert!(err.starts_with("IPC_PATH_FORBIDDEN:"), "got: {err}");
+        }
+
+        let valid_64 = "a".repeat(64);
+        assert!(validate_bearer_token(&valid_64).is_ok());
+        let valid_max = "b".repeat(MAX_BEARER_TOKEN_BYTES);
+        assert!(validate_bearer_token(&valid_max).is_ok());
+
+        let too_long = "c".repeat(MAX_BEARER_TOKEN_BYTES + 1);
+        let err = validate_bearer_token(&too_long).expect_err("oversized bearer must fail");
+        assert!(err.starts_with("IPC_AUTH_FORBIDDEN:"), "got: {err}");
+
+        let ipc_err = execute_gateway_ipc_request(GatewayIpcRequest {
+            method: "GET".to_owned(),
+            path: "/v2/health".to_owned(),
+            body: None,
+            accept: None,
+            gateway_url: Some(DEFAULT_GATEWAY_URL.to_owned()),
+            socket_path: None,
+            bearer_token: Some(too_long),
+            mcp_protocol_version: None,
+            mcp_session_id: None,
+        })
+        .expect_err("oversized bearer must fail before connect");
+        assert!(ipc_err.starts_with("IPC_AUTH_FORBIDDEN:"), "got: {ipc_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn studio_ipc_002_uds_rejects_group_or_world_accessible_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir =
+            std::env::temp_dir().join(format!("athena-tauri-uds-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock_path = dir.join("athenad.sock");
+        let _listener = UnixListener::bind(&sock_path).expect("bind uds");
+
+        for bad_mode in [0o666u32, 0o644u32] {
+            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(bad_mode))
+                .expect("chmod bad mode");
+            let meta = std::fs::symlink_metadata(&sock_path).expect("stat");
+            let meta_err =
+                validate_uds_socket_meta(&meta).expect_err("permissive socket must be rejected");
+            assert!(
+                meta_err.starts_with("IPC_UDS_FORBIDDEN:"),
+                "mode {bad_mode:o}: {meta_err}"
+            );
+            let ipc_err = execute_gateway_ipc_request(GatewayIpcRequest {
+                method: "GET".to_owned(),
+                path: "/v2/health".to_owned(),
+                body: None,
+                accept: None,
+                gateway_url: None,
+                socket_path: Some(sock_path.to_string_lossy().into_owned()),
+                bearer_token: None,
+                mcp_protocol_version: None,
+                mcp_session_id: None,
+            })
+            .expect_err("permissive socket IPC must be rejected");
+            assert!(
+                ipc_err.starts_with("IPC_UDS_FORBIDDEN:"),
+                "mode {bad_mode:o}: {ipc_err}"
+            );
+        }
+
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+        let good_meta = std::fs::symlink_metadata(&sock_path).expect("stat 0600");
+        assert!(validate_uds_socket_meta(&good_meta).is_ok());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

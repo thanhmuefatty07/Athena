@@ -23,7 +23,7 @@ Verify all hard security, supply-chain, license, UI-surface, skill-integrity, an
 3. **Phase-A Freeze Verification:**
    - Confirm `git diff --exit-code 61a9cad911a05cdaf593db87ddbfdf2161d37481..HEAD -- src/ results/core-research-cloud-024/ Cargo.toml Cargo.lock` exits `0` with empty diff.
 4. **A2UI Component Allowlist (`/v2/a2ui/surface`):**
-   - Enforce A2UI v0.8 18-component allowlist (`AudioPlayer`, `Button`, `Card`, `CheckBox`, `Column`, `DateTimeInput`, `Divider`, `Icon`, `Image`, `List`, `Modal`, `MultipleChoice`, `Row`, `Slider`, `Tabs`, `Text`, `TextField`, `Video`).
+   - Enforce A2UI v0.8 20-component allowlist (`AudioPlayer`, `Badge`, `Button`, `Card`, `CheckBox`, `Code`, `Column`, `DateTimeInput`, `Divider`, `Icon`, `Image`, `List`, `Modal`, `MultipleChoice`, `Row`, `Slider`, `Tabs`, `Text`, `TextField`, `Video`).
    - Reject prototype-pollution keys (`__proto__`, `constructor`, `dangerouslySetInnerHTML`, `srcdoc`) and injection patterns (`<script`, `<iframe`, `javascript:`, `onerror=`).
 5. **Skill Integrity & Zero-Hook Audit:**
    - Confirm **0 executable hooks** (`hooks/`, `postinstall`, `.sh`, `.ps1`, `.py`, `.cjs`, `.js`, or shell hook YAML frontmatter) in `skills/`.

@@ -627,3 +627,207 @@ fn p0_1_and_p0_2_lexbor_noscript_style_ipi_header_parity_and_10k_wrapper_bomb() 
         .unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn src_lexbor_001_bare_content_type_charset_parity() {
+    let raw = b"<html><body><p>caf\xe9</p></body></html>";
+    let decoded = athena_lexbor_ffi::lexbor_transcode_whatwg_alloc(
+        raw,
+        Some("text/html; charset=iso-8859-1"),
+        64 * 1024,
+    )
+    .expect("transcode iso-8859-1");
+    let text = std::str::from_utf8(decoded.as_bytes()).expect("valid utf8");
+    assert!(
+        text.contains("caf\u{00e9}"),
+        "bare Content-Type charset=iso-8859-1 must decode 0xe9 as é, got: {text:?}"
+    );
+}
+
+#[test]
+fn src_lexbor_001_shift_jis_header_roundtrip() {
+    let raw = b"<html><body><p>\x82\xa0\x82\xa2</p></body></html>";
+    let decoded = athena_lexbor_ffi::lexbor_transcode_whatwg_alloc(
+        raw,
+        Some("text/html; charset=shift_jis"),
+        64 * 1024,
+    )
+    .expect("transcode shift_jis");
+    let text = std::str::from_utf8(decoded.as_bytes()).expect("valid utf8");
+    assert!(
+        text.contains("あい"),
+        "bare Content-Type charset=shift_jis must decode 0x82a0 0x82a2 as あい, got: {text:?}"
+    );
+}
+
+#[test]
+fn src_core_001_lexbor_allows_valid_3x_sjis_and_enforces_post_decode_ceiling() {
+    let lexbor = LexborParserBackend::new();
+    let sjis_halfwidth: Vec<u8> = vec![0xB1; 1024];
+    let opts = ProjectionOptions {
+        budget: ParseBudget {
+            max_html_bytes: 1024,
+            ..ParseBudget::default()
+        },
+        ..ProjectionOptions::default()
+    };
+    let doc = lexbor
+        .parse_bytes_projected(
+            &sjis_halfwidth,
+            Some("text/html; charset=shift_jis"),
+            None,
+            &base(),
+            &opts,
+        )
+        .expect("valid 3x Shift_JIS expansion allowed");
+    assert!(!doc.chunks.is_empty());
+
+    let err = athena_core::parser::check_decoded_html_budget(3073, 1024)
+        .expect_err(">3x expansion must fail closed");
+    assert!(matches!(
+        err,
+        CoreError::BudgetExceeded {
+            resource: "decoded_html_bytes",
+            limit: 3072,
+            observed: 3073,
+        }
+    ));
+}
+
+#[test]
+fn src_lexbor_002_comment_in_url_parens_and_tiny_max_nodes() {
+    let lexbor = LexborParserBackend::new();
+    let opts = ProjectionOptions::default();
+
+    let html = concat!(
+        "<!doctype html><html><body><main>",
+        "<p style=\"background:url('a)b'); color:#111\">VISIBLE_QUOTED</p>",
+        "<p style=\"background:url(/* comment */ bg.png); color:#111\">VISIBLE_COMMENT</p>",
+        "<p style=\"background:url(/* ) */ foo); display:none\">CLOAKED_COMMENT_PAREN</p>",
+        "<p style=\"background:url(/* ) display:none */ bg.png); color:#111\">VISIBLE_FAKE_HIDDEN_IN_COMMENT</p>",
+        "</main></body></html>"
+    );
+    let doc = lexbor.parse_projected(html, &base(), &opts).expect("parse");
+    let md = markdown::render_projected_markdown(&doc);
+    assert!(md.contains("VISIBLE_QUOTED"), "md={md}");
+    assert!(md.contains("VISIBLE_COMMENT"), "md={md}");
+    assert!(!md.contains("CLOAKED_COMMENT_PAREN"), "leaked: {md}");
+    assert!(md.contains("VISIBLE_FAKE_HIDDEN_IN_COMMENT"), "md={md}");
+
+    let tiny = "<b>".repeat(120);
+    let budget = ParseBudget {
+        max_parser_nodes: 16,
+        ..ParseBudget::default()
+    };
+    let err = parse_tree_with_profile(tiny.as_bytes(), &budget, LexborAttrProfile::StageIr)
+        .expect_err("max_nodes=16 must reject 120 <b> tags");
+    assert!(matches!(
+        err,
+        CoreError::BudgetExceeded {
+            resource: "parser_nodes",
+            limit: 16,
+            ..
+        }
+    ));
+    assert_eq!(lexbor_current_live_bytes(), 0);
+}
+
+#[test]
+fn src_lexbor_003_concurrent_8_thread_parse_and_cross_thread_owned_bytes_drop() {
+    let sjis_sample = b"<!doctype html><html><head><meta charset=\"shift_jis\"></head><body><main><p>\x82\xa0\x82\xa2\x82\xa4 <b>broken<table><tr><td>ok</main></body></html>";
+    let malformed = "<div><span><a href=\"/x\">hi<b>unclosed</div>".repeat(4);
+    let lexbor = LexborParserBackend::new();
+    let opts = ProjectionOptions::default();
+
+    let ref_sjis = markdown::render_projected_markdown(
+        &lexbor
+            .parse_bytes_projected(sjis_sample, None, None, &base(), &opts)
+            .expect("ref sjis"),
+    );
+    let ref_mal = markdown::render_projected_markdown(
+        &lexbor
+            .parse_projected(&malformed, &base(), &opts)
+            .expect("ref malformed"),
+    );
+
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel::<(
+        athena_lexbor_ffi::LexborOwnedBytes,
+        std::sync::mpsc::Sender<()>,
+    )>();
+    let dropper = thread::spawn(move || {
+        let mut count = 0usize;
+        for (owned, ack) in rx {
+            assert!(!owned.as_bytes().is_empty());
+            drop(owned);
+            let _ = ack.send(());
+            count += 1;
+        }
+        let _ = lexbor_current_live_bytes();
+        count
+    });
+
+    for tid in 0..8usize {
+        let b = Arc::clone(&barrier);
+        let sender = tx.clone();
+        let mal = malformed.clone();
+        let expected_sjis = ref_sjis.clone();
+        let expected_mal = ref_mal.clone();
+        handles.push(thread::spawn(move || {
+            let backend = LexborParserBackend::new();
+            let opts = ProjectionOptions::default();
+            let tiny_budget = ParseBudget {
+                max_parser_nodes: 16,
+                ..ParseBudget::default()
+            };
+            let bomb = "<b>".repeat(80);
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+            let mut sent_owned = 0usize;
+            b.wait();
+            for iter in 0..250usize {
+                if (iter + tid) % 5 == 0 {
+                    let _ = parse_tree_with_profile(
+                        bomb.as_bytes(),
+                        &tiny_budget,
+                        LexborAttrProfile::StageIr,
+                    );
+                    let owned = athena_lexbor_ffi::lexbor_transcode_whatwg_alloc(
+                        sjis_sample,
+                        Some("text/html; charset=shift_jis"),
+                        64 * 1024,
+                    )
+                    .expect("transcode alloc");
+                    sender
+                        .send((owned, ack_tx.clone()))
+                        .expect("send to dropper");
+                    sent_owned += 1;
+                }
+                let sjis_md = markdown::render_projected_markdown(
+                    &backend
+                        .parse_bytes_projected(sjis_sample, None, None, &base(), &opts)
+                        .expect("thread sjis"),
+                );
+                assert_eq!(sjis_md, expected_sjis);
+
+                let mal_md = markdown::render_projected_markdown(
+                    &backend
+                        .parse_projected(&mal, &base(), &opts)
+                        .expect("thread mal"),
+                );
+                assert_eq!(mal_md, expected_mal);
+            }
+            for _ in 0..sent_owned {
+                ack_rx.recv().expect("remote free ack");
+            }
+            assert_eq!(lexbor_current_live_bytes(), 0);
+        }));
+    }
+    drop(tx);
+    for h in handles {
+        h.join().expect("worker panic");
+    }
+    let dropped = dropper.join().expect("dropper panic");
+    assert_eq!(dropped, 8 * 50);
+    assert_eq!(lexbor_current_live_bytes(), 0);
+}

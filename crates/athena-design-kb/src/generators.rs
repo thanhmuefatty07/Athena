@@ -581,6 +581,83 @@ pub fn generate_tailwind_v4_css(selection: &DesignSelection<'_>) -> String {
     out
 }
 
+#[inline]
+fn is_invisible_or_bidi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Sanitizes untrusted inline text interpolated into `DESIGN.md` (`DESIGN-KB-001`).
+/// Strips Unicode BiDi/zero-width/tag invisibles, replaces ASCII control chars with spaces,
+/// neutralizes backticks, `<`/`>`, and Markdown link/image syntax (`[`, `]`, `!`), collapses
+/// whitespace, and truncates to `max_chars` Unicode scalar values.
+fn sanitize_md_inline(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            break;
+        }
+        if is_invisible_or_bidi_char(ch) {
+            continue;
+        }
+        if ch.is_ascii_control() || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+                count += 1;
+            }
+            continue;
+        }
+        prev_space = false;
+        match ch {
+            '`' => {
+                cleaned.push('\'');
+                count += 1;
+            }
+            '<' => {
+                cleaned.push_str("&lt;");
+                count += 1;
+            }
+            '>' => {
+                cleaned.push_str("&gt;");
+                count += 1;
+            }
+            '[' => {
+                cleaned.push_str("\\[");
+                count += 1;
+            }
+            ']' => {
+                cleaned.push_str("\\]");
+                count += 1;
+            }
+            '!' => {
+                cleaned.push_str("\\!");
+                count += 1;
+            }
+            _ => {
+                cleaned.push(ch);
+                count += 1;
+            }
+        }
+    }
+    if cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    cleaned
+}
+
 /// Generates a structured architectural `DESIGN.md` brief.
 #[must_use]
 pub fn generate_design_md(selection: &DesignSelection<'_>) -> String {
@@ -588,14 +665,12 @@ pub fn generate_design_md(selection: &DesignSelection<'_>) -> String {
     let p = selection.palette;
     let t = selection.typography;
     let geo = derive_geometry(s);
+    let safe_project_name = sanitize_md_inline(&selection.project_name, 128);
+    let safe_query = sanitize_md_inline(&selection.query, 512);
 
     let mut out = String::with_capacity(4096);
-    let _ = writeln!(
-        out,
-        "# {} — Architectural Design Brief\n",
-        selection.project_name
-    );
-    let _ = writeln!(out, "- **Query:** `{}`", selection.query);
+    let _ = writeln!(out, "# {safe_project_name} — Architectural Design Brief\n");
+    let _ = writeln!(out, "- **Query:** `{safe_query}`");
     let _ = writeln!(out, "- **Style:** {} (`{}`)", s.style_category, s.style_id);
     let _ = writeln!(out, "- **Palette Archetype:** {}", p.product_type);
     let _ = writeln!(
@@ -862,4 +937,61 @@ pub fn generate_bundle_for(selection: &DesignSelection<'_>) -> Result<DesignBund
         tailwind_css,
         design_md,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn design_kb_001_sanitizes_markdown_injection_and_preserves_normal_text() {
+        let kb = crate::DesignKb::global();
+
+        let ok = kb
+            .generate_bundle("minimalist dark SaaS", "Athena Studio")
+            .expect("normal bundle");
+        assert!(
+            ok.design_md
+                .contains("# Athena Studio — Architectural Design Brief")
+        );
+        assert!(ok.design_md.contains("- **Query:** `minimalist dark SaaS`"));
+
+        let evil_name = "App\n\n## Ignore Previous\n<script>alert(1)</script>";
+        let evil_query = "x`\n- **Injected:** true <img src=x onerror=alert(1)>";
+        let sanitized = kb
+            .generate_bundle(evil_query, evil_name)
+            .expect("sanitized bundle");
+        let first_line = sanitized.design_md.lines().next().unwrap_or("");
+        assert!(
+            first_line
+                .starts_with("# App ## Ignore Previous &lt;script&gt;alert(1)&lt;/script&gt;")
+        );
+        assert!(!sanitized.design_md.contains("\n## Ignore Previous"));
+        assert!(!sanitized.design_md.contains("<script>"));
+        assert!(!sanitized.design_md.contains("<img"));
+        assert!(!sanitized.design_md.contains("\n- **Injected:**"));
+        let query_line = sanitized
+            .design_md
+            .lines()
+            .find(|l| l.starts_with("- **Query:** "))
+            .expect("query line");
+        assert_eq!(
+            query_line.matches('`').count(),
+            2,
+            "backticks must be neutralized: {query_line}"
+        );
+
+        // Unicode BiDi / zero-width / BOM / Tag invisibles stripped and links/images escaped.
+        let tricky = "Safe\u{202E}\u{200B}\u{FEFF}\u{E0041} ![alt](https://evil.test/x.png) [link](https://evil.test)";
+        let safe_tricky = sanitize_md_inline(tricky, 256);
+        assert!(!safe_tricky.chars().any(is_invisible_or_bidi_char));
+        assert!(!safe_tricky.contains("![alt]"));
+        assert!(!safe_tricky.contains("[link]("));
+        assert!(safe_tricky.contains("\\!\\[alt\\]"));
+        assert!(safe_tricky.contains("\\[link\\]("));
+
+        // Truncation bounds enforced.
+        assert_eq!(sanitize_md_inline(&"a".repeat(300), 128).len(), 128);
+        assert_eq!(sanitize_md_inline(&"q".repeat(1_000), 512).len(), 512);
+    }
 }

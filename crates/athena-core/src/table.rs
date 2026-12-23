@@ -1,3 +1,4 @@
+use crate::error::{CoreError, CoreResult};
 use ahash::{AHashMap, AHashSet};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -400,52 +401,118 @@ impl CompactGroundedTable {
 
     /// Renders a clean GFM pipe-Markdown table expanding spanned cells into grid slots.
     pub fn to_markdown(&self) -> String {
+        self.to_markdown_with_limit(16 * 1024 * 1024)
+            .unwrap_or_default()
+    }
+
+    /// Renders a GFM pipe-Markdown table bounded strictly by `max_bytes`, failing closed with
+    /// [`CoreError::BudgetExceeded`] before allocating a huge grid matrix.
+    pub fn to_markdown_with_limit(&self, max_bytes: usize) -> CoreResult<String> {
         let n_rows = self.rows as usize;
         let n_cols = self.cols as usize;
         if n_rows == 0 || n_cols == 0 || self.cells.is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
-        let mut grid = vec![vec![String::new(); n_cols]; n_rows];
-        for cell in &self.cells {
-            let clean = escape_pipe_markdown_cell(&cell.text);
+        if self.cells.len() >= u32::MAX as usize {
+            return Err(CoreError::BudgetExceeded {
+                resource: "table_markdown_bytes",
+                limit: max_bytes,
+                observed: self.cells.len(),
+            });
+        }
+        let budget_err = |observed: usize| CoreError::BudgetExceeded {
+            resource: "table_markdown_bytes",
+            limit: max_bytes,
+            observed,
+        };
+        let total_slots = n_rows
+            .checked_mul(n_cols)
+            .ok_or_else(|| budget_err(usize::MAX))?;
+        let row_min_bytes = n_cols
+            .checked_mul(3)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| budget_err(usize::MAX))?;
+        let sep_bytes = n_cols
+            .checked_mul(6)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| budget_err(usize::MAX))?;
+        let min_md_bytes = n_rows
+            .checked_mul(row_min_bytes)
+            .and_then(|v| v.checked_add(sep_bytes))
+            .ok_or_else(|| budget_err(usize::MAX))?;
+        if min_md_bytes > max_bytes {
+            return Err(budget_err(min_md_bytes));
+        }
+
+        let mut grid = vec![u32::MAX; total_slots];
+        let mut escaped = Vec::with_capacity(self.cells.len().min(4096));
+        let mut escaped_bytes = 0usize;
+        let escaped_cap = max_bytes.saturating_mul(4).max(64 * 1024);
+        for (cell_idx, cell) in self.cells.iter().enumerate() {
+            let mut clean = escape_pipe_markdown_cell(&cell.text);
+            let trimmed_owned =
+                (clean.trim().len() != clean.len()).then(|| clean.trim().to_owned());
+            if let Some(trimmed) = trimmed_owned {
+                clean = trimmed;
+            }
+            escaped_bytes = escaped_bytes.saturating_add(clean.len());
+            if escaped_bytes > escaped_cap {
+                return Err(budget_err(escaped_bytes));
+            }
+            escaped.push(clean);
+            let cid = cell_idx as u32;
             let r0 = (cell.row as usize).min(n_rows);
             let c0 = (cell.col as usize).min(n_cols);
             let r1 = r0.saturating_add(cell.rowspan.max(1) as usize).min(n_rows);
             let c1 = c0.saturating_add(cell.colspan.max(1) as usize).min(n_cols);
-            for row in &mut grid[r0..r1] {
-                for slot in &mut row[c0..c1] {
-                    if slot.is_empty() {
-                        *slot = clean.clone();
+            for r in r0..r1 {
+                let row_off = r * n_cols;
+                for slot in &mut grid[row_off + c0..row_off + c1] {
+                    if *slot == u32::MAX {
+                        *slot = cid;
                     }
                 }
             }
         }
 
-        let mut out = String::new();
+        let mut out = String::with_capacity(min_md_bytes.min(max_bytes).min(4096));
+        let push_checked = |buf: &mut String, s: &str| -> CoreResult<()> {
+            let next = buf.len().saturating_add(s.len());
+            if next > max_bytes {
+                return Err(budget_err(next));
+            }
+            buf.push_str(s);
+            Ok(())
+        };
+
         if let Some(caption) = &self.caption
             && !caption.trim().is_empty()
         {
-            out.push_str("**");
-            out.push_str(caption.trim());
-            out.push_str("**\n\n");
+            push_checked(&mut out, "**")?;
+            push_checked(&mut out, caption.trim())?;
+            push_checked(&mut out, "**\n\n")?;
         }
-        for (r_idx, row) in grid.iter().enumerate() {
-            out.push('|');
-            for cell in row {
-                out.push(' ');
-                out.push_str(cell.trim());
-                out.push_str(" |");
-            }
-            out.push('\n');
-            if r_idx == 0 {
-                out.push('|');
-                for _ in 0..n_cols {
-                    out.push_str(" --- |");
+        for r_idx in 0..n_rows {
+            push_checked(&mut out, "|")?;
+            let row_off = r_idx * n_cols;
+            for &cid in &grid[row_off..row_off + n_cols] {
+                push_checked(&mut out, " ")?;
+                if cid != u32::MAX {
+                    let cell_txt = escaped[cid as usize].as_str();
+                    push_checked(&mut out, cell_txt)?;
                 }
-                out.push('\n');
+                push_checked(&mut out, " |")?;
+            }
+            push_checked(&mut out, "\n")?;
+            if r_idx == 0 {
+                push_checked(&mut out, "|")?;
+                for _ in 0..n_cols {
+                    push_checked(&mut out, " --- |")?;
+                }
+                push_checked(&mut out, "\n")?;
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -520,6 +587,8 @@ pub fn ground_grid_cells_compact(
         }
     }
 
+    const HEADER_ENTRY_OVERHEAD_BYTES: usize = std::mem::size_of::<String>() + 32;
+    const CELL_ENTRY_OVERHEAD_BYTES: usize = std::mem::size_of::<GroundedCell>();
     let mut dict = HeaderDictionary::new();
     let mut dict_bytes = caption.as_ref().map_or(0, String::len);
     let mut truncated_by_budget = dict_bytes > max_grounded_bytes;
@@ -540,7 +609,8 @@ pub fn ground_grid_cells_compact(
                 continue;
             }
             let already_interned = dict.index.contains_key(trimmed);
-            if !already_interned && dict_bytes.saturating_add(trimmed.len()) > max_grounded_bytes {
+            let hdr_cost = trimmed.len().saturating_add(HEADER_ENTRY_OVERHEAD_BYTES);
+            if !already_interned && dict_bytes.saturating_add(hdr_cost) > max_grounded_bytes {
                 truncated_by_budget = true;
                 continue;
             }
@@ -548,7 +618,7 @@ pub fn ground_grid_cells_compact(
                 continue;
             };
             if !already_interned {
-                dict_bytes = dict_bytes.saturating_add(trimmed.len());
+                dict_bytes = dict_bytes.saturating_add(hdr_cost);
             }
             if cell.is_header {
                 for col_list in col_hdr_rows.iter_mut().take(c1.min(n_cols)).skip(c0) {
@@ -612,6 +682,7 @@ pub fn ground_grid_cells_compact(
         let entry_cost = cell
             .text
             .len()
+            .saturating_add(CELL_ENTRY_OVERHEAD_BYTES)
             .saturating_add((col_header_ids.len() + row_header_ids.len()) * 4);
         if budget_used.saturating_add(entry_cost) > max_grounded_bytes {
             truncated_by_budget = true;
@@ -645,4 +716,159 @@ pub fn ground_grid_cells_compact(
         truncated_by_budget,
     };
     (table, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smallvec::smallvec;
+
+    #[test]
+    fn to_markdown_with_limit_matches_spanned_3x3_table() {
+        let mut table = CompactGroundedTable::new(1, 3, 3);
+        table.caption = Some("Span Matrix".to_owned());
+        table.cells = vec![
+            GroundedCell {
+                cell_id: 0,
+                row: 0,
+                col: 0,
+                rowspan: 2,
+                colspan: 2,
+                is_header: true,
+                text: "A | B".to_owned(),
+                col_header_ids: smallvec![],
+                row_header_ids: smallvec![],
+            },
+            GroundedCell {
+                cell_id: 1,
+                row: 0,
+                col: 2,
+                rowspan: 1,
+                colspan: 1,
+                is_header: true,
+                text: "C".to_owned(),
+                col_header_ids: smallvec![],
+                row_header_ids: smallvec![],
+            },
+            GroundedCell {
+                cell_id: 2,
+                row: 2,
+                col: 0,
+                rowspan: 1,
+                colspan: 3,
+                is_header: false,
+                text: "Footer".to_owned(),
+                col_header_ids: smallvec![],
+                row_header_ids: smallvec![],
+            },
+        ];
+        assert_eq!(
+            table.to_markdown_with_limit(4096).expect("fits"),
+            table.to_markdown()
+        );
+    }
+
+    #[test]
+    fn to_markdown_with_limit_rejects_forged_huge_span_without_oom() {
+        let mut table = CompactGroundedTable::new(2, 20_000, 256);
+        table.cells.push(GroundedCell {
+            cell_id: 0,
+            row: 0,
+            col: 0,
+            rowspan: 20_000,
+            colspan: 256,
+            is_header: false,
+            text: "X".to_owned(),
+            col_header_ids: smallvec![],
+            row_header_ids: smallvec![],
+        });
+        let err = table
+            .to_markdown_with_limit(64 * 1024)
+            .expect_err("forged 20_000x256 table must fail closed");
+        assert!(matches!(
+            err,
+            CoreError::BudgetExceeded {
+                resource: "table_markdown_bytes",
+                limit: 65_536,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn to_markdown_with_limit_caps_100x100_and_overlapping_whitespace_cells() {
+        let big = "A".repeat(100 * 1024);
+        let mut table = CompactGroundedTable::new(3, 100, 100);
+        for i in 0..10u32 {
+            table.cells.push(GroundedCell {
+                cell_id: i,
+                row: 0,
+                col: i as u16,
+                rowspan: 1,
+                colspan: 1,
+                is_header: false,
+                text: big.clone(),
+                col_header_ids: smallvec![],
+                row_header_ids: smallvec![],
+            });
+        }
+        let err = table
+            .to_markdown_with_limit(64 * 1024)
+            .expect_err("100x100 oversized cells must fail closed");
+        assert!(matches!(
+            err,
+            CoreError::BudgetExceeded {
+                resource: "table_markdown_bytes",
+                limit: 65_536,
+                ..
+            }
+        ));
+
+        let padded = format!("   {}   ", "B".repeat(100 * 1024));
+        let mut overlap = CompactGroundedTable::new(4, 2, 2);
+        for i in 0..4u32 {
+            overlap.cells.push(GroundedCell {
+                cell_id: i,
+                row: 0,
+                col: 0,
+                rowspan: 1,
+                colspan: 1,
+                is_header: false,
+                text: padded.clone(),
+                col_header_ids: smallvec![],
+                row_header_ids: smallvec![],
+            });
+        }
+        let err2 = overlap
+            .to_markdown_with_limit(64 * 1024)
+            .expect_err("overlapping whitespace-padded cells must fail closed");
+        assert!(matches!(
+            err2,
+            CoreError::BudgetExceeded {
+                resource: "table_markdown_bytes",
+                limit: 65_536,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ground_grid_charges_struct_overhead_for_tiny_cells() {
+        let rows = vec![Row {
+            group: 1,
+            cells: (0..20)
+                .map(|_| Cell {
+                    text: "x".to_owned(),
+                    rowspan: 1,
+                    colspan: 1,
+                    is_header: false,
+                })
+                .collect(),
+        }];
+        let grid = expand(&rows, 10, 30).expect("expand");
+        let (compact, stats) = ground_grid_cells_compact(0, None, &grid, 256, 4);
+        assert!(stats.truncated_by_budget);
+        assert!(stats.grounded_bytes <= 256);
+        assert!(compact.cells.len() < 20);
+    }
 }

@@ -38,8 +38,10 @@ mod sync {
 
 use sync::{Arc, AtomicU64, AtomicUsize, Mutex, Ordering, PoisonError};
 
-/// Cache-line-aligned wrapper preventing false sharing across adjacent shard mutexes.
-#[repr(align(64))]
+/// Cache-line-aligned wrapper preventing false sharing across adjacent shard mutexes
+/// (64B on x86_64, 128B on ARM64 / Apple Silicon).
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 #[derive(Debug)]
 struct CacheAligned<T>(T);
 
@@ -149,6 +151,8 @@ pub enum FlightError<E> {
     Upstream(E),
     #[error("upstream flight task panicked")]
     TaskPanicked,
+    #[error("upstream flight exceeded timeout")]
+    TimedOut,
     #[error("detached singleflight task permit capacity exhausted")]
     Overloaded,
     #[error("flight completion channel closed unexpectedly")]
@@ -163,6 +167,7 @@ pub struct SingleFlightStats {
     pub coalesced_followers: u64,
     pub overloaded_rejections: u64,
     pub panicked_flights: u64,
+    pub timed_out_flights: u64,
     pub active_flights: usize,
     pub available_permits: usize,
     pub max_detached_tasks: usize,
@@ -334,6 +339,7 @@ where
     coalesced_followers: AtomicU64,
     overloaded_rejections: AtomicU64,
     panicked_flights: Arc<AtomicU64>,
+    timed_out_flights: Arc<AtomicU64>,
     active_flights: Arc<AtomicUsize>,
 }
 
@@ -357,8 +363,19 @@ where
             coalesced_followers: AtomicU64::new(0),
             overloaded_rejections: AtomicU64::new(0),
             panicked_flights: Arc::new(AtomicU64::new(0)),
+            timed_out_flights: Arc::new(AtomicU64::new(0)),
             active_flights: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[inline]
+    pub fn record_timeout(&self) {
+        self.timed_out_flights.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn timed_out_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.timed_out_flights)
     }
 
     #[inline]
@@ -432,6 +449,7 @@ where
             coalesced_followers: self.coalesced_followers.load(Ordering::Relaxed),
             overloaded_rejections: self.overloaded_rejections.load(Ordering::Relaxed),
             panicked_flights: self.panicked_flights.load(Ordering::Relaxed),
+            timed_out_flights: self.timed_out_flights.load(Ordering::Relaxed),
             active_flights: self.active_flights.load(Ordering::Acquire),
             available_permits: self.permits.available(),
             max_detached_tasks: self.permits.max_permits(),
@@ -498,6 +516,7 @@ mod async_runtime {
         E: Clone + Send + Sync + 'static,
     {
         core: AsyncFlightCore<K, V, E>,
+        default_timeout: Option<std::time::Duration>,
     }
 
     impl<K, V, E> Default for DetachedSingleFlight<K, V, E>
@@ -528,7 +547,21 @@ mod async_runtime {
         pub fn with_max_detached_tasks(max_detached_tasks: usize) -> Self {
             Self {
                 core: FlightTableCore::new(TokioPermitPool::new(max_detached_tasks)),
+                default_timeout: None,
             }
+        }
+
+        /// Configures an optional default per-flight timeout (`OMEGA-NET-006`).
+        ///
+        /// **Caveat:** `tokio::time::timeout` cleanly cancels async futures, frees the shard key,
+        /// restores the detached-task permit, and wakes all waiters with [`FlightError::TimedOut`].
+        /// It does **not** forcibly preempt a stuck CPU/FFI call running inside `tokio::task::spawn_blocking`
+        /// (dropping a `JoinHandle` detaches the OS thread; permits moved into the closure stay held
+        /// until the thread exits).
+        #[must_use]
+        pub fn with_default_timeout(mut self, timeout: std::time::Duration) -> Self {
+            self.default_timeout = Some(timeout);
+            self
         }
 
         #[must_use]
@@ -566,13 +599,15 @@ mod async_runtime {
             self.core.stats().available_permits
         }
 
-        /// Coalesces on `key` via a supervised detached task, returning `(result, is_leader)`.
-        ///
-        /// Cancel-safe at every `.await`: permit acquisition, shard registration, and `tokio::spawn`
-        /// execute synchronously before awaiting the caller's dedicated `oneshot::Receiver`.
-        pub async fn call_with_role<F, Fut>(
+        #[must_use]
+        pub fn timed_out_flights(&self) -> u64 {
+            self.core.stats().timed_out_flights
+        }
+
+        async fn call_with_role_inner<F, Fut>(
             &self,
             key: K,
+            timeout: Option<std::time::Duration>,
             work: F,
         ) -> (Result<V, FlightError<E>>, bool)
         where
@@ -581,9 +616,19 @@ mod async_runtime {
         {
             match self.core.join_or_start(key, oneshot::channel) {
                 JoinOrStart::Leader { rx, guard } => {
+                    let timed_out_flights = self.core.timed_out_counter();
                     tokio::spawn(async move {
                         let guard = guard;
-                        let outcome = work().await.map_err(FlightError::Upstream);
+                        let outcome = match timeout {
+                            Some(limit) => match tokio::time::timeout(limit, work()).await {
+                                Ok(res) => res.map_err(FlightError::Upstream),
+                                Err(_elapsed) => {
+                                    timed_out_flights.fetch_add(1, Ordering::Relaxed);
+                                    Err(FlightError::TimedOut)
+                                }
+                            },
+                            None => work().await.map_err(FlightError::Upstream),
+                        };
                         guard.complete(outcome);
                     });
                     let outcome = rx.await.unwrap_or(Err(FlightError::ChannelClosed));
@@ -596,6 +641,58 @@ mod async_runtime {
                 }
                 JoinOrStart::Overloaded => (Err(FlightError::Overloaded), false),
             }
+        }
+
+        /// Coalesces on `key` via a supervised detached task with an explicit per-flight timeout.
+        ///
+        /// **Caveat:** Cancels async futures cleanly and frees shard/permit state on timeout, but
+        /// does not forcibly preempt stuck OS threads inside `tokio::task::spawn_blocking`.
+        pub async fn call_with_role_and_timeout<F, Fut>(
+            &self,
+            key: K,
+            timeout: std::time::Duration,
+            work: F,
+        ) -> (Result<V, FlightError<E>>, bool)
+        where
+            F: FnOnce() -> Fut + Send + 'static,
+            Fut: Future<Output = Result<V, E>> + Send + 'static,
+        {
+            self.call_with_role_inner(key, Some(timeout), work).await
+        }
+
+        /// Coalesces on `key` via a supervised detached task with an explicit per-flight timeout.
+        ///
+        /// **Caveat:** Cancels async futures cleanly and frees shard/permit state on timeout, but
+        /// does not forcibly preempt stuck OS threads inside `tokio::task::spawn_blocking`.
+        pub async fn call_with_timeout<F, Fut>(
+            &self,
+            key: K,
+            timeout: std::time::Duration,
+            work: F,
+        ) -> Result<V, FlightError<E>>
+        where
+            F: FnOnce() -> Fut + Send + 'static,
+            Fut: Future<Output = Result<V, E>> + Send + 'static,
+        {
+            self.call_with_role_and_timeout(key, timeout, work).await.0
+        }
+
+        /// Coalesces on `key` via a supervised detached task, returning `(result, is_leader)`.
+        ///
+        /// Cancel-safe at every `.await`: permit acquisition, shard registration, and `tokio::spawn`
+        /// execute synchronously before awaiting the caller's dedicated `oneshot::Receiver`.
+        /// Uses [`Self::with_default_timeout`] if configured (defaults to `None`).
+        pub async fn call_with_role<F, Fut>(
+            &self,
+            key: K,
+            work: F,
+        ) -> (Result<V, FlightError<E>>, bool)
+        where
+            F: FnOnce() -> Fut + Send + 'static,
+            Fut: Future<Output = Result<V, E>> + Send + 'static,
+        {
+            self.call_with_role_inner(key, self.default_timeout, work)
+                .await
         }
 
         /// Coalesces on `key` via a supervised detached task.
@@ -1056,5 +1153,85 @@ mod tests {
         );
         assert_eq!(stats.active_flights, 0);
         assert_eq!(stats.available_permits, stats.max_detached_tasks);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn omega_net_006_timeout_removes_key_restores_permit_and_wakes_16_followers() {
+        let sf = Arc::new(DetachedSingleFlight::<String, u64, String>::with_max_detached_tasks(1));
+
+        // Positive: fast flight finishes well inside timeout.
+        let fast = sf
+            .call_with_timeout("fast".to_owned(), Duration::from_secs(1), || async {
+                Ok(55)
+            })
+            .await;
+        assert_eq!(fast, Ok(55));
+        assert_eq!(sf.timed_out_flights(), 0);
+        assert_eq!(sf.active_flights(), 0);
+        assert_eq!(sf.available_permits(), 1);
+
+        // Negative: hung future with 16 immediate followers + 1 late follower all receive TimedOut.
+        let sf_leader = Arc::clone(&sf);
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let leader = tokio::spawn(async move {
+            sf_leader
+                .call_with_timeout(
+                    "hung".to_owned(),
+                    Duration::from_millis(25),
+                    move || async move {
+                        let _ = started_tx.send(());
+                        std::future::pending::<Result<u64, String>>().await
+                    },
+                )
+                .await
+        });
+        started_rx.await.expect("hung flight started");
+
+        let mut followers = Vec::with_capacity(17);
+        for _ in 0..16 {
+            let sf_f = Arc::clone(&sf);
+            followers.push(tokio::spawn(async move {
+                sf_f.call("hung".to_owned(), || async move { Ok(1) }).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let sf_late = Arc::clone(&sf);
+        followers.push(tokio::spawn(async move {
+            sf_late
+                .call("hung".to_owned(), || async move { Ok(2) })
+                .await
+        }));
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), leader)
+                .await
+                .expect("leader timeout must fire")
+                .expect("leader join"),
+            Err(FlightError::TimedOut)
+        );
+        for f in followers {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), f)
+                    .await
+                    .expect("follower must wake on flight timeout")
+                    .expect("follower join"),
+                Err(FlightError::TimedOut)
+            );
+        }
+
+        let stats = sf.stats();
+        assert_eq!(stats.timed_out_flights, 1);
+        assert_eq!(stats.active_flights, 0);
+        assert_eq!(stats.available_permits, 1);
+
+        // Same-key retry starts a fresh flight and succeeds.
+        let recovered = sf
+            .call_with_timeout("hung".to_owned(), Duration::from_secs(1), || async {
+                Ok(88)
+            })
+            .await;
+        assert_eq!(recovered, Ok(88));
+        assert_eq!(sf.active_flights(), 0);
+        assert_eq!(sf.available_permits(), 1);
     }
 }

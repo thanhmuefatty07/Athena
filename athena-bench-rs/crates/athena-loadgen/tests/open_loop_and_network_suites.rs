@@ -16,7 +16,10 @@ use athena_loadgen::h1_h2_h3::run_protocol_matrix;
 use athena_loadgen::legal_c9::{MAX_ORIGIN_LRU_ENTRIES, run_suite_c8_watchdog, run_suite_c9};
 use athena_loadgen::mcp_c7::run_suite_c7;
 use athena_loadgen::pacer::{ArrivalProcess, ArrivalSchedule, OpenLoopPacer};
-use athena_loadgen::singleflight_c2::{run_singleflight_survival_probe, run_suite_c2};
+use athena_loadgen::singleflight_c2::{
+    DEFAULT_MAX_DETACHED_TASKS, DetachedSingleFlight, FlightError, run_singleflight_survival_probe,
+    run_suite_c2,
+};
 use athena_loadgen::{build_provenance, write_network_samples_parquet};
 use athena_schema::verify_cross_plane_ledger;
 use tempfile::TempDir;
@@ -340,6 +343,180 @@ async fn suite_c2_detached_follower_survival_vs_baseline_drop_and_200k_schedule(
     assert_eq!(c2.candidate_errors, 0);
     assert!(c2.baseline_errors >= c2.candidate_errors);
     assert!(c2.baseline_caller_timeouts > 0 || c2.candidate_caller_timeouts > 0);
+
+    // Exact Suite C2 conservation invariants (stricter, never weaker).
+    let base = c2.baseline_timeout_breakdown;
+    let cand = c2.candidate_timeout_breakdown;
+    let expected_short = (c2.arrivals_per_arm as u64).div_ceil(20);
+    assert_eq!(
+        cand.slow_flight_timeouts_total + cand.fast_key_contention_timeouts,
+        c2.candidate_caller_timeouts
+    );
+    assert_eq!(
+        base.slow_flight_timeouts_total + base.fast_key_contention_timeouts,
+        c2.baseline_caller_timeouts
+    );
+    assert!(
+        cand.slow_flight_leader_timeouts + cand.slow_flight_follower_timeouts
+            <= cand.slow_flight_timeouts_total
+    );
+    assert!(
+        base.slow_flight_leader_timeouts + base.slow_flight_follower_timeouts
+            <= base.slow_flight_timeouts_total
+    );
+    assert_eq!(
+        base.short_timeout_aborted_errors + base.normal_caller_errors,
+        c2.baseline_errors
+    );
+    assert_eq!(cand.short_timeout_aborted_errors, 0);
+    assert_eq!(cand.normal_caller_errors, 0);
+    assert_eq!(
+        cand.slow_short_timeout_arrivals + cand.fast_short_timeout_arrivals,
+        expected_short
+    );
+    assert_eq!(
+        base.slow_short_timeout_arrivals + base.fast_short_timeout_arrivals,
+        expected_short
+    );
+    assert_eq!(
+        c2.baseline_upstream_calls + c2.baseline_coalesced_followers,
+        c2.arrivals_per_arm as u64
+    );
+    assert_eq!(
+        c2.candidate_upstream_calls + c2.candidate_coalesced_followers,
+        c2.arrivals_per_arm as u64
+    );
+    assert_eq!(c2.candidate_active_flights_after, 0);
+    assert_eq!(c2.candidate_panicked_flights, 0);
+    assert_eq!(c2.candidate_overloaded_rejections, 0);
+    assert_eq!(
+        c2.candidate_available_permits_after,
+        DEFAULT_MAX_DETACHED_TASKS
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn singleflight_c2_remove_before_broadcast_500_waves_no_stale_result() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let sf = Arc::new(DetachedSingleFlight::<u32, u64, String>::new());
+    let counter = Arc::new(AtomicU64::new(0));
+    for expected in 1..=500u64 {
+        let ctr = Arc::clone(&counter);
+        let got = sf
+            .call(7, move || async move {
+                Ok(ctr.fetch_add(1, Ordering::SeqCst) + 1)
+            })
+            .await
+            .expect("fresh flight");
+        assert_eq!(
+            got, expected,
+            "stale result coalesced across wave {expected}"
+        );
+    }
+    assert_eq!(sf.upstream_calls(), 500);
+    assert_eq!(sf.active_flights(), 0);
+    assert_eq!(sf.available_permits(), DEFAULT_MAX_DETACHED_TASKS);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn singleflight_c2_panic_guard_recovery_16_followers_and_retry() {
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    let sf = Arc::new(DetachedSingleFlight::<String, u64, String>::with_max_detached_tasks(1));
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+
+    let sf_leader = Arc::clone(&sf);
+    let leader = tokio::spawn(async move {
+        sf_leader
+            .call("panic-key".to_owned(), move || async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                panic!("simulated upstream panic inside loadgen singleflight_c2");
+            })
+            .await
+    });
+
+    started_rx.await.expect("leader started");
+    let mut followers = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let sf_f = Arc::clone(&sf);
+        followers.push(tokio::spawn(async move {
+            sf_f.call("panic-key".to_owned(), || async move { Ok(1) })
+                .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let _ = release_tx.send(());
+
+    assert_eq!(
+        leader.await.expect("leader join"),
+        Err(FlightError::TaskPanicked)
+    );
+    for f in followers {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), f)
+                .await
+                .expect("follower must never hang on upstream panic")
+                .expect("follower join"),
+            Err(FlightError::TaskPanicked)
+        );
+    }
+    assert_eq!(sf.active_flights(), 0);
+    assert_eq!(sf.available_permits(), 1);
+    assert_eq!(sf.panicked_flights(), 1);
+
+    let retry = sf
+        .call("panic-key".to_owned(), || async move { Ok(123) })
+        .await;
+    assert_eq!(retry, Ok(123));
+    assert_eq!(sf.active_flights(), 0);
+    assert_eq!(sf.available_permits(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn singleflight_c2_permit_exhaustion_allows_same_key_coalescing() {
+    use std::sync::Arc;
+    use tokio::sync::{Barrier, oneshot};
+
+    let sf = Arc::new(DetachedSingleFlight::<u32, u32, String>::with_max_detached_tasks(2));
+    let barrier = Arc::new(Barrier::new(3));
+    let mut active = Vec::new();
+    for key in 0..2u32 {
+        let sf_c = Arc::clone(&sf);
+        let b = Arc::clone(&barrier);
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            sf_c.call(key, move || async move {
+                let _ = tx.send(());
+                b.wait().await;
+                Ok(key)
+            })
+            .await
+        });
+        rx.await.expect("flight started");
+        active.push(handle);
+    }
+    assert_eq!(sf.available_permits(), 0);
+
+    let rejected = sf.call(99, || async move { Ok(99) }).await;
+    assert_eq!(rejected, Err(FlightError::Overloaded));
+    assert_eq!(sf.overloaded_rejections(), 1);
+
+    let sf_follow = Arc::clone(&sf);
+    let follower = tokio::spawn(async move { sf_follow.call(0, || async move { Ok(777) }).await });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    barrier.wait().await;
+
+    assert_eq!(follower.await.expect("follower join"), Ok(0));
+    for (idx, h) in active.into_iter().enumerate() {
+        assert_eq!(h.await.expect("active join"), Ok(idx as u32));
+    }
+    assert_eq!(sf.active_flights(), 0);
+    assert_eq!(sf.available_permits(), 2);
 }
 
 #[test]
@@ -500,4 +677,45 @@ async fn singleflight_survival_probe_20x_multicore_no_lost_wakeup_deadlock() {
         assert_eq!(probe.baseline_survival_rate, 0.0);
         assert_eq!(probe.candidate_survival_rate, 1.0);
     }
+}
+
+#[tokio::test]
+async fn wave1_a3_open_loop_pacer_accounts_all_scheduled_and_includes_queue_wait() {
+    use athena_loadgen::pacer::{ArrivalSchedule, OpenLoopPacer, RequestMeasurement};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Schedule 6 arrivals at 0, 5, 10, 15, 20, 25 ms with max_in_flight=1 and 30 ms service each.
+    // Request 0..5 MUST accumulate queue wait measured from scheduled arrival (NOT processing start!).
+    let sched = Arc::new(ArrivalSchedule {
+        process: ArrivalProcess::Poisson { rate_rps: 200.0 },
+        seed: 20261221,
+        stream: 1,
+        offsets: (0..6).map(|i| Duration::from_millis(i * 5)).collect(),
+        interarrival_cv: 0.0,
+    });
+    let report = OpenLoopPacer::run_schedule(sched, 1, |idx| async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        RequestMeasurement {
+            bytes_tx: 16,
+            bytes_rx: 32,
+            ok: idx != 4, // 1 intentional failure
+        }
+    })
+    .await
+    .expect("pacer run_schedule");
+
+    assert_eq!(report.total_requests, 6, "all scheduled requests accounted");
+    assert_eq!(report.error_count, 1, "failed request counted");
+    assert!(
+        report.max_queue_delay_us >= 100_000,
+        "last request must include queue wait >= 100ms from scheduled time, got {}us",
+        report.max_queue_delay_us
+    );
+    assert!(
+        report.total_p99_us >= report.service_p99_us + 90_000.0,
+        "coordinated-omission total_p99 ({:.1}us) must include queue wait above service_p99 ({:.1}us)",
+        report.total_p99_us,
+        report.service_p99_us
+    );
 }

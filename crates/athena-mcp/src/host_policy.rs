@@ -11,6 +11,7 @@ use std::net::Ipv6Addr;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostAllowlistPolicy {
     allowed_hosts: HashSet<String>,
+    allowed_origin_schemes: Option<HashSet<String>>,
 }
 
 impl HostAllowlistPolicy {
@@ -37,7 +38,41 @@ impl HostAllowlistPolicy {
                 "HostAllowlistPolicy requires at least one explicit host:port entry".to_owned(),
             ));
         }
-        Ok(Self { allowed_hosts })
+        Ok(Self {
+            allowed_hosts,
+            allowed_origin_schemes: None,
+        })
+    }
+
+    /// Restricts accepted `Origin` header schemes to the configured listener scheme (`http`/`https`).
+    pub fn with_scheme(self, scheme: &str) -> McpResult<Self> {
+        self.with_allowed_origin_schemes([scheme])
+    }
+
+    /// Restricts accepted `Origin` header schemes to an explicit non-empty set of `http`/`https`.
+    pub fn with_allowed_origin_schemes<I, S>(mut self, schemes: I) -> McpResult<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut allowed = HashSet::new();
+        for raw in schemes {
+            let norm = raw.as_ref().trim().to_ascii_lowercase();
+            if norm != "http" && norm != "https" {
+                return Err(McpError::InvalidConfig(format!(
+                    "invalid Origin scheme `{}`: expected `http` or `https`",
+                    raw.as_ref()
+                )));
+            }
+            allowed.insert(norm);
+        }
+        if allowed.is_empty() {
+            return Err(McpError::InvalidConfig(
+                "allowed_origin_schemes requires at least one scheme".to_owned(),
+            ));
+        }
+        self.allowed_origin_schemes = Some(allowed);
+        Ok(self)
     }
 
     #[must_use]
@@ -107,7 +142,12 @@ impl HostAllowlistPolicy {
             return Err("DUPLICATE_ORIGIN_HEADER");
         }
         if let Some(&origin_raw) = origin_vals.first() {
-            let origin_hp = canonicalize_origin_host_port(origin_raw)?;
+            let (origin_scheme, origin_hp) = canonicalize_origin_scheme_host_port(origin_raw)?;
+            if let Some(ref allowed_schemes) = self.allowed_origin_schemes
+                && !allowed_schemes.contains(origin_scheme)
+            {
+                return Err("ORIGIN_SCHEME_MISMATCH");
+            }
             if !self.allowed_hosts.contains(&origin_hp) {
                 return Err("ORIGIN_NOT_IN_EXPLICIT_ALLOWLIST");
             }
@@ -165,30 +205,33 @@ pub fn canonicalize_host_port(raw: &str) -> Result<String, &'static str> {
     Ok(format!("{host}:{port}"))
 }
 
-fn canonicalize_origin_host_port(origin: &str) -> Result<String, &'static str> {
+fn canonicalize_origin_scheme_host_port(
+    origin: &str,
+) -> Result<(&'static str, String), &'static str> {
     let s = origin.trim();
     let (scheme, rest) = s.split_once("://").ok_or("INVALID_ORIGIN_HEADER")?;
-    let default_port = if scheme.eq_ignore_ascii_case("http") {
-        80u16
+    let (norm_scheme, default_port) = if scheme.eq_ignore_ascii_case("http") {
+        ("http", 80u16)
     } else if scheme.eq_ignore_ascii_case("https") {
-        443u16
+        ("https", 443u16)
     } else {
         return Err("INVALID_ORIGIN_HEADER");
     };
     if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
         return Err("INVALID_ORIGIN_HEADER");
     }
-    if rest.starts_with('[') {
+    let host_port = if rest.starts_with('[') {
         if rest.contains("]:") {
-            canonicalize_host_port(rest)
+            canonicalize_host_port(rest)?
         } else {
-            canonicalize_host_port(&format!("{rest}:{default_port}"))
+            canonicalize_host_port(&format!("{rest}:{default_port}"))?
         }
     } else if rest.contains(':') {
-        canonicalize_host_port(rest)
+        canonicalize_host_port(rest)?
     } else {
-        canonicalize_host_port(&format!("{rest}:{default_port}"))
-    }
+        canonicalize_host_port(&format!("{rest}:{default_port}"))?
+    };
+    Ok((norm_scheme, host_port))
 }
 
 fn parse_strict_port(port_str: &str) -> Result<u16, &'static str> {
@@ -212,5 +255,68 @@ fn split_host_only(canon_host_port: &str) -> &str {
         h
     } else {
         canon_host_port
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers_with(host: &str, origin: &str) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        map.insert("host", HeaderValue::from_str(host).unwrap());
+        map.insert("origin", HeaderValue::from_str(origin).unwrap());
+        map
+    }
+
+    #[test]
+    fn gw_host_001_origin_scheme_enforcement_and_default_compat() {
+        // Default policy preserves compatibility when listener scheme is not specified.
+        let default_pol = HostAllowlistPolicy::new(["127.0.0.1:8080"]).unwrap();
+        assert!(
+            default_pol
+                .validate_headers(&headers_with("127.0.0.1:8080", "https://127.0.0.1:8080"))
+                .is_ok()
+        );
+
+        // Positive: matching scheme succeeds (case-insensitive).
+        let http_pol = HostAllowlistPolicy::new(["127.0.0.1:8080"])
+            .unwrap()
+            .with_scheme("http")
+            .unwrap();
+        assert!(
+            http_pol
+                .validate_headers(&headers_with("127.0.0.1:8080", "HTTP://127.0.0.1:8080"))
+                .is_ok()
+        );
+
+        // Negative: mismatched Origin scheme rejected.
+        assert_eq!(
+            http_pol.validate_headers(&headers_with("127.0.0.1:8080", "https://127.0.0.1:8080")),
+            Err("ORIGIN_SCHEME_MISMATCH")
+        );
+
+        let https_pol = HostAllowlistPolicy::new(["example.com:443"])
+            .unwrap()
+            .with_scheme("https")
+            .unwrap();
+        assert!(
+            https_pol
+                .validate_headers(&headers_with("example.com:443", "https://example.com"))
+                .is_ok()
+        );
+        assert_eq!(
+            https_pol.validate_headers(&headers_with("example.com:443", "http://example.com:443")),
+            Err("ORIGIN_SCHEME_MISMATCH")
+        );
+
+        // Negative: unsupported scheme rejected at config time.
+        assert!(
+            HostAllowlistPolicy::new(["127.0.0.1:8080"])
+                .unwrap()
+                .with_scheme("ftp")
+                .is_err()
+        );
     }
 }

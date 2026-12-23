@@ -537,3 +537,27 @@ pub async fn handle_design_compare(
         diff_png_base64: diff.diff_png_base64,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn design_audit_001_deep_nesting_clips_cleanly_at_max_depth() {
+        let normal = format!("{}<p>ok</p>{}", "<div>".repeat(12), "</div>".repeat(12));
+        let ok_res = run_design_audit_sync(&normal, "inline://normal.html", false, 64)
+            .expect("depth-12 html succeeds");
+        assert_eq!(ok_res.summary.clipped_nodes, 0);
+
+        // Contract per coordinator #52: iterative heap-backed DOM build stays bounded and
+        // clips inside downstream audit rules (`clipped_nodes > 0`) with zero stack overflow.
+        let deep = format!("{}x{}", "<div>".repeat(500), "</div>".repeat(500));
+        let deep_res = run_design_audit_sync(&deep, "inline://deep.html", false, 64)
+            .expect("depth-500 html with max_depth=64 must succeed cleanly with clipping");
+        assert!(
+            deep_res.summary.clipped_nodes > 0,
+            "expected clipped_nodes > 0, got {:?}",
+            deep_res.summary
+        );
+    }
+}

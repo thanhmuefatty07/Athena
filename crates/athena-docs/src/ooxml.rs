@@ -90,6 +90,11 @@ struct DocxParaState {
     style_hidden: bool,
     links: Vec<u32>,
     in_p_pr: bool,
+    in_p_pr_r_pr: bool,
+    ppr_vanish: Option<bool>,
+    ppr_zero_sz: Option<bool>,
+    ppr_color_white: bool,
+    ppr_dark_bg: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +134,7 @@ pub fn parse_docx(bytes: &[u8], budget: &DocsBudget) -> DocsResult<OfficeParseOu
             if let Some(root_rels) = archive.read_entry_optional_ci("_rels/.rels")?
                 && let Some(target) =
                     resolve_ooxml_main_doc_target(&root_rels, budget, deadline, "docx")?
-                && let Some(b) = archive.read_entry_optional_ci(&target)?
+                && let Some(b) = archive.read_entry_xml_optional_ci(&target)?
             {
                 b
             } else {
@@ -342,12 +347,15 @@ fn parse_docx_document_xml(
     let mut run_rstyle_hidden = false;
     let mut run_explicit_vanish: Option<bool> = None;
     let mut run_explicit_zero_sz: Option<bool> = None;
+    let mut run_color_white: Option<bool> = None;
+    let mut run_dark_bg = false;
     let mut para_index = 0usize;
 
     let mut tbl_depth = 0usize;
     let mut in_tc = false;
     let mut in_tc_pr = false;
     let mut in_tr_pr = false;
+    let mut cur_cell_dark_bg = false;
     let mut cur_table_rows: Vec<Row> = Vec::new();
     let mut cur_row_cells: Vec<Cell> = Vec::new();
     let mut cur_row_is_header = false;
@@ -358,16 +366,34 @@ fn parse_docx_document_xml(
     let mut cur_row_col_cursor = 0usize;
     let mut table_index = 0usize;
 
-    let is_run_hidden =
-        |pstack: &[DocxParaState], rsh: bool, ev: Option<bool>, ez: Option<bool>| {
-            if ev == Some(true) || ez == Some(true) {
-                return true;
-            }
-            if ev == Some(false) {
-                return false;
-            }
-            rsh || pstack.last().is_some_and(|p| p.style_hidden)
-        };
+    let is_run_hidden = |pstack: &[DocxParaState],
+                         rsh: bool,
+                         ev: Option<bool>,
+                         ez: Option<bool>,
+                         rcw: Option<bool>,
+                         rdb: bool,
+                         cdb: bool| {
+        let top_p = pstack.last();
+        let eff_zero_sz = ez.or_else(|| top_p.and_then(|p| p.ppr_zero_sz));
+        if eff_zero_sz == Some(true) {
+            return true;
+        }
+        let is_white = rcw.unwrap_or_else(|| top_p.is_some_and(|p| p.ppr_color_white));
+        let has_dark_bg = rdb || cdb || top_p.is_some_and(|p| p.ppr_dark_bg);
+        if is_white && !has_dark_bg {
+            return true;
+        }
+        if ev == Some(true) {
+            return true;
+        }
+        if ev == Some(false) {
+            return false;
+        }
+        if top_p.and_then(|p| p.ppr_vanish) == Some(true) {
+            return true;
+        }
+        rsh || top_p.is_some_and(|p| p.style_hidden)
+    };
 
     loop {
         events_seen += 1;
@@ -418,6 +444,7 @@ fn parse_docx_document_xml(
                     "trPr" if tbl_depth == 1 => in_tr_pr = true,
                     "tc" if tbl_depth == 1 => {
                         in_tc = true;
+                        cur_cell_dark_bg = false;
                         cur_cell_text.clear();
                         cur_cell_colspan = 1;
                         cur_cell_vmerge = VMergeKind::None;
@@ -451,9 +478,18 @@ fn parse_docx_document_xml(
                         run_rstyle_hidden = false;
                         run_explicit_vanish = None;
                         run_explicit_zero_sz = None;
+                        run_color_white = None;
+                        run_dark_bg = false;
                     }
-                    "rPr" if in_run && para_stack.last().is_some_and(|p| !p.in_p_pr) => {
-                        in_r_pr = true;
+                    "rPr" => {
+                        if in_run && para_stack.last().is_some_and(|p| !p.in_p_pr) {
+                            in_r_pr = true;
+                        } else if !in_run
+                            && let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr
+                        {
+                            p.in_p_pr_r_pr = true;
+                        }
                     }
                     "t" if in_run && para_stack.last().is_some_and(|p| !p.in_p_pr) => {
                         in_text = true;
@@ -465,14 +501,61 @@ fn parse_docx_document_xml(
                             run_rstyle_hidden = true;
                         }
                     }
-                    "vanish" | "webHidden" | "specVanish" if in_r_pr => {
-                        run_explicit_vanish = Some(is_ooxml_bool_enabled(e));
+                    "vanish" | "webHidden" | "specVanish" => {
+                        let enabled = is_ooxml_bool_enabled(e);
+                        if in_r_pr {
+                            run_explicit_vanish = Some(enabled);
+                        } else if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr_r_pr
+                        {
+                            p.ppr_vanish = Some(enabled);
+                        }
                     }
-                    "sz" | "szCs" if in_r_pr => {
+                    "sz" | "szCs" => {
                         if let Some(v) = attr_val_by_local(e, "val")
                             && let Ok(hp) = v.parse::<u32>()
                         {
-                            run_explicit_zero_sz = Some(hp < 2);
+                            if in_r_pr {
+                                run_explicit_zero_sz = Some(hp < 2);
+                            } else if let Some(p) = para_stack.last_mut()
+                                && p.in_p_pr_r_pr
+                            {
+                                p.ppr_zero_sz = Some(hp < 2);
+                            }
+                        }
+                    }
+                    "color" => {
+                        let is_white = is_near_white_ooxml_color(e);
+                        if in_r_pr {
+                            run_color_white = Some(is_white);
+                        } else if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr_r_pr
+                        {
+                            p.ppr_color_white = is_white;
+                        }
+                    }
+                    "shd" => {
+                        if has_dark_ooxml_fill(e) {
+                            if in_r_pr {
+                                run_dark_bg = true;
+                            } else if in_tc_pr {
+                                cur_cell_dark_bg = true;
+                            } else if let Some(p) = para_stack.last_mut()
+                                && p.in_p_pr
+                            {
+                                p.ppr_dark_bg = true;
+                            }
+                        }
+                    }
+                    "highlight" => {
+                        if has_dark_ooxml_highlight(e) {
+                            if in_r_pr {
+                                run_dark_bg = true;
+                            } else if let Some(p) = para_stack.last_mut()
+                                && p.in_p_pr
+                            {
+                                p.ppr_dark_bg = true;
+                            }
                         }
                     }
                     "pStyle" => {
@@ -526,14 +609,61 @@ fn parse_docx_document_xml(
                             run_rstyle_hidden = true;
                         }
                     }
-                    "vanish" | "webHidden" | "specVanish" if in_r_pr => {
-                        run_explicit_vanish = Some(is_ooxml_bool_enabled(e));
+                    "vanish" | "webHidden" | "specVanish" => {
+                        let enabled = is_ooxml_bool_enabled(e);
+                        if in_r_pr {
+                            run_explicit_vanish = Some(enabled);
+                        } else if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr_r_pr
+                        {
+                            p.ppr_vanish = Some(enabled);
+                        }
                     }
-                    "sz" | "szCs" if in_r_pr => {
+                    "sz" | "szCs" => {
                         if let Some(v) = attr_val_by_local(e, "val")
                             && let Ok(hp) = v.parse::<u32>()
                         {
-                            run_explicit_zero_sz = Some(hp < 2);
+                            if in_r_pr {
+                                run_explicit_zero_sz = Some(hp < 2);
+                            } else if let Some(p) = para_stack.last_mut()
+                                && p.in_p_pr_r_pr
+                            {
+                                p.ppr_zero_sz = Some(hp < 2);
+                            }
+                        }
+                    }
+                    "color" => {
+                        let is_white = is_near_white_ooxml_color(e);
+                        if in_r_pr {
+                            run_color_white = Some(is_white);
+                        } else if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr_r_pr
+                        {
+                            p.ppr_color_white = is_white;
+                        }
+                    }
+                    "shd" => {
+                        if has_dark_ooxml_fill(e) {
+                            if in_r_pr {
+                                run_dark_bg = true;
+                            } else if in_tc_pr {
+                                cur_cell_dark_bg = true;
+                            } else if let Some(p) = para_stack.last_mut()
+                                && p.in_p_pr
+                            {
+                                p.ppr_dark_bg = true;
+                            }
+                        }
+                    }
+                    "highlight" => {
+                        if has_dark_ooxml_highlight(e) {
+                            if in_r_pr {
+                                run_dark_bg = true;
+                            } else if let Some(p) = para_stack.last_mut()
+                                && p.in_p_pr
+                            {
+                                p.ppr_dark_bg = true;
+                            }
                         }
                     }
                     "pStyle" => {
@@ -586,6 +716,9 @@ fn parse_docx_document_xml(
                                 run_rstyle_hidden,
                                 run_explicit_vanish,
                                 run_explicit_zero_sz,
+                                run_color_white,
+                                run_dark_bg,
+                                cur_cell_dark_bg,
                             )
                             && in_deleted_depth == 0
                             && in_instr_depth == 0 =>
@@ -601,6 +734,9 @@ fn parse_docx_document_xml(
                                 run_rstyle_hidden,
                                 run_explicit_vanish,
                                 run_explicit_zero_sz,
+                                run_color_white,
+                                run_dark_bg,
+                                cur_cell_dark_bg,
                             )
                             && in_deleted_depth == 0
                             && in_instr_depth == 0 =>
@@ -626,13 +762,24 @@ fn parse_docx_document_xml(
                     "del" | "moveFrom" => in_deleted_depth = in_deleted_depth.saturating_sub(1),
                     "instrText" => in_instr_depth = in_instr_depth.saturating_sub(1),
                     "t" => in_text = false,
-                    "rPr" => in_r_pr = false,
+                    "rPr" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_p_pr_r_pr
+                        {
+                            p.in_p_pr_r_pr = false;
+                        } else {
+                            in_r_pr = false;
+                        }
+                    }
                     "r" => {
                         if is_run_hidden(
                             &para_stack,
                             run_rstyle_hidden,
                             run_explicit_vanish,
                             run_explicit_zero_sz,
+                            run_color_white,
+                            run_dark_bg,
+                            cur_cell_dark_bg,
                         ) {
                             builder.record_ipi_blocked(1);
                         }
@@ -642,10 +789,13 @@ fn parse_docx_document_xml(
                         run_rstyle_hidden = false;
                         run_explicit_vanish = None;
                         run_explicit_zero_sz = None;
+                        run_color_white = None;
+                        run_dark_bg = false;
                     }
                     "pPr" => {
                         if let Some(p) = para_stack.last_mut() {
                             p.in_p_pr = false;
+                            p.in_p_pr_r_pr = false;
                         }
                     }
                     "p" => {
@@ -760,6 +910,9 @@ fn parse_docx_document_xml(
                         run_rstyle_hidden,
                         run_explicit_vanish,
                         run_explicit_zero_sz,
+                        run_color_white,
+                        run_dark_bg,
+                        cur_cell_dark_bg,
                     )
                     && in_deleted_depth == 0
                     && in_instr_depth == 0
@@ -776,6 +929,9 @@ fn parse_docx_document_xml(
                         run_rstyle_hidden,
                         run_explicit_vanish,
                         run_explicit_zero_sz,
+                        run_color_white,
+                        run_dark_bg,
+                        cur_cell_dark_bg,
                     )
                     && in_deleted_depth == 0
                     && in_instr_depth == 0
@@ -793,6 +949,9 @@ fn parse_docx_document_xml(
                         run_rstyle_hidden,
                         run_explicit_vanish,
                         run_explicit_zero_sz,
+                        run_color_white,
+                        run_dark_bg,
+                        cur_cell_dark_bg,
                     )
                     && in_deleted_depth == 0
                     && in_instr_depth == 0
@@ -1783,6 +1942,78 @@ fn is_ooxml_bool_enabled(e: &BytesStart<'_>) -> bool {
         None => true,
         Some(v) => !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")),
     }
+}
+
+fn parse_hex_rgb_luma(raw: &str) -> Option<f64> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b))
+}
+
+fn is_near_white_ooxml_color(e: &BytesStart<'_>) -> bool {
+    let Some(val) = attr_val_by_local(e, "val") else {
+        return false;
+    };
+    parse_hex_rgb_luma(&val).is_some_and(|luma| luma >= 245.0)
+}
+
+fn has_dark_ooxml_fill(e: &BytesStart<'_>) -> bool {
+    // Reject transparent or light-tint patterns (`nil`, `none`, `pct5`..`pct45`, stripes, etc.)
+    // so `w:shd w:val="nil" w:fill="000000"` cannot cloak white text on a white page.
+    if let Some(shd_val) = attr_val_by_local(e, "val") {
+        let lower = shd_val.trim().to_ascii_lowercase();
+        let allowed = matches!(
+            lower.as_str(),
+            "clear"
+                | "solid"
+                | "pct50"
+                | "pct55"
+                | "pct60"
+                | "pct62"
+                | "pct65"
+                | "pct70"
+                | "pct75"
+                | "pct80"
+                | "pct85"
+                | "pct87"
+                | "pct90"
+                | "pct95"
+        );
+        if !allowed {
+            return false;
+        }
+    }
+    if let Some(fill) = attr_val_by_local(e, "fill") {
+        let hex = fill.trim().trim_start_matches('#');
+        if !hex.is_empty()
+            && !hex.eq_ignore_ascii_case("auto")
+            && !hex.eq_ignore_ascii_case("none")
+            && !hex.eq_ignore_ascii_case("clear")
+            && let Some(luma) = parse_hex_rgb_luma(hex)
+        {
+            return luma < 140.0;
+        }
+    }
+    if let Some(theme) = attr_val_by_local(e, "themeFill") {
+        let lower = theme.trim().to_ascii_lowercase();
+        return lower.starts_with("dark");
+    }
+    false
+}
+
+fn has_dark_ooxml_highlight(e: &BytesStart<'_>) -> bool {
+    let Some(val) = attr_val_by_local(e, "val") else {
+        return false;
+    };
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "black" | "blue" | "darkblue" | "darkcyan" | "darkgreen" | "darkmagenta" | "darkred"
+    )
 }
 
 fn heading_level_from_word_style(style: &str) -> Option<u8> {

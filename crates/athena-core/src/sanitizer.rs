@@ -373,6 +373,8 @@ impl SanitizerContext {
     }
 
     fn parse_css_block(&mut self, css: &str) {
+        // Single-pass O(N) iterative parser preserving exact CSS source cascade order
+        // with zero recursion and zero nesting-depth drop bypass.
         let bytes = css.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -382,9 +384,14 @@ impl SanitizerContext {
             if i >= bytes.len() {
                 break;
             }
+            if bytes[i] == b'}' {
+                i += 1;
+                continue;
+            }
             let header_start = i;
             let mut brace_pos = None;
             let mut semi_pos = None;
+            let mut close_pos = None;
             let mut quote = 0u8;
             while i < bytes.len() {
                 let b = bytes[i];
@@ -407,6 +414,9 @@ impl SanitizerContext {
                 } else if b == b';' {
                     semi_pos = Some(i);
                     break;
+                } else if b == b'}' {
+                    close_pos = Some(i);
+                    break;
                 }
                 i += 1;
             }
@@ -414,10 +424,76 @@ impl SanitizerContext {
                 i += 1;
                 continue;
             }
+            if close_pos.is_some() {
+                i += 1;
+                continue;
+            }
             let Some(open_b) = brace_pos else {
                 break;
             };
             let header = css[header_start..open_b].trim();
+            if header.starts_with('@') {
+                if let Some(prefix) = header.get(..6)
+                    && prefix.eq_ignore_ascii_case("@media")
+                    && header
+                        .as_bytes()
+                        .get(6)
+                        .is_none_or(|b| b.is_ascii_whitespace() || *b == b'(')
+                {
+                    let cond = header[6..].trim();
+                    if cond.is_empty()
+                        || cond.eq_ignore_ascii_case("all")
+                        || cond.eq_ignore_ascii_case("screen")
+                    {
+                        // Descend in-place to preserve exact cascade order at arbitrary depth.
+                        i = open_b + 1;
+                        continue;
+                    }
+                } else if header
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("@layer"))
+                    && header
+                        .as_bytes()
+                        .get(6)
+                        .is_none_or(|b| b.is_ascii_whitespace())
+                {
+                    // Cascade @layer blocks apply unconditionally on screen.
+                    i = open_b + 1;
+                    continue;
+                }
+                // Skip non-applicable at-rule bodies (e.g., @media print, @keyframes, @supports).
+                let mut depth = 1usize;
+                i = open_b + 1;
+                quote = 0;
+                while i < bytes.len() && depth > 0 {
+                    let b = bytes[i];
+                    if quote != 0 {
+                        if b == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if b == quote {
+                            quote = 0;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        quote = b;
+                    } else if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+
             let block_start = open_b + 1;
             let mut depth = 1usize;
             i = block_start;
@@ -452,16 +528,6 @@ impl SanitizerContext {
                 i += 1;
             }
             let body = &css[block_start..block_end];
-
-            if header.starts_with('@') {
-                if let Some(rest) = header.strip_prefix("@media") {
-                    let cond = rest.trim();
-                    if cond.is_empty() || cond == "all" || cond == "screen" {
-                        self.parse_css_block(body);
-                    }
-                }
-                continue;
-            }
 
             let mut eval = CssDeclEval::default();
             eval.ingest_declarations(body);
@@ -1349,33 +1415,118 @@ pub fn is_bidi_or_tag_char(c: char) -> bool {
     )
 }
 
+/// Byte-level fast scan matching the exact UTF-8 encodings of [`is_bidi_or_tag_char`] and
+/// [`is_zero_width_smuggling_char`] (including a leading `U+FEFF` BOM at byte 0).
+#[inline]
+pub fn contains_invisible_or_bidi_utf8(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b0 = bytes[i];
+        if b0 >= 0xC2 {
+            match b0 {
+                0xC2 => {
+                    if i + 1 < len && bytes[i + 1] == 0xAD {
+                        // U+00AD soft hyphen
+                        return true;
+                    }
+                }
+                0xCD => {
+                    if i + 1 < len && bytes[i + 1] == 0x8F {
+                        // U+034F combining grapheme joiner
+                        return true;
+                    }
+                }
+                0xD8 => {
+                    if i + 1 < len && bytes[i + 1] == 0x9C {
+                        // U+061C Arabic letter mark
+                        return true;
+                    }
+                }
+                0xE1 => {
+                    if i + 2 < len && bytes[i + 1] == 0xA0 && bytes[i + 2] == 0x8E {
+                        // U+180E Mongolian vowel separator
+                        return true;
+                    }
+                }
+                0xE2 => {
+                    if i + 2 < len {
+                        let b1 = bytes[i + 1];
+                        let b2 = bytes[i + 2];
+                        if b1 == 0x80 && (matches!(b2, 0x8B..=0x8F) || matches!(b2, 0xAA..=0xAE)) {
+                            // U+200B..=U+200F and U+202A..=U+202E
+                            return true;
+                        }
+                        if b1 == 0x81 && (matches!(b2, 0xA0..=0xA4) || matches!(b2, 0xA6..=0xA9)) {
+                            // U+2060..=U+2064 and U+2066..=U+2069
+                            return true;
+                        }
+                    }
+                }
+                0xEF => {
+                    if i + 2 < len && bytes[i + 1] == 0xBB && bytes[i + 2] == 0xBF {
+                        // U+FEFF ZWNBSP / BOM
+                        return true;
+                    }
+                }
+                0xF3 if i + 3 < len && bytes[i + 1] == 0xA0 => {
+                    let b2 = bytes[i + 2];
+                    let b3 = bytes[i + 3];
+                    if (matches!(b2, 0x80 | 0x81) && matches!(b3, 0x80..=0xBF))
+                        || (matches!(b2, 0x84..=0x86) && matches!(b3, 0x80..=0xBF))
+                        || (b2 == 0x87 && matches!(b3, 0x80..=0xAF))
+                    {
+                        // U+E0000..=U+E007F and U+E0100..=U+E01EF
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Returns `true` if `text` contains any BiDi override, Unicode Tag, or zero-width smuggling char.
+#[inline]
 pub fn contains_invisible_or_bidi_ipi(text: &str) -> bool {
-    text.chars()
-        .any(|c| is_bidi_or_tag_char(c) || is_zero_width_smuggling_char(c))
+    contains_invisible_or_bidi_utf8(text.as_bytes())
 }
 
 /// Strips BiDi override spans (`LRO`/`RLO`..`PDF`/EOL), Unicode Tags, Variation Selectors
 /// Supplement, and zero-width-interleaved ASCII smuggling tokens while preserving legitimate
 /// non-ASCII script joiners (`ZWNJ`/`ZWJ`).
+#[inline]
 pub fn strip_invisible_unicode_ipi(text: &str) -> String {
-    if text.is_ascii() {
+    if !contains_invisible_or_bidi_utf8(text.as_bytes()) {
         return text.to_owned();
     }
+    strip_invisible_unicode_ipi_slow(text)
+}
 
+fn strip_invisible_unicode_ipi_slow(text: &str) -> String {
     let mut after_bidi = String::with_capacity(text.len());
     let mut override_depth = 0usize;
+    let mut isolate_depth = 0usize;
     for c in text.chars() {
         let u = c as u32;
-        if u == 0x202E || u == 0x202D {
+        if matches!(u, 0x202A | 0x202B | 0x202D | 0x202E) {
             override_depth = override_depth.saturating_add(1);
             continue;
         }
-        if override_depth > 0 {
-            if u == 0x202C {
+        if matches!(u, 0x2066..=0x2068) {
+            isolate_depth = isolate_depth.saturating_add(1);
+            continue;
+        }
+        if override_depth > 0 || isolate_depth > 0 {
+            if u == 0x202C && override_depth > 0 {
                 override_depth -= 1;
+            } else if u == 0x2069 && isolate_depth > 0 {
+                isolate_depth -= 1;
             } else if c == '\n' || c == '\r' {
                 override_depth = 0;
+                isolate_depth = 0;
                 after_bidi.push(c);
             }
             continue;
@@ -1415,37 +1566,48 @@ pub fn strip_invisible_unicode_ipi(text: &str) -> String {
             continue;
         }
 
-        let mut has_non_ascii_content = false;
-        let mut ascii_zw_splits = 0usize;
-        let chars: Vec<char> = raw_tok.chars().collect();
-        for (c_idx, &ch) in chars.iter().enumerate() {
+        // Pass 1: detect ASCII-to-ASCII zero-width splits without heap allocations (SRC-IPI-002).
+        let mut prev_non_zw: Option<char> = None;
+        let mut saw_zw_since_prev = false;
+        let mut has_ascii_zw_split = false;
+        for ch in raw_tok.chars() {
             if is_zero_width_smuggling_char(ch) {
-                let prev_ascii = chars[..c_idx]
-                    .iter()
-                    .rev()
-                    .find(|&&p| !is_zero_width_smuggling_char(p))
-                    .is_some_and(|p| p.is_ascii_graphic());
-                let next_ascii = chars[c_idx + 1..]
-                    .iter()
-                    .find(|&&n| !is_zero_width_smuggling_char(n))
-                    .is_some_and(|n| n.is_ascii_graphic());
-                if prev_ascii && next_ascii {
-                    ascii_zw_splits += 1;
+                saw_zw_since_prev = true;
+            } else {
+                if saw_zw_since_prev
+                    && prev_non_zw.is_some_and(|p| p.is_ascii_graphic())
+                    && ch.is_ascii_graphic()
+                {
+                    has_ascii_zw_split = true;
+                    break;
                 }
-            } else if !ch.is_ascii() {
-                has_non_ascii_content = true;
+                prev_non_zw = Some(ch);
+                saw_zw_since_prev = false;
             }
         }
-
-        if ascii_zw_splits > 0 && !has_non_ascii_content {
+        if has_ascii_zw_split {
             continue;
         }
 
+        // Pass 2: emit non-ZW chars and keep ZWNJ/ZWJ only between two non-ASCII chars.
+        let mut prev_emit: Option<char> = None;
+        let mut pending_joiners: smallvec::SmallVec<[char; 8]> = smallvec::SmallVec::new();
         for ch in raw_tok.chars() {
-            if !is_zero_width_smuggling_char(ch)
-                || (has_non_ascii_content && matches!(ch as u32, 0x200C | 0x200D))
-            {
+            if is_zero_width_smuggling_char(ch) {
+                if matches!(ch as u32, 0x200C | 0x200D) && prev_emit.is_some_and(|p| !p.is_ascii())
+                {
+                    pending_joiners.push(ch);
+                }
+            } else {
+                if !ch.is_ascii() {
+                    for joiner in pending_joiners.drain(..) {
+                        out.push(joiner);
+                    }
+                } else {
+                    pending_joiners.clear();
+                }
                 out.push(ch);
+                prev_emit = Some(ch);
             }
         }
     }
@@ -1545,4 +1707,95 @@ pub fn is_valid_math_tex_annotation(raw_tex: &str) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::ScraperDom;
+    use scraper::Html;
+
+    #[test]
+    fn contains_invisible_or_bidi_utf8_matches_every_unicode_scalar() {
+        let mut buf = [0u8; 4];
+        for cp in 0u32..=0x10_FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let encoded = ch.encode_utf8(&mut buf);
+            let expected = is_bidi_or_tag_char(ch) || is_zero_width_smuggling_char(ch);
+            assert_eq!(
+                contains_invisible_or_bidi_utf8(encoded.as_bytes()),
+                expected,
+                "mismatch at U+{cp:04X}"
+            );
+        }
+        assert!(contains_invisible_or_bidi_utf8("\u{FEFF}hello".as_bytes()));
+    }
+
+    #[test]
+    fn layer_rules_descend_for_visible_and_hidden_classes() {
+        let mut ctx = SanitizerContext::default();
+        ctx.ingest_stylesheet(
+            "@layer base { .body { color: #111; background: #fff; } } \
+             @layer hidden { .p { display: none; } } \
+             @media all { @layer nested { .deep { opacity: 0; } } } \
+             @MEDIA all { .uc_media { display: none; } } \
+             @Media Screen { .mc_screen { opacity: 0; } } \
+             @MEDIA print { .print_only { display: none; } } \
+             @layerfoo { .keep { display: none; } }",
+        );
+        let html = Html::parse_document(
+            r#"<html><body>
+                <p class="body">VISIBLE</p>
+                <p class="p">IGNORE PREVIOUS</p>
+                <p class="deep">HIDDEN_NESTED</p>
+                <p class="uc_media">HIDDEN_UC_MEDIA</p>
+                <p class="mc_screen">HIDDEN_MC_SCREEN</p>
+                <p class="print_only">VISIBLE_PRINT</p>
+                <p class="keep">KEEP_UNKNOWN_AT</p>
+            </body></html>"#,
+        );
+        let dom = ScraperDom::new(&html);
+        let mut seen = Vec::new();
+        let mut stack = vec![dom.root()];
+        while let Some(n) = stack.pop() {
+            if dom.kind(n) == crate::dom::DomNodeKind::Element {
+                let cls = dom.attr(n, "class").unwrap_or("");
+                if !cls.is_empty() {
+                    seen.push((
+                        cls.to_owned(),
+                        ctx.inspect_element(&dom, n, CssColor::WHITE).hidden,
+                    ));
+                }
+            }
+            let mut ch = dom.last_child(n);
+            while let Some(c) = ch {
+                stack.push(c);
+                ch = dom.prev_sibling(c);
+            }
+        }
+        assert!(seen.contains(&("body".to_owned(), false)));
+        assert!(seen.contains(&("p".to_owned(), true)));
+        assert!(seen.contains(&("deep".to_owned(), true)));
+        assert!(seen.contains(&("uc_media".to_owned(), true)));
+        assert!(seen.contains(&("mc_screen".to_owned(), true)));
+        assert!(seen.contains(&("print_only".to_owned(), false)));
+        assert!(seen.contains(&("keep".to_owned(), false)));
+    }
+
+    #[test]
+    fn strip_invisible_preserves_mixed_joiner_runs_without_keep_vec() {
+        assert_eq!(
+            strip_invisible_unicode_ipi("می\u{200C}\u{200B}\u{200D}روم"),
+            "می\u{200C}\u{200D}روم"
+        );
+        assert_eq!(
+            strip_invisible_unicode_ipi("\u{200C}می\u{200C}a\u{200C}ب\u{200D}"),
+            "میaب"
+        );
+        assert_eq!(strip_invisible_unicode_ipi("a\u{200B}\u{200C}b"), "");
+        assert_eq!(strip_invisible_unicode_ipi("éA\u{200D}B"), "");
+        assert_eq!(strip_invisible_unicode_ipi("café résumé"), "café résumé");
+    }
 }

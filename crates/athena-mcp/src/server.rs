@@ -170,13 +170,7 @@ impl SessionStore {
             },
         );
         guard.lru.push_back((sid.clone(), tick));
-        if guard.lru.len() > self.max_sessions.saturating_mul(4) {
-            let inner = &mut *guard;
-            let sessions = &inner.sessions;
-            inner
-                .lru
-                .retain(|(id, t)| sessions.get(id).is_some_and(|e| e.last_tick == *t));
-        }
+        compact_session_lru_if_needed(&mut guard, self.max_sessions);
         sid
     }
 
@@ -215,7 +209,51 @@ impl SessionStore {
             entry.protocol_version
         };
         guard.lru.push_back((session_id.to_owned(), tick));
+        compact_session_lru_if_needed(&mut guard, self.max_sessions);
         Some(proto)
+    }
+
+    fn remove_session(&self, session_id: &str, tenant_id: &str) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owned = guard
+            .sessions
+            .get(session_id)
+            .is_some_and(|e| e.tenant_id == tenant_id);
+        if owned {
+            guard.sessions.remove(session_id);
+            guard.lru.retain(|(id, _)| id != session_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn revoke_tenant(&self, tenant_id: &str) -> usize {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.sessions.len();
+        guard.sessions.retain(|_, e| e.tenant_id != tenant_id);
+        let removed = before.saturating_sub(guard.sessions.len());
+        if removed > 0 {
+            let inner = &mut *guard;
+            let sessions = &inner.sessions;
+            inner.lru.retain(|(id, _)| sessions.contains_key(id));
+        }
+        removed
+    }
+}
+
+fn compact_session_lru_if_needed(inner: &mut SessionStoreInner, max_sessions: usize) {
+    if inner.lru.len() > max_sessions.saturating_mul(4) {
+        let sessions = &inner.sessions;
+        inner
+            .lru
+            .retain(|(id, t)| sessions.get(id).is_some_and(|e| e.last_tick == *t));
     }
 }
 
@@ -665,19 +703,25 @@ impl McpToolExecutor for DefaultMcpToolExecutor {
                         }
                     };
 
+                    let hdr_pairs: Vec<(String, String)> = res
+                        .headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let freshness = athena_net::cache::parse_rfc9111_freshness(
+                        &hdr_pairs,
+                        current_unix_secs().saturating_mul(1_000),
+                    );
                     let cacheable = !raw_html_requested
                         && !bypass_or_revalidate
                         && res.cost_micro_usd == 0
-                        && !res
-                            .headers
-                            .keys()
-                            .any(|k| k.eq_ignore_ascii_case("set-cookie"))
-                        && !res.headers.iter().any(|(k, cc)| {
-                            k.eq_ignore_ascii_case("cache-control") && {
-                                let low = cc.to_ascii_lowercase();
-                                low.contains("private") || low.contains("no-store")
-                            }
-                        });
+                        && freshness.storeable
+                        && !freshness.must_revalidate
+                        && freshness.ttl_override_ms != Some(0)
+                        && freshness
+                            .vary
+                            .as_deref()
+                            .is_none_or(|v| !v.split(',').any(|p| p.trim() == "*"));
                     Ok(ToolExecutionOutput {
                         status_code: 200,
                         payload: json!({
@@ -1186,7 +1230,7 @@ pub fn build_router(state: Arc<McpRuntimeState>) -> Router {
     let auth_state = Arc::clone(&state);
 
     Router::new()
-        .route("/mcp", post(handle_mcp_rpc))
+        .route("/mcp", post(handle_mcp_rpc).delete(handle_mcp_delete))
         .route("/mcp/diagnostics", get(handle_diagnostics))
         .route("/healthz", get(handle_healthz))
         .with_state(state)
@@ -1247,6 +1291,54 @@ async fn authenticate_tenant_middleware(
                 .into_response()
         }
     }
+}
+
+async fn handle_mcp_delete(
+    State(state): State<Arc<McpRuntimeState>>,
+    axum::Extension(tenant): axum::Extension<AuthenticatedTenant>,
+    headers: axum::http::HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Some(raw_sid) = headers.get("mcp-session-id") {
+        let Some(sid) = raw_sid
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "revoked": false,
+                    "error": "invalid or empty Mcp-Session-Id header"
+                })),
+            );
+        };
+        let removed = state.sessions.remove_session(sid, tenant.as_str());
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "revoked": false,
+                "terminated": removed,
+                "session_id": sid,
+                "sessions_removed": usize::from(removed),
+                "cache_entries_removed": 0
+            })),
+        );
+    }
+    state
+        .auth
+        .revoke_tenant(tenant.as_str(), crate::auth::current_unix_secs());
+    let sessions_removed = state.sessions.revoke_tenant(tenant.as_str());
+    let cache_removed = state.cache.invalidate_tenant(tenant.as_str());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "revoked": true,
+            "tenant_revoked": true,
+            "sessions_removed": sessions_removed,
+            "cache_entries_removed": cache_removed
+        })),
+    )
 }
 
 async fn handle_healthz(State(state): State<Arc<McpRuntimeState>>) -> (StatusCode, Json<Value>) {

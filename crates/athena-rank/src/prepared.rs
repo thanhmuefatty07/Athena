@@ -2,7 +2,7 @@
 //! (`SRC-ORCH-002`) and chunk-slice length validation (`SRC-RANK-002`).
 
 use crate::sketch::{hamming_distance_64, simhash_64};
-use crate::text::{lowercase, lowercase_into, words};
+use crate::text::{lowercase_into, words};
 use ahash::{AHashMap, AHashSet};
 use athena_core::{Chunk, CoreError, CoreResult};
 
@@ -144,7 +144,8 @@ impl PreparedRank {
         if n_chunks == 0 {
             return Vec::new();
         }
-        let mut qterms: Vec<String> = words(query).map(|w| lowercase(w).into_owned()).collect();
+        let (mut qterms, _) =
+            crate::text::extract_query_terms(query, crate::text::DEFAULT_MAX_QUERY_TERMS, false);
         qterms.sort_unstable();
         qterms.dedup();
         if qterms.is_empty() {

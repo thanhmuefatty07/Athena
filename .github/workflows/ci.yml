@@ -418,7 +418,8 @@ jobs:
           ATHENA_CHROME_NO_SANDBOX: '1'
         run: |
           set -euo pipefail
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -E 'not binary(phase2_acquisition_e2e)'
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=1 -E 'binary(phase2_acquisition_e2e)'
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-cli --no-default-features --features alloc-mimalloc
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-net --no-default-features --features tls-ring
@@ -435,9 +436,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --manifest-path athena-bench-rs/Cargo.toml --locked -p athena-stats --bin athena-stats
           # Exclude Mac-only ~/athena_venv Python SOTA IPC test (offloaded to Plane 1 Mac).
-          cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast \
-            -E 'not test(dual_clock_python_sota_ipc_parity_and_zero_fork)'
+          env "CARGO_BIN_EXE_athena-stats=${PWD}/athena-bench-rs/target/debug/athena-stats" \
+            cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast \
+              -E 'not test(dual_clock_python_sota_ipc_parity_and_zero_fork)'
       - name: Generate and validate athena-sec-fuzz SARIF v2.1.0 security report
         if: matrix.toolchain == '1.100.1'
         shell: bash
@@ -538,16 +541,19 @@ jobs:
           ATHENA_CHROME_NO_SANDBOX: '1'
         run: |
           set -euo pipefail
-          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -E 'not binary(phase2_acquisition_e2e)'
+          cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=1 -E 'binary(phase2_acquisition_e2e)'
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-lexbor-ffi -p athena-gateway -p athena-cli --features parser-lexbor
           cargo nextest run --manifest-path crates/Cargo.toml --locked --no-fail-fast --test-threads=2 -p athena-cli --no-default-features --features alloc-mimalloc
       - name: Run fast cargo-nextest on athena-bench-rs core crates (ARM64)
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --manifest-path athena-bench-rs/Cargo.toml --locked -p athena-stats --bin athena-stats
           # Exclude Mac-only ~/athena_venv Python SOTA IPC test (offloaded to Plane 1 Mac).
-          cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast \
-            -E 'not test(dual_clock_python_sota_ipc_parity_and_zero_fork)'
+          env "CARGO_BIN_EXE_athena-stats=${PWD}/athena-bench-rs/target/debug/athena-stats" \
+            cargo nextest run --manifest-path athena-bench-rs/Cargo.toml --locked --no-fail-fast \
+              -E 'not test(dual_clock_python_sota_ipc_parity_and_zero_fork)'
 
   nightly-sanitizers-loom-fuzz:
     runs-on: ubuntu-24.04

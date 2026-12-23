@@ -230,7 +230,8 @@ fn openapi_paths() -> Value {
                 "tags": ["Acquisition"],
                 "responses": {
                     "200": json_ok("Healthy gateway telemetry", "HealthResponse"),
-                    "401": json_err("Unauthorized"),
+                    "401": json_ok("JSON-RPC -32002 unauthorized error", "JsonRpcErrorResponse"),
+                    "403": json_ok("JSON-RPC -32001 Host/Origin error", "JsonRpcErrorResponse"),
                     "503": json_err("Gateway draining for shutdown")
                 }
             }
@@ -296,6 +297,7 @@ fn openapi_paths() -> Value {
                 "responses": {
                     "200": json_ok("Cancellation acknowledgement", "CrawlJobCancelResponse"),
                     "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin rejected"),
                     "404": json_err("Crawl job not found or owned by another tenant")
                 }
             }
@@ -325,6 +327,7 @@ fn openapi_paths() -> Value {
                     "200": json_ok("Search hits (optionally hydrated)", "SearchResponse"),
                     "400": json_err("Invalid search request"),
                     "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin or SSRF denial"),
                     "501": json_err("No SearchProvider configured on this gateway instance")
                 }
             }
@@ -386,7 +389,8 @@ fn openapi_paths() -> Value {
                 "responses": {
                     "200": json_ok("Validated A2UI v0.8 messages", "A2uiSurfaceResponse"),
                     "400": json_err("Invalid A2UI request or allowlist violation"),
-                    "401": json_err("Unauthorized")
+                    "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin, allowlist, or injection policy denial")
                 }
             }
         }),
@@ -399,7 +403,8 @@ fn openapi_paths() -> Value {
                 "requestBody": json_body("DesignKbRequest"),
                 "responses": {
                     "200": json_ok("BM25 search hits and synthesized design bundle", "DesignKbResponse"),
-                    "401": json_err("Unauthorized")
+                    "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin rejected")
                 }
             }
         }));
@@ -412,7 +417,8 @@ fn openapi_paths() -> Value {
                 "responses": {
                     "200": json_ok("Extracted CSS design token bundle", "DesignExtractResponse"),
                     "400": json_err("Missing html/url"),
-                    "401": json_err("Unauthorized")
+                    "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin or SSRF denial")
                 }
             }
         }));
@@ -424,8 +430,9 @@ fn openapi_paths() -> Value {
                 "summary": "Retrieve default Blueprint design tokens and DTCG bundle",
                 "tags": ["Design Intelligence"],
                 "responses": {
-                    "200": json_ok("Default design token bundle", "DesignKbResponse"),
-                    "401": json_err("Unauthorized")
+                    "200": json_ok("Default design token bundle", "DesignTokensResponse"),
+                    "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin rejected")
                 }
             },
             "post": {
@@ -434,8 +441,9 @@ fn openapi_paths() -> Value {
                 "tags": ["Design Intelligence"],
                 "requestBody": json_body("DesignTokensRequest"),
                 "responses": {
-                    "200": json_ok("Synthesized design token bundle", "DesignKbResponse"),
-                    "401": json_err("Unauthorized")
+                    "200": json_ok("Synthesized design token bundle", "DesignTokensResponse"),
+                    "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin rejected")
                 }
             }
         }),
@@ -450,6 +458,7 @@ fn openapi_paths() -> Value {
                     "200": json_ok("Scorecard, diagnostics, and optional SARIF 2.1.0 report", "DesignAuditResponse"),
                     "400": json_err("Missing html/url"),
                     "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin or SSRF denial"),
                     "413": json_err("HTML payload exceeds max_html_bytes")
                 }
             }
@@ -463,7 +472,8 @@ fn openapi_paths() -> Value {
                 "responses": {
                     "200": json_ok("Perceptual diff metrics and DSU bounding boxes", "DesignDiffResponse"),
                     "400": json_err("Invalid PNG/RGBA inputs or dimension cap exceeded"),
-                    "401": json_err("Unauthorized")
+                    "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin rejected")
                 }
             }
         }));
@@ -476,7 +486,8 @@ fn openapi_paths() -> Value {
                 "responses": {
                     "200": json_ok("Visual diff score, SSIM, bounding boxes, and diagnostic notes", "DesignCompareResponse"),
                     "400": json_err("Missing or invalid baseline/candidate PNG inputs"),
-                    "401": json_err("Unauthorized")
+                    "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin rejected")
                 }
             }
         }));
@@ -527,7 +538,8 @@ fn openapi_paths() -> Value {
                 "tags": ["QA & Skills"],
                 "responses": {
                     "200": json_ok("Tenant-scoped QA ledger summary and entries", "QaLedgerResponse"),
-                    "401": json_err("Unauthorized")
+                    "401": json_err("Unauthorized"),
+                    "403": json_err("Host/Origin rejected")
                 }
             }
         }));
@@ -546,8 +558,8 @@ fn openapi_paths() -> Value {
                 "responses": {
                     "200": json_ok("JSON-RPC 2.0 response envelope", "JsonRpcResponse"),
                     "400": json_err("Invalid JSON-RPC payload or missing 2025-11-25 Mcp-Session-Id"),
-                    "401": json_err("Unauthorized"),
-                    "403": json_err("Host/Origin rejected")
+                    "401": json_ok("JSON-RPC -32002 unauthorized error", "JsonRpcErrorResponse"),
+                    "403": json_ok("JSON-RPC -32001 Host/Origin error", "JsonRpcErrorResponse")
                 }
             }
         }));
@@ -558,7 +570,8 @@ fn openapi_paths() -> Value {
                 "tags": ["MCP & UTCP"],
                 "responses": {
                     "200": { "description": "MCP runtime telemetry", "content": { "application/json": { "schema": { "type": "object" } } } },
-                    "401": json_err("Unauthorized")
+                    "401": json_ok("JSON-RPC -32002 unauthorized error", "JsonRpcErrorResponse"),
+                    "403": json_ok("JSON-RPC -32001 Host/Origin error", "JsonRpcErrorResponse")
                 }
             }
         }));
@@ -569,8 +582,9 @@ fn openapi_paths() -> Value {
                 "tags": ["MCP & UTCP"],
                 "responses": {
                     "200": { "description": "Liveness status", "content": { "application/json": { "schema": { "type": "object" } } } },
-                    "401": json_err("Unauthorized"),
-                    "503": json_err("Gateway draining")
+                    "401": json_ok("JSON-RPC -32002 unauthorized error", "JsonRpcErrorResponse"),
+                    "503": json_err("Gateway draining"),
+                    "403": json_ok("JSON-RPC -32001 Host/Origin error", "JsonRpcErrorResponse")
                 }
             }
         }));
@@ -885,10 +899,65 @@ fn openapi_components() -> Value {
             "properties": { "query": { "type": "string" }, "projectName": { "type": "string" } }
         }),
     );
+    schemas.insert(
+        "DesignKbSearchHit".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "category": { "type": "string" },
+                "record_index": { "type": "integer", "minimum": 0 },
+                "title": { "type": "string" },
+                "subtitle": { "type": "string" },
+                "stack_name": { "type": ["string", "null"] },
+                "score": { "type": "number" }
+            },
+            "required": ["category", "record_index", "title", "subtitle", "score"]
+        }),
+    );
+    schemas.insert("DesignTokensResponse".to_owned(), json!({
+                "type": "object",
+                "properties": {
+                    "success": { "type": "boolean" },
+                    "phase": { "type": "string" },
+                    "status": { "type": "string" },
+                    "endpoint": { "type": "string" },
+                    "schema_version": { "type": "string" },
+                    "counts": { "type": "object" },
+                    "bundle": { "type": "object" },
+                    "tokens": { "type": "object" }
+                },
+                "required": ["success", "phase", "status", "endpoint", "schema_version", "counts", "bundle", "tokens"]
+            }));
+    schemas.insert(
+        "JsonRpcErrorResponse".to_owned(),
+        json!({
+            "type": "object",
+            "properties": {
+                "jsonrpc": { "type": "string", "const": "2.0" },
+                "id": { "type": ["string", "integer", "null"] },
+                "error": {
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "integer" },
+                        "message": { "type": "string" }
+                    },
+                    "required": ["code", "message"]
+                }
+            },
+            "required": ["jsonrpc", "error"]
+        }),
+    );
     schemas.insert("DesignKbResponse".to_owned(), json!({
                 "type": "object",
-                "properties": { "success": { "type": "boolean" }, "phase": { "type": "string" }, "query": { "type": "string" }, "counts": { "type": "object" }, "hits": { "type": "array", "items": { "type": "object" } }, "bundle": { "type": "object" } },
-                "required": ["success"]
+                "properties": {
+                    "success": { "type": "boolean" },
+                    "phase": { "type": "string" },
+                    "query": { "type": "string" },
+                    "counts": { "type": "object" },
+                    "hits": { "type": "array", "items": { "$ref": "#/components/schemas/DesignKbSearchHit" } },
+                    "bundle": { "type": "object" }
+                },
+                "required": ["success", "phase", "query", "counts", "hits", "bundle"]
             }));
     schemas.insert("DesignExtractRequest".to_owned(), json!({
                 "type": "object",

@@ -2219,6 +2219,9 @@ async fn phase2_review_real_chrome_https_connect_ssrf_block_anti_spoof_utf8_cap_
         RoutedAcquisitionRequest::new(format!("{base}/https-connect-redirect"), "t-connect");
     conn_req.bandit_u01 = Some(0.0);
     conn_req.bypass_cache = true;
+    // Cold headless Chromium startup on Ubuntu x86_64 CI takes ~9-10s; match the
+    // 15s-20s Tier-2 timeouts used below so the CONNECT SSRF block is reached.
+    conn_req.timeout_ms = 25_000;
     let conn_err = router
         .acquire(conn_req)
         .await

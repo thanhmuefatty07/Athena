@@ -26,8 +26,94 @@ pub enum ToonValue {
 }
 
 impl ToonValue {
+    pub const MAX_TOON_DEPTH: usize = 64;
+    pub const MAX_TOON_NODES: usize = 250_000;
+
     /// Converts a [`serde_json::Value`] into a [`ToonValue`].
+    /// Lossy past [`Self::MAX_TOON_DEPTH`] (replaces deeper subtrees with `Null`);
+    /// prefer [`Self::try_from_json`] for strict error reporting and global node caps.
     pub fn from_json(value: &JsonValue) -> Self {
+        Self::from_json_depth(value, 0)
+    }
+
+    /// Strictly converts a [`serde_json::Value`] into a [`ToonValue`], failing with
+    /// [`CoreError::BudgetExceeded`] if nesting exceeds [`Self::MAX_TOON_DEPTH`] or
+    /// document-wide node count exceeds [`Self::MAX_TOON_NODES`].
+    pub fn try_from_json(value: &JsonValue) -> CoreResult<Self> {
+        let mut nodes = 0usize;
+        Self::try_from_json_inner(value, 0, &mut nodes)
+    }
+
+    fn try_from_json_inner(value: &JsonValue, depth: usize, nodes: &mut usize) -> CoreResult<Self> {
+        if depth > Self::MAX_TOON_DEPTH {
+            return Err(CoreError::BudgetExceeded {
+                resource: "toon_depth",
+                observed: depth,
+                limit: Self::MAX_TOON_DEPTH,
+            });
+        }
+        *nodes = nodes.saturating_add(1);
+        if *nodes > Self::MAX_TOON_NODES {
+            return Err(CoreError::BudgetExceeded {
+                resource: "toon_nodes",
+                observed: *nodes,
+                limit: Self::MAX_TOON_NODES,
+            });
+        }
+        match value {
+            JsonValue::Null => Ok(Self::Null),
+            JsonValue::Bool(b) => Ok(Self::Bool(*b)),
+            JsonValue::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Ok(Self::Int(i))
+                } else if let Some(u) = n.as_u64() {
+                    if let Ok(i) = i64::try_from(u) {
+                        Ok(Self::Int(i))
+                    } else {
+                        Ok(Self::Float(u as f64))
+                    }
+                } else if let Some(f) = n.as_f64() {
+                    Ok(Self::Float(f))
+                } else {
+                    Ok(Self::Null)
+                }
+            }
+            JsonValue::String(s) => Ok(Self::String(s.clone())),
+            JsonValue::Array(arr) => {
+                if arr.len() > Self::MAX_TOON_NODES.saturating_sub(*nodes) {
+                    return Err(CoreError::BudgetExceeded {
+                        resource: "toon_nodes",
+                        observed: nodes.saturating_add(arr.len()),
+                        limit: Self::MAX_TOON_NODES,
+                    });
+                }
+                let mut out = Vec::with_capacity(arr.len().min(4096));
+                for v in arr {
+                    out.push(Self::try_from_json_inner(v, depth + 1, nodes)?);
+                }
+                Ok(Self::Array(out))
+            }
+            JsonValue::Object(map) => {
+                if map.len() > Self::MAX_TOON_NODES.saturating_sub(*nodes) {
+                    return Err(CoreError::BudgetExceeded {
+                        resource: "toon_nodes",
+                        observed: nodes.saturating_add(map.len()),
+                        limit: Self::MAX_TOON_NODES,
+                    });
+                }
+                let mut out = Vec::with_capacity(map.len().min(4096));
+                for (k, v) in map {
+                    out.push((k.clone(), Self::try_from_json_inner(v, depth + 1, nodes)?));
+                }
+                Ok(Self::Object(out))
+            }
+        }
+    }
+
+    fn from_json_depth(value: &JsonValue, depth: usize) -> Self {
+        if depth > Self::MAX_TOON_DEPTH {
+            return Self::Null;
+        }
         match value {
             JsonValue::Null => Self::Null,
             JsonValue::Bool(b) => Self::Bool(*b),
@@ -47,17 +133,93 @@ impl ToonValue {
                 }
             }
             JsonValue::String(s) => Self::String(s.clone()),
-            JsonValue::Array(arr) => Self::Array(arr.iter().map(Self::from_json).collect()),
+            JsonValue::Array(arr) => Self::Array(
+                arr.iter()
+                    .map(|v| Self::from_json_depth(v, depth + 1))
+                    .collect(),
+            ),
             JsonValue::Object(map) => Self::Object(
                 map.iter()
-                    .map(|(k, v)| (k.clone(), Self::from_json(v)))
+                    .map(|(k, v)| (k.clone(), Self::from_json_depth(v, depth + 1)))
                     .collect(),
             ),
         }
     }
 
     /// Converts a [`ToonValue`] back into a [`serde_json::Value`].
+    /// Lossy past [`Self::MAX_TOON_DEPTH`] (replaces deeper subtrees with `Null`);
+    /// prefer [`Self::try_to_json`] for strict error reporting and global node caps.
     pub fn to_json(&self) -> JsonValue {
+        self.to_json_depth(0)
+    }
+
+    /// Strictly converts a [`ToonValue`] back into a [`serde_json::Value`], failing with
+    /// [`CoreError::BudgetExceeded`] if nesting exceeds [`Self::MAX_TOON_DEPTH`] or
+    /// document-wide node count exceeds [`Self::MAX_TOON_NODES`].
+    pub fn try_to_json(&self) -> CoreResult<JsonValue> {
+        let mut nodes = 0usize;
+        self.try_to_json_inner(0, &mut nodes)
+    }
+
+    fn try_to_json_inner(&self, depth: usize, nodes: &mut usize) -> CoreResult<JsonValue> {
+        if depth > Self::MAX_TOON_DEPTH {
+            return Err(CoreError::BudgetExceeded {
+                resource: "toon_depth",
+                observed: depth,
+                limit: Self::MAX_TOON_DEPTH,
+            });
+        }
+        *nodes = nodes.saturating_add(1);
+        if *nodes > Self::MAX_TOON_NODES {
+            return Err(CoreError::BudgetExceeded {
+                resource: "toon_nodes",
+                observed: *nodes,
+                limit: Self::MAX_TOON_NODES,
+            });
+        }
+        match self {
+            Self::Null => Ok(JsonValue::Null),
+            Self::Bool(b) => Ok(JsonValue::Bool(*b)),
+            Self::Int(i) => Ok(JsonValue::Number(JsonNumber::from(*i))),
+            Self::Float(f) => Ok(JsonNumber::from_f64(*f)
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null)),
+            Self::String(s) => Ok(JsonValue::String(s.clone())),
+            Self::Array(arr) => {
+                if arr.len() > Self::MAX_TOON_NODES.saturating_sub(*nodes) {
+                    return Err(CoreError::BudgetExceeded {
+                        resource: "toon_nodes",
+                        observed: nodes.saturating_add(arr.len()),
+                        limit: Self::MAX_TOON_NODES,
+                    });
+                }
+                let mut out = Vec::with_capacity(arr.len().min(4096));
+                for v in arr {
+                    out.push(v.try_to_json_inner(depth + 1, nodes)?);
+                }
+                Ok(JsonValue::Array(out))
+            }
+            Self::Object(entries) => {
+                if entries.len() > Self::MAX_TOON_NODES.saturating_sub(*nodes) {
+                    return Err(CoreError::BudgetExceeded {
+                        resource: "toon_nodes",
+                        observed: nodes.saturating_add(entries.len()),
+                        limit: Self::MAX_TOON_NODES,
+                    });
+                }
+                let mut map = JsonMap::with_capacity(entries.len().min(4096));
+                for (k, v) in entries {
+                    map.insert(k.clone(), v.try_to_json_inner(depth + 1, nodes)?);
+                }
+                Ok(JsonValue::Object(map))
+            }
+        }
+    }
+
+    fn to_json_depth(&self, depth: usize) -> JsonValue {
+        if depth > Self::MAX_TOON_DEPTH {
+            return JsonValue::Null;
+        }
         match self {
             Self::Null => JsonValue::Null,
             Self::Bool(b) => JsonValue::Bool(*b),
@@ -66,11 +228,13 @@ impl ToonValue {
                 .map(JsonValue::Number)
                 .unwrap_or(JsonValue::Null),
             Self::String(s) => JsonValue::String(s.clone()),
-            Self::Array(arr) => JsonValue::Array(arr.iter().map(Self::to_json).collect()),
+            Self::Array(arr) => {
+                JsonValue::Array(arr.iter().map(|v| v.to_json_depth(depth + 1)).collect())
+            }
             Self::Object(entries) => {
                 let mut map = JsonMap::with_capacity(entries.len());
                 for (k, v) in entries {
-                    map.insert(k.clone(), v.to_json());
+                    map.insert(k.clone(), v.to_json_depth(depth + 1));
                 }
                 JsonValue::Object(map)
             }
@@ -81,7 +245,7 @@ impl ToonValue {
     pub fn from_serialize<T: Serialize>(value: &T) -> CoreResult<Self> {
         let json = serde_json::to_value(value)
             .map_err(|e| CoreError::SerializationError(e.to_string()))?;
-        Ok(Self::from_json(&json))
+        Self::try_from_json(&json)
     }
 
     #[inline]
@@ -298,6 +462,17 @@ fn encode_root(value: &ToonValue, out: &mut String, max_bytes: usize) -> CoreRes
     }
 }
 
+fn check_toon_depth(depth: usize) -> CoreResult<()> {
+    if depth > ToonValue::MAX_TOON_DEPTH {
+        return Err(CoreError::BudgetExceeded {
+            resource: "toon_depth",
+            limit: ToonValue::MAX_TOON_DEPTH,
+            observed: depth,
+        });
+    }
+    Ok(())
+}
+
 fn encode_field(
     key: &str,
     value: &ToonValue,
@@ -305,6 +480,7 @@ fn encode_field(
     out: &mut String,
     max_bytes: usize,
 ) -> CoreResult<()> {
+    check_toon_depth(depth)?;
     match value {
         ToonValue::Array(items) => encode_array(Some(key), items, depth, out, max_bytes),
         ToonValue::Object(children) => {
@@ -334,6 +510,7 @@ fn encode_array(
     out: &mut String,
     max_bytes: usize,
 ) -> CoreResult<()> {
+    check_toon_depth(depth)?;
     push_newline(out, max_bytes)?;
     push_indent(out, depth, max_bytes)?;
     if let Some(k) = key {
@@ -395,6 +572,7 @@ fn encode_list_item(
     out: &mut String,
     max_bytes: usize,
 ) -> CoreResult<()> {
+    check_toon_depth(depth)?;
     match item {
         ToonValue::Object(fields) => {
             if fields.is_empty() {
@@ -534,9 +712,11 @@ pub fn decode_toon(input: &str) -> CoreResult<ToonValue> {
                 spaces
             )));
         }
+        let depth = spaces / 2;
+        check_toon_depth(depth)?;
         lines.push(Line {
             no: idx + 1,
-            depth: spaces / 2,
+            depth,
             text: raw_line[spaces..].trim_end(),
         });
     }
@@ -586,6 +766,7 @@ fn parse_object_block(
     pos: &mut usize,
     expected_depth: usize,
 ) -> CoreResult<Vec<(String, ToonValue)>> {
+    check_toon_depth(expected_depth)?;
     let mut entries = Vec::new();
     while *pos < lines.len() {
         let line = lines[*pos];
@@ -675,6 +856,7 @@ fn parse_header_or_field(
     pos: &mut usize,
     depth: usize,
 ) -> CoreResult<(Option<String>, ToonValue)> {
+    check_toon_depth(depth)?;
     let line = lines[*pos];
     *pos += 1;
     let (kind, rhs) = parse_header_prefix(line.text, line.no)?;
@@ -714,7 +896,13 @@ fn parse_array_body(
                 "tabular header at line {header_line_no} must not have inline values"
             )));
         }
-        let mut rows = Vec::with_capacity(count);
+        let remaining = lines.len().saturating_sub(*pos);
+        if count > remaining || count > ToonValue::MAX_TOON_NODES {
+            return Err(CoreError::ParseError(format!(
+                "tabular array at line {header_line_no} declared [{count}] rows, only {remaining} lines remain"
+            )));
+        }
+        let mut rows = Vec::with_capacity(count.min(4096));
         for row_idx in 0..count {
             if *pos >= lines.len() || lines[*pos].depth != depth + 1 {
                 return Err(CoreError::ParseError(format!(
@@ -753,14 +941,27 @@ fn parse_array_body(
                 parts.len()
             )));
         }
-        let mut items = Vec::with_capacity(count);
+        if count > ToonValue::MAX_TOON_NODES {
+            return Err(CoreError::BudgetExceeded {
+                resource: "toon_array_len",
+                limit: ToonValue::MAX_TOON_NODES,
+                observed: count,
+            });
+        }
+        let mut items = Vec::with_capacity(count.min(parts.len()).min(4096));
         for p in parts {
             items.push(parse_scalar_token(p.trim(), header_line_no)?);
         }
         return Ok(ToonValue::Array(items));
     }
 
-    let mut items = Vec::with_capacity(count);
+    let remaining = lines.len().saturating_sub(*pos);
+    if count > remaining || count > ToonValue::MAX_TOON_NODES {
+        return Err(CoreError::ParseError(format!(
+            "list array at line {header_line_no} declared [{count}] items, only {remaining} lines remain"
+        )));
+    }
+    let mut items = Vec::with_capacity(count.min(4096));
     for idx in 0..count {
         if *pos >= lines.len() || lines[*pos].depth != depth + 1 {
             return Err(CoreError::ParseError(format!(
@@ -780,6 +981,7 @@ fn parse_array_body(
 }
 
 fn parse_list_item(lines: &[Line<'_>], pos: &mut usize, depth: usize) -> CoreResult<ToonValue> {
+    check_toon_depth(depth)?;
     let line = lines[*pos];
     *pos += 1;
     if line.text == "-" {
@@ -1297,6 +1499,31 @@ mod tests {
         })
     }
 
+    #[test]
+    fn rev3_toon_try_conversions_reject_depth_65_and_accept_depth_64() {
+        let mut j_ok = JsonValue::Bool(true);
+        for _ in 0..ToonValue::MAX_TOON_DEPTH {
+            j_ok = JsonValue::Array(vec![j_ok]);
+        }
+        let t_ok = ToonValue::try_from_json(&j_ok).expect("depth 64 must succeed");
+        assert_eq!(t_ok.try_to_json().expect("to_json depth 64"), j_ok);
+
+        let j_deep = JsonValue::Array(vec![j_ok]);
+        assert!(matches!(
+            ToonValue::try_from_json(&j_deep),
+            Err(CoreError::BudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            ToonValue::from_serialize(&j_deep),
+            Err(CoreError::BudgetExceeded { .. })
+        ));
+        let t_deep = ToonValue::Array(vec![t_ok]);
+        assert!(matches!(
+            t_deep.try_to_json(),
+            Err(CoreError::BudgetExceeded { .. })
+        ));
+    }
+
     proptest! {
         #[test]
         fn prop_toon_roundtrip(val in arb_toon_value()) {
@@ -1304,5 +1531,36 @@ mod tests {
             let decoded = decode_toon(&encoded).map_err(|e| TestCaseError::fail(format!("{e}: {encoded}")))?;
             prop_assert_eq!(decoded, val);
         }
+    }
+    #[test]
+    fn try_json_roundtrip_and_node_cap_before_alloc() {
+        let arr: Vec<JsonValue> = (0..100).map(JsonValue::from).collect();
+        let json = JsonValue::Array(arr);
+        let tv = ToonValue::try_from_json(&json).expect("100-item array fits");
+        assert_eq!(tv.try_to_json().expect("round-trip"), json);
+
+        let over = JsonValue::Array(vec![JsonValue::Null; ToonValue::MAX_TOON_NODES + 1]);
+        let err = ToonValue::try_from_json(&over).expect_err("oversize JSON array rejected");
+        assert!(matches!(
+            err,
+            CoreError::BudgetExceeded {
+                resource: "toon_nodes",
+                limit: ToonValue::MAX_TOON_NODES,
+                ..
+            }
+        ));
+
+        let over_tv = ToonValue::Array(vec![ToonValue::Null; ToonValue::MAX_TOON_NODES + 1]);
+        let err2 = over_tv
+            .try_to_json()
+            .expect_err("oversize ToonValue array rejected");
+        assert!(matches!(
+            err2,
+            CoreError::BudgetExceeded {
+                resource: "toon_nodes",
+                limit: ToonValue::MAX_TOON_NODES,
+                ..
+            }
+        ));
     }
 }

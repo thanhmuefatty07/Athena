@@ -333,4 +333,41 @@ describe('athena-js live E2E against compiled athenad', () => {
       (err) => err instanceof AthenaHttpError && err.statusCode === 501,
     );
   });
+
+  it('wave6 B1 Vietnamese Unicode NFC and multi-tier table extraction', async () => {
+    const client = new AthenaClient({ baseUrl, hmacSecret, tenantId: 'ts-b1-vi' });
+    const html =
+      '<html><body><h1>Báo cáo điện toán đám mây</h1>' +
+      '<p>Món phở Hà Nội: pho\u031b\u0309 và đie\u0323\u0302n toa\u0301n.</p>' +
+      '<table><thead>' +
+      '<tr><th rowspan="2">Khu vực</th><th colspan="2">Độ trễ</th></tr>' +
+      '<tr><th>p50</th><th>p95</th></tr>' +
+      '</thead><tbody>' +
+      '<tr><td>Hà Nội</td><td>12.5 ms</td><td>24.0 ms</td></tr>' +
+      '</tbody></table></body></html>';
+    const res = await client.extract({
+      html,
+      baseUrl: 'https://docs.example.org/vi-b1',
+      formats: ['markdown', 'toon'],
+      schema: {
+        type: 'object',
+        properties: {
+          'Khu vực': { type: 'string' },
+          'Độ trễ > p50': { type: 'string' },
+        },
+        required: ['Khu vực'],
+      },
+      extractionMode: 'deterministic',
+      onlyMainContent: false,
+    });
+    assert.equal(res.success, true);
+    assert.ok(res.data.markdown.includes('điện toán'));
+    assert.ok(res.data.markdown.includes('phở'));
+    assert.ok(res.data.markdown.includes('Hà Nội'));
+    assert.ok(res.data.markdown.includes('12.5 ms'));
+    assert.equal(res.data.schema_valid, true);
+    assert.equal(res.data.extracted['Khu vực'], 'Hà Nội');
+    assert.ok(String(res.data.extracted['Độ trễ > p50'] || '').includes('12.5 ms'));
+    assert.ok(typeof res.data.toon === 'string' && res.data.toon.includes('phở') && res.data.toon.includes('điện toán'));
+  });
 });
